@@ -17,9 +17,11 @@ On a real database:
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import random
 import signal
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -123,47 +125,91 @@ async def _bulk(db: DatabasePool, jobs: int, runs: int) -> None:
     await db.execute("ANALYZE")
 
 
-class Held(NamedTuple):
+#: How often the loop's ticker and the sentinel's thread tick.
+TICK = 0.005
+#: A sentinel that went this long without a tick did not get to run: its process was stopped or given no CPU, or
+#: another thread kept the interpreter's lock.
+STALLED = 4 * TICK
+
+
+class Hold(NamedTuple):
     """How the event loop fared while some work ran."""
 
     took: float  #: how long the work took
-    longest: float  #: the longest the loop went without running a tick, by the wall clock
-    busiest: float  #: the most CPU time the loop's thread spent between two ticks
+    busiest: float  #: the most CPU time the process spent between two ticks of the loop
+    held: float  #: the longest the loop went without a tick while the sentinel ticked on
+    at: float  #: when that began, counted from the work's start
+    longest: float  #: the longest the loop went without a tick, by the wall clock
 
 
-async def _held(work: Callable[[], Awaitable[Any]]) -> Held:
-    """How the event loop fared while ``work`` ran: a tick every 5 ms, timed by the wall clock and by its thread's
-    CPU clock.
+def _alone(loop: list[float], sentinel: list[float]) -> tuple[float, float]:
+    """The longest gap between two of the loop's ticks once the time the sentinel stalled in it is taken out, and
+    when the gap began."""
+    stalls = [(a, b) for a, b in itertools.pairwise(sentinel) if b - a >= STALLED]
+    held, at = 0.0, loop[0]
+    for a, b in itertools.pairwise(loop):
+        if b - a > held:
+            alone = b - a - sum(max(0.0, min(b, d) - max(a, c)) for c, d in stalls)
+            if alone > held:
+                held, at = alone, a
+    return held, at
 
-    A fold computed on the loop keeps its thread busy between two ticks; a fold in a worker leaves it idle. A runner
-    that does not get a CPU for a while makes a long gap by the wall clock with little CPU in it (#769): ``busiest``
-    is not moved by it, ``longest`` is.
+
+async def _held(work: Callable[[], Awaitable[Any]]) -> Hold:
+    """How the event loop fared while ``work`` ran, from a tick of the loop and one of a sentinel thread beside it,
+    each every 5 ms.
+
+    ``busiest`` is the process's CPU time between two ticks of the loop. A fold computed on the loop spends it, and
+    so does a big answer unpickled by the executor's thread, which holds the interpreter's lock the loop needs to
+    run; a fold in a worker spends next to none, and a runner short of CPU adds none (#769).
+
+    ``held`` is the longest gap between two ticks of the loop, less the time in it the sentinel stalled as well. A
+    runner that stops the process or gives it no CPU stalls both. A loop that blocks without the CPU (sleeping,
+    joining, waiting on a queue, a future or a socket) lets go of the lock, and the sentinel ticks on. A hold that
+    keeps the lock stalls the sentinel too, and is ``busiest``'s to see. Past the sentinel's last tick nothing is
+    taken out: a sentinel that stopped leaves ``held`` the gap by the wall clock.
 
     The ticks start before the work does: work that blocks the loop before its first await that suspends would
     otherwise run before the first tick, and measure as no hold at all.
     """
-    longest = busiest = 0.0
+    ticks: list[float] = []
+    sentinel: list[float] = []
+    busiest = 0.0
     done = False
+    stop = threading.Event()
     ticking = asyncio.Event()
 
+    def watch() -> None:
+        sentinel.append(time.monotonic())
+        while not stop.wait(TICK):
+            sentinel.append(time.monotonic())
+
     async def tick() -> None:
-        nonlocal longest, busiest
-        last, last_cpu = time.monotonic(), time.thread_time()
+        nonlocal busiest
+        ticks.append(time.monotonic())
+        last_cpu = time.process_time()
         ticking.set()
         while not done:
-            await asyncio.sleep(0.005)
-            now, cpu = time.monotonic(), time.thread_time()
-            longest, busiest = max(longest, now - last), max(busiest, cpu - last_cpu)
-            last, last_cpu = now, cpu
+            await asyncio.sleep(TICK)
+            ticks.append(time.monotonic())
+            cpu = time.process_time()
+            busiest, last_cpu = max(busiest, cpu - last_cpu), cpu
 
+    watcher = threading.Thread(target=watch, name="loop-hold-sentinel", daemon=True)
+    watcher.start()
     ticker = asyncio.create_task(tick())
-    await ticking.wait()
-    started = time.monotonic()
-    await work()
-    took = time.monotonic() - started
-    done = True
-    await ticker
-    return Held(took, longest, busiest)
+    try:
+        await ticking.wait()
+        started = time.monotonic()
+        await work()
+        took = time.monotonic() - started
+    finally:
+        done = True
+        await ticker
+        stop.set()
+        watcher.join()
+    held, at = _alone(ticks, sentinel)
+    return Hold(took, busiest, held, max(at - started, 0.0), max(b - a for a, b in itertools.pairwise(ticks)))
 
 
 async def test_a_fold_in_a_worker_does_not_hold_the_event_loop(
@@ -175,7 +221,7 @@ async def test_a_fold_in_a_worker_does_not_hold_the_event_loop(
     await there.compute(RULES, list(SCOPE))  # the process starts and imports, which is not the fold
     on = await _held(lambda: here.compute(RULES))
     assert on.busiest > 0.25, (
-        f"on the loop the fold kept its thread busy {on.busiest:.3f}s at a stretch, of {on.took:.2f}s: too small a "
+        f"on the loop the fold kept the process busy {on.busiest:.3f}s at a stretch, of {on.took:.2f}s: too small a "
         "history to measure"
     )
     for name, work in (
@@ -183,16 +229,15 @@ async def test_a_fold_in_a_worker_does_not_hold_the_event_loop(
         ("a full build of the rollup", lambda: there.rebuild()),
     ):
         off = await _held(work)
-        # The fold's work done on the loop keeps its thread busy as it did above: a fifth of that is far more than a
-        # worker's call costs it, and a runner short of CPU does not add to it.
+        # A fifth of what the fold costs the loop at a stretch is far more than a worker's call costs it, busy or
+        # blocked; a stall of the runner (0.92s of 8.47s in #769) adds to neither measure.
         assert off.busiest < max(0.05, on.busiest / 5), (
-            f"{name} in a worker kept the loop's thread busy {off.busiest:.3f}s at a stretch, of {off.took:.2f}s; "
-            f"a fold on the loop, {on.busiest:.3f}s"
+            f"{name} in a worker kept the process busy {off.busiest:.3f}s between two ticks of the loop, of "
+            f"{off.took:.2f}s; a fold on the loop, {on.busiest:.3f}s"
         )
-        # A loop that waits on its worker without running is idle but held for most of the run: a runner's stall
-        # of three quarters of a run of seconds is not what a busy CI runner makes (0.92s of 8.47s, #769).
-        assert off.longest < 0.75 * off.took, (
-            f"{name} in a worker held the loop {off.longest:.3f}s of {off.took:.2f}s without a tick: it waited on it"
+        assert off.held < max(0.1, on.busiest / 5), (
+            f"{name} in a worker held the loop {off.held:.3f}s while the process ran, from {off.at:.2f}s into its "
+            f"{off.took:.2f}s (its longest gap {off.longest:.3f}s); a fold on the loop, {on.busiest:.3f}s"
         )
 
 
