@@ -21,7 +21,7 @@ import os
 import random
 import signal
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -33,6 +33,7 @@ from embry0.services.progression_workers import FoldTimeout, FoldWorkers, fold_p
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.progression import ProgressionRepository
 from embry0.storage.repositories.progression_rollup import ProgressionRollupRepository
+from tests.fixtures.loop_hold import measure
 from tests.unit.services.test_fold_worker_processes import _gone
 from tests.unit.services.test_progression_rollup import Packs, differences
 from tests.unit.storage.test_progression_rollup_repo import RULES, Writer
@@ -123,47 +124,36 @@ async def _bulk(db: DatabasePool, jobs: int, runs: int) -> None:
     await db.execute("ANALYZE")
 
 
-async def _held(work: Callable[[], Awaitable[Any]]) -> tuple[float, float]:
-    """How long ``work`` took, and the longest the event loop went without running a tick meanwhile."""
-    longest = 0.0
-    done = False
-
-    async def tick() -> None:
-        nonlocal longest
-        last = time.monotonic()
-        while not done:
-            await asyncio.sleep(0.005)
-            now = time.monotonic()
-            longest = max(longest, now - last)
-            last = now
-
-    ticker = asyncio.create_task(tick())
-    started = time.monotonic()
-    await work()
-    took = time.monotonic() - started
-    done = True
-    await ticker
-    return took, longest
-
-
 async def test_a_fold_in_a_worker_does_not_hold_the_event_loop(
     db_with_migrations: DatabasePool, workers: FoldWorkers
 ) -> None:
     db = db_with_migrations
     await _bulk(db, 20_000, 150_000)
     here, there = _service(db, None), _service(db, workers)
-    await there.compute(RULES, list(SCOPE))  # the process starts and imports, which is not the fold
-    took_here, held_here = await _held(lambda: here.compute(RULES))
-    assert held_here > 0.25, (
-        f"on the loop the fold held it {held_here:.3f}s of {took_here:.2f}s: too small a history to measure"
+    # Only the sets' worker process starts here: the reads' and the builds' start inside their windows below, and
+    # their start must not hold the loop either.
+    await there.compute(RULES, list(SCOPE))
+    on = await measure(lambda: here.compute(RULES))
+    assert on.busiest > 0.25 and on.held > 0.25, (
+        f"on the loop the fold kept the process busy {on.busiest:.3f}s and held the loop {on.held:.3f}s at a "
+        f"stretch, of {on.took:.2f}s: too small a history to measure"
     )
     for name, work in (
         ("a read's fold", lambda: there.compute(RULES)),
         ("a full build of the rollup", lambda: there.rebuild()),
     ):
-        took_there, held_there = await _held(work)
-        assert held_there < max(0.1, held_here / 5), (
-            f"{name} in a worker held the loop {held_there:.3f}s of {took_there:.2f}s; a fold on it, {held_here:.3f}s"
+        off = await measure(work)
+        # A fifth of what the fold costs the loop at a stretch is far more than a worker's call costs it, busy or
+        # blocked. A stall of the runner (0.92s of 8.47s in #769) adds no CPU time, and stalls the sentinel too.
+        assert off.busiest < on.busiest / 5, (
+            f"{name} in a worker kept the process busy {off.busiest:.3f}s between two ticks of the loop, of "
+            f"{off.took:.2f}s; a fold on the loop, {on.busiest:.3f}s"
+        )
+        # At least 0.1s, where the fold on the loop takes under half a second: twenty ticks, where a worker's call
+        # misses one or two.
+        assert off.held < max(0.1, on.busiest / 5), (
+            f"{name} in a worker held the loop {off.held:.3f}s while the sentinel ticked on, from {off.at:.2f}s into "
+            f"its {off.took:.2f}s (its longest gap {off.longest:.3f}s); a fold on the loop, {on.busiest:.3f}s"
         )
 
 
