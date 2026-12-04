@@ -16,10 +16,15 @@
 #
 # after the changes proposed upstream (npm/pacote#549, nodejs/node-gyp#3396,
 # npm/cli#10404). tar 8 stops reading at the end of the archive, which can
-# come before the end of the gzip data: pacote and node-gyp then read the rest
-# of the download, so that the integrity check (pacote) and the checksum check
-# (node-gyp) see every byte, as they did with tar 7. tar 7's own dependencies
-# (chownr, yallist, @isaacs/fs-minipass) are left in place, unused.
+# come before the end of the gzip data, and so it does not check the CRC and
+# the length that end it, as tar 7 did. The patch reads each download to its
+# end: pacote, so that ssri checks its integrity and a gunzip whose output is
+# dropped checks its gzip data, which is all that notices a corrupt or cut
+# download with no integrity to check it against (a URL dependency, a hosted
+# git dependency, a registry without dist.integrity); node-gyp, so that its
+# checksum check sees every byte, and it checks a local --tarball's gzip data.
+# tar 7's own dependencies (chownr, yallist, @isaacs/fs-minipass) are left in
+# place, unused. check-tar8.js checks all of this when the image is built.
 #
 # The patch is made for one npm release, and the script refuses another, so a
 # bump of npm in the Dockerfiles fails the build until the patch is made for
@@ -49,30 +54,10 @@ mkdir "$npm_dir/node_modules/tar"
 tar -xzf "$work/tar.tgz" --strip-components=1 --no-same-owner -C "$npm_dir/node_modules/tar"
 (cd "$npm_dir" && git apply "$here/tar8.patch")
 
-# Fail the build, not the first job: npm loads tar 8, accepts it for each of
-# its dependents, packs a package and installs it, and npm ci installs it
-# again from the lockfile. Offline, in a directory and a cache of its own.
-fail() {
-    echo "use-tar8: $*" >&2
-    exit 1
-}
-export npm_config_cache="$work/cache" npm_config_loglevel=error npm_config_update_notifier=false \
-    npm_config_fund=false npm_config_audit=false
-loaded=$(node -p "require('$npm_dir/node_modules/tar/package.json').version")
-[ "$loaded" = "$TAR_VERSION" ] || fail "npm's tar is $loaded, not $TAR_VERSION"
-npm ls -g tar > "$work/ls.txt" || fail "npm ls -g tar: $(cat "$work/ls.txt")"
-[ "$(grep -c "tar@$TAR_VERSION" "$work/ls.txt")" = 4 ] || fail "npm, pacote, libnpmdiff and node-gyp do not all load tar $TAR_VERSION: $(cat "$work/ls.txt")"
-mkdir -p "$work/pkg/bin" "$work/app"
-printf '{"name":"use-tar8-check","version":"1.0.0","bin":{"use-tar8-check":"bin/check.js"}}\n' > "$work/pkg/package.json"
-printf '#!/usr/bin/env node\nconsole.log("tar 8 ok")\n' > "$work/pkg/bin/check.js"
-(cd "$work/pkg" && npm pack --pack-destination "$work" > /dev/null) || fail "npm pack failed"
-cd "$work/app"
-npm init -y > /dev/null
-npm install --offline ../use-tar8-check-1.0.0.tgz || fail "npm install of the packed tarball failed"
-[ "$(./node_modules/.bin/use-tar8-check)" = "tar 8 ok" ] || fail "the installed package's bin does not run"
-rm -rf node_modules
-npm ci --offline || fail "npm ci from the lockfile failed"
-[ "$(./node_modules/.bin/use-tar8-check)" = "tar 8 ok" ] || fail "the bin npm ci installed does not run"
-cd /
 rm -rf -- "${work:?}"
+
+# Fail the build, not the first job: check-tar8.js checks npm, offline, as it
+# packs, installs and diffs, and that a download npm or node-gyp cannot check
+# against a hash is still refused when it is cut short or changed.
+node "$here/check-tar8.js" "$npm_dir" "$TAR_VERSION" "$here/tar8.patch"
 echo "use-tar8: npm $NPM_VERSION runs on tar $TAR_VERSION"

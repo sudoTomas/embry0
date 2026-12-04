@@ -156,7 +156,57 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
      "//@npmcli/template-oss": "This file is partially managed by @npmcli/template-oss. Edits may be overwritten.",
 --- a/node_modules/node-gyp/lib/install.js
 +++ b/node_modules/node-gyp/lib/install.js
-@@ -231,12 +231,22 @@
+@@ -1,11 +1,12 @@
+ 'use strict'
+
+-const { createWriteStream, promises: fs } = require('graceful-fs')
++const { createReadStream, createWriteStream, promises: fs } = require('graceful-fs')
+ const os = require('os')
+ const { backOff } = require('exponential-backoff')
+ const tar = require('tar')
+ const path = require('path')
+-const { Transform, promises: { pipeline } } = require('stream')
++const { Transform, Writable, promises: { pipeline } } = require('stream')
++const zlib = require('zlib')
+ const crypto = require('crypto')
+ const log = require('./log')
+ const semver = require('semver')
+@@ -14,6 +15,26 @@
+
+ const win = process.platform === 'win32'
+
++// tar 8 stops reading at the end of the archive, which can come before the
++// end of the gzip data, so it does not notice a file cut short there. Read a
++// gzip file to its end, its output dropped, so that a file cut short or with
++// a wrong CRC fails, as it did with tar 7. A file that is not gzip passes.
++async function checkGzip (file) {
++  const handle = await fs.open(file, 'r')
++  let head
++  try {
++    ({ buffer: head } = await handle.read(Buffer.alloc(2), 0, 2, 0))
++  } finally {
++    await handle.close()
++  }
++  if (head[0] !== 0x1f || head[1] !== 0x8b) {
++    return
++  }
++  await pipeline(createReadStream(file), zlib.createGunzip(), new Writable({
++    write: (chunk, encoding, done) => done()
++  }))
++}
++
+ async function install (gyp, argv) {
+   log.stdout()
+   const release = processRelease(argv, gyp, process.version, process.release)
+@@ -208,6 +229,7 @@
+     try {
+       if (shouldDownloadTarball) {
+         if (tarPath) {
++          await checkGzip(tarPath)
+           await tar.extract({
+             file: tarPath,
+             strip: 1,
+@@ -231,12 +253,22 @@
                  contentShasums[filename] = checksum
                  log.verbose('content checksum', filename, checksum)
                }),
@@ -294,7 +344,16 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
    manifest () {
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
-@@ -385,28 +385,49 @@
+@@ -5,6 +5,8 @@
+
+ const { basename, dirname } = require('node:path')
+ const { rm, mkdir } = require('node:fs/promises')
++const { once } = require('node:events')
++const zlib = require('node:zlib')
+ const PackageJson = require('@npmcli/package-json')
+ const cacache = require('cacache')
+ const fsm = require('fs-minipass')
+@@ -385,28 +387,69 @@
      return this.#toFile(dest)
    }
 
@@ -307,6 +366,11 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
 -          integrity: this.integrity && String(this.integrity),
 -          from: this.from,
 -        })
+-      })
+-
+-      extractor.on('error', er => {
+-        log.warn('tar', er.message)
+-        log.silly('tar', er)
 +  async #extract (dest, tarball) {
 +    // tar 8 reads the tarball as an async iterable. Listen for its errors
 +    // here too, so that an error between two reads is never unhandled,
@@ -315,43 +379,59 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
 +    const failed = new Promise((_resolve, reject) => {
 +      tarball.on('error', er => {
 +        tarballError = er
-+        reject(er)
+         reject(er)
        })
 -
--      extractor.on('error', er => {
-+    })
-+    const extracted = tar.extract({
-+      ...this.#tarxOptions({ cwd: dest }),
-+      input: tarball,
-+    }).catch(er => {
-+      // tar can reject with an error of its own for a failed read of the
-+      // tarball, so check that the tarball failed, not only the same error
-+      if (!tarballError) {
-         log.warn('tar', er.message)
-         log.silly('tar', er)
--        reject(er)
--      })
--
 -      tarball.on('error', er => reject(er))
+     })
++    const logged = er => {
++      if (!tarballError) {
++        log.warn('tar', er.message)
++        log.silly('tar', er)
 +      }
 +      throw er
-     })
++    }
 
 -    tarball.pipe(extractor)
 -    return p
++    // One iterator reads the tarball, one chunk at a time, for tar and then
++    // for the rest of it, and each chunk goes through the gzip check first.
++    // tar stops reading at the end of the archive and returns its input: that
++    // leaves the tarball to be read to its end below.
++    const gzip = new GzipCheck()
++    const chunks = tarball[Symbol.asyncIterator]()
++    let reading = Promise.resolve()
++    const read = () => {
++      reading = reading.then(async () => {
++        const chunk = await chunks.next()
++        if (!chunk.done) {
++          await gzip.write(chunk.value)
++        }
++        return chunk
++      })
++      return reading
++    }
++    const input = {
++      [Symbol.asyncIterator]: () => ({
++        next: read,
++        return: async () => ({ done: true, value: undefined }),
++      }),
++    }
++    const extracted = tar.extract({
++      ...this.#tarxOptions({ cwd: dest }),
++      input,
++    }).catch(logged)
 +    await Promise.race([extracted, failed])
-+    // tar stops reading at the end of the archive, but the tarball can have
-+    // more bytes after it, such as the end of the gzip data. Read it to the
-+    // end, so that its integrity is checked and the cache gets all of it.
-+    // Read it with an iterator of its own, not with resume(): when tar stops
-+    // while one of its reads waits, that read keeps a 'data' listener that
-+    // pauses the tarball at the next chunk, and then the tarball never ends.
++
++    // The end of the archive can come before the end of the gzip data. Read
++    // the tarball to its end, so that ssri checks the integrity of all of it,
++    // the cache gets all of it, and the gzip check sees all of it.
 +    const drained = (async () => {
-+      const chunks = tarball[Symbol.asyncIterator]()
-+      while (!(await chunks.next()).done) {
++      while (!(await read()).done) {
 +        // nothing to do with the bytes: reading them is enough
 +      }
-+    })()
++      await gzip.end()
++    })().catch(logged)
 +    await Promise.race([drained, failed])
 +    return {
 +      resolved: this.resolved,
@@ -361,6 +441,72 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
    }
 
    // always ensure that entries are at least as permissive as our configured
+@@ -463,6 +506,65 @@
+     }
+   }
+ }
++
++// tar 8 does not check the end of the gzip data: it stops reading at the end
++// of the archive, before the CRC and the length that gzip ends with. tar 7
++// checked them. GzipCheck reads the tarball through a gunzip whose output is
++// dropped, so that a tarball cut short or changed fails as it did with tar 7.
++// With no integrity to check a tarball against, this is the check that it is
++// whole. A tarball that is not gzip is a plain tar, with no check of its own.
++class GzipCheck {
++  #head = Buffer.alloc(0)
++  #plain = false
++  #gunzip = null
++  #ended = null
++  #error = null
++
++  async write (chunk) {
++    if (this.#error) {
++      throw this.#error
++    }
++    if (this.#plain) {
++      return
++    }
++    if (!this.#gunzip) {
++      this.#head = Buffer.concat([this.#head, chunk])
++      if (this.#head.length < 2) {
++        return
++      }
++      if (this.#head[0] !== 0x1f || this.#head[1] !== 0x8b) {
++        this.#plain = true
++        return
++      }
++      chunk = this.#head
++      this.#gunzip = zlib.createGunzip()
++      this.#ended = new Promise((resolve, reject) => {
++        this.#gunzip.on('error', er => {
++          this.#error = er
++          reject(er)
++        })
++        this.#gunzip.on('end', resolve)
++      })
++      // end() or the next write reports the error
++      this.#ended.catch(() => {})
++      this.#gunzip.resume()
++    }
++    if (!this.#gunzip.write(chunk)) {
++      await Promise.race([once(this.#gunzip, 'drain'), this.#ended])
++    }
++  }
++
++  // resolves when the gzip data ended where gzip says, with the right CRC
++  async end () {
++    if (this.#error) {
++      throw this.#error
++    }
++    if (this.#gunzip) {
++      this.#gunzip.end()
++      await this.#ended
++    }
++  }
++}
+
+ module.exports = FetcherBase
+
 --- a/node_modules/pacote/package.json
 +++ b/node_modules/pacote/package.json
 @@ -62,7 +62,7 @@
