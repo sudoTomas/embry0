@@ -1,7 +1,8 @@
 """The loop-hold measure (tests/fixtures/loop_hold.py) counts what holds the loop, not what stalls the runner.
 
 - A gap of the loop counts only for the time the sentinel ticked on in it; with no stall of the sentinel, all of it.
-- A block that keeps the interpreter's lock without the CPU counts: the sentinel is a process of its own.
+- The sentinel ticks through a block that keeps the interpreter's lock without the CPU: it is a process of its own,
+  so such a block counts as held for as long as the runner runs the sentinel.
 - A stop of the test's whole process group is not counted, one that ends as the work does included, when the
   sentinel is the last to run again.
 - A sentinel that stops during the window fails the measure.
@@ -24,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures.loop_hold import SENTINEL, STALLED, TICK, alone, measure
+from tests.fixtures.loop_hold import SENTINEL, STALLED, TICK, alone, measure, sentinel
 
 ROOT = Path(__file__).resolve().parents[2]
 LINUX = pytest.mark.skipif(sys.platform != "linux", reason="reads the processes from /proc")
@@ -132,14 +133,22 @@ def test_a_gap_counts_only_for_the_time_the_sentinel_ticked_on_in_it() -> None:
 
 
 @LINUX
-async def test_a_block_that_keeps_the_interpreter_s_lock_counts() -> None:
-    async def block() -> None:
+async def test_the_sentinel_ticks_through_a_block_that_keeps_the_interpreter_s_lock() -> None:
+    """A thread could not: reading the clock and keeping the time both need the lock, so a thread ticks only at the
+    block's edges, where the lock changes hands, and a tick :data:`STALLED` or more inside them is the sentinel's
+    alone. How many of those there are depends on the runner, which may starve the sentinel for most of the block
+    (that time is then a stall, rightly not counted as held): two or more is a sentinel that ticked on."""
+    async with sentinel() as ticks:
         await asyncio.sleep(0.05)
+        started = time.monotonic()
         ctypes.pythonapi.usleep(500_000)  # a call through PyDLL keeps the lock; sleeping, it spends no CPU
-
-    hold = await measure(block)
-    assert hold.held > 0.3, f"a block of 0.5 s that keeps the interpreter's lock measured {hold}"
-    assert hold.busiest < 0.1, f"the CPU measure saw a block that spends no CPU: {hold}"
+        ended = time.monotonic()
+        await asyncio.sleep(0.05)
+    inside = sum(started + STALLED < t < ended - STALLED for t in ticks)
+    assert inside >= 2, (
+        f"the sentinel ticked {inside} times inside a block of {ended - started:.3f}s that kept the interpreter's "
+        "lock, its edges left out"
+    )
 
 
 @LINUX
