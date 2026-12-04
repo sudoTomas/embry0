@@ -79,11 +79,15 @@ ENV VIBIUM_CACHE_DIR=/opt/vibium
 
 # Node.js — required for @playwright/mcp and vibium. Not for the Claude CLI:
 # the Agent SDK ships its own native CLI (below).
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+RUN --mount=type=bind,source=infra/npm,target=/opt/npm \
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    # npm, pinned as in Dockerfile.sandbox (#317): see the reasons there.
+    # npm, pinned as in Dockerfile.sandbox (#317), and on tar 8 as there
+    # (infra/npm/use-tar8), before it installs the packages below: see the
+    # reasons there.
     && npm install -g npm@12.2.1 \
+    && sh /opt/npm/use-tar8 \
     # vibium is pinned EXACTLY (not @latest): it's CalVer with nightlies, its
     # behavior shifts between releases (storage-state shape, pipe transport),
     # and the QA browser-backend contract is validated against this version.
