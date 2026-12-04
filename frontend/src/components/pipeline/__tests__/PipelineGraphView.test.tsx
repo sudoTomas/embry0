@@ -61,6 +61,17 @@ describe("PipelineGraphView", () => {
     expect(screen.getByText(/waiting for pipeline graph/i)).toBeInTheDocument();
   });
 
+  // The map is drawn against React Flow's light palette: a clear pane over
+  // bg-canvas and light grey edges. Without the class, React Flow 13
+  // follows the system's colour scheme, and its dark palette paints the
+  // pane #141414 and the edges #3e3e3e, which the dark canvas barely shows.
+  it("keeps React Flow's light palette whatever the system colour scheme", () => {
+    const { container } = render(<PipelineGraphView graph={graph} nodeStates={{}} />);
+    const canvas = container.querySelector(".react-flow");
+    expect(canvas, "the canvas renders").not.toBeNull();
+    expect(canvas).toHaveClass("light");
+  });
+
   it("keeps no renderer of its own and no hex colour", () => {
     expect(source).not.toContain("LiveAgentNode");
     expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/);

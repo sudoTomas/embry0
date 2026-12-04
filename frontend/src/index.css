@@ -548,16 +548,24 @@ body[data-divine="off"] .divine-fallback {
   box-shadow: none !important;
 }
 
+/* The controls' icons fill with their button's colour (React Flow sets
+   fill: currentColor on the svg itself, so a fill on the button never
+   reaches them), and React Flow takes that colour from these two. Its
+   light palette, which both canvases force, would draw them in CanvasText:
+   black on the dark buttons. */
+.react-flow {
+  --xy-controls-button-color: color-mix(in srgb, var(--color-foreground) 50%, transparent);
+  --xy-controls-button-color-hover: color-mix(in srgb, var(--color-foreground) 80%, transparent);
+}
+
 .react-flow__controls-button {
   background-color: var(--color-card) !important;
   border: 1px solid color-mix(in srgb, var(--color-foreground) 8%, transparent) !important;
-  fill: color-mix(in srgb, var(--color-foreground) 50%, transparent) !important;
   border-radius: 6px !important;
 }
 
 .react-flow__controls-button:hover {
   background-color: var(--color-elevated) !important;
-  fill: color-mix(in srgb, var(--color-foreground) 80%, transparent) !important;
 }
 
 /* Entrance animations */

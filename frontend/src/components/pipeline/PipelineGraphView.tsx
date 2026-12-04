@@ -106,7 +106,18 @@ function PipelineGraphViewInner({
         onNodeClick={onNodeClick}
         onPaneClick={onPaneClick}
         fitView
-        fitViewOptions={{ padding: 0.3 }}
+        // React Flow 12 read the bare 0.3 this held as 11.5% of the canvas
+        // on each side; React Flow 13 reads a bare number as pixels.
+        fitViewOptions={{ padding: "11.5%" }}
+        // The map is drawn against React Flow's light palette (a clear pane,
+        // light grey edges). Without it React Flow 13 follows the system's
+        // colour scheme, and its dark one dims the edges on this canvas.
+        forceColorMode="light"
+        // React Flow 13 raises every edge of a selected node over the node
+        // tiles, and the page selects a node whenever a run is selected, so
+        // a feedback loop would cross the tiles it passes. The map reconnects
+        // no edge, which raising is for; they stay under the tiles, as on 12.
+        elevateEdgesOnSelect={false}
         proOptions={{ hideAttribution: true }}
         nodesDraggable={false}
         nodesConnectable={false}
