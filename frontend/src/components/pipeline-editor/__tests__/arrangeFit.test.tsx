@@ -109,6 +109,18 @@ describe("PipelineEditor arrange fit", () => {
     const [[options]] = fitView.mock.calls as unknown as [[{ duration: number }]];
     expect(options.duration).toBeGreaterThan(0);
   });
+
+  // The opening fit reads the fitViewOptions prop; a refit reads only what
+  // it is called with, so each has to name the padding.
+  it("refits with the margin the opening fit leaves", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("matchMedia", media(false));
+    open();
+    await user.click(screen.getByRole("button", { name: "Auto arrange" }));
+    const padding = flow.props?.fitViewOptions?.padding;
+    expect(padding, "the opening fit names its padding").toBeDefined();
+    expect(fitView).toHaveBeenCalledWith(expect.objectContaining({ padding }));
+  });
 });
 
 // Below sm the minimap covered part of the fitted pipeline (measured at

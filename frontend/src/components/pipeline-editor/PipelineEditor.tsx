@@ -44,6 +44,13 @@ const edgeTypes = { feedbackEdge: FeedbackEdge };
  */
 const MIN_ZOOM = 0.1;
 
+/**
+ * The margin a fit leaves around the pipeline, on each side. React Flow 12
+ * fit with 0.1, which it read as 0.1 / 2.2 of the canvas, about 4.5%;
+ * React Flow 13 reads a bare number as pixels, and fits with 5% by default.
+ */
+const FIT_PADDING = "4.5%";
+
 // embry0 re-seeds every built-in template on each restart, over any edit.
 const BUILTIN_HINT = "Built-in templates reset on restart. Save As makes your own copy.";
 
@@ -77,6 +84,7 @@ function PipelineCanvas({ graphState, arrangeCount, onNodeClick, onEdgeClick }: 
   useEffect(() => {
     if (arrangeCount === 0) return;
     void fitView({
+      padding: FIT_PADDING,
       duration: prefersReducedMotion() ? 0 : motionMs(document.documentElement, "--motion-base", 280),
     });
   }, [arrangeCount, fitView]);
@@ -130,7 +138,17 @@ function PipelineCanvas({ graphState, arrangeCount, onNodeClick, onEdgeClick }: 
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
         fitView
+        fitViewOptions={{ padding: FIT_PADDING }}
         minZoom={MIN_ZOOM}
+        // The editor is drawn against React Flow's light palette (a clear
+        // pane, light grey edges). Without it React Flow 13 follows the
+        // system's colour scheme, and its dark one dims the edges here.
+        forceColorMode="light"
+        // React Flow 13 raises a selected edge, and every edge of a selected
+        // node, over the node tiles, so an edge can be picked out to
+        // reconnect. The editor reconnects no edge; they stay under the
+        // tiles, as on React Flow 12.
+        elevateEdgesOnSelect={false}
         proOptions={{ hideAttribution: true }}
         className="bg-canvas"
       >
