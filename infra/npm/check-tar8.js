@@ -6,7 +6,8 @@
 // download from. It sends the last 8 bytes of each file (the end of the gzip
 // data) half a second after the rest, as a network can: tar 8 stops reading at
 // the end of the archive, before them, so only a reader that goes on to the end
-// checks a download whole. Exits non-zero, naming the first check that failed.
+// checks a download whole. Exits non-zero, naming each check that failed. npm
+// runs from <npm directory>, the one the patch was applied to, not from PATH.
 'use strict'
 
 const { spawn } = require('node:child_process')
@@ -23,7 +24,10 @@ if (!npmDir || !tarVersion || !patchFile) {
   process.exit(2)
 }
 const tar = require(path.join(npmDir, 'node_modules', 'tar'))
+const npmCli = path.join(npmDir, 'bin', 'npm-cli.js')
 const gyp = path.join(npmDir, 'node_modules', 'node-gyp', 'bin', 'node-gyp.js')
+// tar 7's decompression limit, which npm on tar 8 keeps
+const MAX_RATIO = 1000
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'check-tar8-'))
 const files = {}
 let port = 0
@@ -74,7 +78,7 @@ const run = (cmd, args, cwd, config = {}) => new Promise((resolve, reject) => {
     }
   })
 })
-const npm = (args, cwd) => run('npm', args, cwd)
+const npm = (args, cwd) => run(process.execPath, [npmCli, ...args], cwd)
 
 // a package directory, packed by npm: { tgz, bytes }
 const pack = async (name, version, extra = {}) => {
@@ -176,10 +180,19 @@ const checks = {
   // With no integrity to check a download against, the gzip CRC and length
   // are what notice that it is corrupt or cut short, as they did with tar 7.
   'a download with no integrity and a changed byte is refused': async () => {
-    await refused('check-tar8-flip')
+    await refused('check-tar8-flip', 'Z_DATA_ERROR')
   },
   'a download with no integrity, cut short, is refused': async () => {
-    await refused('check-tar8-cut')
+    await refused('check-tar8-cut', 'Z_BUF_ERROR')
+  },
+
+  // tar 8 limits the decompression ratio only of what it reads, up to the end
+  // of the archive: the gzip data after it is limited as tar 7 limited it
+  [`a download that decompresses to more than ${MAX_RATIO} times its size is refused`]: async () => {
+    await refused('check-tar8-bomb', 'TAR_ABORT')
+  },
+  'a download with no end is stopped at the same limit': async () => {
+    await refused('check-tar8-endless', 'TAR_ABORT')
   },
 
   // node-gyp's headers download goes on to its end, so the checksum is checked
@@ -192,28 +205,82 @@ const checks = {
       fail('node-gyp did not install the headers and check their checksum', output)
     }
   },
-  'node-gyp refuses a local headers tarball cut short': async () => {
-    const good = path.join(work, 'headers-good.tgz')
-    const cut = path.join(work, 'headers-cut.tgz')
-    fs.writeFileSync(good, files.headers)
-    fs.writeFileSync(cut, files.headers.subarray(0, -8))
-    const ok = await run('node', [gyp, 'install', `--tarball=${good}`, `--devdir=${dir('gyp-good')}`], work)
-    if (ok.code !== 0) {
-      fail('node-gyp did not install an intact local headers tarball', ok.output)
+  'node-gyp refuses a local headers tarball cut short, or a decompression bomb': async () => {
+    const tarballs = { good: files.headers, cut: files.headers.subarray(0, -8), bomb: files.headersBomb }
+    const runs = {}
+    for (const [name, data] of Object.entries(tarballs)) {
+      fs.writeFileSync(path.join(work, `headers-${name}.tgz`), data)
+      runs[name] = await run('node', [gyp, 'install', `--tarball=${path.join(work, `headers-${name}.tgz`)}`,
+        `--devdir=${dir(`gyp-${name}`)}`], work)
     }
-    const { code, output } = await run('node', [gyp, 'install', `--tarball=${cut}`, `--devdir=${dir('gyp-cut')}`], work)
-    if (code === 0) {
-      fail('node-gyp installed headers from a tarball cut short', output)
+    if (runs.good.code !== 0) {
+      fail('node-gyp did not install an intact local headers tarball', runs.good.output)
+    }
+    if (runs.cut.code === 0 || !runs.cut.output.includes('unexpected end of file')) {
+      fail('node-gyp did not refuse a local headers tarball cut short', runs.cut.output)
+    }
+    if (runs.bomb.code === 0 || !runs.bomb.output.includes(`max decompression ratio exceeded`)) {
+      fail('node-gyp did not refuse a local headers tarball that is a decompression bomb', runs.bomb.output)
     }
   },
 }
 
-// npm install fails, and leaves the package neither installed nor locked
-const refused = async name => {
+// npm install fails with `errorCode`, and leaves the package neither installed nor locked
+const refused = async (name, errorCode) => {
   const { code, output, lock, app } = await install(name, url(name), remote())
   if (code === 0 || fs.existsSync(path.join(app, 'node_modules', name, 'package.json')) || lock?.integrity) {
     fail(`npm installed it (exit ${code}), with the integrity ${lock?.integrity} in the lockfile`, output)
   }
+  if (!output.includes(`npm error code ${errorCode}`)) {
+    fail(`npm refused it, but not with ${errorCode}`, output)
+  }
+}
+
+// gzip data of `head`, then of `zeros` zero bytes, and its decompression ratio
+const zerosAfter = (head, zeros) => new Promise((resolve, reject) => {
+  const gzip = zlib.createGzip({ level: 9 })
+  const out = []
+  gzip.on('data', d => out.push(d)).on('error', reject).on('end', () => {
+    const data = Buffer.concat(out)
+    resolve({ data, ratio: (head.length + zeros) / data.length })
+  })
+  gzip.write(head)
+  const block = Buffer.alloc(1 << 20)
+  let left = zeros
+  const pump = () => {
+    while (left > 0) {
+      left -= block.length
+      if (!gzip.write(block)) {
+        gzip.once('drain', pump)
+        return
+      }
+    }
+    gzip.end()
+  }
+  pump()
+})
+
+// an archive, then compressed zeros with no end, until the client goes away
+const endless = (res, head) => {
+  const gzip = zlib.createGzip({ level: 9 })
+  const block = Buffer.alloc(1 << 20)
+  let open = true
+  res.on('close', () => {
+    open = false
+    gzip.destroy()
+  })
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+  gzip.pipe(res)
+  gzip.write(head)
+  const pump = () => {
+    while (open) {
+      if (!gzip.write(block)) {
+        gzip.once('drain', pump)
+        return
+      }
+    }
+  }
+  pump()
 }
 
 const fixtures = async () => {
@@ -234,6 +301,15 @@ const fixtures = async () => {
   files['check-tar8-flip'] = stored
   const cut = await pack('check-tar8-cut', '1.0.0', { 'blob.bin': files.blob })
   files['check-tar8-cut'] = cut.bytes.subarray(0, -8)
+  // a package whose gzip data goes on, after the end of the archive, with
+  // compressed zeros: 64 MiB of them, or with no end
+  const bomb = await pack('check-tar8-bomb', '1.0.0')
+  const zeros = await zerosAfter(zlib.gunzipSync(bomb.bytes), 64 << 20)
+  if (!(zeros.ratio > MAX_RATIO)) {
+    fail(`fixture: the decompression bomb's ratio is ${zeros.ratio}, not more than ${MAX_RATIO}`)
+  }
+  files['check-tar8-bomb'] = zeros.data
+  files.endlessHead = zlib.gunzipSync((await pack('check-tar8-endless', '1.0.0')).bytes)
 
   // Node.js headers as node-gyp downloads them, with an incompressible header
   const version = process.version
@@ -242,6 +318,13 @@ const fixtures = async () => {
   write(path.join(src, `node-${version}`, 'include', 'node', 'blob.h'), files.blob)
   write(path.join(src, `node-${version}`, 'include', 'node', 'common.gypi'), '{}\n')
   files.headers = zlib.gzipSync(Buffer.concat([...tar.createSync({ cwd: src }, [`node-${version}`])]))
+  // the headers but the incompressible one, then 64 MiB of compressed zeros
+  const small = Buffer.concat([...tar.createSync({ cwd: src }, [`node-${version}/include/node/node.h`])])
+  const headersBomb = await zerosAfter(small, 64 << 20)
+  if (!(headersBomb.ratio > MAX_RATIO)) {
+    fail(`fixture: the headers decompression bomb's ratio is ${headersBomb.ratio}, not more than ${MAX_RATIO}`)
+  }
+  files.headersBomb = headersBomb.data
   files[`${version}/node-${version}-headers.tar.gz`] = files.headers
   const sum = crypto.createHash('sha256').update(files.headers).digest('hex')
   files[`${version}/SHASUMS256.txt`] = Buffer.from(`${sum}  node-${version}-headers.tar.gz\n`)
@@ -250,8 +333,12 @@ const fixtures = async () => {
 const serve = () => new Promise(resolve => {
   const server = http.createServer((req, res) => {
     const name = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '').replace(/\.tgz$/, '')
+    if (name === 'check-tar8-endless') {
+      endless(res, files.endlessHead)
+      return
+    }
     const body = files[name]
-    if (!Buffer.isBuffer(body) || name === 'blob' || name === 'headers') {
+    if (!Buffer.isBuffer(body) || (!name.startsWith('check-tar8-') && !name.startsWith('v'))) {
       res.writeHead(404, { 'Content-Length': '2' }).end('{}')
       return
     }

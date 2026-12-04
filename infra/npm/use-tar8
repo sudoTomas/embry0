@@ -21,8 +21,10 @@
 # end: pacote, so that ssri checks its integrity and a gunzip whose output is
 # dropped checks its gzip data, which is all that notices a corrupt or cut
 # download with no integrity to check it against (a URL dependency, a hosted
-# git dependency, a registry without dist.integrity); node-gyp, so that its
-# checksum check sees every byte, and it checks a local --tarball's gzip data.
+# git dependency, a registry without dist.integrity), and which stops gzip
+# data that decompresses to more than 1000 times its size, as tar 7 did (tar 8
+# limits only what it reads); node-gyp, so that its checksum check sees every
+# byte, and it checks a local --tarball's gzip data the same way.
 # tar 7's own dependencies (chownr, yallist, @isaacs/fs-minipass) are left in
 # place, unused. check-tar8.js checks all of this when the image is built.
 #

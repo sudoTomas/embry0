@@ -267,9 +267,14 @@ def test_the_check_reads_each_download_case_the_patch_exists_for() -> None:
         "a download whose end comes late is recorded with its integrity",
         "a download with no integrity and a changed byte is refused",
         "a download with no integrity, cut short, is refused",
+        "a download that decompresses to more than ${MAX_RATIO} times its size is refused",
+        "a download with no end is stopped at the same limit",
         "node-gyp checks the headers download whose end comes late",
-        "node-gyp refuses a local headers tarball cut short",
+        "node-gyp refuses a local headers tarball cut short, or a decompression bomb",
         "npm diff of two tarballs, offline",
         "each file the patch changes loads",
     ):
-        assert f"'{case}'" in check, f"{CHECK.relative_to(ROOT)} no longer checks: {case}"
+        assert case in check, f"{CHECK.relative_to(ROOT)} no longer checks: {case}"
+    assert "path.join(npmDir, 'bin', 'npm-cli.js')" in check, (
+        f"{CHECK.relative_to(ROOT)} must run the npm it is given, not the one on PATH"
+    )

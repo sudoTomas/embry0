@@ -171,14 +171,15 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
  const crypto = require('crypto')
  const log = require('./log')
  const semver = require('semver')
-@@ -14,6 +15,26 @@
+@@ -14,6 +15,41 @@
 
  const win = process.platform === 'win32'
 
 +// tar 8 stops reading at the end of the archive, which can come before the
 +// end of the gzip data, so it does not notice a file cut short there. Read a
 +// gzip file to its end, its output dropped, so that a file cut short or with
-+// a wrong CRC fails, as it did with tar 7. A file that is not gzip passes.
++// a wrong CRC fails, as it did with tar 7, and so does one that decompresses
++// to more than 1000 times its size. A file that is not gzip passes.
 +async function checkGzip (file) {
 +  const handle = await fs.open(file, 'r')
 +  let head
@@ -190,15 +191,29 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
 +  if (head[0] !== 0x1f || head[1] !== 0x8b) {
 +    return
 +  }
-+  await pipeline(createReadStream(file), zlib.createGunzip(), new Writable({
-+    write: (chunk, encoding, done) => done()
++  let compressed = 0
++  let decompressed = 0
++  await pipeline(createReadStream(file), new Transform({
++    transform: (chunk, encoding, done) => {
++      compressed += chunk.length
++      done(null, chunk)
++    }
++  }), zlib.createGunzip(), new Writable({
++    write: (chunk, encoding, done) => {
++      decompressed += chunk.length
++      const ratio = decompressed / compressed
++      done(ratio <= 1000 ? null : Object.assign(
++        new Error(`max decompression ratio exceeded: ${ratio.toFixed(2)} > 1000`),
++        { code: 'TAR_ABORT' }
++      ))
++    }
 +  }))
 +}
 +
  async function install (gyp, argv) {
    log.stdout()
    const release = processRelease(argv, gyp, process.version, process.release)
-@@ -208,6 +229,7 @@
+@@ -208,6 +244,7 @@
      try {
        if (shouldDownloadTarball) {
          if (tarPath) {
@@ -206,7 +221,7 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
            await tar.extract({
              file: tarPath,
              strip: 1,
-@@ -231,12 +253,22 @@
+@@ -231,12 +268,22 @@
                  contentShasums[filename] = checksum
                  log.verbose('content checksum', filename, checksum)
                }),
@@ -441,7 +456,7 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
    }
 
    // always ensure that entries are at least as permissive as our configured
-@@ -463,6 +506,65 @@
+@@ -463,6 +506,87 @@
      }
    }
  }
@@ -452,12 +467,20 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
 +// dropped, so that a tarball cut short or changed fails as it did with tar 7.
 +// With no integrity to check a tarball against, this is the check that it is
 +// whole. A tarball that is not gzip is a plain tar, with no check of its own.
++// It stops, as tar 7 did, when the data decompresses to more than
++// MAX_DECOMPRESSION_RATIO times its size: tar 8 checks the ratio only of what
++// it reads, so gzip data after the end of the archive, or with no end, would
++// otherwise be read for as long as it goes on.
++const MAX_DECOMPRESSION_RATIO = 1000
++
 +class GzipCheck {
 +  #head = Buffer.alloc(0)
 +  #plain = false
 +  #gunzip = null
 +  #ended = null
 +  #error = null
++  #compressed = 0
++  #decompressed = 0
 +
 +  async write (chunk) {
 +    if (this.#error) {
@@ -486,10 +509,24 @@ replaced the tar npm vendors. See use-tar8 for why and until when.
 +      })
 +      // end() or the next write reports the error
 +      this.#ended.catch(() => {})
-+      this.#gunzip.resume()
++      this.#gunzip.on('data', data => this.#count(data))
 +    }
++    this.#compressed += chunk.length
 +    if (!this.#gunzip.write(chunk)) {
 +      await Promise.race([once(this.#gunzip, 'drain'), this.#ended])
++    }
++  }
++
++  // the error and the message of tar 7
++  #count (data) {
++    this.#decompressed += data.length
++    const ratio = this.#decompressed / this.#compressed
++    if (ratio > MAX_DECOMPRESSION_RATIO && !this.#error) {
++      this.#error = Object.assign(
++        new Error(`max decompression ratio exceeded: ${ratio.toFixed(2)} > ${MAX_DECOMPRESSION_RATIO}`),
++        { code: 'TAR_ABORT', tarCode: 'TAR_ABORT', recoverable: false }
++      )
++      this.#gunzip.destroy(this.#error)
 +    }
 +  }
 +
