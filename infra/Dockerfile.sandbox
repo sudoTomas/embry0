@@ -38,7 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install Node.js for the repositories agents work on (npm, npx). The Claude
 # CLI does not need it: the Agent SDK ships its own native CLI (below).
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+RUN --mount=type=bind,source=infra/npm,target=/opt/npm \
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
     # npm, pinned (#317), not the Node distribution's (its vendored tar
@@ -48,7 +49,12 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     # and infra/trivy/sandbox.trivyignore.yaml says what it accepts. 12.2.1
     # vendors undici 6.29.0, whose three HIGHs are fixed in 6.29.1; no npm
     # release vendors that yet, so they are accepted there until one does.
-    && npm install -g npm@12.2.1
+    && npm install -g npm@12.2.1 \
+    # It also vendors tar 7.5.22, whose HIGHs only tar 8 fixes, and no npm
+    # release vendors tar 8 yet. infra/npm/use-tar8 puts tar 8 in its place
+    # and moves npm's tar calls to tar 8's API, for this npm release only: a
+    # bump of npm needs that patch made for it, or an npm that vendors tar 8.
+    && sh /opt/npm/use-tar8
 
 # Python packages for the sandbox runner and the code baked with it, at the
 # versions uv.lock pins (#288): the ones CI tests. pyproject's `sandbox`
