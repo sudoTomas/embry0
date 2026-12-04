@@ -1,0 +1,65 @@
+#!/bin/sh
+# Put tar 8 in place of the tar that npm vendors, in the sandbox images.
+#
+# npm 12.2.1, the npm the sandbox images pin, vendors tar 7.5.22: one copy,
+# which npm, pacote, libnpmdiff and node-gyp all load. tar 7 has HIGH
+# advisories that only tar 8 fixes, and no npm release vendors tar 8 yet
+# (npm/cli#10404). tar 8 is a new API: no Node.js streams or callbacks,
+# `extract()` and `list()` read an `input`, and `create()` returns a web
+# ReadableStream. So it does not drop in: npm 12.2.1 with tar 8 alone fails
+# every install and pack. tar8.patch moves each of its tar calls to tar 8:
+#
+#   lib/utils/tar.js, lib/commands/stage/download.js   (npm pack, publish)
+#   node_modules/pacote/lib/fetcher.js, dir.js         (install, pack, git)
+#   node_modules/libnpmdiff/lib/tarball.js, untar.js   (npm diff)
+#   node_modules/node-gyp/lib/install.js               (Node.js headers)
+#
+# after the changes proposed upstream (npm/pacote#549, nodejs/node-gyp#3396,
+# npm/cli#10404). tar 8 stops reading at the end of the archive, which can
+# come before the end of the gzip data, and so it does not check the CRC and
+# the length that end it, as tar 7 did. The patch reads each download to its
+# end: pacote, so that ssri checks its integrity and a gunzip whose output is
+# dropped checks its gzip data, which is all that notices a corrupt or cut
+# download with no integrity to check it against (a URL dependency, a hosted
+# git dependency, a registry without dist.integrity), and which stops gzip
+# data that decompresses to more than 1000 times its size, as tar 7 did (tar 8
+# limits only what it reads); node-gyp, so that its checksum check sees every
+# byte, and it checks a local --tarball's gzip data the same way.
+# tar 7's own dependencies (chownr, yallist, @isaacs/fs-minipass) are left in
+# place, unused. check-tar8.js checks all of this when the image is built.
+#
+# The patch is made for one npm release, and the script refuses another, so a
+# bump of npm in the Dockerfiles fails the build until the patch is made for
+# it. When an npm release vendors tar >= 8.0.5, pin that npm and delete this
+# directory.
+set -eu
+
+NPM_VERSION=12.2.1
+TAR_VERSION=8.1.2
+# The registry's dist.integrity of tar 8.1.2, in hex.
+TAR_SHA512=cb37600ca3ea445944601b532553fdd614f6cf24f069d4730002e519c7261a1358b9c576889c928502d3752021fd863d79f2e68cd8e492db2f03085583a4a27f
+
+here=$(cd "$(dirname "$0")" && pwd)
+npm_dir="$(npm root -g)/npm"
+
+found=$(npm --version)
+if [ "$found" != "$NPM_VERSION" ]; then
+    echo "use-tar8: tar8.patch is made for npm $NPM_VERSION, and this is npm $found" >&2
+    exit 1
+fi
+
+work=$(mktemp -d)
+curl -fsSL "https://registry.npmjs.org/tar/-/tar-$TAR_VERSION.tgz" -o "$work/tar.tgz"
+echo "$TAR_SHA512  $work/tar.tgz" | sha512sum -c -
+rm -rf -- "${npm_dir:?}/node_modules/tar"
+mkdir "$npm_dir/node_modules/tar"
+tar -xzf "$work/tar.tgz" --strip-components=1 --no-same-owner -C "$npm_dir/node_modules/tar"
+(cd "$npm_dir" && git apply "$here/tar8.patch")
+
+rm -rf -- "${work:?}"
+
+# Fail the build, not the first job: check-tar8.js checks npm, offline, as it
+# packs, installs and diffs, and that a download npm or node-gyp cannot check
+# against a hash is still refused when it is cut short or changed.
+node "$here/check-tar8.js" "$npm_dir" "$TAR_VERSION" "$here/tar8.patch"
+echo "use-tar8: npm $NPM_VERSION runs on tar $TAR_VERSION"
