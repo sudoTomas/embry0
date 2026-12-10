@@ -4,9 +4,11 @@ settings allow them (#785).
 npm 12, the npm the sandbox images run, refuses a ``github:`` dependency (EALLOWGIT) and a tarball-URL one
 (EALLOWREMOTE) unless allow-git / allow-remote allow them. embry0 sets them in a sandbox from the settings
 document's ``npm`` section. ``infra/scripts/check-npm-dependency-sources.sh`` installs a project with one of each in
-the image, and CI runs it twice: with no variable, where both must be refused, and with the variables the section
-sets, where both must install. These tests keep that step checking what embry0 really sets, so a change to the
-section's variables or to the step fails here, not in a job.
+the image, and CI runs it three times: with no variable, where both must be refused; with the variables the section
+sets for ``all``, where both must install; and with the one it sets for ``allow_git: root``, which shows what root
+admits (a git devDependency a root git dependency's build installs) and refuses (a git dependency a tarball
+dependency names). These tests keep that step checking what embry0 really sets, so a change to the section's
+variables or to the step fails here, not in a job.
 """
 
 from __future__ import annotations
@@ -54,8 +56,9 @@ def _env_flags(words: list[str]) -> dict[str, str]:
 
 def test_ci_checks_npm_in_the_qa_image_with_and_without_the_npm_settings() -> None:
     runs = _script_runs()
-    assert set(runs) == {"refused", "installed"}, (
-        f"CI must run check-npm-dependency-sources.sh in the QA image refused and installed; it runs {sorted(runs)}"
+    assert set(runs) == {"refused", "installed", "root"}, (
+        f"CI must run check-npm-dependency-sources.sh in the QA image refused, installed and root; "
+        f"it runs {sorted(runs)}"
     )
     for mode, words in runs.items():
         assert QA_IMAGE in words, f"the {mode} check does not run in the image the job built: {words}"
@@ -66,6 +69,11 @@ def test_ci_checks_npm_in_the_qa_image_with_and_without_the_npm_settings() -> No
     assert _env_flags(runs["installed"]) == allowing, (
         f"the installed check must run with what embry0 sets for all of both, {allowing}; "
         f"it runs with {_env_flags(runs['installed'])}"
+    )
+    rooted = NpmSettings(allow_git="root").environment()
+    assert _env_flags(runs["root"]) == rooted, (
+        f"the root check must run with what embry0 sets for allow_git: root, {rooted}; "
+        f"it runs with {_env_flags(runs['root'])}"
     )
     assert _env_flags(runs["refused"]) == {}, (
         f"the refused check must run with nothing set, as a sandbox of a repository with the defaults: "
@@ -93,5 +101,5 @@ def test_the_check_installs_a_pinned_github_dependency_and_a_url_off_the_registr
     assert re.search(r'URL_DEPENDENCY="http://127\.0\.0\.1:', text), (
         "the URL dependency must be served in the container, on a host that is not the registry's"
     )
-    for needle in ("EALLOWGIT", "EALLOWREMOTE", "npm_run ci", "npm_run install"):
+    for needle in ("EALLOWGIT", "EALLOWREMOTE", "npm_run ci", "npm_run install", "c-postinstall", "file:$work/www/d-"):
         assert needle in text, f"the check no longer looks for {needle}"

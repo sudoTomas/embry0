@@ -247,13 +247,17 @@ jobs:
         # With none, both are refused; with them, the image's npm installs
         # both and runs npm ci from the lockfile. It needs github.com, as the
         # trust-ca smoke below does; the URL dependency is served in the
-        # container.
+        # container. With allow_git: root, offline: a git dependency a tarball
+        # dependency names is refused, and a git devDependency that a root git
+        # dependency's build installs is fetched, its postinstall run.
         run: |
           docker run --rm -v "$PWD/infra/scripts:/checks:ro" embry0-sandbox-qa:latest \
             bash /checks/check-npm-dependency-sources.sh refused
           docker run --rm -v "$PWD/infra/scripts:/checks:ro" \
             -e npm_config_allow_git=all -e npm_config_allow_remote=all \
             embry0-sandbox-qa:latest bash /checks/check-npm-dependency-sources.sh installed
+          docker run --rm -v "$PWD/infra/scripts:/checks:ro" -e npm_config_allow_git=root \
+            embry0-sandbox-qa:latest bash /checks/check-npm-dependency-sources.sh root
 
       - name: The agent runner's interpreter starts it sealed
         # The kernel starts a program its user may run but not read as a

@@ -50,7 +50,7 @@ def test_nothing_written_sets_no_npm_variable() -> None:
         f"both keys are off by default: {None if model is None else model.model_dump(mode='json')}"
     )
     assert model.environment() == {}, (
-        "off sets nothing in a sandbox, so npm's own default and the repository's .npmrc decide, as before"
+        "off sets nothing in a sandbox, so npm's own default and whatever else the sandbox sets decide, as before"
     )
 
 
@@ -87,8 +87,9 @@ def test_an_organization_and_a_repository_may_set_both_keys(layer: str) -> None:
 
 
 def test_every_variable_the_section_sets_is_reserved_in_any_case() -> None:
-    """A repository's environment variables must not override what embry0 sets, nor set it where an admin did not.
-    npm reads npm_config_ variables in any case, so every spelling is refused."""
+    """A repository's environment variable must not conflict with the value embry0 sets. npm reads npm_config_
+    variables in any case, so every spelling is refused. (Not a policy gate: a repository can still allow git
+    dependencies with its .npmrc or a config file an NPM_CONFIG_USERCONFIG variable names.)"""
     from embry0.execution.auth_provider import env_override_refusal
 
     names = sorted(_environment({"allow_git": "all", "allow_remote": "all"}))
