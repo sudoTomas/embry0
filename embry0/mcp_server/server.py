@@ -1850,8 +1850,8 @@ async def credential_list() -> list[dict[str, Any]]:
 async def credential_resolve(repo: str, role: str = "forge", provider: str = "") -> dict[str, Any]:
     """Dry run: which account a job on this repo would use for `role` ("forge", "llm" or
     "verify"), with the precedence trace (repo > owner > host > global > env; "verify" reads
-    only repo > owner). Role "llm" needs the model `provider`, such as "anthropic". Never
-    returns a secret.
+    only repo > owner). Role "llm" needs the model `provider`, such as "anthropic".
+    Never returns a secret.
 
     repo is "group/name", or a GitLab subgroup path like "group/subgroup/project".
     """
