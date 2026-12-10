@@ -83,6 +83,17 @@ ROWS: dict[str, dict[str, str]] = {
         "browser_qa": "'skipped'",
         "report": "'{}'",
     },
+    "verification_runs": {
+        "id": "'vr_0000000000000000000000deep'",
+        "job_id": f"'{JOB}'",
+        "repo": f"'{REPO}'",
+        "branch": "'feature'",
+        "head_sha": "'" + "0" * 40 + "'",
+        "base_branch": "'main'",
+        "backend": "'github_workflow'",
+        "command_digest": "'" + "0" * 64 + "'",
+        "deadline_at": "now()",
+    },
     "knowledge_maps": {
         "slug": "'deep-map'",
         "title": "'Deep'",

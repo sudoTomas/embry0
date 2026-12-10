@@ -241,7 +241,7 @@ def _repo_bindings(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) ->
 
     _scope_bindings(app, mp, actors)
     missing = AsyncMock(side_effect=CredentialMissingError("none bound"))
-    app.state.credential_resolver = SimpleNamespace(resolve_forge=missing, resolve_llm=missing)
+    app.state.credential_resolver = SimpleNamespace(resolve_forge=missing, resolve_llm=missing, resolve_verify=missing)
     app.state.repos_repo = SimpleNamespace(forge_for=AsyncMock(return_value="github"))
     mp.setattr(credentials, "llm_providers", lambda: [])
 
