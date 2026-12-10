@@ -16,7 +16,6 @@ import pytest
 
 from embry0.services import log_signatures
 from embry0.services.log_signatures import (
-    TEMPLATE_MAX_CHARS,
     LogCluster,
     LogEntry,
     cluster_entries,
@@ -141,13 +140,15 @@ _CORRELATION_IDS = [
     "lq3k9z2a-x81fp0ce",
     "lr0b7c2d-q9m4n1zz",
     "lrzyxwvu-5t6y7u8i",  # the clock part with no digit in it
-    "lr00ff11-abcdef12",  # a part that is all hex digits
+    "lr00ff11-abcdef12",  # a part that is all hex digits, which the hex rule folds first
     "ls9w2k4p-pqrstuvw",  # the random part with no digit in it
+    "lrfgt72k-qwdn58zz",  # each part one run of digits between letters
+    "lstkwqzm-4h8r2c6y",  # the clock part a word to look at, the random part interleaved
 ]
 
 
 def test_a_per_request_correlation_id_does_not_make_a_new_signature_per_request():
-    """One warning logged for five requests is one signature, not five.
+    """One warning logged for seven requests is one signature, not seven.
 
     Before, the id passed every rule: no upper case for the opaque-token rule,
     letters past ``f`` for the hex rule, digits glued to letters for the
@@ -167,6 +168,8 @@ def test_a_per_request_correlation_id_does_not_make_a_new_signature_per_request(
         ("request_id=checkout-lq3k9z2a-x81fp0ce, status=failed", "request_id=checkout-<id>, status=failed"),
         ("GET /v1/carts/checkout-lq3k9z2a-x81fp0ce/items failed", "GET /v1/carts/checkout-<id>/items failed"),
         ("(job_7-mx2k8q-a9b8c7d6) timed out", "(job_7-<id>) timed out"),
+        # A value in quotes, as a JSON log writes it, is an id like any other.
+        ('{"request_id":"checkout-lq3k9z2a-x81fp0ce"}', '{"request_id":"checkout-<id>"}'),
     ],
 )
 def test_a_correlation_id_is_masked_wherever_it_stands_alone(line: str, expected: str):
@@ -186,6 +189,11 @@ def test_a_correlation_id_is_masked_wherever_it_stands_alone(line: str, expected
         "checkout-lq3k9z2a-x81fp0ce-retry",  # an id inside a longer name is that name's
         "x-lq3k9z2a-x81fp0ce-q1w2e3r4",  # three parts after the name: not this shape
         "checkout-lq3k9z2a-x81fp0ce_v2",  # an underscore joins it to the next word
+        "jackson-datatype-jsr310",  # a word, then a word with a number
+        "[kafka-consumer-listener1]",  # a worker's name: words with a number after them
+        "resilience4j-spring-boot3",  # a library and its flavour
+        "orders-service2-staging.internal",  # a host name
+        "payments-gateway-v1beta1",  # a version
     ],
 )
 def test_words_and_longer_hyphenated_names_are_not_read_as_correlation_ids(token: str):
@@ -194,11 +202,69 @@ def test_words_and_longer_hyphenated_names_are_not_read_as_correlation_ids(token
     assert "<id>" not in out, f"{token!r} was read as a correlation id: {out!r}"
 
 
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ("redis-cache01-primary", "redis-session02-primary"),
+        ("prod-checkout-worker1", "prod-payments-worker2"),
+        ("prod-orders-queue1", "prod-refunds-queue1"),
+        ("acme-invoices-2026q4", "acme-backups-2026q4"),
+        ("feature-newcheckout2-rollout", "feature-newpricing3-rollout"),
+        ('"orders-created-events1"', '"orders-refunded-events1"'),
+        ("opentelemetry-instrumentation-psycopg2", "opentelemetry-instrumentation-urllib3"),
+        ("[kafka-consumer-listener1]", "[kafka-producer-sender1]"),
+        ("card-3dsecure-challenge", "card-3dsecure-fallback"),
+    ],
+)
+def test_names_that_differ_in_a_numbered_word_stay_two_signatures(a: str, b: str):
+    """A name whose last parts are words, with or without a number, is a name: two of them are two faults.
+
+    Judged on the pair of parts: neither part of these reads as generated.
+    """
+    ta = normalize_line(f"WARN lookup failed for {a}: upstream refused")
+    tb = normalize_line(f"WARN lookup failed for {b}: upstream refused")
+    assert ta != tb, f"{a!r} and {b!r} were merged into one signature: {ta!r}"
+    assert "<id>" not in ta + tb, f"a name was read as a correlation id: {ta!r} / {tb!r}"
+
+
 def test_two_flows_with_ids_stay_two_signatures():
     """The name before the id says which flow the request belongs to, so it is kept."""
     a = normalize_line("WARN [checkout-lq3k9z2a-x81fp0ce] payment declined")
     b = normalize_line("WARN [refund-lq3k9z2a-x81fp0ce] payment declined")
     assert a != b, f"two flows collapsed into one signature: {a!r}"
+
+
+#: Lines whose hyphenated token the earlier rules already fold the same way every time, and the template each has
+#: had since: hex parts, number parts, a number with its unit, a thread field. A rule that gave these a new template
+#: would give each a new signature id at the deploy, and the case open on the old one would hold nothing.
+_FOLDED_BEFORE = [
+    ("session sess-deadbeef01-cafebabe02 expired", "session sess-<hex>-<hex> expired"),
+    ("retrying order-123456-789012 after timeout", "retrying order-<n>-<n> after timeout"),
+    ("starting checkout version main-1a2b3c4d-20261209", "starting checkout version main-<hex>-<hex>"),
+    ("pg_dump failed for backup-20261209-120000: disk full", "pg_dump failed for backup-<hex><n>: disk full"),
+    ("cache sess-deadbeef01-1500ms slow", "cache sess-<hex>-<n>ms slow"),
+    ("[order-123456-789012] stalled", "[<thread>] stalled"),
+    ("[checkout-lq3k9z2a-123456] stalled", "[<thread>] stalled"),
+]
+
+
+@pytest.mark.parametrize(("line", "expected"), _FOLDED_BEFORE)
+def test_a_token_the_earlier_rules_fold_keeps_its_template(line: str, expected: str):
+    assert normalize_line(line) == expected, (
+        f"{line!r} normalised to {normalize_line(line)!r}: a template the earlier rules made stably changed"
+    )
+
+
+def test_a_token_folded_by_a_stack_s_mask_and_the_number_rule_keeps_its_template():
+    masks = compile_masks([{"pattern": r"(?a)\bsku-\d+", "replacement": "<sku>"}])
+    line = "retrying order-123456-789012 for sku-42"
+    assert normalize_line(line, masks) == "retrying order-<n>-<n> for <sku>", normalize_line(line, masks)
+
+
+def test_an_opaque_token_is_one_id_not_a_name_and_an_id():
+    """The opaque-token rule reads the whole run first; a random head is not kept as a flow's name."""
+    out = normalize_line("token QmFzZTY0VXJs-k2j4h6g8-z9x8c7v6 rejected")
+    assert out == "token <id> rejected", f"a random run was split into a name and an id: {out!r}"
 
 
 # --- a template stored under earlier rules -----------------------------------
@@ -226,6 +292,31 @@ def _without_correlation_rule(line: str) -> str:
         log_signatures._RULES = original
 
 
+_CORPUS = [
+    *(_PER_REQUEST.format(n=i, id=cid) for i, cid in enumerate(_CORRELATION_IDS)),
+    *(line for line, _ in _FOLDED_BEFORE),
+    "token QmFzZTY0VXJs-k2j4h6g8-z9x8c7v6 rejected",
+    "token AAMkADAwMDBh-abc123def-ghi456jkl rejected",
+    "Readiness probe failed for pod checkout-7d4b9c8f6d-x2k9p",
+    "Readiness probe failed for pod checkout-7d4b9c8f6d-x2k9pq",
+    "job 3f2c1a9e-1b2c-4d5e-8f90-123456789abc failed after 1532ms",
+    "[http-nio-8080-exec-1] request failed",
+    'Topic "orders-created-events1" not present in metadata after 60000 ms',
+    "x-deadbeef-lq3k9z2a and job-123456-lq3k9z2a and job-lq3k9z2a-123456",
+]
+
+
+@pytest.mark.parametrize("line", _CORPUS)
+def test_a_template_stored_before_the_rule_reads_again_as_today_s(line: str):
+    """The rule runs after every rule that folds part of a line, and every rule leaves a placeholder as it is.
+    So a template stored before the rule, normalized again, is what the line makes today: what lets an open case
+    follow its line (re-keyed by the watcher) instead of holding an id nothing has any more."""
+    stored = _without_correlation_rule(line)
+    assert normalize_line(stored) == normalize_line(line), (
+        f"{line!r}: stored as {stored!r}, read again as {normalize_line(stored)!r}, today {normalize_line(line)!r}"
+    )
+
+
 def test_a_template_stored_before_a_rule_existed_is_the_same_signature_now():
     """A case opened before a rule changes its line's template keeps the old id.
     Its stored template, normalized again, is the line's template today."""
@@ -251,16 +342,73 @@ def test_a_mask_the_stack_added_since_is_applied_to_the_stored_template():
     assert not same_signature(stored, now), "without the stack's masks the two must differ"
 
 
-def _long(id_: str, tail: str) -> str:
-    """A line longer than a template keeps: the cut falls inside its message."""
-    return (
-        f"ERROR [checkout-{id_}] c.e.c.Pricing : "
-        + " ".join(f"rule{w} rejected" for w in "abcdefghijklmnopqrstuvwxyz")
-        + tail
+#: Two long requests that open the same way for 189 characters and differ after ``request=``: two faults.
+_SHARED_OPENING = (
+    "ERROR c.e.gateway.UpstreamClient : request to upstream failed after all retries were exhausted; "
+    "circuit breaker is now open and callers receive a fallback response until it closes, request="
+)
+_GET = (
+    "GET:https://inventory.example/api/v2/warehouses/stock-levels/by-sku?include=reserved,inbound,outbound,"
+    "damaged&region=us-east&format=json&page_size=500"
+)
+_POST = (
+    "POST:https://payments.example/api/v1/charges/capture-and-settle?include=fees,refunds&currency=usd&"
+    "idempotent=true&async=false&retries=3"
+)
+
+
+def test_a_template_today_s_rules_leave_as_it_is_holds_no_other_line():
+    """A stored template the rules today do not change still has its line's id, so it matches nothing else:
+    its cut head is not compared with every new line that opens the same way."""
+    a, b = normalize_line(_SHARED_OPENING + _GET), normalize_line(_SHARED_OPENING + _POST)
+    assert a.endswith("…") and b.endswith("…") and signature_id(a) != signature_id(b), (
+        "the fixture must be two cut lines"
+    )
+    assert not same_signature(a, b), "a long line was held by another's case because the two open the same way"
+    # The same opening, 300 characters of it, then a word the cut splits; and a shorter line that ends after that
+    # opening with another word. The second opens with the first's head, and is still another line.
+    opening = ("ERROR c.e.batch.Exporter : export stalled, " + " ".join(["queue drained"] * 30))[:300]
+    long_line, short_line = normalize_line(opening + " " + "x" * 60), normalize_line(opening + " yes")
+    assert long_line.endswith("…") and not short_line.endswith("…"), "the fixture must be one cut line, one whole"
+    assert not same_signature(long_line, short_line), (
+        "a cut template the rules leave as it is held a shorter line that opens with its head"
     )
 
 
+def test_a_cut_head_backs_off_over_the_split_word_only():
+    """For a template the rules did change, the cut head drops only the word the cut may have split, not
+    everything back to the last space: a long URL is one space-free token, and the head must keep it."""
+    stored = _without_correlation_rule("[checkout-lq3k9z2a-x81fp0ce] " + _SHARED_OPENING + _GET)
+    same = normalize_line("[checkout-mb7r2x0q-k4j8h2ss] " + _SHARED_OPENING + _GET)
+    other = normalize_line("[checkout-mb7r2x0q-k4j8h2ss] " + _SHARED_OPENING + _POST)
+    assert stored.endswith("…") and normalize_line(stored) != same, "the fixture must be a cut template the rule moved"
+    assert same_signature(stored, same), "the line's own template under today's rules was not matched"
+    assert not same_signature(stored, other), "a request to another service was held by this one's case"
+
+
+def _stored_with_head_of(chars: int) -> tuple[str, str]:
+    """A cut template stored before the rule whose head, read again, is ``chars`` long; and today's template of a
+    line that opens with that head."""
+    filler = "x" * (chars - len("checkout-<id> "))
+    stored = f"checkout-lq3k9z2a-x81fp0ce {filler} partialwo…"
+    today = f"checkout-<id> {filler} partialword and the rest"
+    return stored, today
+
+
+def test_a_cut_head_decides_from_half_a_template_and_not_below():
+    floor = log_signatures.TEMPLATE_MAX_CHARS // 2
+    assert floor == 160
+    stored, today = _stored_with_head_of(160)
+    assert same_signature(stored, today), "a head of exactly half a template was refused"
+    stored, today = _stored_with_head_of(159)
+    assert not same_signature(stored, today), "a head one character short of half a template decided a match"
+
+
 def test_a_cut_template_matches_by_its_head_when_the_rule_moved_the_cut():
+    def _long(id_: str, tail: str) -> str:
+        words = " ".join(f"rule{w} rejected" for w in "abcdefghijklmnopqrstuvwxyz")
+        return f"ERROR [checkout-{id_}] c.e.c.Pricing : {words}{tail}"
+
     stored = _without_correlation_rule(_long("lq3k9z2a-x81fp0ce", " and more"))
     now = normalize_line(_long("mb7r2x0q-k4j8h2ss", " and more"))
     assert stored.endswith("…") and now.endswith("…"), "the fixture must be cut to model a long line"
@@ -269,14 +417,6 @@ def test_a_cut_template_matches_by_its_head_when_the_rule_moved_the_cut():
     assert not same_signature(stored, normalize_line(_long("mb7r2x0q-k4j8h2ss", "").replace("rulea", "ruleq"))), (
         "a cut template matched a line whose head differs"
     )
-
-
-def test_a_cut_head_shorter_than_half_a_template_does_not_match():
-    """A head the rules shrank to a few placeholders says too little to match on."""
-    stored = "x" * TEMPLATE_MAX_CHARS + "…"
-    assert same_signature(stored, stored)
-    shrunk = "<hex> " + "y" * 20 + "…"
-    assert not same_signature(shrunk, "<hex> " + "y" * 400), "a short cut head matched any line it opens"
 
 
 def test_blank_and_non_string_lines_are_safe():

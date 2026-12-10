@@ -83,6 +83,10 @@ class CaseEvent(StrEnum):
     DEPLOYED = "deployed"
     VERDICT_RECORDED = "verdict_recorded"
     RECURRENCE = "recurrence"
+    # The rules that make a signature id changed since the case was opened, and
+    # its line now has another id (a built-in mask, or one of the stack's own):
+    # the case follows the line. Stands for no stage, like a recurrence.
+    SIGNATURE_REKEYED = "signature_rekeyed"
     ABANDONED = "abandoned"
     REOPENED = "reopened"
     CLOSED = "closed"
@@ -251,7 +255,7 @@ def transition(
             return Transition(Stage.CLOSED, Effect.APPLIED, Stage.CLOSED)
         return Transition(stage, Effect.NOTED)
 
-    if event in (CaseEvent.RECURRENCE, CaseEvent.PR_UPDATED):
+    if event in (CaseEvent.RECURRENCE, CaseEvent.PR_UPDATED, CaseEvent.SIGNATURE_REKEYED):
         return Transition(stage, Effect.NOTED)
 
     if event is CaseEvent.DEPLOYED and not deploy_anchors:

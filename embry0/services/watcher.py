@@ -59,6 +59,7 @@ from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNR
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
 from embry0.services.log_signatures import (
+    EarlierTemplate,
     LogCluster,
     LogEntry,
     SignatureMasks,
@@ -68,7 +69,6 @@ from embry0.services.log_signatures import (
     format_cluster_table,
     normalize_line,
     signature_id,
-    templates_match,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -508,33 +508,29 @@ def _known_issue_lines(open_cases: Sequence[dict[str, Any]] | None, recent_title
     return lines
 
 
-class _HeldByTemplate:
-    """Which open case holds a line by its stored template, under today's rules.
+#: Closed cases read for the one a regression links back to by its template (:meth:`WatcherService._closed_case_holding`).
+_REGRESSION_SCAN_LIMIT = 200
 
-    For a signature no open case is keyed on: a rule added since a case was
-    opened (a built-in mask, or one of the stack's own, #172) gives its line
-    a new id, and the case keeps the old one. Without this the line's next
-    proposal is a new finding, filed again although its draft is still open
-    (:func:`~embry0.services.log_signatures.same_signature`). Each stored
-    template is normalized again once, with the tick's ``masks``, however
-    many signatures are asked about. ``open_cases`` are rows of
-    ``open_cases_of``, the most recently seen first, so of several cases the
-    one seen last holds the line.
+
+def _earlier_templates(
+    cases: Sequence[dict[str, Any]], masks: SignatureMasks
+) -> list[tuple[dict[str, Any], EarlierTemplate]]:
+    """The watcher's cases among ``cases`` whose stored template today's rules change, each read under them.
+
+    Only those can have lost their line's id to a rule change: a template
+    today's rules leave as it is still has its line's id
+    (:meth:`~embry0.services.log_signatures.EarlierTemplate.read`). Another
+    origin's ``signature`` is not a watcher template, so it is not read as one.
     """
-
-    def __init__(self, open_cases: Sequence[dict[str, Any]], masks: SignatureMasks) -> None:
-        self._stored = [
-            (case, normalize_line(str(case["signature"]), masks)) for case in open_cases if case.get("signature")
-        ]
-
-    def case_for(self, template: str | None) -> dict[str, Any] | None:
-        """The open case holding ``template``, a template the tick's rules made, or None."""
-        if not template:
-            return None
-        for case, again in self._stored:
-            if templates_match(again, template):
-                return case
-        return None
+    found = []
+    for case in cases:
+        stored = case.get("signature")
+        if case.get("origin") != "watcher" or not stored:
+            continue
+        earlier = EarlierTemplate.read(str(stored), masks)
+        if earlier is not None:
+            found.append((case, earlier))
+    return found
 
 
 def _account_wait_detail(wait: Any) -> str:
@@ -890,9 +886,7 @@ class WatcherService:
         mode = str(getattr(self._config, "log_clustering_mode", "shadow") or "shadow").strip().lower()
         return mode if mode in {"off", "shadow", "on"} else "off"
 
-    async def _unchanged_window(
-        self, delta: WindowDelta | None, settings: WatcherSettings, masks: SignatureMasks = ()
-    ) -> tuple[str, str] | None:
+    async def _unchanged_window(self, delta: WindowDelta | None, settings: WatcherSettings) -> tuple[str, str] | None:
         """The action and why this window need not be analysed, or ``None`` if it must be.
 
         Three ways a window earns a skip:
@@ -904,9 +898,8 @@ class WatcherService:
           instance the tick right after a fault was filed. Paying a model to
           re-describe a finding already in the ledger buys nothing; #290's
           dedupe would discard the proposal afterwards anyway, having paid.
-          A case holds a signature by its id, or by its template when the
-          rules changed the line's id since the case was opened
-          (:class:`_HeldByTemplate`, with ``masks``, the tick's own).
+          A case whose line's id a rule change replaced was re-keyed to the
+          new one earlier in the tick (:meth:`_rekey_held_cases`).
         * **Everything notable was read a moment ago** (spec 2026-10-25). A
           signature an analysis found no issue in within the stack's
           ``skip_known_hours``, whose volume has not outgrown what that
@@ -934,19 +927,15 @@ class WatcherService:
         else:
             notable = delta.notable_changes
             open_ids: set[str] = set()
-            open_cases: list[dict[str, Any]] = []
             if self._ledger_on():
                 try:
                     open_ids = await self._cases.open_signature_ids(repo=self._repo or None)
-                    if any(c.signature_id not in open_ids for c in notable):
-                        open_cases = await self._cases.open_cases_of(repo=self._repo or None)
                 except Exception:
                     # A ledger that cannot be read is not evidence that nothing
                     # changed. Analyse — the expensive direction is the safe one.
                     logger.warning("watcher_open_signatures_unreadable", exc_info=True)
                     return None
-            by_template = _HeldByTemplate(open_cases, masks)
-            unheld = [c for c in notable if c.signature_id not in open_ids and by_template.case_for(c.template) is None]
+            unheld = [c for c in notable if c.signature_id not in open_ids]
             known = await self._recently_clean(unheld, hours=hours)
             if any(c.signature_id not in known for c in unheld):
                 return None
@@ -966,6 +955,60 @@ class WatcherService:
             **counts,
         )
         return action, reason
+
+    async def _rekey_held_cases(self, clusters: Sequence[LogCluster], masks: SignatureMasks) -> None:
+        """Re-key each open finding whose stored template is one of this window's under today's rules.
+
+        A case is keyed on the id its line had when it was opened. A rule
+        added since (a built-in mask, or one of the stack's own, #172) gives
+        the line another id, and every reader that finds the case by its id
+        loses it: the dedupe files the line again, the skip check pays to
+        analyse it, and confirm-healed reads the old id gone quiet as healed.
+        So the case is moved to the line's id now, in the ledger, before any of
+        them reads it this tick. Only a case whose stored template today's
+        rules change is a candidate (:func:`_earlier_templates`); once moved,
+        its template is today's, so it is not read again. Best effort: a
+        ledger that cannot be read or written costs no tick.
+        """
+        if not clusters or not self._ledger_on():
+            return
+        try:
+            candidates = _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+            for cluster in clusters:
+                for case, earlier in [pair for pair in candidates if pair[1].holds(cluster.template)]:
+                    candidates.remove((case, earlier))
+                    moved = await self._recorder.signature_rekeyed(
+                        str(case["id"]), signature_id=cluster.signature_id, signature=cluster.template
+                    )
+                    logger.info(
+                        "watcher_case_signature_rekeyed",
+                        case_id=case["id"],
+                        from_signature_id=case.get("signature_id"),
+                        signature_id=cluster.signature_id,
+                        written=moved,
+                    )
+                if not candidates:
+                    return
+        except Exception:
+            logger.warning("watcher_case_rekey_failed", stack=self._repo, exc_info=True)
+
+    async def _closed_case_holding(self, template: str | None, masks: SignatureMasks) -> dict[str, Any] | None:
+        """The closed case whose stored template is ``template``'s line under today's rules, if any.
+
+        A regression is linked back to the case that closed (#290). A closed
+        case is frozen with the id its line had then, so when a rule changed
+        that id since, it is found by its template, among the most recently
+        closed :data:`_REGRESSION_SCAN_LIMIT`.
+        """
+        if not template:
+            return None
+        closed = await self._cases.closed_watcher_cases_with_signatures(
+            repo=self._repo or None, limit=_REGRESSION_SCAN_LIMIT
+        )
+        for case, earlier in _earlier_templates(closed, masks):
+            if earlier.holds(template):
+                return case
+        return None
 
     async def _recently_clean(self, changes: Sequence[SignatureChange], *, hours: int) -> set[str]:
         """The signatures among ``changes`` an analysis found no issue in lately, at no more than spike volume since.
@@ -2091,6 +2134,8 @@ class WatcherService:
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
                 clusters, delta = await self._record_log_signatures(entries, window_start=window_start, masks=masks)
+                # Before anything reads a case by its signature id this tick.
+                await self._rekey_held_cases(clusters, masks)
 
                 # The analysis is the tick's one paid step. With no slot AND no
                 # room to keep a finding for later, nothing it proposes could
@@ -2142,7 +2187,7 @@ class WatcherService:
 
                 # SH-P3.3: nothing new, spiking or regressed -> do not pay a
                 # model to read the window again.
-                skip = await self._unchanged_window(delta, settings, masks)
+                skip = await self._unchanged_window(delta, settings)
                 # #291: the section's skip_unchanged_mode, or the stack's own (the deployment's to set).
                 if skip is not None and settings.skip_unchanged_mode == "on":
                     action, reason = skip
@@ -2252,40 +2297,26 @@ class WatcherService:
                     )
 
                 prior_case = None
-                held_by_template = False
                 if signature_id and self._ledger_on():
                     prior_case = await self._cases.find_by_signature(signature_id, repo=self._repo or None)
-                    if prior_case is None or prior_case["stage"] == "closed":
-                        # No open case under this id. One may still hold the
-                        # line under the id its template had when the case was
-                        # opened, before a rule changed it.
-                        open_cases = await self._cases.open_cases_of(repo=self._repo or None)
-                        held = _HeldByTemplate(open_cases, masks).case_for(signature_template)
-                        if held is not None:
-                            prior_case, held_by_template = held, True
-                            logger.info(
-                                "watcher_signature_held_by_template",
-                                signature_id=signature_id,
-                                case_id=held["id"],
-                                case_signature_id=held.get("signature_id"),
-                            )
+                    if prior_case is None:
+                        # No case under this id, open or closed. An open one whose
+                        # line it is was re-keyed to it this tick; a closed one is
+                        # frozen with the id it had, so it is found by its template.
+                        prior_case = await self._closed_case_holding(signature_template, masks)
 
                 # An OPEN case for this signature means the finding is already
                 # held: count the recurrence, file nothing. No 7-day expiry and
                 # no 30-issue window — the case itself is the memory.
                 if prior_case is not None and prior_case["stage"] != "closed":
-                    detail = f"signature {signature_id} already open as {prior_case['id']}"
-                    if held_by_template:
-                        detail += f" (filed as signature {prior_case.get('signature_id')} under earlier rules)"
                     result = await record(
                         "skipped_duplicate",
                         log_lines=len(lines),
                         fingerprint=fingerprint,
-                        detail=detail,
+                        detail=f"signature {signature_id} already open as {prior_case['id']}",
                     )
                     await self._recorder.finding_recurred(
-                        # The case's own id: the recurrence is looked up by it.
-                        signature_id=prior_case.get("signature_id") or signature_id,
+                        signature_id=signature_id,
                         fingerprint=fingerprint,
                         occurrences=anchor.count if anchor else 1,
                         repo=self._repo,

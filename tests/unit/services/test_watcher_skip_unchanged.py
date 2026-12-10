@@ -231,28 +231,6 @@ async def test_a_notable_signature_already_open_as_a_case_is_not_re_analysed() -
 
 
 @pytest.mark.asyncio
-async def test_a_notable_signature_held_under_an_id_the_rules_have_since_changed_is_not_re_analysed() -> None:
-    """A case keeps the signature id its line had when it was opened. A rule
-    added since gives the line a new id, which no case is keyed on; the
-    case's stored template, normalized again, is still the line's, so the
-    window is held and not paid for again."""
-    svc = _svc("on", prior={})
-    from embry0.services.log_signatures import cluster_entries, signature_id
-
-    entries = await svc._fetch_log_entries(WINDOW_START, WINDOW_START + timedelta(hours=1))
-    template = cluster_entries(entries)[0].template
-    stored = template.replace("<n>", "17")  # what the line read as before the number rule existed
-    assert signature_id(stored) != signature_id(template), "the fixture is meant to model a changed id"
-    svc._cases.open_cases_of = AsyncMock(
-        return_value=[{"id": "hc-1", "signature_id": signature_id(stored), "signature": stored}]
-    )
-
-    out = await svc.run_once()
-    assert out["action"] == "no_change", f"a signature its open case holds under an earlier id was re-analysed: {out}"
-    svc._jobs.create.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_one_unheld_notable_signature_is_enough_to_pay_for_the_window() -> None:
     """The over-skipping guard: a window holding a known fault AND a new one
     must still be analysed."""

@@ -145,10 +145,14 @@ by default, or the stack's own (the deployment's to set).
 
 A finding is keyed on its log signature: the line with its variable parts
 masked (`embry0/services/log_signatures.py`). The built-in masks cover
-timestamps, pids, e-mail addresses, UUIDs, per-request correlation ids such
-as `checkout-lq3k9z2a-x81fp0ce` (a name and two segments of lower-case
-letters and digits, read as `checkout-<id>`), IP addresses, hex, long opaque
-tokens, upper-case record numbers such as `ORD00000000001`, and numbers.
+timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
+tokens, upper-case record numbers such as `ORD00000000001`, numbers, thread
+names, and, last, per-request correlation ids such as
+`checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
+parts of which at least one mixes letters and digits as no name does. A
+part that reads as a name keeps the token as it is (`redis-cache01-primary`,
+`acme-invoices-2026q4`, `jackson-datatype-jsr310`), and a token the earlier
+masks folded keeps the template it had (`sess-<hex>-<hex>`, `order-<n>-<n>`).
 Each takes time linear in the line and reads its first 16,384 characters;
 a template keeps 320, so a longer line reads as its first 16,384 would.
 A record id in a format of the stack's own passes through them, so one
@@ -234,10 +238,15 @@ failed for record <record>: upstream timeout`.
 - **A new or changed mask re-keys the lines it matches.** Their folded
   signature is new to the signature memory, so the next tick reads it as new;
   the per-id signatures it replaces go quiet. A case already open on one of
-  those keeps its signature and still holds the line: its stored template,
-  normalized again with today's masks, is the line's. So `skip_unchanged`
-  counts the line as held, and a proposal about it is a recurrence on that
-  case, not a new draft. The same holds when a built-in mask is added.
+  those is moved to its line's new id on the first tick that sees the line:
+  its stored template, normalized again with today's masks, is the line's
+  template, so the watcher re-keys it (a `signature_rekeyed` event in its
+  history, naming the id it had). From then on the dedupe, `skip_unchanged`
+  and confirm-healed read the line's live id, and a proposal about it is a
+  recurrence on that case, not a new draft. Only a case whose template
+  today's masks change is re-keyed; a closed case keeps its id, and a
+  regression of its line is still linked to it by its template. The same
+  holds when a built-in mask is added.
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

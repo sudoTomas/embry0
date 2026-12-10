@@ -98,6 +98,8 @@ _UPDATABLE = frozenset(
         "occurrence_count",
         "last_seen_at",
         "note",
+        "signature",
+        "signature_id",
         "tracked_at",
         "accepted_at",
         "pr_open_at",
@@ -950,6 +952,29 @@ class HealingCasesRepository:
             """,
             list(OPEN_STAGES),
             repo,
+        )
+        return [dict(r) for r in rows]
+
+    async def closed_watcher_cases_with_signatures(self, *, repo: str | None, limit: int) -> list[dict[str, Any]]:
+        """The watcher's closed cases of ``repo`` that carry a signature template, the most recently closed first.
+
+        What a regression is linked back to when its line's signature id
+        changed since the case closed: a closed case is frozen and keeps the
+        id it had, so it is matched by its template instead. Bounded by
+        ``limit``: a regression of a case closed longer ago than that many
+        others is filed without the link, as it was before.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT id, origin, stage, signature_id, signature, closed_at
+              FROM healing_cases
+             WHERE stage = 'closed' AND origin = 'watcher' AND signature IS NOT NULL
+               AND ($1::text IS NULL OR repo = $1)
+             ORDER BY closed_at DESC NULLS LAST, created_at DESC, id DESC
+             LIMIT $2
+            """,
+            repo,
+            limit,
         )
         return [dict(r) for r in rows]
 

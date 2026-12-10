@@ -755,6 +755,44 @@ class HealingCaseService:
                 case, CaseEvent.RECURRENCE, fields, at, detail={"occurrences": occurrences}, delivery=delivery
             )
 
+    async def rekey_signature(
+        self,
+        case_id: str,
+        *,
+        signature_id: str,
+        signature: str,
+        at: datetime | None = None,
+        event_key: str | None = None,
+    ) -> CaseResult:
+        """The case's line now has another signature id: follow it.
+
+        A case is keyed on the id its line had when it was opened. A rule
+        added since (a built-in mask, or one of the stack's own) gives the
+        line another id, and everything that reads the case by its id stops
+        seeing the line: the dedupe files it again, and confirm-healed reads
+        the old id gone quiet as healed. The watcher calls this when a window's
+        template is the case's stored one under today's rules
+        (:func:`~embry0.services.log_signatures.same_signature`). The case's
+        stage does not move; the history row keeps the id it had
+        (``from_signature_id``). A closed case is frozen and keeps its id.
+        """
+        if len(signature) > MAX_SIGNATURE:
+            raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
+        _checked("at", at)
+        delivery = _delivery(event_key, "rekey_signature", signature_id=signature_id, signature=signature)
+        async with self._locked(case_id) as found:
+            case = _require(found, case_id)
+            if (dup := await self._duplicate(case, delivery)) is not None:
+                return dup
+            return await self._apply(
+                case,
+                CaseEvent.SIGNATURE_REKEYED,
+                {"signature_id": signature_id, "signature": signature},
+                at,
+                detail={"from_signature_id": case.row["signature_id"]},
+                delivery=delivery,
+            )
+
     async def reopen(
         self, case_id: str, *, reason: str, at: datetime | None = None, event_key: str | None = None
     ) -> CaseResult:

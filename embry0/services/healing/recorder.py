@@ -213,6 +213,20 @@ class CaseRecorder:
         )
         return str(result["id"]) if result is not None else None
 
+    async def signature_rekeyed(self, case_id: str, *, signature_id: str, signature: str) -> bool:
+        """The case's line has another signature id under today's rules: the case follows it.
+
+        Keyed on the new id, so a tick that sees the line again writes nothing.
+        """
+
+        async def write() -> CaseResult:
+            return await self._cases.rekey_signature(
+                case_id, signature_id=signature_id, signature=signature, event_key=f"signature-rekeyed:{signature_id}"
+            )
+
+        result = await self._guard("signature_rekeyed", write, case_id=case_id, signature_id=signature_id)
+        return result is not None
+
     async def draft_released(self, tracker: TrackerRef, *, state: str, repo: str | None = None) -> None:
         """Reconcile found the draft cancelled in the tracker: nobody will
         accept it, so its case is closed as ``cancelled``. A case someone did

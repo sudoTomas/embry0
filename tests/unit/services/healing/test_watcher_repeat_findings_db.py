@@ -6,9 +6,10 @@ while the earlier drafts still waited for an answer. Three things let it:
 * its line carried the request's correlation id
   (``[checkout-lq3k9z2a-x81fp0ce]``), which no signature rule masked, so each
   occurrence was a new signature and the signature dedupe (#290) never matched;
-* an open case keeps the signature id its line had when the case was opened,
-  so a rule added since leaves the line's next proposal with an id no case is
-  keyed on;
+* an open case keeps the signature id its line had when it was opened, so a
+  rule added since leaves every reader that finds the case by that id without
+  it: the dedupe, the skip check, and confirm-healed, which reads the old id
+  gone quiet as healed. The watcher now re-keys such a case to its line's id;
 * the briefing's list of what is already reported was the titles of the
   proposal window, so an open draft older than that was not on it, and the
   analysis read the fault as unknown.
@@ -22,16 +23,21 @@ Real repositories, a scripted analysis and a fake tracker (``watcher_harness``).
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from embry0.services import log_signatures
+from embry0.services.healing.confirm_sweep import ConfirmHealedSweep
+from embry0.services.healing.history import rebuild_case_row
+from embry0.services.healing.lifecycle import ResolutionPath
 from embry0.services.healing.service import HealingCaseService, TrackerRef
-from embry0.services.log_signatures import normalize_line, signature_id
+from embry0.services.log_signatures import LogCluster, normalize_line, signature_id
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
+from embry0.storage.repositories.log_signatures import LogSignaturesRepository
 from tests.unit.services.healing.watcher_harness import _as_entries, build_watcher
 
 pytestmark = pytest.mark.requires_postgres
@@ -46,10 +52,24 @@ _WARNING = (
 _FIRST_IDS = ["lq3k9z2a-x81fp0ce", "lq3kb7d1-m2n8b4vv", "lq3kc0p9-r5t6y7u8"]
 _LATER_IDS = ["lr9x2m4k-q1w2e3r4", "lr9x5p7z-a8s9d0f1", "lr9x8c3v-z6x7c8v9"]
 
+#: Two long requests that open the same way for 189 characters and differ after ``request=``: two faults.
+_SHARED_OPENING = (
+    "ERROR c.e.gateway.UpstreamClient : request to upstream failed after all retries were exhausted; "
+    "circuit breaker is now open and callers receive a fallback response until it closes, request="
+)
+_GET = (
+    "GET:https://inventory.example/api/v2/warehouses/stock-levels/by-sku?include=reserved,inbound,outbound,"
+    "damaged&region=us-east&format=json&page_size=500"
+)
+_POST = (
+    "POST:https://payments.example/api/v1/charges/capture-and-settle?include=fees,refunds&currency=usd&"
+    "idempotent=true&async=false&retries=3"
+)
 
-def _window(ids: list[str], *, days_later: int = 0) -> AsyncMock:
-    base = datetime(2026, 10, 1, 12, 0, tzinfo=UTC) + timedelta(days=days_later)
-    return AsyncMock(return_value=_as_entries([_WARNING.format(n=i, id=cid) for i, cid in enumerate(ids)], base=base))
+
+def _window(ids: list[str], *, days_later: int = 0, base: datetime | None = None) -> AsyncMock:
+    start = base or datetime(2026, 10, 1, 12, 0, tzinfo=UTC) + timedelta(days=days_later)
+    return AsyncMock(return_value=_as_entries([_WARNING.format(n=i, id=cid) for i, cid in enumerate(ids)], base=start))
 
 
 def _proposal(title: str, fingerprint: str, quote: str) -> str:
@@ -74,11 +94,15 @@ def _template_before_the_correlation_rule(line: str) -> str:
         log_signatures._RULES = original
 
 
+def _service(db: DatabasePool) -> HealingCaseService:
+    return HealingCaseService(HealingCasesRepository(db))
+
+
 async def _open_draft(
     db: DatabasePool, *, title: str, key: str, days_ago: int, repo: str = REPO, signature: str | None = None
 ) -> str:
     """A watcher draft filed ``days_ago`` and still waiting for an answer."""
-    case = await HealingCaseService(HealingCasesRepository(db)).open_case(
+    case = await _service(db).open_case(
         repo=repo,
         origin="watcher",
         title=title,
@@ -136,11 +160,11 @@ async def test_a_warning_with_a_new_correlation_id_each_time_is_one_finding(db_w
     assert len(linear.created) == 1, f"one warning was filed {len(linear.created)} times"
 
 
-async def test_a_case_opened_before_a_rule_changed_its_line_s_id_still_holds_the_line(
+async def test_a_case_opened_before_a_rule_changed_its_line_s_id_follows_the_line(
     db_with_migrations: DatabasePool,
 ) -> None:
-    """A draft filed while the correlation id still made the signature: today's line has another id, the case keeps
-    its own, and the line's next proposal is a recurrence on it, not a second draft."""
+    """A draft filed while the correlation id still made the signature: the tick that sees the line again moves the
+    case to the line's id, in its history, and the proposal is a recurrence on it, not a second draft."""
     stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
     case_id = await _open_draft(
         db_with_migrations, title="Stock lookups fail for retired items", key="ENG-41", days_ago=9, signature=stored
@@ -165,9 +189,168 @@ async def test_a_case_opened_before_a_rule_changed_its_line_s_id_still_holds_the
         f"the line its open case holds under an earlier signature id was filed again: {out}"
     )
     assert linear.created == [], "a second draft was filed while the first still waited"
-    row = await db_with_migrations.fetchrow("SELECT occurrence_count FROM healing_cases WHERE id = $1", case_id)
-    assert row["occurrence_count"] > 1, "the recurrence was not counted on the case that holds the line"
+    today = normalize_line(_WARNING.format(n=1, id=_LATER_IDS[1]))
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    assert (case["signature_id"], case["signature"]) == (signature_id(today), today), (
+        f"the case was not moved to its line's id: it holds {case['signature_id']}, the line is {signature_id(today)}"
+    )
+    assert case["occurrence_count"] > 1, "the recurrence was not counted on the case that holds the line"
+    [rekeyed] = [e for e in case["events"] if e["event"] == "signature_rekeyed"]
+    assert rekeyed["detail"]["from_signature_id"] == signature_id(stored), rekeyed["detail"]
+    assert rebuild_case_row(case["events"])["signature_id"] == signature_id(today), (
+        "the case row disagrees with its own history"
+    )
     assert len(await db_with_migrations.fetch("SELECT id FROM healing_cases")) == 1
+
+
+async def test_a_window_its_open_case_held_under_an_earlier_id_is_not_paid_for_again(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """With skip_unchanged on, the window's only notable signature is the re-keyed case's line: held, not analysed."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    await _open_draft(
+        db_with_migrations, title="Stock lookups fail for retired items", key="ENG-41", days_ago=9, signature=stored
+    )
+    svc, linear, jobs = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=[], section_overrides={"skip_unchanged_mode": "on"}
+    )
+    linear.states["ENG-41"] = "backlog"
+    tasks = _capture_tasks(jobs)
+    svc._fetch_log_entries = _window(_LATER_IDS)  # type: ignore[method-assign]
+
+    out = await svc.run_once()
+    assert out["action"] == "no_change", f"a line its open case holds was paid for again: {out}"
+    assert tasks == [], "an analysis ran for a window the ledger already holds"
+
+
+async def test_only_the_watcher_s_own_cases_follow_a_line(db_with_migrations: DatabasePool) -> None:
+    """Another origin's ``signature`` is not a watcher template (an alert's is its rule's expression), so it is
+    never read as one, whatever it happens to say."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    alert = await _service(db_with_migrations).open_case(
+        repo=REPO, origin="alert", title="Inventory lookups failing", signature=stored
+    )
+    svc, _, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    svc._fetch_log_entries = _window(_LATER_IDS)  # type: ignore[method-assign]
+
+    await svc.run_once()
+    row = await db_with_migrations.fetchrow(
+        "SELECT signature_id, signature FROM healing_cases WHERE id = $1", alert["id"]
+    )
+    assert (row["signature_id"], row["signature"]) == (None, stored), f"an alert's case was moved to a log line: {row}"
+
+
+async def test_confirm_healed_reads_the_line_s_live_id_once_its_case_follows_it(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A fix deployed six hours ago; the line still fires, under the id today's rules give it. The case's old id
+    went quiet at the rule change, not at the fix, and must not be read as healed."""
+    service = _service(db_with_migrations)
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    old_id = signature_id(stored)
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail for retired items", key="ENG-41", days_ago=3, signature=stored
+    )
+    await service.record_merge(
+        case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - timedelta(hours=7)
+    )
+    await service.record_deploy(case_id, sha="d1", marker_at=now - timedelta(hours=6))
+    signatures = LogSignaturesRepository(db_with_migrations)
+    # The old id: once an hour for two days, last seen before the deploy, then nothing under it.
+    await signatures.record_window(
+        [
+            LogCluster(
+                signature_id=old_id,
+                template=stored,
+                count=48,
+                first_seen=now - timedelta(hours=56),
+                last_seen=now - timedelta(hours=8),
+            )
+        ],
+        repo=REPO,
+        observed_at=now - timedelta(hours=9),
+    )
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = _window(_LATER_IDS, base=now - timedelta(hours=1))  # type: ignore[method-assign]
+    await svc.run_once()
+
+    comments: list[tuple[str, str]] = []
+
+    async def _comment(key: str, body: str) -> None:
+        comments.append((key, body))
+
+    tally = await ConfirmHealedSweep(
+        cases_repo=HealingCasesRepository(db_with_migrations),
+        cases_service=service,
+        signatures_repo=signatures,
+        config=SimpleNamespace(watcher_repo=REPO),
+        commenter=_comment,
+    ).run_once()
+    assert tally["healed"] == 0, f"a fault still firing under its new id was confirmed healed: {tally}, {comments}"
+    assert tally.get("not_healed") == 1, f"the line firing since the deploy was not read as not healed: {tally}"
+
+
+async def test_a_regression_of_a_case_closed_under_an_earlier_id_links_back_to_it(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A closed case is frozen with the id its line had; a regression of that line is still linked to it."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    closed_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail for retired items", key="ENG-41", days_ago=20, signature=stored
+    )
+    await db_with_migrations.execute(
+        "UPDATE healing_cases SET stage = 'closed', closed_at = NOW() - interval '5 days' WHERE id = $1", closed_id
+    )
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        first_ticket=50,
+        deliverables=[
+            _proposal(
+                "Stock lookups for retired items are back",
+                "retired sku lookup regression",
+                _WARNING.format(n=1, id=_LATER_IDS[1]),
+            )
+        ],
+    )
+    svc._fetch_log_entries = _window(_LATER_IDS)  # type: ignore[method-assign]
+
+    assert (await svc.run_once())["action"] == "proposed", "a closed case must not suppress a regression"
+    row = await db_with_migrations.fetchrow("SELECT parent_case_id FROM healing_cases WHERE id <> $1", closed_id)
+    assert row is not None and row["parent_case_id"] == closed_id, (
+        f"the regression was filed with no link back to the case that closed: {row}"
+    )
+    closed = await db_with_migrations.fetchrow("SELECT signature_id FROM healing_cases WHERE id = $1", closed_id)
+    assert closed["signature_id"] == signature_id(stored), "a closed case's row was changed"
+
+
+async def test_a_long_line_that_opens_like_an_open_case_s_is_its_own_finding(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """An open case whose template the rules today leave as it is holds only its own line: another long line that
+    shares its first 189 characters is a fault of its own, filed, and the case is not touched."""
+    held = normalize_line(_SHARED_OPENING + _GET)
+    case_id = await _open_draft(
+        db_with_migrations, title="Inventory requests fail upstream", key="ENG-41", days_ago=2, signature=held
+    )
+    other = _SHARED_OPENING + _POST
+    svc, linear, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        first_ticket=50,
+        max_open=4,
+        deliverables=[_proposal("Payment captures fail upstream", "payments capture upstream", other)],
+    )
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([other] * 3))  # type: ignore[method-assign]
+
+    out = await svc.run_once()
+    assert out["action"] == "proposed", f"a different request's failure was held by another case: {out}"
+    row = await db_with_migrations.fetchrow("SELECT signature_id FROM healing_cases WHERE id = $1", case_id)
+    assert row["signature_id"] == signature_id(held), "the open case was moved to a line that is not its own"
 
 
 async def test_an_open_draft_older_than_the_proposal_window_reaches_the_analysis(
