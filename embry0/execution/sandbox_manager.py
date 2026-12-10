@@ -215,8 +215,10 @@ class SandboxManager:
         self._gitlab_ca_pem = gitlab_ca_pem
         # EMB-29: container_ids whose sandbox got DOCKER-USER egress rules —
         # lets destroy() distinguish "must clean rules" (warn on failure)
-        # from the ordinary no-rules case (quiet best-effort).
-        self._egress_enforced: set[str] = set()
+        # from the ordinary no-rules case (quiet best-effort) — each with the
+        # address the rules are keyed on, which a stopped container no longer
+        # reports, so destroy() can still clear them.
+        self._egress_enforced: dict[str, str] = {}
         # Spec 2026-09-29 §3.2: the registry picks the forge account. None
         # keeps the pre-registry env path (github_tokens/gitlab_tokens).
         self._credential_resolver = credential_resolver
@@ -1019,13 +1021,12 @@ class SandboxManager:
             # The proxies on both networks stay reachable (#472).
             internet_proxies = getattr(self._proxy_manager, "internet_proxies", None)
             try:
-                await self._runtime.attach_policy(
+                self._egress_enforced[container_id] = await self._runtime.attach_policy(
                     container_id,
                     # No model server's host: the custom provider goes through the llm-proxy (ADR 0032).
                     allowed_destinations=list(egress_allowlist or []),
                     reachable_containers=list(internet_proxies()) if callable(internet_proxies) else [],
                 )
-                self._egress_enforced.add(container_id)
             except Exception as exc:  # noqa: BLE001 — any failure here must fail closed
                 logger.error(
                     "sandbox_egress_enforcement_failed_rolling_back",
@@ -1308,7 +1309,7 @@ class SandboxManager:
             if "sandbox-internet" not in str(networks).split():
                 return
             internet_proxies = getattr(self._proxy_manager, "internet_proxies", None)
-            await self._runtime.attach_policy(
+            address = await self._runtime.attach_policy(
                 container,
                 allowed_destinations=[],
                 reachable_containers=list(internet_proxies()) if callable(internet_proxies) else [],
@@ -1318,7 +1319,7 @@ class SandboxManager:
                 f"sandbox {container} could not be refused cleanly: its egress rules could not be closed: {exc}",
                 error_code=ErrorCode.SANDBOX_INIT,
             ) from exc
-        self._egress_enforced.add(container)
+        self._egress_enforced[container] = address
         logger.warning("sandbox_retired_route_egress_closed", container=container)
 
     async def _reenroll_local_server(
@@ -1611,9 +1612,9 @@ class SandboxManager:
         self._skill_mounts_by_container.pop(container, None)
         self._release_bearers(container)
         was_enforced = container in self._egress_enforced
-        self._egress_enforced.discard(container)
+        address = self._egress_enforced.pop(container, None)
         try:
-            await self._runtime.detach_policy(container)
+            await self._runtime.detach_policy(container, address=address)
         except Exception:  # noqa: BLE001 — teardown is best-effort, never blocks destroy
             # Orchestrator-restart orphans lose the in-memory marker; a
             # clear failure only matters when rules were known to exist.

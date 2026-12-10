@@ -184,6 +184,16 @@ async def test_container_ip_none_when_not_attached():
 
 
 @pytest.mark.asyncio
+async def test_container_ip_none_for_a_stopped_container():
+    """A stopped container keeps its entry for the network but has no address; a Docker 29 CLI prints that as
+    ``invalid IP``."""
+    docker = _docker()
+    docker.run_cmd = AsyncMock(return_value="invalid IP\n")
+    got = await EgressEnforcer(docker).container_ip("cid123")
+    assert got is None, f"a stopped container's inspect answer {got!r} was taken for an address"
+
+
+@pytest.mark.asyncio
 async def test_verify_ready_warns_and_returns_false_on_failure():
     docker = _docker()
     docker.run_cmd = AsyncMock(side_effect=RuntimeError("no dind"))

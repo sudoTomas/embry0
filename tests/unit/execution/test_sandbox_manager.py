@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from embry0.execution.runtime.egress import EgressEnforcer as _REAL_EGRESS_ENFORCER
 from embry0.execution.sandbox_manager import SandboxManager, _sanitize_docker_name_component
 
 
@@ -971,6 +972,41 @@ async def test_destroy_clears_rules_for_enforced_sandbox(manager: SandboxManager
     )
     await manager.destroy(container_id)
     fake_enforcer.clear.assert_awaited_once_with("172.20.0.9")
+
+
+@pytest.mark.asyncio
+async def test_destroy_clears_a_stopped_sandboxs_rules_by_the_address_they_were_attached_with(
+    manager: SandboxManager, monkeypatch
+):
+    """A sandbox that stopped before destroy (OOM, killed) keeps its entry for the network but no address, which
+    a Docker 29 CLI prints as "invalid IP". Runs the real EgressEnforcer against a client that answers like it."""
+    from embry0.execution.runtime import egress as egress_mod
+
+    monkeypatch.setattr(egress_mod, "EgressEnforcer", _REAL_EGRESS_ENFORCER)
+    answer = {"address": "172.20.0.9"}
+    helper_scripts: list[str] = []
+
+    async def run_cmd(cmd, *args, **kwargs):
+        if any(".IPAddress" in str(part) for part in cmd):
+            return answer["address"] + "\n"
+        if "NET_ADMIN" in cmd:
+            helper_scripts.append(cmd[-1])
+            return ""
+        return "container-abc123"
+
+    manager._docker._build_base_cmd = MagicMock(return_value=["docker"])
+    manager._docker.run_cmd = AsyncMock(side_effect=run_cmd)
+    manager._docker.inspect_network = AsyncMock(return_value={"Containers": {}})
+
+    container_id, _tok = await manager.create(job_id="job-stopped", profile={"extra_networks": ["sandbox-internet"]})
+    assert any("-s 172.20.0.9 " in s for s in helper_scripts), "create did not attach the sandbox's rules"
+
+    helper_scripts.clear()
+    answer["address"] = "invalid IP"
+    await manager.destroy(container_id)
+    assert any("src=172.20.0.9/32" in s for s in helper_scripts), (
+        f"the stopped sandbox's rules at 172.20.0.9 were left behind: {helper_scripts}"
+    )
 
 
 @pytest.mark.asyncio

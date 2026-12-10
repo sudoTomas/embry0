@@ -329,12 +329,19 @@ class EgressEnforcer:
         self, container_id: str, network: str = "sandbox-internet", *, gone_ok: bool = False
     ) -> str | None:
         """``container_id``'s address on ``network``, None when it has none there. ``gone_ok`` for a teardown, where
-        the container may already be gone: the daemon's answer that it is not there is logged at debug (#720)."""
+        the container may already be gone: the daemon's answer that it is not there is logged at debug (#720).
+
+        A stopped container keeps its entry for the network but has no address, which a Docker 29 CLI prints as
+        ``invalid IP``: anything that is not an address is None."""
         base = self._docker._build_base_cmd()  # noqa: SLF001
         fmt = f'{{{{with index .NetworkSettings.Networks "{network}"}}}}{{{{.IPAddress}}}}{{{{end}}}}'
         cmd = [*base, "inspect", "--format", fmt, container_id]
         out = str(await self._docker.run_cmd(cmd, timeout=15, gone_ok=gone_ok)).strip()
-        return out or None
+        try:
+            ipaddress.ip_address(out)
+        except ValueError:
+            return None
+        return out
 
     async def apply(
         self,

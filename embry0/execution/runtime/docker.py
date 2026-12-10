@@ -97,7 +97,7 @@ class DockerRuntime:
         *,
         allowed_destinations: Sequence[str],
         reachable_containers: Sequence[str],
-    ) -> None:
+    ) -> str:
         enforcer = _egress.EgressEnforcer(self._client)
         source_ip = await enforcer.container_ip(container, _INTERNET_NETWORK)
         if not source_ip:
@@ -105,6 +105,7 @@ class DockerRuntime:
         await enforcer.ensure_helper_image()
         reachable = await self._internet_addresses(enforcer, reachable_containers)
         await enforcer.apply(source_ip, list(allowed_destinations), proxy_ips=reachable)
+        return source_ip
 
     async def refresh_egress(self, proxies: Sequence[str]) -> list[str]:
         # The proxies' addresses and the bridge's subnets come from one
@@ -147,18 +148,38 @@ class DockerRuntime:
                 addresses.append(address)
         return addresses
 
-    async def detach_policy(self, container: str) -> None:
-        # Before the container is removed, while its address still resolves:
-        # the rules live in the daemon's DOCKER-USER chain, so removing the
-        # container alone would orphan them (and the address could later be
-        # given to another sandbox).
+    async def detach_policy(self, container: str, *, address: str | None = None) -> None:
+        # Before the container is removed: the rules live in the daemon's
+        # DOCKER-USER chain, so removing the container alone would orphan them
+        # (and the address could later be given to another sandbox). A
+        # container that is stopped or gone has no address to read any more,
+        # so its rules are cleared by the one they were attached with.
         enforcer = _egress.EgressEnforcer(self._client)
         try:
             source_ip = await enforcer.container_ip(container, _INTERNET_NETWORK, gone_ok=True)
         except Exception:  # noqa: BLE001 — already-removed / never-networked containers
-            return
+            source_ip = None
+        if source_ip is None and address is not None:
+            source_ip = await self._unless_reassigned(container, address)
         if source_ip:
             await enforcer.clear(source_ip)
+
+    async def _unless_reassigned(self, container: str, address: str) -> str | None:
+        """``address``, unless another container on the internet network holds it now: then None.
+
+        The daemon releases a stopped container's address and may have given
+        it to another container since; the rules keyed on it may then be that
+        container's, and clearing them would take its policy away. The network
+        lists only the containers connected to it now, never a stopped one.
+        """
+        network = await self._client.inspect_network(_INTERNET_NETWORK)
+        for key, endpoint in (network.get("Containers") or {}).items():
+            if container in (key, endpoint.get("Name")):
+                continue
+            if str(endpoint.get("IPv4Address") or "").split("/")[0] == address:
+                logger.info("sandbox_egress_clear_skipped_address_reused", container=container, address=address)
+                return None
+        return address
 
     async def ensure_isolation(self, proxies: Sequence[str]) -> list[str]:
         return await _isolation.SandboxIsolation(self._client).ensure(proxies)

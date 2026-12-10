@@ -136,7 +136,7 @@ class AgentRuntime(Protocol):
         *,
         allowed_destinations: Sequence[str],
         reachable_containers: Sequence[str],
-    ) -> None:
+    ) -> str:
         """Close the sandbox's internet-network egress to private addresses.
 
         Public destinations stay open. ``allowed_destinations`` (hostnames,
@@ -145,6 +145,9 @@ class AgentRuntime(Protocol):
         must still reach). A named container whose address cannot be read is
         left out, which keeps it closed. Raises when the policy cannot be put
         in place; the caller must not hand that sandbox to a job.
+
+        Returns the sandbox's address the policy is keyed on, which
+        ``detach_policy`` takes back.
 
         The proxy exceptions are shared by every sandbox, so this also
         rewrites them for every sandbox (#568).
@@ -161,9 +164,12 @@ class AgentRuntime(Protocol):
         """
         ...
 
-    async def detach_policy(self, container: str) -> None:
+    async def detach_policy(self, container: str, *, address: str | None = None) -> None:
         """Remove what ``attach_policy`` put in place for ``container``.
 
+        ``address`` is what ``attach_policy`` returned for it. A container
+        that is stopped or gone has no address to read any more, so its
+        policy is removed by that one, unless another container holds it now.
         A container that is gone or never had a policy is not an error;
         raises when rules that exist cannot be removed.
         """
