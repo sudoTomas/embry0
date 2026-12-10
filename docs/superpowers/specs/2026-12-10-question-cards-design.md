@@ -1,6 +1,6 @@
 # Question cards: embry0 asks people through interactive chat cards
 
-Status: decided (2026-12-10). Nothing is built.
+Status: decided (2026-12-10). Step 1 of section 18 (the core) is built; nothing sends yet.
 - Section 3 holds the decisions.
 - Section 20 says what is left open.
 - Microsoft platform facts were checked against Microsoft Learn on 2026-12-10, and package facts against PyPI the
@@ -144,9 +144,15 @@ Non-goals:
 
 - **Core** (`embry0/interactive/`):
   - `Card` is a platform-neutral model. It has a title, body and facts; options (`id`, `label`, `style`,
-    `recommended`); an optional note (`label`, `placeholder`, `required`); images and links; and optional `items`,
-    rows that each carry their own subject and up to two actions, used by digest cards (section 19). Its views are
+    `recommended`, `note`); an optional note (`label`, `placeholder`); images and links; and optional `items`, rows
+    that each carry their own subject and up to two actions, used by digest cards (section 19). Its views are
     `open`, `answered`, `timed_out`, `expired`, `superseded`, `withdrawn`, `refused` and `working`.
+  - An option's `note` says whether it takes the note (`none`, `optional` or `required`): "Skip" takes none, "Send my
+    answer" and "Send to someone" need it. The note is required on a card when every option that takes it needs it;
+    otherwise the press is checked.
+  - A card has at most five options, so a sixth action is left for its link (section 17).
+  - What each option does to its subject (the service's verb and value) is not part of the `Card`: the builder
+    returns it beside the card, and the card's row keeps it (`options`, section 10).
   - `CardBuilder`, one per subject kind, turns a subject into a `Card`.
   - `CardSender` holds the outbox, retries, pacing and recipient resolution.
   - `CardActions` turns a channel's `Action` into the right service call and returns the view to show.
@@ -182,11 +188,15 @@ Non-goals:
 - **Where:** after `_handle_needs_info` (`embry0/services/_executor_outcomes.py:1426`) commits the input rows and the
   `awaiting_input` transition. One card per blocking question.
 - **To:** the job's starter, when embry0 knows them as a person; otherwise the configured group (D4).
-- **Buttons:**
-  - The question's `options`, up to four. Any extra options are folded into the body with "or type it below".
-  - "Use the suggestion", marked recommended, when there is a `suggested_answer`.
-  - "Skip".
-  - With no options, the buttons are "Send my answer" (the note is then required) and "Skip".
+- **Buttons**, at most five (section 4):
+  - The question's `options`, as many as fit beside the buttons below: three, or two when the suggestion needs a
+    button of its own. Any extra options are folded into the body with "or type it below".
+  - The suggestion, marked recommended, when there is a `suggested_answer`: the option it names, or "Use the
+    suggestion" when it names none of those shown.
+  - "Send my answer", which needs the note, so a person can always answer in their own words.
+  - "Skip", which takes no note.
+  - With no options, the buttons are "Send my answer" (the note is then required) and "Skip", and "Use the
+    suggestion" when there is one.
 - **The note** is the answer for "Send my answer". With an option, it is appended as context.
 - **Facts:**
   - repository, issue or job, asking node;
@@ -280,10 +290,10 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | `enabled` | false | deployment | Master switch. While false nothing is sent; live cards are still kept true (edited on expiry or supersession). |
 | `dry_run` | false | deployment | Build, render and store each card, and log it. Send nothing. |
 | `channels` | `[teams]` | deployment | The interactive channels to use, in order of preference per person. |
-| `tiers.agent_questions` | false | all | Card each blocking `ask_user` question. |
-| `tiers.pauses` | false | all | Card each pause. |
-| `tiers.merge_approvals` | false | all | Card each merge ask. |
-| `tiers.offers` | false | deployment, organization | Card due asks. |
+| `agent_questions` | false | all | Card each blocking `ask_user` question. |
+| `pauses` | false | all | Card each pause. |
+| `merge_approvals` | false | all | Card each merge ask. |
+| `offers` | false | deployment, organization | Card due asks. |
 | `group` | empty | deployment, organization | The chat that takes blocking cards for jobs with no known starter (D4). |
 | `approval_group` | empty | deployment, organization | The chat for merge approvals (D3). When empty, merge approvals go as direct cards. |
 | `send_blocking_outside_hours` | true | all | When false, blocking cards wait for the recipient's working hours. |
@@ -292,7 +302,11 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | `image_ttl_hours` | 48 | deployment | The lifetime of an image URL. It is never longer than its card's. |
 | `max_cards_per_person_per_hour` | 10 | deployment | A ceiling across tiers. Offers wait before blocking cards do. |
 
-- **Layering:** a repository layer may turn a tier off, never on, while the deployment's switch is off.
+- **Tiers:** each tier is its own top-level key, as the `background` section's switches are: a layer replaces a key
+  whole, so a layer that turns one tier on must not restate the others (settings layers spec, L2).
+- **Layering:** a tier reads as on only while the deployment's `enabled` is true, whatever a layer sets: a repository
+  layer may turn a tier off, but turns nothing on while the deployment's switch is off. Nothing refuses the write;
+  it reads as off.
 - **Group names:** `group` and `approval_group` name a row of `chat_conversations` (section 7.4), not a raw
   platform id.
 
@@ -390,8 +404,8 @@ told to skip a check.
 - **Retry with exponential backoff and jitter:** 429, 412, 502, 504 (all named by Microsoft's rate-limit guidance)
   and other 5xx. `Retry-After` is honoured when present. The attempt and the next try are recorded on the card row.
 - **403 with `MessageWritesBlocked`:** the person blocked or uninstalled the app. Their conversation is marked
-  removed and the card is marked `undeliverable`. The installer (7.4) does not reinstall for someone who removed the
-  app; the dashboard says so.
+  `uninstalled_by_user` (a group's, `removed`) and the card is marked `undeliverable`. The installer (7.4) does not
+  reinstall for someone who removed the app; the dashboard says so.
 - **413 `MessageSizeTooBig`:** the card is re-rendered without images and with a shortened body, then retried once.
   The documented limit is about 100 KB of message (stay under 80 KB), so a card well inside it never meets this.
 
@@ -565,7 +579,8 @@ of its cards.
 ## 10. Data model
 
 Migrations take the next free numbers at merge time: `max+1` on main and on open pull requests, contiguous, because
-the runner skips a duplicate. Main's highest is 163 today.
+the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the two credential kinds), 167
+(`chat_conversations`) and 168 (`question_cards`), above the open pull requests that took 164 and 165.
 
 **`question_cards`:**
 
@@ -578,18 +593,25 @@ the runner skips a duplicate. Main's highest is 163 today.
 | `recipient_person_id` | For direct cards. |
 | `conversation_ref` | FK to `chat_conversations`. |
 | `approvers` | The person ids for a group card. |
-| `options` | jsonb: the buttons sent and what each maps to. |
-| `items` | jsonb, for digests: each row's subject and state. |
+| `card` | jsonb: the `Card` as built, which the sender renders and a dry run stores. |
+| `options` | jsonb: the buttons sent and what each maps to (`[{id, label, action, value}]`); never sent to the chat. |
+| `items` | jsonb, for digests: each row's subject, state and buttons. |
 | `state` | `queued`, `sending`, `sent`, `answered`, `applied`, `apply_failed`, `timed_out`, `expired`, `superseded`, `withdrawn`, `refused`, `undeliverable`, `failed`, `dry_run` |
 | `channel`, `activity_id` | |
 | `attempts`, `next_attempt_at`, `last_error` | |
+| `failing_since` | When the current run of failed sends began, cleared by a send that works: an hour of them fails the card (section 12). |
 | `sent_at`, `expires_at`, `answered_at`, `applied_at` | |
 | `choice_id`, `note`, `answered_by_person_id` | |
 | `via` | |
 | `reminder_of` | |
 | `created_at`, `updated_at` | |
 
-A partial unique index on `(subject_kind, subject_id, recipient_person_id, conversation_ref)` covers the live states.
+A partial unique index on `(subject_kind, subject_id, recipient_person_id, conversation_ref)`, with `NULLS NOT
+DISTINCT`, covers the live states: `queued`, `sending`, `sent` and `answered`.
+
+A deleted person's cards stay, without them (`ON DELETE SET NULL`); one still queued is then undeliverable. A
+`chat_conversations` row's id is `chat-<12hex>`; a deleted person's personal conversation stays, as an account no
+person holds.
 
 **The other tables:**
 - **`chat_conversations`:** section 7.4.
@@ -844,11 +866,16 @@ Each step is one pull request, shippable with its tier off:
 
 1. The core: `Card` (with `items`), the builders, the interface, `question_cards`, `chat_conversations`, the settings
    section, the configuration and credential kinds, and the outbox with a dry-run sender. Nothing sends.
+   - The outbox's retries, the `MessageWritesBlocked` and too-large handling of 7.3 are channel-neutral and come
+     with it; no channel is set up yet, so with `dry_run` off a card waits.
+   - The registry stores the `bot_app` and `signing_key` kinds; no route creates them yet.
 2. The Teams adapter: the verifier with its contract tests, the Connector client, the renderer, the install and
    conversation events, the Graph installer, the manifest generator, the route and the bot-hostname ingress rows,
-   and `docs/teams.md`. Dry-run, plus the manual smoke on a development tenant.
+   the `bot_app` credential's create route, and `docs/teams.md`. Dry-run, plus the manual smoke on a development
+   tenant.
 3. Card actions and the shared service functions (D6), identity mapping, editing in place, and the sweep.
-4. Pauses and merge approvals for one repository, then all repositories, with the metrics and alerts.
+4. Pauses and merge approvals for one repository, then all repositories, with the pacing and the breaker of
+   section 12, and the metrics and alerts.
 5. Agent questions: the `issue_inputs` columns, the question anchors, and the unanswered-question pause (D12). The
    pause also works with cards off.
 6. Offers by push. `GET /asks/due` and its lease are retired in the same pull request. This step comes only after the
