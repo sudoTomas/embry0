@@ -310,17 +310,12 @@ DEPLOYMENT_READS: dict[str, str] = {
 #: Reads of the key's own repository that answer the limited key otherwise than a key without a list where that
 #: answer shows the deployment's credentials, or an owner's the limited key does not cover as a whole, and why.
 OWN_DIFFERS: dict[str, str] = {
-    **{
-        path: "a forge resolution passing its owner's binding or reaching the host names neither to the limited key"
-        for path in (
-            "/api/v1/credentials/resolve",
-            "/api/v1/repos/{full_repo:repo}/-/credentials",
-            "/api/v1/repos/{full_repo:repo}/credentials",
-        )
-    },
-    "/api/v1/repos/{full_repo:repo}/-/verification-runs/readiness": (
-        "the verify credential its owner binds is named to the limited key as the deployment's"
-    ),
+    path: "a forge resolution passing its owner's binding or reaching the host names neither to the limited key"
+    for path in (
+        "/api/v1/credentials/resolve",
+        "/api/v1/repos/{full_repo:repo}/-/credentials",
+        "/api/v1/repos/{full_repo:repo}/credentials",
+    )
 }
 
 #: GET routes that stream until the client leaves, read elsewhere.
