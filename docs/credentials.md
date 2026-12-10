@@ -48,6 +48,18 @@ A bound credential that is `disabled` or `quarantined`, or whose secret cannot b
 
 One binding per scope, role and provider. `acme/widgets` bound to the credential `alice` and `github:acme` bound to `acme-bot` means `acme/widgets` pushes as `alice` and every other `acme` repo as `acme-bot`.
 
+## The verify role
+
+A forge token bound with role `verify` is the account embry0 dispatches and reads a repository's [verification runs](glossary.md#verification-run) with, on the verify repository that holds the workflow (the settings document's `verification_runs.workflow_repository`). It is never guessed:
+
+```
+repo > owner
+```
+
+There is no host, global or environment step, so the deployment's forge token never acts on a verify repository nobody bound, and a `forge` binding never stands in for a `verify` one. One token may be both at one scope. A `verify` binding is accepted at repo or owner scope only, for a `forge_token` on the scope's forge; anything else is a 422. When nothing resolves, the run ends in error (`no_verify_credential`), and the message points at `GET /credentials/resolve?repo=<repo>&role=verify`.
+
+Least privilege is a fine-grained personal access token whose resource owner is the organization, with access to the verify repository only and **Actions: read and write**, **Contents: read** and **Metadata: read**: nothing on any repository it verifies. The verify repository's own workflow reads the repositories it verifies through a GitHub App of its own, never through this token ([the design](superpowers/specs/2026-12-10-verification-runs-design.md), section 6). `GET /repos/{repo}/-/credentials` shows the repository's verify credential under `effective.verify`, when one resolves.
+
 ## LLM accounts
 
 An LLM account is `llm_oauth` or `llm_api_key` on `anthropic` or `xai`, or `llm_api_key` on an OpenAI-compatible provider the deployment enables (`docs/providers.md`). The provider catalogue names the LLM providers: `POST /credentials` checks an `llm_*` credential's provider against the catalogue in force, and the table holds only the other kinds' providers (`github`, `gitlab`, `ssh`, `tailscale`) and the catalogue's rule for a provider's name (migration 158), so a provider a release adds takes a key with no other change. The resolver picks one per provider before the sandbox exists, records it on `credential_uses`, and reuses that row for the rest of the job. Precedence, for one provider:
@@ -251,7 +263,7 @@ The create form passes no GitLab host, so it cannot select GitLab. Create a GitL
 
 Import from environment runs the importer above. Checking "Replace differing secrets" re-runs it with `replace: true`. The page shows the `created`, `bound` and `skipped` report.
 
-The bindings drawer edits one scope at a time: global, owner or host. Saving replaces that scope's bindings, keeping every other credential already bound there and adding this one at the role its kind binds with: `forge` for a forge token, `llm` for an LLM account, `deploy` for an SSH key, `tailnet` for a tailnet key. The drawer offers only the scopes that role is looked up at: an LLM account global or owner, an SSH key host, a tailnet key global. An owner scope is `github:<owner>` or `gitlab:<owner>` for every role; an LLM account's starts at `github:`, and its resolver looks under both. Removing drops this credential from that scope. Repo bindings are not edited in the drawer.
+The bindings drawer edits one scope at a time: global, owner or host. Saving replaces that scope's bindings, keeping every other binding already there and adding this one at the role its kind binds with: `forge` for a forge token, `llm` for an LLM account, `deploy` for an SSH key, `tailnet` for a tailnet key. A forge token also offers role `verify` ([above](#the-verify-role)), picked beside the scope; one token may hold both roles at one scope. The drawer offers only the scopes the role is looked up at: an LLM account global or owner, an SSH key host, a tailnet key global, a verify token owner. An owner scope is `github:<owner>` or `gitlab:<owner>` for every role; an LLM account's starts at `github:`, and its resolver looks under both. Removing drops this credential's binding at the chosen role from that scope. Repo bindings are not edited in the drawer.
 
 A repo's detail page has an Accounts section: the effective forge account (its label and whether it came from the registry or the environment), the precedence trace under "Why this account?", and the missing-credential error when nothing resolves. A pinned credential that cannot be used is shown in that same place. The forge bind picker sits right under it, labelled "GitHub account embry0 uses for this repository" (GitLab for a GitLab repository). It lists credentials for that repo's forge, plus "Use the shared account (recommended)", which clears the repo's forge binding and leaves other roles. The picker follows the same admin rule as the Credentials page.
 
@@ -264,7 +276,7 @@ Three tools. None takes a `provider` argument. None creates a credential or retu
 | tool | effect |
 |---|---|
 | `credential_list()` | registered accounts: id, label, provider, host, masked preview, status, binding count |
-| `credential_resolve(repo, role="forge")` | dry run for that repo and role, with the precedence trace |
+| `credential_resolve(repo, role="forge")` | dry run for that repo and role (`forge`, `llm` with a `provider`, or `verify`), with the precedence trace |
 | `credential_bind(repo, credential_id, role="forge", pinned=False, confirm=False)` | replaces that role's binding on the repo and keeps the others |
 
 Without `confirm=true`, `credential_bind` returns `confirmation_required` and does not change the binding. With `confirm=true` it needs an admin-scope key; the API answers 403 otherwise. `pinned=true` is still rejected on a forge binding — see [Precedence](#precedence). `repo` is `group/name`, or a GitLab subgroup path such as `group/subgroup/project`.

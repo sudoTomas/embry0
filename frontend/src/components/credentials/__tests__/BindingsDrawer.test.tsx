@@ -217,6 +217,64 @@ describe("BindingsDrawer", () => {
     });
   });
 
+  it("binds a forge token as verify at an owner only", async () => {
+    const user = userEvent.setup();
+    render(<BindingsDrawer credential={credential} isAdmin onClose={vi.fn()} />);
+    expect(offeredScopes()).toEqual(["global", "owner", "host"]);
+    await user.selectOptions(screen.getByLabelText(/^role$/i), "verify");
+    expect(offeredScopes()).toEqual(["owner"]);
+    const scopeValue = screen.getByLabelText(/scope value/i);
+    expect(scopeValue).toHaveValue("github:");
+    await user.type(scopeValue, "acme");
+    await user.click(screen.getByRole("button", { name: /add binding/i }));
+    expect(h.mutate).toHaveBeenCalledWith({
+      scope_kind: "owner",
+      scope_value: "github:acme",
+      bindings: [{ credential_id: credential.id, role: "verify" }],
+    });
+  });
+
+  it("keeps this credential's forge binding when it binds it as verify", async () => {
+    h.bindings = [otherBinding({ credential_id: credential.id, label: "alice" })];
+    const user = userEvent.setup();
+    render(<BindingsDrawer credential={credential} isAdmin onClose={vi.fn()} />);
+    await user.selectOptions(screen.getByLabelText(/^role$/i), "verify");
+    await user.type(screen.getByLabelText(/scope value/i), "acme");
+    expect(screen.getByText("Not bound at this scope as verify.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /add binding/i }));
+    expect(h.mutate).toHaveBeenLastCalledWith({
+      scope_kind: "owner",
+      scope_value: "github:acme",
+      bindings: [
+        { credential_id: credential.id, role: "forge" },
+        { credential_id: credential.id, role: "verify" },
+      ],
+    });
+  });
+
+  it("removes only this credential's verify binding, keeping its forge one", async () => {
+    h.bindings = [
+      otherBinding({ credential_id: credential.id, label: "alice" }),
+      otherBinding({ credential_id: credential.id, label: "alice", role: "verify" }),
+    ];
+    const user = userEvent.setup();
+    render(<BindingsDrawer credential={credential} isAdmin onClose={vi.fn()} />);
+    await user.selectOptions(screen.getByLabelText(/^role$/i), "verify");
+    await user.type(screen.getByLabelText(/scope value/i), "acme");
+    await user.click(screen.getByRole("button", { name: /remove from this scope/i }));
+    expect(h.mutate).toHaveBeenCalledWith({
+      scope_kind: "owner",
+      scope_value: "github:acme",
+      bindings: [{ credential_id: credential.id, role: "forge" }],
+    });
+  });
+
+  it("offers no role to pick for a kind that binds with one role", () => {
+    render(<BindingsDrawer credential={anthropicKey} isAdmin onClose={vi.fn()} />);
+    expect(screen.queryByLabelText(/^role$/i)).not.toBeInTheDocument();
+    expect(screen.getByText("Role is llm.")).toBeInTheDocument();
+  });
+
   it("renders a 422 detail string as an alert", () => {
     h.error = {
       response: {

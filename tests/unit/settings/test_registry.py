@@ -276,11 +276,15 @@ _ALLOWED_IMPORTS = frozenset({"__future__", "pydantic", "embry0.settings.registr
 #: named heading matches a ticket's heading by, which the done_when section checks its headings with,
 #: the lead-kind catalogue, whose kinds and severities the leads section's ask_severities names, the
 #: instruction-file rules, whose glob grammar the context_audit section checks its globs with, and the
-#: Slop-O-Meter's file names, whose glob grammar the slop_meter section checks its globs with, and the
-#: bounded pattern matcher both of those last two compile their globs to.
+#: Slop-O-Meter's file names, whose glob grammar the slop_meter section checks its globs with, the
+#: bounded pattern matcher both of those last two compile their globs to, and the one rule for a git
+#: ref and the credential token shapes, which the verification_runs section checks its workflow ref
+#: and its command with.
 LEAF_IMPORTS = frozenset(
     {
         "embry0.bounded_patterns",
+        "embry0.git_refs",
+        "embry0.safety.redaction",
         "embry0.services.instruction_files",
         "embry0.services.lead_kinds",
         "embry0.services.progression_templates",

@@ -107,6 +107,7 @@ READ_ROUTES: dict[str, str] = {
     "/api/v1/repos/{full_repo:repo}/-/setup/cost": f"{_UNREGISTERED}: no account resolved to pay",
     "/api/v1/repos/{full_repo:repo}/-/setup/proposal": f"{_UNREGISTERED}: no proposal (404), no job",
     "/api/v1/repos/{full_repo:repo}/-/slop-meter": f"{_UNREGISTERED} (404), no longer 403",
+    "/api/v1/repos/{full_repo:repo}/-/verification-runs/readiness": f"{_UNREGISTERED} (404): no section, credential or check",
     **{
         f"/api/v1/repos/{{full_repo:repo}}/{tail}": _OLD_PATH
         for tail in (

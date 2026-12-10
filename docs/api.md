@@ -700,7 +700,7 @@ Forge accounts and their bindings ([`docs/credentials.md`](credentials.md)). Rea
 | `POST /api/v1/credentials/{id}/rotate` | admin |
 | `POST /api/v1/credentials/{id}/verify` | admin |
 | `DELETE /api/v1/credentials/{id}` | admin |
-| `GET /api/v1/credentials/resolve?repo=&role=forge` | read |
+| `GET /api/v1/credentials/resolve?repo=&role=forge` (or `role=verify`, or `role=llm&provider=`) | read |
 | `GET /api/v1/credentials/bindings?scope_kind=&scope_value=` | read |
 | `PUT /api/v1/credentials/bindings` | admin |
 | `POST /api/v1/credentials/import-env` | admin |
@@ -1125,6 +1125,22 @@ curl -X POST http://localhost:8200/api/v1/repos/acme/widgets/-/setup/proposal/pr
   -d '{"acknowledged": ["live_address"]}'
 # -> {"revision_id": 44}
 ```
+
+## Verification runs
+
+A check a job's sandbox cannot run, such as a gate that needs Docker, run by embry0 on the head the job pushed: a workflow of a separate verify repository, or a container on a dedicated rootless daemon. A repository turns them on with the settings document's `verification_runs` section ([configuration.md](configuration.md#settings-reference)); its `command` is empty by default, so none runs. Spec: [`docs/superpowers/specs/2026-12-10-verification-runs-design.md`](superpowers/specs/2026-12-10-verification-runs-design.md).
+
+| Endpoint | Tier |
+|---|---|
+| `GET /api/v1/repos/{repo}/-/verification-runs/readiness` | any authenticated principal |
+
+`GET .../verification-runs/readiness` says whether the repository's runs could run now, and why not, from the section as the repository reads it, without starting anything. It answers `{"repo", "enabled", "backend", "ready", "checks", "credential"}`: `enabled` is whether the section has a command, `ready` is `enabled` with every check holding, and each check is `{"name", "ok", "detail", "reason"}`, in order, each made only once the ones before it hold:
+
+- `configuration`: what the section must say for the repository. `github_workflow` needs a `workflow_repository` of the repository's own owner that is not the repository itself, and a GitHub repository; `local_runner` needs a `runner_image`. `reason` is `not_configured`, `verify_repository_refused` or `forge_unsupported`.
+- `credential` (`github_workflow`): a forge token bound with role `verify` to the repository or its owner ([credentials.md](credentials.md#the-verify-role)), else `no_verify_credential`. `credential` is it, shown as every resolution is.
+- the backend: `backend` with `backend_down` when this process runs no such backend, else the backend's own checks.
+
+The answer is the same with the runs off, so a repository can be made ready before its command turns them on. A repository nobody registered, or one the caller's key does not cover, answers 404.
 
 ## Docker access (admin)
 

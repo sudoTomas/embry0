@@ -113,11 +113,15 @@ class CredentialUnavailableError(RuntimeError):
 _PINNED_AT: dict[str, str] = {"owner": "the owner's credential"}
 
 
-def _shows_why(repo: str, provider: str | None = None) -> str:
+def _shows_why(repo: str, provider: str | None = None, *, role: str | None = None) -> str:
     """What a missing or pinned credential's message ends with: the dry run that shows the steps that led to it, for
-    ``repo`` and, for a model account, its ``provider``. It names no credential, so the message stays one any reader
-    of a job may read; the dry run shows each reader what it may read of the steps."""
-    query = f"repo={repo}" if provider is None else f"repo={repo}&role=llm&provider={provider}"
+    ``repo`` and, for a model account, its ``provider``, or for another role than ``forge``, that ``role``. It names
+    no credential, so the message stays one any reader of a job may read; the dry run shows each reader what it may
+    read of the steps."""
+    if provider is not None:
+        query = f"repo={repo}&role=llm&provider={provider}"
+    else:
+        query = f"repo={repo}" if role is None else f"repo={repo}&role={role}"
     return f"; GET /credentials/resolve?{query} shows why"
 
 
@@ -133,6 +137,13 @@ def _forge_missing(repo: str, forge: str) -> str:
 _TAILNET_MISSING = (
     "no tailnet credential: create a tailnet_api_key credential and bind it at global scope with role tailnet"
 )
+
+
+def _verify_missing(repo: str, forge: str) -> str:
+    """What a verify resolution that found nothing for ``repo`` says: no environment variable stands in for one."""
+    return (
+        f"no verify credential for {repo!r}: bind a {forge} forge token with role verify to the repository or its owner"
+    )
 
 
 def _llm_missing(repo: str, provider: str) -> str:
@@ -459,6 +470,61 @@ class CredentialResolver:
         prefix = "GITLAB_TOKEN" if forge == "gitlab" else "GITHUB_TOKEN"
         default = str(getattr(self._config, f"{forge}_token", "") or "")
         return bool(default) or any(k.startswith(prefix + "__") and v for k, v in self._environ.items())
+
+    # -- verify -----------------------------------------------------------------
+
+    async def resolve_verify(self, repo: str, forge: str, *, job_id: str = "") -> ResolvedCredential:
+        """The forge token embry0 dispatches and reads ``repo``'s verification runs with, on its verify repository
+        (spec 2026-12-10, section 6): the repository's ``verify`` binding, else its owner's on ``forge``.
+
+        Never guessed: there is no host, global or environment step, so a deployment's forge token never acts on a
+        verify repository nobody bound. Nothing found, or the registry unread, raises
+        :class:`CredentialMissingError` or :class:`CredentialUnavailableError`, whose message names no credential;
+        the run is then ``error`` (``no_verify_credential``). Not cached: a run resolves it a few times an hour.
+        """
+        self._check_forge(forge)
+        trace: list[str] = []
+        pointer = _shows_why(repo, role="verify")
+        steps = (("repo", repo.lower() if repo else ""), ("owner", f"{forge}:{self.owner_of(repo)}"))
+        try:
+            for scope_kind, scope_value in steps:
+                if not scope_value.split(":", 1)[-1]:
+                    continue
+                rows = await self._repo.candidates(
+                    scope_kind=scope_kind, scope_value=scope_value, role="verify", provider=forge
+                )
+                for row in rows:
+                    why = self._availability(row)
+                    secret = None if why else await self._decrypt_or_disable(row)
+                    if secret is None:
+                        trace.append(
+                            f"{scope_kind}:{scope_value} -> {row['label']} skipped ({why or 'decryption_failed'})"
+                        )
+                        continue
+                    trace.append(f"{scope_kind}:{scope_value} -> {row['label']}")
+                    if job_id:
+                        await self._record_use(row, job_id=job_id, role="verify", provider=forge)
+                    return ResolvedCredential(
+                        id=str(row["id"]),
+                        kind=str(row["kind"]),
+                        provider=str(row["provider"]),
+                        host=str(row["host"]),
+                        label=str(row["label"]),
+                        secret=secret,
+                        git_author_name=None,
+                        git_author_email=None,
+                        source="registry",
+                        trace=tuple(trace),
+                    )
+                trace.append(f"{scope_kind}:{scope_value} -> none")
+        except StoredValueTooDeep:
+            raise
+        except Exception as exc:  # noqa: BLE001 - with no fallback, an unread registry resolves nothing
+            logger.warning("credential_registry_error", repo=repo, forge=forge, role="verify", error=str(exc)[:200])
+            trace.append(f"registry error: {type(exc).__name__}")
+            raise _registry_unread(repo, f"{forge} verify", trace, pointer) from exc
+        logger.info("credential_missing", repo=repo, forge=forge, role="verify", trace=trace)
+        raise CredentialMissingError(_verify_missing(repo, forge) + pointer, trace=tuple(trace), pointer=pointer)
 
     # -- tailnet ----------------------------------------------------------------
 

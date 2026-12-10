@@ -68,6 +68,7 @@ from embry0.services.credentials.resolver import CredentialMissingError, Credent
 from embry0.services.credentials.shown import Read, as_missing, error_shown, model_scopes, resolution_shown
 from embry0.services.hosts import TAILNET_API_BASE
 from embry0.storage.repositories.credentials import (
+    FORGE_ROLES,
     BindingValidationError,
     CredentialBoundError,
     Held,
@@ -356,14 +357,15 @@ async def resolve_credential(
         except (CredentialMissingError, CredentialUnavailableError) as exc:
             raise _unresolved(exc, llm_read) from None
         return _resolve_out(resolved, llm_read)
-    if role != "forge":
-        raise HTTPException(status_code=422, detail="role must be forge or llm")
+    if role not in ("forge", "verify"):
+        raise HTTPException(status_code=422, detail="role must be forge, llm or verify")
     try:
         forge = await st.repos_repo.forge_for(repo)
     except UnregisteredRepoError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
+    resolve = st.credential_resolver.resolve_verify if role == "verify" else st.credential_resolver.resolve_forge
     try:
-        r = await st.credential_resolver.resolve_forge(repo.lower(), forge)
+        r = await resolve(repo.lower(), forge)
     except (CredentialMissingError, CredentialUnavailableError) as exc:
         raise _unresolved(exc, read) from None
     return _resolve_out(r, read)
@@ -418,7 +420,7 @@ async def set_bindings(req: ScopedBindingsSet, request: Request) -> dict[str, An
         )
     for b in req.bindings if req.scope_kind in ("owner", "host") else []:
         cred = await st.credentials_repo.get(b.credential_id)
-        if b.role != "forge" or cred is None:
+        if b.role not in FORGE_ROLES or cred is None:
             continue  # replace_bindings reports a missing credential or a wrong kind
         provider = str(cred["provider"])
         if owner_forge and provider != owner_forge:
@@ -916,6 +918,9 @@ async def get_repo_credentials(full_repo: str, request: Request) -> dict[str, An
         )
     except (CredentialMissingError, CredentialUnavailableError, UnregisteredRepoError) as exc:
         effective["forge"] = {"error": error_shown(exc, read)}
+    verify = await _effective_verify(st, full_repo, read)
+    if verify is not None:
+        effective["verify"] = verify
     llm: dict[str, Any] = {}
     # A model account its owner or the global pool binds is one a job here may run with: the caller's to choose.
     llm_read = model_scopes(read)
@@ -942,6 +947,27 @@ async def get_repo_credentials(full_repo: str, request: Request) -> dict[str, An
     if llm:
         effective["llm"] = llm
     return {"repo": scope_value, "bindings": await _bindings_view(request, bindings), "effective": effective}
+
+
+async def _effective_verify(st: Any, full_repo: str, read: Read) -> dict[str, Any] | None:
+    """The verify credential ``full_repo`` resolves (spec 2026-12-10, section 6), as a reader of ``read`` sees it;
+    None when nothing resolves, as a model provider nothing resolves is left out: most repositories run no
+    verification runs, and a verify credential is never the deployment's."""
+    try:
+        forge = await st.repos_repo.forge_for(full_repo)
+        resolved = await st.credential_resolver.resolve_verify(full_repo.lower(), forge)
+    except UnregisteredRepoError:
+        return None
+    except (CredentialMissingError, CredentialUnavailableError) as exc:
+        return None if as_missing(exc, read) else {"error": error_shown(exc, read)}
+    view = {
+        "id": resolved.id,
+        "label": resolved.label,
+        "provider": resolved.provider,
+        "source": resolved.source,
+        "trace": list(resolved.trace),
+    }
+    return resolution_shown(view, read)
 
 
 @router.put("/repos/{full_repo:repo}/-/credentials", dependencies=[require_admin])

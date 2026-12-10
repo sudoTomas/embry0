@@ -912,6 +912,11 @@ async def _init_app_state(
         from embry0.settings.store import SettingsStore
 
         app.state.settings = SettingsStore(db)
+    # Spec 2026-12-10: the verification-run backends this process runs, by name. None yet: the github_workflow
+    # and local_runner backends each add theirs, and a repository whose section names one this process does
+    # not run reads as not ready (embry0.workflows.verification_runs.readiness).
+    if not hasattr(app.state, "verification_backends"):
+        app.state.verification_backends = {}
     if not hasattr(app.state, "provider_catalogue"):
         from embry0.services.provider_catalogue_store import CatalogueStore
 
@@ -3376,6 +3381,7 @@ def _register_routers(app: FastAPI) -> None:
         traces,
         ui,
         users,
+        verification_runs,
         watcher,
         watcher_stacks,
         webhooks,
@@ -3483,6 +3489,8 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(repo_history.router, prefix="/api/v1", tags=["repo-history"], dependencies=auth_deps)
     # ADR 0019: start, review, apply and turn down a setup proposal (writes operator tier).
     app.include_router(repo_setup.router, prefix="/api/v1", tags=["repo-setup"], dependencies=auth_deps)
+    # Spec 2026-12-10: a repository's verification runs; their readiness, read tier.
+    app.include_router(verification_runs.router, prefix="/api/v1", tags=["verification-runs"], dependencies=auth_deps)
     # #257: a repository's sub-resources at their old paths, without the /-/
     # separator, deprecated until repo_old_paths.OLD_PATHS_REMOVED_IN.
     # MUST come before repos: its `{full_repo:repo}` detail routes (#162,

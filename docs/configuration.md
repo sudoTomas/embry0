@@ -744,6 +744,38 @@ What the dashboard shows: the game layer, and the page it opens on.
 | `game` | true or false | `true` |  | organization | Show the game layer: the guild, the agents' levels, skills and outfits, the Achievements page, the chat box and the Game content tab. While false the dashboard opens on the Overview, and GET /world, its characters and quests, GET /progression and POST /progression/rebuild answer 404. Reviewing a job and the content pack's routes work either way. An organization's value is read by API keys whose repository allowlist covers its repositories: such a key sees the game when any organization it covers has it on. Every other caller, every SSO session among them, reads the deployment's. |
 | `home` | text | `"guild"` | one of `"guild"`, `"overview"` | organization | The page the dashboard opens on: guild or overview. While `game` is false it opens on the Overview, whatever this says. A key whose allowlist covers several organizations opens on the page those with the game on agree on, else on the deployment's. |
 
+#### `verification_runs`
+
+A check a job's sandbox cannot run, such as a gate that needs Docker, run by embry0 on the head the job pushed: on a workflow of a separate verify repository or a dedicated rootless daemon, with fix rounds on a failure.
+
+| Key | Type | Default | Allowed | Overridable by | Description |
+|---|---|---|---|---|---|
+| `command` | text | `""` |  | repository | The command a verification run runs on the head a job pushed, with bash -c from the root of the work tree; its exit status is the verdict. Empty, the default, turns verification runs off. At most 2000 characters, refused rather than cut, with no control, format or separator character but line breaks and tabs, and never a credential: it is a workflow input that anyone who reads the verify repository's runs reads. The deployment's document or a repository's layer may set it, not an organization's. |
+| `backend` | text | `"github_workflow"` | one of `"github_workflow"`, `"local_runner"` | organization, repository | Where a run runs. github_workflow: a workflow_dispatch run of a workflow in a separate private repository of the same owner (workflow_repository), on GitHub's hosted runners. local_runner: a container on the deployment's dedicated rootless verify daemon (runner_image). |
+| `status_context` | text | `""` |  | organization, repository | The commit status context embry0 posts a run's state under on the head, such as the repository's own gate context; empty posts none. A letter or digit, then up to 99 of letters, digits and . _ / : -. |
+| `covers` | list of text | `[]` | at most 5 entries, each at most 60 characters | organization, repository | Up to 5 phrases of 2 to 60 characters, each named once. A done-when item that carries no checked_by and whose text contains one, at a word boundary and in any case, is shown by the run: its passing meets the item. |
+| `timeout_minutes` | whole number | `60` | ≥ 5, ≤ 360 | organization, repository | The command's wall clock, from its start, in minutes: 5 to 360. Past it the run is timed_out. GitHub's hosted job limit is 6 hours, and its standard runner can take 1.5 to 3 times as long as a large host. |
+| `queue_timeout_minutes` | whole number | `30` | ≥ 1, ≤ 240 | organization, repository | The longest a run waits to start, in a GitHub queue or the local runner's, in minutes: 1 to 240. A run still waiting then is cancelled and ends in error (queue_timeout). |
+| `fix_rounds` | whole number | `2` | ≥ 0, ≤ 5 | organization, repository | How many coding runs a failed or timed-out verdict may start, each with the failing output, before done_when.on_unmet applies: 0 to 5. |
+| `error_retries` | whole number | `1` | ≥ 0, ≤ 3 | organization, repository | How many times a run that ended with no verdict (error) runs again before done_when.on_unmet applies, with no fix round: the code was never judged. 0 to 3. |
+| `error_exit_codes` | list of whole number | `[]` | at most 10 entries | organization, repository | Up to 10 exit codes, 1 to 255, each named once, that mean the command could not judge the change, such as a gate's INCONCLUSIVE. They count as error, not failed. |
+| `workflow_repository` | text | `""` |  | organization, repository | github_workflow: owner/name of the verify repository, a private repository of the same owner that holds the workflow. It may not be the repository being verified. Empty: runs end in error (not_configured). |
+| `workflow_file` | text | `"verify.yml"` |  | organization, repository | github_workflow: the workflow's file name under .github/workflows/ of the verify repository. |
+| `workflow_ref` | text | `"main"` |  | organization, repository | github_workflow: the branch of the verify repository the workflow runs from. A branch name, never a commit id or a refs/ path, so the verify repository can protect it. |
+| `runner_image` | text | `""` |  | organization, repository | local_runner: the runner image's id on the verify daemon, sha256: and 64 hex digits, never a name a later pull could move. Empty: runs end in error (not_configured). |
+| `runner_cpus_max` | whole number | `8` | ≥ 1, ≤ 256 |  | local_runner: the most CPUs a layer may give a runner (runner_cpus). The deployment's alone. |
+| `runner_cpus` | whole number | `4` | ≥ 1, ≤ 256 | organization, repository | local_runner: the runner container's CPU limit. At most runner_cpus_max. |
+| `runner_memory_gib_max` | whole number | `16` | ≥ 1, ≤ 1024 |  | local_runner: the most memory, in GiB, a layer may give a runner (runner_memory_gib). The deployment's alone. |
+| `runner_memory_gib` | whole number | `8` | ≥ 1, ≤ 1024 | organization, repository | local_runner: the runner container's memory limit, in GiB. At most runner_memory_gib_max. |
+| `runner_pids` | whole number | `4096` | ≥ 64, ≤ 32768 | organization, repository | local_runner: the runner container's process limit: 64 to 32768. |
+| `local_max_concurrent` | whole number | `1` | ≥ 0, ≤ 8 |  | local_runner: how many runs run at once, 0 to 8; the rest wait first in, first out. 0 starts none: queued runs wait, then end in error (queue_timeout). |
+| `output_tail_kib` | whole number | `64` | ≥ 4, ≤ 512 |  | How much of the end of a run's output is kept, in KiB: 4 to 512. |
+| `poll_seconds_max` | whole number | `60` | ≥ 5, ≤ 600 |  | github_workflow: the longest wait between two reads of a run, in seconds: 5 to 600. |
+| `poll_seconds_min` | whole number | `15` | ≥ 5, ≤ 600 |  | github_workflow: the wait between two reads of a run while it is queued, in seconds, doubling up to poll_seconds_max once it runs. At most poll_seconds_max. |
+| `cache_max_age_days` | whole number | `7` | ≥ 1, ≤ 90 |  | local_runner: the age, in days, at which a repository's cache volume on the verify daemon is replaced: 1 to 90. |
+| `local_egress_blocked_probes` | list of text | `[]` | at most 20 entries, each at most 260 characters |  | local_runner: up to 20 host:port targets the egress self-test must find unreachable from a container on the verify daemon, such as the host's LAN address and SSH port: targets the provisioning check showed reachable without the egress rules. Empty fails the self-test, so a test of nothing never reads as passing. |
+| `local_egress_open_probe` | text | `"registry-1.docker.io:443"` | at most 260 characters |  | local_runner: a host:port target the egress self-test must reach. |
+
 #### `watcher`
 
 Whether the watcher accepts its drafts without a person and the bar they must clear, whether it skips a window with nothing new, and how long a log signature found clean is not analysed again. A stack's own value of a key wins over the section.

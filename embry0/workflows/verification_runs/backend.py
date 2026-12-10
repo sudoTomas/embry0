@@ -1,0 +1,270 @@
+"""What a verification-run backend is: what it is asked, and the closed vocabulary it answers in.
+
+The engine (spec 2026-12-10, sections 4 and 9) owns the run's row, its
+verdict and the job: it builds a :class:`RunRequest`, asks the backend named
+by the repository's section to :meth:`~VerificationBackend.start` it, keeps
+the :class:`RunHandle` it gets on the row, reads the run with
+:meth:`~VerificationBackend.poll` until it has ended, and
+:meth:`~VerificationBackend.cancel`\\ s it when a newer run supersedes it or
+its job is cancelled. A backend owns only its own place: a workflow run on
+GitHub (``github_workflow``) or a container on the verify daemon
+(``local_runner``).
+
+The contract every backend keeps, the fake included (:mod:`.fake`):
+
+- **start** answers a handle, or :class:`NoVerdict` when the run cannot be
+  started at all (no credential, the daemon down), never raises for that.
+- **poll** answers :class:`Queued`, :class:`Running`, or one of the ends:
+  :class:`Exited` (the command ran to an exit status, read from where the
+  command cannot write it), :class:`TimedOut`, :class:`NoVerdict` or
+  :class:`Cancelled`. Once a run has ended, every later poll answers the
+  same end.
+- **cancel** stops an active run, whose polls then answer
+  :class:`Cancelled`, and does nothing to one that has ended.
+- A handle rebuilt from the row's ``id``, ``external_id`` and
+  ``external_url`` reads the same run: the engine re-attaches to an active
+  run after a deploy or a restart.
+- **readiness** says, without starting anything, whether the backend could
+  run the repository's runs now (:class:`Check`).
+
+What a backend answers is unreviewed: its output tail and details come from
+the repository's code. The engine scrubs every text before it is stored,
+logged or shown; a backend never puts a credential in what it sends or
+answers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final, Literal, Protocol, runtime_checkable
+
+from embry0.settings.sections.verification_runs import BACKENDS, Backend, VerificationRunsSettings
+
+__all__ = [
+    "ACTIVE_STATUSES",
+    "BACKENDS",
+    "ENDED_STATUSES",
+    "Backend",
+    "Backends",
+    "Cancelled",
+    "Check",
+    "ENDED",
+    "ErrorReason",
+    "Exited",
+    "NoVerdict",
+    "Observation",
+    "OutFile",
+    "Queued",
+    "RunHandle",
+    "RunRequest",
+    "RunStatus",
+    "Running",
+    "TimedOut",
+    "VerificationBackend",
+    "command_digest",
+    "new_run_id",
+]
+
+#: A run's status on its row (``verification_runs.status``).
+RunStatus = Literal[
+    "queued", "dispatched", "running", "passed", "failed", "error", "timed_out", "superseded", "cancelled"
+]
+#: The statuses of a run that has not ended: at most one per repository and branch (D11).
+ACTIVE_STATUSES: Final[tuple[RunStatus, ...]] = ("queued", "dispatched", "running")
+#: The statuses of a run that has ended.
+ENDED_STATUSES: Final[tuple[RunStatus, ...]] = ("passed", "failed", "error", "timed_out", "superseded", "cancelled")
+
+#: Why a run gave no verdict (``verification_runs.reason``). A closed set, since metrics label by it; a backend
+#: that finds a new way to fail adds it here.
+ErrorReason = Literal[
+    # The section or the repository does not let the run start.
+    "not_configured",  # the backend lacks what it needs: workflow_repository, runner_image
+    "forge_unsupported",  # github_workflow verifies GitHub repositories only
+    "verify_repository_refused",  # the verify repository is another owner's, or the repository itself
+    "no_verify_credential",  # nothing resolves for role verify (github_workflow)
+    "no_runner_daemon",  # VERIFY_RUNNER_DOCKER_HOST is not set (local_runner)
+    "backend_down",  # the backend is not there, or its health probe failed
+    # The run did not judge the head.
+    "head_moved",  # the branch tip is not the commit the coding run pushed
+    "queue_timeout",  # still waiting to start after queue_timeout_minutes
+    "error_exit_code",  # the command exited with one of error_exit_codes
+    "result_mismatch",  # the result names another run or another commit
+    "result_disagrees",  # the result's exit code and the run's own conclusion disagree
+    "sweep_failed",  # the local runner's daemon kept something a run left
+    "runner_lost",  # the run's container or workflow run is gone with no exit recorded
+]
+
+#: The id of a run: ``vr_`` and a ULID, 26 characters of lowercase Crockford base32 (no i, l, o or u).
+_ALPHABET: Final = "0123456789abcdefghjkmnpqrstvwxyz"
+RUN_ID: Final = re.compile(r"vr_[0-9a-hjkmnp-tv-z]{26}")
+_SHA: Final = re.compile(r"[0-9a-f]{40}")
+
+
+def new_run_id(*, now_ms: int | None = None) -> str:
+    """A new run id: ``vr_``, then 48 bits of the time in milliseconds and 80 random bits, in base32.
+
+    Ids sort by when they were made, and one is told from another by its
+    random part alone, so two made in one millisecond still differ.
+    """
+    millis = int(time.time() * 1000) if now_ms is None else now_ms
+    value = (millis & ((1 << 48) - 1)) << 80 | secrets.randbits(80)
+    chars = []
+    for _ in range(26):
+        chars.append(_ALPHABET[value & 31])
+        value >>= 5
+    return "vr_" + "".join(reversed(chars))
+
+
+def command_digest(command: str) -> str:
+    """The sha256 of ``command`` as UTF-8, hex: what tells two runs of one head apart when the command changed."""
+    return hashlib.sha256(command.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class RunRequest:
+    """One run, as the engine asks a backend for it: the head a job pushed, and the job's copy of the section."""
+
+    run_id: str
+    job_id: str
+    #: ``owner/name``, as the forge names it.
+    repo: str
+    branch: str
+    base_branch: str
+    #: The commit to verify: the branch tip the coding run pushed, 40 hex.
+    head_sha: str
+    pr_number: int | None
+    #: The section as the job read it when it started (D13).
+    settings: VerificationRunsSettings
+
+    def __post_init__(self) -> None:
+        if RUN_ID.fullmatch(self.run_id) is None:
+            raise ValueError("a run id is vr_ and 26 characters of lowercase base32 (new_run_id)")
+        if _SHA.fullmatch(self.head_sha) is None:
+            raise ValueError("the head is a commit id of 40 lowercase hex digits")
+        if not (self.job_id and self.repo and self.branch and self.base_branch):
+            raise ValueError("a run names its job, repository, branch and base branch")
+        if self.pr_number is not None and self.pr_number < 1:
+            raise ValueError("a pull request number is 1 or more")
+        if not self.settings.command:
+            raise ValueError("a run needs a command: an empty command turns verification runs off")
+
+    @property
+    def command(self) -> str:
+        return self.settings.command
+
+    @property
+    def command_digest(self) -> str:
+        return command_digest(self.settings.command)
+
+
+@dataclass(frozen=True)
+class RunHandle:
+    """How a backend finds a run again: what the engine keeps on the row, enough to re-attach after a restart."""
+
+    run_id: str
+    #: The GitHub workflow run's id, or the runner container's.
+    external_id: str
+    #: Where a person reads the run: the GitHub run's page; empty when there is none.
+    external_url: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.external_id:
+            raise ValueError("a handle names the run where its backend keeps it")
+
+
+@dataclass(frozen=True)
+class OutFile:
+    """A file the command wrote under ``$EMBRY0_VERIFY_OUT``, such as a JUnit report, read back as text."""
+
+    path: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Queued:
+    """Waiting to start: in GitHub's queue, or the local runner's."""
+
+
+@dataclass(frozen=True)
+class Running:
+    """The command is running."""
+
+
+@dataclass(frozen=True)
+class Exited:
+    """The command ran to an exit status, taken from the run's state (a container's, or the run job's conclusion
+    cross-checked with its result), never from its output. What the status means is the engine's (spec 9.1)."""
+
+    exit_code: int
+    output_tail: str = ""
+    out_files: tuple[OutFile, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.exit_code <= 255:
+            raise ValueError("an exit status is 0 to 255")
+
+
+@dataclass(frozen=True)
+class TimedOut:
+    """The command ran past ``timeout_minutes`` and was stopped."""
+
+    output_tail: str = ""
+
+
+@dataclass(frozen=True)
+class NoVerdict:
+    """The run ended, or could not start, without judging the head."""
+
+    reason: ErrorReason
+    #: Why, in words a person reads on the job page: names no credential.
+    detail: str = ""
+    output_tail: str = ""
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """The run was stopped at embry0's request: a newer run superseded it, or its job was cancelled."""
+
+
+#: What a poll answers.
+Observation = Queued | Running | Exited | TimedOut | NoVerdict | Cancelled
+#: The observations of a run that has ended: every later poll answers the same.
+ENDED: Final = (Exited, TimedOut, NoVerdict, Cancelled)
+
+
+@dataclass(frozen=True)
+class Check:
+    """One line of a repository's readiness: what was checked, whether it holds, and why not."""
+
+    #: What is checked, such as ``configuration``, ``credential``, ``backend``, ``workflow``, ``daemon``.
+    name: str
+    ok: bool
+    #: What holds, or what to do: names no credential a reader may not read.
+    detail: str
+    #: The reason a run would end in error while this check fails; None when it holds.
+    reason: ErrorReason | None = None
+
+
+@runtime_checkable
+class VerificationBackend(Protocol):
+    """A place a verification run runs. Every method keeps the contract in this module's docstring."""
+
+    @property
+    def name(self) -> Backend: ...
+
+    async def start(self, request: RunRequest) -> RunHandle | NoVerdict: ...
+
+    async def poll(self, request: RunRequest, handle: RunHandle) -> Observation: ...
+
+    async def cancel(self, request: RunRequest, handle: RunHandle) -> None: ...
+
+    async def readiness(self, repo: str, forge: str, settings: VerificationRunsSettings) -> tuple[Check, ...]: ...
+
+
+#: The backends one process runs, by name. A name missing here is a backend this process cannot run.
+Backends = Mapping[Backend, VerificationBackend]

@@ -234,7 +234,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 **Registry change:**
 
-- The table's role check names `verify` (migration 164). `PUT /credentials/bindings`, `PUT /repos/{owner}/{repo}/-/credentials`, the bindings drawer and the MCP binding tools accept role `verify` for a `forge_token` at repo or owner scope, on the scope's forge. One token may be a scope's `forge` and `verify` credential at once. The drawer picks the role beside the scope.
+- The table's role check names `verify` (migration 165). `PUT /credentials/bindings`, `PUT /repos/{owner}/{repo}/-/credentials`, the bindings drawer and the MCP binding tools accept role `verify` for a `forge_token` at repo or owner scope, on the scope's forge. One token may be a scope's `forge` and `verify` credential at once. The drawer picks the role beside the scope.
 - `CredentialResolver.resolve_verify(repo, forge)` walks the repository's binding, then its owner's. A registry it cannot read resolves nothing (`CredentialUnavailableError`): there is no step to fall back to. Its message names no credential and points at the dry run.
 - `GET /credentials/resolve?repo=&role=verify` (and the MCP `credential_resolve`) is that dry run.
 - `GET /repos/{owner}/{repo}/-/credentials` shows the effective verify credential beside the forge one, as `effective.verify`, when one resolves: most repositories run no verification runs.
@@ -857,7 +857,7 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
 
 ## 10. Data model
 
-**Table `verification_runs`** (migration 165; the role of section 6 is migration 164; both numbers are rechecked against `main` and open pull requests at merge):
+**Table `verification_runs`** (migration 165, with the role of section 6; the number is rechecked against `main` and open pull requests at merge):
 
 | Column | |
 |---|---|
@@ -1016,8 +1016,8 @@ The spec ships on this branch with its implementation; it gets no pull request o
 
 1. **Foundation.** Every repository is off, and nothing runs.
    - The section (`embry0/settings/sections/verification_runs.py`), with `docs/configuration.md`'s generated reference and the example document.
-   - The credential role: migration 164, the binding rules, `resolve_verify`, the dry run, `effective.verify`, the bindings drawer and the MCP tools' descriptions (section 6).
-   - The `verification_runs` table (migration 165).
+   - The credential role: the binding rules, `resolve_verify`, the dry run, `effective.verify`, the bindings drawer and the MCP tools' descriptions (section 6).
+   - One migration, 165: the role in the bindings' check, and the `verification_runs` table.
    - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
    - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
    - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
