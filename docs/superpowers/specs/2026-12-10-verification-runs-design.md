@@ -90,6 +90,15 @@ Non-goals:
   - Review still reads the diff.
 - **D13. Each job keeps the settings it started with.** A job reads the section once, at start (`embry0.services.job_settings`), and keeps that copy for its life.
 
+The maintainer's answers to the questions this design left open (2026-12-10):
+
+- **D14. Both backends, in this order.** `github_workflow` first, then `local_runner` (section 14).
+- **D15. Credentials.** The verify repository's workflow reads the repositories it verifies through a GitHub App of its own (section 6). embry0 dispatches and reads runs with a fine-grained token bound with role `verify`. No GitHub App credential kind enters the registry.
+- **D16. Local-runner egress.** The host rules reject private ranges, CGNAT (Tailscale and the like), loopback, link-local and the host's own addresses; the public internet stays open. No allowlist proxy is built (8.3).
+- **D17. The status context is a setting.** embry0 posts under the context the repository's `status_context` names, which may be a context the repository already uses, such as its own gate's. Nothing hard-codes one.
+- **D18. The standard hosted runner.** The example workflow runs on GitHub's standard Linux runner (`ubuntu-24.04`, 2 vCPU for a private repository), never a larger one (7.7).
+- **D19. Two fix rounds by default** (`fix_rounds: 2`).
+
 ## 4. Where it runs in a job
 
 ```
@@ -149,47 +158,48 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
-| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No NUL, and no control characters but newline and tab. |
+| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control, format or separator character but newline and tab (so no NUL, no `\r`, no bidirectional override). Not only whitespace, which would pass every head. No credential-shaped value (the token shapes of `embry0.safety.redaction`): it is a workflow input that readers of the verify repository read. A refusal never repeats the command. |
 | `backend` | `github_workflow` | D, O, R | `github_workflow` or `local_runner`. |
 | `status_context` | `""` | D, O, R | The commit status context embry0 posts on the head; empty posts none. Pattern `[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}`. |
-| `covers` | `[]` | D, O, R | Up to 5 phrases of 2–60 characters. A done-when item whose text contains one, at a word boundary and in any case, is shown by the run (9.3). |
+| `covers` | `[]` | D, O, R | Up to 5 phrases of 2–60 characters once trimmed, one line each, each named once in any case. A done-when item whose text contains one, at a word boundary and in any case, is shown by the run (9.3). |
 | `timeout_minutes` | `60` | D, O, R | 5–360. The command's wall clock, from start. GitHub's hosted job limit is 6 hours. |
 | `queue_timeout_minutes` | `30` | D, O, R | 1–240. Longest wait for the run to start: a GitHub queue, or the local runner's queue. |
 | `fix_rounds` | `2` | D, O, R | 0–5. Developer runs a failed verdict may start before `done_when.on_unmet` applies. |
 | `error_retries` | `1` | D, O, R | 0–3. Re-runs of a run that ended with no verdict. |
-| `error_exit_codes` | `[]` | D, O, R | Exit codes that mean "could not judge" (a gate's INCONCLUSIVE, say). They count as `error`, not `failed`. |
+| `error_exit_codes` | `[]` | D, O, R | Up to 10 exit codes, 1–255, each once, that mean "could not judge" (a gate's INCONCLUSIVE, say). They count as `error`, not `failed`. |
 
 **Backend details.**
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
-| `workflow_repository` | `""` | D, O, R | `owner/name` of the verify repository (7.1). |
-| `workflow_file` | `verify.yml` | D, O, R | The workflow's file name under `.github/workflows/`. |
-| `workflow_ref` | `main` | D, O, R | The branch the workflow runs from. A branch name, never a sha or a tag, so the verify repository can protect it. |
+| `workflow_repository` | `""` | D, O, R | `owner/name` of the verify repository on GitHub (7.1). |
+| `workflow_file` | `verify.yml` | D, O, R | The workflow's file name under `.github/workflows/`, ending `.yml` or `.yaml`; never a path. |
+| `workflow_ref` | `main` | D, O, R | The branch the workflow runs from. A branch name (`embry0.git_refs`), never a full commit id or a `refs/` path such as `refs/tags/…`, so the verify repository can protect it. |
 | `runner_image` | `""` | D, O, R | `sha256:<64 hex>`: an image id on the verify daemon (8.2). |
-| `runner_cpus` | `4` | D, O, R | CPU limit of the runner container. Must not exceed `runner_cpus_max`. |
-| `runner_memory_gib` | `8` | D, O, R | Memory limit of the runner container. Must not exceed `runner_memory_gib_max`. |
+| `runner_cpus` | `4` | D, O, R | 1 or more. CPU limit of the runner container. Must not exceed `runner_cpus_max`. |
+| `runner_memory_gib` | `8` | D, O, R | 1 or more. Memory limit of the runner container. Must not exceed `runner_memory_gib_max`. |
 | `runner_pids` | `4096` | D, O, R | 64–32768. Process limit of the runner container. |
 
 **The deployment's own keys.**
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
-| `runner_cpus_max`, `runner_memory_gib_max` | `8`, `16` | D | The ceiling a layer may ask for. |
+| `runner_cpus_max`, `runner_memory_gib_max` | `8`, `16` | D | 1–256 and 1–1024. The ceiling a layer may ask for. |
 | `local_max_concurrent` | `1` | D | 0–8. Local runs at once. 0 starts none: queued runs wait, then time out. |
 | `output_tail_kib` | `64` | D | 4–512. How much of the end of the output is kept. |
-| `poll_seconds_min`, `poll_seconds_max` | `15`, `60` | D | GitHub polling backoff (7.3). |
+| `poll_seconds_min`, `poll_seconds_max` | `15`, `60` | D | 5–600 each, min at most max. GitHub polling backoff (7.3). |
 | `cache_max_age_days` | `7` | D | 1–90. Age at which a repository's local cache volume is replaced (8.4). |
-| `local_egress_blocked_probes` | `[]` | D | `host:port` targets the egress self-test must find unreachable (8.3). |
-| `local_egress_open_probe` | `registry-1.docker.io:443` | D | A target the self-test must reach. |
+| `local_egress_blocked_probes` | `[]` | D | Up to 20 `host:port` targets, each once, the egress self-test must find unreachable (8.3). An IPv6 address goes in brackets. |
+| `local_egress_open_probe` | `registry-1.docker.io:443` | D | A `host:port` target the self-test must reach; never empty. |
 
 **Checks across keys.**
 
-- **Cross-field, on the combined values.** `runner_cpus` may not exceed `runner_cpus_max`, and `runner_memory_gib` may not exceed `runner_memory_gib_max`. A combination that breaks this has the offending layer's value dropped and logged as `settings_layer_value_refused`, as section 2 of the layers spec describes.
-- **Per repository, at read time.**
-  - `workflow_repository` must have the same owner as the repository and must not be the repository itself; both are compared after `REPO_RENAMES` is applied. A violation makes the run `error` (`verify_repository_refused`), and the readiness check says why.
+- **Cross-field, on the combined values.** `runner_cpus` may not exceed `runner_cpus_max`, `runner_memory_gib` may not exceed `runner_memory_gib_max`, and `poll_seconds_min` may not exceed `poll_seconds_max`. A combination that breaks this has the offending layer's value dropped and logged as `settings_layer_value_refused`, as section 2 of the layers spec describes. The bounded key is the one refused, and it is checked at its default too: a deployment that lowers `runner_cpus_max` below 4 sets `runner_cpus` with it.
+- **Per repository, at read time** (`embry0/workflows/verification_runs/config.py`).
+  - `workflow_repository` must have the same owner as the repository and must not be the repository itself; both are compared after `REPO_RENAMES` is applied, in any case. A violation makes the run `error` (`verify_repository_refused`), and the readiness check says why.
+  - `github_workflow` verifies GitHub repositories only; any other is `error` (`forge_unsupported`).
   - Without `workflow_repository` (github_workflow) or `runner_image` (local_runner), runs are `error` (`not_configured`).
-- **Module rules.** The section module imports only the registry, pydantic and the standard library, like every section. The registry's secret-shaped-value refusal applies to it.
+- **Module rules.** The section module imports only the registry, pydantic, the standard library and leaf modules, like every section: here `embry0.git_refs` (the branch rule) and `embry0.safety.redaction` (the token shapes the command is checked against). The registry's refusal of a secret-shaped key name applies to it; no key is named like one.
 
 ## 6. Credentials
 
@@ -224,8 +234,10 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 **Registry change:**
 
-- `PUT /credentials/bindings`, the bindings drawer and the MCP binding tool accept role `verify` for a `forge_token` at repo or owner scope.
-- `GET /repos/{owner}/{repo}/-/credentials` shows the effective verify credential beside the forge one.
+- The table's role check names `verify` (migration 164). `PUT /credentials/bindings`, `PUT /repos/{owner}/{repo}/-/credentials`, the bindings drawer and the MCP binding tools accept role `verify` for a `forge_token` at repo or owner scope, on the scope's forge. One token may be a scope's `forge` and `verify` credential at once. The drawer picks the role beside the scope.
+- `CredentialResolver.resolve_verify(repo, forge)` walks the repository's binding, then its owner's. A registry it cannot read resolves nothing (`CredentialUnavailableError`): there is no step to fall back to. Its message names no credential and points at the dry run.
+- `GET /credentials/resolve?repo=&role=verify` (and the MCP `credential_resolve`) is that dry run.
+- `GET /repos/{owner}/{repo}/-/credentials` shows the effective verify credential beside the forge one, as `effective.verify`, when one resolves: most repositories run no verification runs.
 
 ## 7. Backend `github_workflow`
 
@@ -364,7 +376,7 @@ Every text kept is scrubbed (`embry0/workflows/verification/scrub.py`) before it
   - Prices: GitHub's "Actions runner pricing" page.
 - **Per run.** One run is `fetch` (about a minute) plus `run` (toolchain setup plus the command), plus `report` when it is used: about **command minutes + 3**.
 - **Per month.** Jobs × runs per job × (command minutes + 3). Runs per job are 1, plus the fix rounds used, plus review retries.
-- **Runner size.** The standard Linux runner for a private repository has 2 vCPU, 8 GB of RAM and a 14 GB SSD. A gate that takes N minutes on a large host can take 1.5–3 N there. Size `timeout_minutes` for that, and read the first runs' `embry0_verification_run_seconds`.
+- **Runner size.** The example runs on the standard Linux runner (D18), which for a private repository has 2 vCPU, 8 GB of RAM and a 14 GB SSD. A gate that takes N minutes on a large host can take 1.5–3 N there. Size `timeout_minutes` for that, and read the first runs' `embry0_verification_run_seconds`.
 - **Artifacts** are kilobytes to a few megabytes, kept 1–3 days.
 
 ### 7.8 Example workflow
@@ -641,7 +653,7 @@ jobs:
 
 The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green.
 
-**Allowlist alternative.** An egress proxy that allows only the registries' domains is stricter, but needs upkeep (open question for the operator).
+**Allowlist alternative, not built.** An egress proxy that allows only the registries' domains is stricter, but needs upkeep. The maintainer chose the rules above with the public internet open (D16).
 
 ### 8.4 Caches
 
@@ -845,35 +857,35 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
 
 ## 10. Data model
 
-**Table `verification_runs`** (the next free migration number at merge):
+**Table `verification_runs`** (migration 165; the role of section 6 is migration 164; both numbers are rechecked against `main` and open pull requests at merge):
 
 | Column | |
 |---|---|
-| `id` | text, `vr_` + 26 characters |
-| `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified |
-| `backend`, `command_digest` (sha256), `round`, `attempt` | |
-| `status` | `queued`, `dispatched`, `running`, `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` |
-| `reason` | for `error`: `head_moved`, `queue_timeout`, `result_mismatch`, `result_disagrees`, `no_verify_credential`, `backend_down`, `sweep_failed`, … |
-| `exit_code` | |
+| `id` | text, `vr_` + a ULID: 26 characters of lowercase Crockford base32 (no `i`, `l`, `o`, `u`), 48 bits of milliseconds then 80 random bits, so ids sort by creation (`new_run_id`) |
+| `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified. `job_id` references the job, and a row goes with it. `repo` is stored lowercased, so one repository is one branch key. `head_sha` is 40 lowercase hex. `pr_number` is null or 1 or more |
+| `backend`, `command_digest` (sha256, hex), `round` (0 for a first run), `attempt` (1 for a first try) | |
+| `status` | `queued`, `dispatched`, `running` (active); `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` (ended) |
+| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
+| `exit_code` | 0–255; 0 for `passed`, set and not 0 for `failed` |
 | `external_id`, `external_url` | GitHub run id and URL, or container id |
-| `queued_at`, `started_at`, `finished_at`, `deadline_at` | |
-| `output_tail` | scrubbed |
-| `failing_tests` | jsonb |
-| `report` | jsonb: the out-file excerpts and the status posts |
-| `status_posted` | |
+| `queued_at`, `started_at`, `finished_at`, `deadline_at` | `finished_at` is set exactly when the run has ended; `deadline_at` is set when the row is written |
+| `output_tail` | scrubbed, at most 512 KiB |
+| `failing_tests` | jsonb array |
+| `report` | jsonb object: the out-file excerpts and the status posts |
+| `status_posted` | the commit status state embry0 last posted on `head_sha` (`pending`, `success`, `failure`, `error`), null when none, so a waiter that re-attaches knows what it still owes |
 
 Indexes:
 
 - `(repo, head_sha)`;
 - `(job_id)`;
-- a partial index on the active statuses;
+- a partial index on `(backend, deadline_at)` for the active statuses, which the overdue gauge and the waiter's re-attach read;
 - a partial unique index on `(repo, branch)` for the active statuses, which enforces D11.
 
 **Job state:** `verification_run` (the latest run's summary), `verification_fix_rounds`, `verification_followup` and `verification_run_next`.
 
 **Done-when list:** items gain `checked_by`, and the report gains `pending_verification`.
 
-**Retention:** rows follow their job's retention (`job_log_retention`).
+**Retention:** rows follow their job: they are deleted with it (`ON DELETE CASCADE`), and the job log retention sweep (`JOB_LOG_RETENTION_DAYS`, `embry0/services/job_log_retention.py`) blanks the code-bearing columns (`output_tail`, `failing_tests`, `report`) of an ended job's runs when it redacts the job's events. The sweep's part comes with the engine, the first writer of a row (14.2).
 
 ## 11. Surfaces
 
@@ -915,7 +927,13 @@ A key with a repository allowlist reads only its repositories' runs, as for ever
 |---|---|
 | `github_workflow` | The credential resolves. The verify repository is private, has the same owner and is not the target. The workflow exists and is active on `workflow_ref`, with `workflow_dispatch` and the inputs of 7.2. Its `run-name` holds `inputs.run_id`. |
 | `local_runner` | The daemon passes the health probe. The image id exists on it. The egress self-test passes. |
-| both | The forge credential can post a status, when `status_context` is set. |
+| both | The forge credential can post a status, when `status_context` is set: the outcome of the latest post, since a post is the only way to know (6). |
+
+How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "enabled", "backend", "ready", "checks", "credential"}`, each check `{"name", "ok", "detail", "reason"}`, where `reason` is the error a run would end in while the check fails.
+
+- The checks go in order, each only once the ones before it hold: `configuration` (section 5's rules at read time), then `credential` for `github_workflow`, then the backend's own. A process that runs no such backend answers one `backend` check with `backend_down`.
+- They are made whether or not the section has a command, so a repository can be made ready before its command turns its runs on. `enabled` says whether it has one; `ready` is `enabled` with every check holding.
+- The verify credential is shown as every credential resolution is (`embry0.services.credentials.shown`). A repository nobody registered, or one the caller's key does not cover, answers 404.
 
 **Job events:** a progress line at dispatch, at start, on the outcome, and for each fix round.
 
@@ -996,13 +1014,19 @@ Every new test is shown failing on the tree before its change, with its own asse
 
 The spec ships on this branch with its implementation; it gets no pull request of its own. Five pull requests, in order. Each is reviewed and merged before the next starts.
 
-1. **Foundation.** The section, the credential role, the `verification_runs` table, the backend interface with a fake backend, the readiness endpoint and the glossary entry.
-2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend.
-3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, `docs/verification-runs.md` and the example workflow.
-4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
-5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, and the MCP tools.
+1. **Foundation.** Every repository is off, and nothing runs.
+   - The section (`embry0/settings/sections/verification_runs.py`), with `docs/configuration.md`'s generated reference and the example document.
+   - The credential role: migration 164, the binding rules, `resolve_verify`, the dry run, `effective.verify`, the bindings drawer and the MCP tools' descriptions (section 6).
+   - The `verification_runs` table (migration 165).
+   - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
+   - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
+   - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
+2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), and the paragraph in `docs/architecture.md`.
+3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, `docs/verification-runs.md` and the example workflow.
+4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
+5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
 
-`docs/configuration.md` gets the section through the generated settings reference. `docs/architecture.md` gets one paragraph.
+`docs/configuration.md` gets the section through the generated settings reference (14.1). `docs/architecture.md` gets one paragraph (14.2).
 
 ## 15. Glossary entry
 
