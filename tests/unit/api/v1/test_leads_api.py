@@ -153,6 +153,22 @@ async def test_the_list_shows_what_a_view_needs(app: FastAPI) -> None:
     assert bad.status_code == 422
 
 
+async def test_the_list_takes_the_expired_leads_too(app: FastAPI) -> None:
+    """#798: a scout lead nobody answered in time is expired, and a person can still list those."""
+    asked: list[dict[str, Any]] = []
+    listed = app.state.leads_repo.list
+
+    async def recording(**kw: Any) -> list[dict[str, Any]]:
+        asked.append(kw)
+        return await listed(**kw)
+
+    app.state.leads_repo.list = recording
+    async with await _client(app) as client:
+        answer = await client.get("/api/v1/leads", params={"state": "expired"})
+    assert answer.status_code == 200, f"state=expired is one of the list's states: {answer.status_code}"
+    assert asked and asked[0]["state"] == "expired"
+
+
 async def test_open_leads_are_asked_like_every_proposal_with_area_and_owners(app: FastAPI) -> None:
     async with await _client(app) as client:
         body = (await client.get("/api/v1/proposals")).json()

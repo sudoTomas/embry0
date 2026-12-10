@@ -681,6 +681,7 @@ What the scout runs, how often it comes back to a repository, and how much it ma
 | `max_leads_per_job` | whole number | `5` | ≥ 1, ≤ 100 | organization | Most leads one scouting job adds, the worst first. |
 | `job_budget_usd` | number | `1.0` | > 0, ≤ 1000 |  | The hard cap of one scouting job, in US dollars. A job pinned to the local model bills nothing; this stops one whose pin is ever lost. |
 | `max_jobs_per_day` | whole number or null | `null` | ≥ 0, ≤ 10000 |  | Most scouting jobs started in any 24 hours; null sets no cap, and 0 starts none. |
+| `lead_expiry_days` | whole number or null | `21` | ≥ 1, ≤ 3650 |  | Days a crack or weed the scout found stays offered while nobody answers it (no accept, decline or snooze). Then it expires: it leaves the page and the chat, is never asked again, and the scout finding it again does not reopen it. An expiry is no decision, so it never reads as a decline. null keeps the scout's leads open until someone answers them. |
 
 #### `slop_meter`
 

@@ -47,6 +47,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         "  max_leads_per_job: 3\n"
         "  job_budget_usd: 0.5\n"
         "  max_jobs_per_day: 20\n"
+        "  lead_expiry_days: 30\n"
     )
     data = _stored(load_yaml(text))
     assert data == {
@@ -57,6 +58,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
             "max_leads_per_job": 3,
             "job_budget_usd": 0.5,
             "max_jobs_per_day": 20,
+            "lead_expiry_days": 30,
         }
     }, f"the scout section is stored as written: {data}"
     assert _read(data) == data["scout"], "and read back the same by a tick"
@@ -70,7 +72,21 @@ def test_nothing_written_is_how_the_scout_ran_before_the_section() -> None:
         "max_leads_per_job": 5,
         "job_budget_usd": 1.0,
         "max_jobs_per_day": None,
-    }, "every default is the value the scout used before: SCOUT_* defaults, the 1.0 budget, no daily cap"
+        "lead_expiry_days": 21,
+    }, (
+        "every default is the value the scout used before: SCOUT_* defaults, the 1.0 budget, no daily cap; "
+        "and an unanswered lead expires after 21 days (#798), where it used to stay open for ever"
+    )
+
+
+def test_lead_expiry_days_is_a_number_of_days_or_null_for_never() -> None:
+    assert (_read({"scout": {"lead_expiry_days": 30}}) or {}).get("lead_expiry_days") == 30, (
+        "scout.lead_expiry_days is read as the days an unanswered scout lead stays offered (#798)"
+    )
+    assert _read({"scout": {"lead_expiry_days": None}}) is not None, "null is a value: no lead expires"
+    for refused in (0, 3651, 1.5, "21"):
+        found = _problems({"lead_expiry_days": refused})
+        assert [loc for loc, _ in found] == [("scout", "lead_expiry_days")], f"{refused!r} is no number of days"
 
 
 @pytest.mark.parametrize(

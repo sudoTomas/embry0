@@ -9,6 +9,7 @@ An operator writes it the way they would say it::
       max_leads_per_job: 3
       job_budget_usd: 0.5
       max_jobs_per_day: 20  # null, the default, sets no daily cap
+      lead_expiry_days: 21  # an unanswered crack or weed expires after it; null never
 
 Which model the scout runs on is ``background_models.scout`` (#164), off
 until a model is named for it, and which repositories it reads is
@@ -74,6 +75,17 @@ class ScoutSettings(SectionModel):
         le=10000,
         description="Most scouting jobs started in any 24 hours; null sets no cap, and 0 starts none.",
     )
+    lead_expiry_days: int | None = Field(
+        default=21,
+        ge=1,
+        le=3650,
+        description=(
+            "Days a crack or weed the scout found stays offered while nobody answers it (no accept, decline or "
+            "snooze). Then it expires: it leaves the page and the chat, is never asked again, and the scout "
+            "finding it again does not reopen it. An expiry is no decision, so it never reads as a decline. "
+            "null keeps the scout's leads open until someone answers them."
+        ),
+    )
 
     @field_validator("templates")
     @classmethod
@@ -94,7 +106,8 @@ SCOUT = Section(
     # they are scouted again, and how many leads one job may add. How many
     # run at once, how many start a day and the hard cap of each bound what
     # the scout starts and spends across every organization, so they stay
-    # the deployment's.
+    # the deployment's. So does how long an unanswered lead stays offered:
+    # one statement expires every repository's leads at each tick (#798).
     org_keys=frozenset({"templates", "revisit_hours", "max_leads_per_job"}),
     repo_keys=frozenset(),
 )

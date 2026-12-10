@@ -258,8 +258,14 @@ class Policy:
         return TickSettings(section=self.current, models=await self.models(), enrollment=self.enrollment)
 
 
+async def _nothing_expires(*, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
+    """The in-memory store expires nothing; the expiry's own tests run on the database."""
+    return []
+
+
 def make_loop(*, repos: list[str], areas: dict[str, list[Area]] | None = None, refuse: Any = None, **settings: Any):
     runs, jobs, leads = FakeRuns(), FakeJobs(), FakeLeads()
+    leads.expire = _nothing_expires  # type: ignore[attr-defined]
     submitted: list[tuple[str, Unit, str]] = []
 
     async def list_repos() -> list[str]:
@@ -479,3 +485,77 @@ def test_the_world_map_knows_both_kinds() -> None:
 
 def test_the_scout_is_exempt_from_the_hourly_limit_its_in_flight_cap_is_its_brake() -> None:
     assert dispatch_actors.is_rate_limit_exempt(dispatch_actors.SCOUT)
+
+
+# ---- expiry (#798) ----
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_a_scout_lead_nobody_answered_expires_and_one_someone_answered_never_does(
+    db_with_migrations: Any,
+) -> None:
+    """#798: nothing closed a scout lead, so one nobody answered stayed open for ever."""
+    from embry0.services.leads import Lead
+    from embry0.storage.repositories.leads import LeadsRepository
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    loop, runs, jobs, _, _ = make_loop(repos=["acme/a"])
+    store, decisions = LeadsRepository(db_with_migrations), ProposalsRepository(db_with_migrations)
+    clock = [T0]
+    loop.leads, loop.clock = store, lambda: clock[0]
+    await runs.record(job_id="job-1", repo="acme/a", area="", template="kintsugi-trace", now=T0)
+    jobs.rows["job-1"] = {"status": "completed", "result_summary": LEDGER}
+    assert await loop.harvest() == 3
+    cracks = {row["title"]: row["id"] for row in await store.list(repo="acme/a", kind="crack")}
+    unanswered = cracks["A hardcoded service key is committed"]
+    declined = cracks["Status filter matches one spelling only"]
+    snoozed = cracks["README lists 11 of 41 files"]
+    await decisions.record(
+        proposal_id=declined, repo="acme/a", kind="crack", decision="decline", decided_by="github:al"
+    )
+    await decisions.record(
+        proposal_id=snoozed,
+        repo="acme/a",
+        kind="crack",
+        decision="snooze",
+        decided_by="github:al",
+        until=T0 + timedelta(days=60),
+    )
+
+    def other(kind: str, key: str, data: dict[str, Any]) -> Lead:
+        return Lead(
+            kind=kind, repo="acme/a", source_key=key, title=key, summary="s", details="d", action="a", data=data
+        )
+
+    map_weed = other("weed", "map:app:part-1", {"source": "map"})
+    failing = other("ci", "check:build", {"check": "build"})
+    await store.upsert([map_weed, failing], now=T0)
+    fresh = other("crack", "::a crack found later", {"template": "kintsugi-trace"})
+    await store.upsert([fresh], now=T0 + timedelta(days=25))
+
+    clock[0] = T0 + timedelta(days=30)
+    await loop.tick()
+    still_open = {row["id"] for row in await store.open_leads()}
+    assert unanswered not in still_open, "a crack nobody answered for 30 days expires (scout.lead_expiry_days 21)"
+    expired = await store.get(unanswered)
+    assert expired is not None and (expired["state"], expired["gone_at"]) == ("expired", clock[0])
+    assert {declined, snoozed, fresh.id, map_weed.id, failing.id} <= still_open, (
+        "a lead someone answered, one found 5 days ago, a map's weed and a finder's lead do not expire"
+    )
+    assert unanswered not in await decisions.decisions(), "an expiry is no decision: it never reads as a decline"
+    assert [row["id"] for row in await store.list(repo="acme/a", state="expired")] == [unanswered]
+
+    await runs.record(job_id="job-2", repo="acme/a", area="", template="kintsugi-trace", now=clock[0])
+    jobs.rows["job-2"] = {"status": "completed", "result_summary": LEDGER}
+    await loop.harvest()
+    again = await store.get(unanswered)
+    assert again is not None and (again["state"], again["last_seen"]) == ("expired", clock[0]), (
+        "found again, an expired crack stays expired; only its last_seen moves"
+    )
+
+    clock[0] = T0 + timedelta(days=90)
+    loop.settings.set(lead_expiry_days=None)
+    assert await loop.expire() == 0 and fresh.id in {row["id"] for row in await store.open_leads()}, (
+        "with scout.lead_expiry_days null no lead expires"
+    )

@@ -2,7 +2,9 @@
 
 ``upsert`` writes what a finder sees on a pass (a lead seen again keeps its
 ``first_seen`` and comes back open if it had gone); ``mark_gone`` closes the
-leads of a repository and kind that a whole read no longer saw.
+leads of a repository and kind that a whole read no longer saw. ``expire``
+closes the scout's leads nobody answered in time (#798); an expired lead seen
+again stays expired.
 """
 
 from __future__ import annotations
@@ -45,7 +47,10 @@ class LeadsRepository:
                     title = EXCLUDED.title, summary = EXCLUDED.summary, details = EXCLUDED.details,
                     url = EXCLUDED.url, severity = EXCLUDED.severity, effort = EXCLUDED.effort,
                     action = EXCLUDED.action, area = EXCLUDED.area, data = EXCLUDED.data,
-                    state = 'open', last_seen = EXCLUDED.last_seen, gone_at = NULL
+                    last_seen = EXCLUDED.last_seen,
+                    -- Seen again, a gone lead is open again; an expired one was offered long enough (#798).
+                    state = CASE WHEN leads.state = 'expired' THEN 'expired' ELSE 'open' END,
+                    gone_at = CASE WHEN leads.state = 'expired' THEN leads.gone_at END
                 """,
                 lead.id,
                 lead.kind,
@@ -107,6 +112,24 @@ class LeadsRepository:
             "UPDATE leads SET state = 'gone', gone_at = $2 WHERE id = $1 AND state = 'open'", lead_id, now
         )
         return str(result).endswith(" 1")
+
+    async def expire(self, *, before: datetime, now: datetime, templates: Collection[str]) -> list[dict[str, Any]]:
+        """Expire, at ``now``, every open lead a scouting job of one of ``templates`` stored that was first seen
+        before ``before`` and that no person answered: no accept, decline or snooze in ``proposal_decisions``.
+        An expiry writes no decision there, so what people decided stays apart from what nobody answered.
+        The leads expired, ``{id, repo, kind}`` each."""
+        rows = await self._db.fetch(
+            """
+            UPDATE leads SET state = 'expired', gone_at = $2
+            WHERE state = 'open' AND first_seen < $1 AND data->>'template' = ANY($3::text[])
+              AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
+            RETURNING id, repo, kind
+            """,
+            before,
+            now,
+            sorted(templates),
+        )
+        return [dict(r) for r in rows]
 
     async def open_by_source_prefix(self, kind: str, prefix: str) -> list[dict[str, Any]]:
         """The open leads of ``kind`` whose ``source_key`` starts with ``prefix`` (one knowledge map's weeds)."""
