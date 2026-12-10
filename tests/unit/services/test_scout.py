@@ -131,6 +131,32 @@ def test_the_ledger_rows_are_read_and_the_gates_after_it_are_not() -> None:
     assert parse_ledger("no table here") == []
 
 
+LEDGER_ESCAPED_PIPES = r"""## Ledger
+
+| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The README names a flag the CLI does not take | `README.md:12`; `grep -rn "\-\-fast\|\-\-quick" src` prints nothing | hairline | Drop the flag from the README (small) |
+| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error; a cell ending in a backslash: `C:\\` | fracture | Return the error (small) |
+"""
+
+
+def test_an_escaped_pipe_stays_in_its_cell_and_the_columns_after_it_keep_their_place() -> None:
+    """GitHub's tables read ``\\|`` as a pipe inside the cell: a grep alternation quoted as evidence must not
+    shift the grade and the seal one column right, which made a hairline a medium crack with no seal."""
+    first, second = parse_ledger(LEDGER_ESCAPED_PIPES)
+    assert first["grade"] == "hairline", f"the escaped pipe split the evidence cell: grade read as {first['grade']!r}"
+    assert first["seal"] == "Drop the flag from the README (small)", f"the seal moved: {first['seal']!r}"
+    assert r'"\-\-fast|\-\-quick"' in first["evidence"], f"the evidence lost its pipe: {first['evidence']!r}"
+    assert second["grade"] == "fracture" and second["evidence"].endswith(r"`C:\\`"), (
+        "an escaped backslash does not escape the pipe after it: that pipe still ends the cell"
+    )
+    fracture, hairline = crack_leads("acme/app", "", "job-1", LEDGER_ESCAPED_PIPES)
+    assert (fracture.severity, fracture.data["grade"]) == ("medium", "fracture")
+    assert (hairline.severity, hairline.data["seal"]) == ("low", "Drop the flag from the README (small)"), (
+        "a hairline whose evidence quotes an escaped pipe is a low lead with its own seal, not a medium one"
+    )
+
+
 def test_cracks_become_leads_graded_by_severity_sized_by_their_seal_and_placed_by_their_files() -> None:
     leads = crack_leads("acme/app", "Leads", "job-1", LEDGER)
     assert [(lead.severity, lead.effort) for lead in leads] == [
