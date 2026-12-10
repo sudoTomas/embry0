@@ -239,6 +239,22 @@ jobs:
             vibium --version
           '
 
+      - name: npm installs git and URL dependencies only when the npm settings allow them (#785)
+        # npm 12 refuses a github: dependency (EALLOWGIT) and a tarball-URL one
+        # (EALLOWREMOTE) unless allow-git / allow-remote allow them. A
+        # repository's npm settings reach its sandboxes as these variables
+        # (embry0/settings/sections/npm.py, allow_git and allow_remote: all).
+        # With none, both are refused; with them, the image's npm installs
+        # both and runs npm ci from the lockfile. It needs github.com, as the
+        # trust-ca smoke below does; the URL dependency is served in the
+        # container.
+        run: |
+          docker run --rm -v "$PWD/infra/scripts:/checks:ro" embry0-sandbox-qa:latest \
+            bash /checks/check-npm-dependency-sources.sh refused
+          docker run --rm -v "$PWD/infra/scripts:/checks:ro" \
+            -e npm_config_allow_git=all -e npm_config_allow_remote=all \
+            embry0-sandbox-qa:latest bash /checks/check-npm-dependency-sources.sh installed
+
       - name: The agent runner's interpreter starts it sealed
         # The kernel starts a program its user may run but not read as a
         # process no other process of that user can open (prctl

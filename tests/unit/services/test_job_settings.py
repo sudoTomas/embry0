@@ -300,6 +300,8 @@ async def test_without_a_store_or_with_one_that_fails_a_job_runs_on_the_defaults
         },
         # #182: on_unmet and enabled are the job's new keys; their defaults are what a job did before them.
         "done_when": {"retries": 1, "on_unmet": "pause", "ticket_sections": ["Acceptance criteria"]},
+        # #785: npm in the job's sandboxes sets nothing, as before the section.
+        "npm": {"allow_git": False, "allow_remote": False},
         "salvage": {"enabled": True, "commit_subject": WIP},
         # #169: what a slop verdict does to the job (tests/unit/settings/test_slop_policy_section.py pins them).
         "slop_policy": SLOP_POLICY.defaults().model_dump(mode="json"),

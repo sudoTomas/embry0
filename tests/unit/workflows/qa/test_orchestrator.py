@@ -3228,3 +3228,90 @@ async def test_a_sub_task_ended_by_a_hard_refusal_keeps_its_code_and_limit():
         )
     assert result.error_code == "ERR_BUDGET_CALL_REFUSED", result
     assert getattr(result, "budget_refused", None) == "job", result
+
+
+# ── #785: the settings the job started with reach each app's sub-task ─────────
+
+
+@pytest.mark.asyncio
+async def test_the_orchestrator_hands_each_app_the_settings_the_job_started_with(monkeypatch):
+    """An app's sub-graph starts from a state of its own, and its sandbox's npm variables come from the job's npm
+    settings, so the orchestrator hands each app the settings the job read when it started."""
+    from embry0.workspace_providers import AffectedSet, WorkspaceApp
+
+    fake_provider = FakeWorkspaceProvider(
+        apps=[WorkspaceApp("hub", Path("apps/hub"), "@x/hub"), WorkspaceApp("companion", Path("apps/c"), "@x/c")],
+        packages=[],
+        affected_result=AffectedSet(
+            directly_changed=frozenset({"@x/hub", "@x/c"}),
+            cascade_closure=frozenset({"@x/hub", "@x/c"}),
+            apps_to_qa=frozenset({"@x/hub", "@x/c"}),
+        ),
+    )
+    monkeypatch.setattr("embry0.workflows.qa.orchestrator.load_provider", lambda name, root, config: fake_provider)
+    handed: dict[str, object] = {}
+
+    async def spy_run_subtask(resolved, **kw):
+        handed[resolved.app_name] = kw.get("job_settings")
+        return SubTaskResult(
+            app_name=resolved.app_name, status=SubTaskStatus.PASSED, duration_ms=1, cache_hits=CacheHits()
+        )
+
+    monkeypatch.setattr("embry0.workflows.qa.orchestrator_helpers.run_subtask", spy_run_subtask)
+    settings = {"npm": {"allow_git": "all", "allow_remote": False}, "account_wait": {"enabled": True}}
+    state = {
+        "job_id": "22222222-2222-2222-2222-222222222222",
+        "repo": "org/repo",
+        "branch_name": "main",
+        "job_settings": settings,
+        "qa": {"qa_yaml_v2_raw": _QA_YAML_V2, "changed_files": ["apps/hub/app/page.tsx"]},
+    }
+    repo_mock = AsyncMock()
+    repo_mock.upsert_with_boot_phase = AsyncMock()
+
+    out = await qa_orchestrator_node(state, {"configurable": {"qa_app_results_repo": repo_mock}})
+
+    assert out["qa"]["outcome"]["overall_status"] == "passed", out["qa"]["outcome"]
+    assert handed == {"hub": settings, "companion": settings}, f"each app must get the job's settings: {handed}"
+
+
+@pytest.mark.asyncio
+async def test_a_sub_task_s_own_state_carries_the_settings_it_was_handed(monkeypatch):
+    """fan_out_subtasks -> run_subtask -> the sub-graph's first state: the settings reach the state its nodes read
+    them from with job_section."""
+    import inspect
+
+    from embry0.workflows.qa import subtask_graph
+
+    missing = [
+        f.__name__
+        for f in (fan_out_subtasks, subtask_graph.run_subtask)
+        if "job_settings" not in inspect.signature(f).parameters
+    ]
+    assert not missing, f"{missing} take no job_settings: the job's settings cannot reach an app's sub-task"
+    started: list[dict] = []
+
+    class _Graph:
+        async def ainvoke(self, initial, config):
+            started.append(dict(initial))
+            result = SubTaskResult(
+                app_name=initial["app_name"], status=SubTaskStatus.PASSED, duration_ms=1, cache_hits=CacheHits()
+            )
+            return {**initial, "subtask_result": result}
+
+    monkeypatch.setattr(subtask_graph, "_get_subgraph", lambda: _Graph())
+    settings = {"npm": {"allow_git": "root", "allow_remote": "root"}}
+
+    await fan_out_subtasks(
+        [_resolved("hub")],
+        parent_run_id="run-785",
+        repo="org/repo",
+        branch_name="main",
+        job_settings=settings,
+        max_concurrent=1,
+        config={},
+    )
+
+    assert [s.get("job_settings") for s in started] == [settings], (
+        f"the sub-task's first state must carry the job's settings: {[s.get('job_settings') for s in started]}"
+    )

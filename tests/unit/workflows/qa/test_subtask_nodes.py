@@ -1941,3 +1941,41 @@ async def test_emit_result_node_says_which_limit_refused_the_agent_s_call():
     out = await emit_result_node(state, {})
     result = out["subtask_result"]
     assert (result.error_code, getattr(result, "budget_refused", None)) == ("ERR_BUDGET_CALL_REFUSED", "job"), result
+
+
+# ---------------------------------------------------------------------------
+# #785: a QA app's sandbox gets the repository's npm settings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_acquire_sandbox_gives_the_app_the_npm_settings_the_job_started_with():
+    """A QA app's boot_command installs its dependencies (npm ci and the like) in its sandbox, so the sandbox gets
+    the npm variables of the settings the job read when it started, which its sub-task's own state carries."""
+    from embry0.workflows.qa._subtask_prep import ClonedSandbox
+    from embry0.workflows.qa.subtask_nodes import acquire_sandbox_node
+
+    envs: list[dict] = []
+
+    async def fake_create(job_id, *, profile, env, **_kw):
+        envs.append(dict(env))
+        return ("cid-npm", "tok-npm")
+
+    config = _make_acquire_config()
+    config["configurable"]["sandbox_manager"].create = fake_create
+    state = {**_make_acquire_state(), "job_settings": {"npm": {"allow_git": "root", "allow_remote": "all"}}}
+
+    with (
+        patch(
+            "embry0.workflows.qa._subtask_prep.prep_qa_sandbox_clone", AsyncMock(return_value=ClonedSandbox("d" * 40))
+        ),
+        patch("embry0.workflows.qa._subtask_prep.prep_qa_sandbox_jobjson", AsyncMock(return_value=None)),
+    ):
+        out = await acquire_sandbox_node(state, config)
+
+    assert out.get("status") is None, f"unexpected failure: {out.get('failure_summary')}"
+    assert len(envs) == 1, f"one sandbox per app: {envs}"
+    npm = {k: v for k, v in envs[0].items() if k.lower().startswith("npm_config_allow")}
+    assert npm == {"npm_config_allow_git": "root", "npm_config_allow_remote": "all"}, (
+        f"the app's sandbox must get the job's npm settings: {npm}"
+    )

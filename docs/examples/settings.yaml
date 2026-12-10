@@ -606,6 +606,27 @@ maps:
   # labels:
   # - embry0-map
 
+# Whether npm in a repository's sandboxes may install dependencies from git
+# repositories and tarball URLs.
+npm:
+  # Dependencies that name a git repository (github:owner/repo,
+  # git+https://...), which npm 12 refuses with EALLOWGIT. false: embry0 sets
+  # nothing, so npm refuses them unless the repository's own .npmrc allows
+  # them. root: the ones the repository's package.json names, its own or a
+  # workspace's. all: also the ones its dependencies name. A git dependency's
+  # own install scripts run when npm fetches it, without the repository's
+  # allowScripts approval. A private repository cannot be fetched: the sandbox
+  # holds no forge credential.
+  # allow_git: false
+
+  # Dependencies that name a tarball by URL on a host other than the
+  # registry's, which npm 12 refuses with EALLOWREMOTE. false: embry0 sets
+  # nothing, so npm refuses them unless the repository's own .npmrc allows
+  # them. root: the ones the repository's package.json names, its own or a
+  # workspace's. all: also the ones its dependencies name. A host on a private
+  # network is not reached from a sandbox.
+  # allow_remote: false
+
 # Whether the work of a coding run that stopped before it committed is
 # committed and pushed, and that commit's subject.
 salvage:

@@ -351,3 +351,33 @@ def test_the_clean_removes_build_output_and_keeps_only_the_dependency_directorie
     )
     assert (ws / "public" / "index.html").read_text() == "tracked", "tracked files are not the clean's to remove"
     assert (ws / ".qa" / "logs").is_dir() and (ws / ".qa" / "pids").is_dir(), ".qa is there for the round"
+
+
+@pytest.mark.asyncio
+async def test_the_repository_s_npm_settings_reach_the_install_alone(monkeypatch):
+    """#785: npm 12 refuses git and URL dependencies unless allowed. The repository's npm variables go to the
+    install command's exec, and only there: the warmer sandbox's own environment does not carry them."""
+    _params("install_env")
+    deps = _deps()
+    docker, sandbox_mgr, *_ = deps
+    docker.build_exec_cmd = lambda cid, cmd, env=None, **_kw: [
+        "docker",
+        "exec",
+        *[f"--env={k}={v}" for k, v in (env or {}).items()],
+        cid,
+        *cmd,
+    ]
+    _fake_clone(monkeypatch)
+    allow = {"npm_config_allow_git": "all", "npm_config_allow_remote": "root"}
+
+    assert await _warm(deps, install_env=allow) == "warmed"
+
+    installs = [c for c in _cmds(docker) if "npm ci" in c]
+    assert len(installs) == 1, f"one install: {_cmds(docker)}"
+    assert "--env=npm_config_allow_git=all" in installs[0] and "--env=npm_config_allow_remote=root" in installs[0], (
+        f"the install must run with the repository's npm variables: {installs[0]}"
+    )
+    elsewhere = [c for c in _cmds(docker) if "npm ci" not in c and "npm_config_allow" in c]
+    assert not elsewhere, f"only the install gets them: {elsewhere}"
+    created = sandbox_mgr.create.await_args.kwargs.get("env") or {}
+    assert not set(allow) & set(created), f"the warmer sandbox's own environment must not carry them: {created}"

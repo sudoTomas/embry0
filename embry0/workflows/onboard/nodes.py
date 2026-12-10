@@ -27,11 +27,13 @@ from langgraph.config import get_stream_writer
 
 from embry0.execution import events
 from embry0.services.account_waits import AccountWait, AccountWaitInterrupt
+from embry0.services.job_settings import job_section
 from embry0.services.shared_build_cache import (
     SharedBuildCacheRefused,
     keeps_the_shared_cache,
     leaves_the_shared_cache,
 )
+from embry0.settings.sections.npm import NPM
 from embry0.storage.database import StoredValueTooDeep
 from embry0.workflows.pipeline_graphs import onboard_pipeline_graph
 
@@ -103,7 +105,8 @@ async def init_onboard_node(state: dict[str, Any], config: RunnableConfig) -> di
         return _fail(state, f"{ErrorCode.REPO_UNREGISTERED}: {exc}")
 
     git_proxy_url = getattr(proxy_mgr, "git_proxy_url", "") if proxy_mgr else ""
-    env: dict[str, str] = {}
+    # #785: the onboarding agent may install the repository's dependencies, under its npm settings.
+    env: dict[str, str] = job_section(state, NPM).environment()
     if git_proxy_url:
         env["EMBRY0_GIT_PROXY_URL"] = git_proxy_url
 
@@ -457,6 +460,7 @@ async def smoke_node(state: dict[str, Any], config: RunnableConfig) -> dict[str,
                 qa_job_id=smoke_job_id,
                 attempt_n=1,
                 qa_network_name="",
+                npm_env=job_section(state, NPM).environment(),
             )
             container_id, sandbox_token = await sandbox_mgr.create(
                 smoke_job_id,

@@ -425,6 +425,26 @@ then set `slop_meter: false` in `acme`'s layer.
 
 **Other opt-ins.** The context audit (`context_audit.days`, per organization or repository) and the log watcher (its stacks) keep their own.
 
+### npm dependencies from git repositories and URLs
+
+The sandbox images run npm 12, which refuses a dependency that names a git repository (`github:owner/repo`, `git+https://…`) with `EALLOWGIT`, and one that names a tarball by URL on a host other than the registry's with `EALLOWREMOTE`. A repository with such a dependency fails its install in every sandbox: the agent's and its checks', a QA app's or onboarding's `boot_command`, the QA image bake (`POST /api/v1/qa/images/build`) and the shared-volume warmer. An admin allows them for the repository with the `npm` section of its layer (`PUT /api/v1/config/settings?repo=acme/widgets`, or `embry0 settings set npm allow_git=root --repo acme/widgets`), or of its organization's:
+
+```yaml
+npm:
+  allow_git: root      # the ones its package.json names; all: its dependencies' too
+  allow_remote: root
+```
+
+embry0 then sets `npm_config_allow_git` and `npm_config_allow_remote` in each of those sandboxes, which win over the repository's `.npmrc`. The bake and the warmer get them on their install command alone, so a baked image does not keep them. A job reads the section when it starts and keeps it; a bake reads it when it runs. Both variables are reserved: a repository's environment variables cannot set them. With the default, `false`, embry0 sets nothing, and the repository's own `.npmrc` may still allow them, as before the section.
+
+What the repository needs as well:
+
+- **Public sources.** A sandbox holds no forge credential, and the git-proxy serves only the job's own repository, so a git dependency on a private repository fails to authenticate. A host on a private network (RFC 1918, carrier-grade NAT, link-local) is dropped by the egress rules unless it is a QA run's declared target. Public hosts are reached from every builtin profile but `qa-jvm`, which has no egress for these, as for registry installs.
+- **A lockfile.** `npm ci` installs a git dependency at the commit `package-lock.json` records, and checks a URL dependency against the `integrity` it records.
+- **Trust in its git dependencies' install scripts.** npm runs a git dependency's own `prepare`, `preinstall`, `install` and `postinstall` when it fetches it, whether or not the repository's `allowScripts` approves them; every other dependency's install scripts npm 12 runs only once `allowScripts` approves them. With `all`, that includes the git dependencies its dependencies name. In a bake or a warm, what they write stays in the repository's QA image or volume.
+
+npm does not remove what it already installed when the setting changes: a baked image or a warmed volume keeps its dependencies until its next install, a bake of a new lockfile (or `force`) or a warm after the lockfile changed.
+
 ### From a file, the command line and MCP
 
 You can keep the deployment's settings in a file in your own repository, review a change to it like any other, and store it with `embry0 settings apply`. [`docs/examples/settings.yaml`](examples/settings.yaml) holds every section with every key at its default, each key a comment with its description above it: applying it as it is sets nothing. Copy it, uncomment the keys you change and leave the rest out, so a default a later release changes still reaches them. `embry0 settings export --default` prints the same file; it is generated from the sections (`python -m embry0.settings.example --write docs/examples/settings.yaml`) and a test fails when it is out of date.
@@ -626,6 +646,15 @@ The template a map's part is analysed with, and the labels on the issues a map o
 |---|---|---|---|---|---|
 | `analysis_template` | text | `"analysis-default"` | at least 1 characters, at most 100 characters | organization, repository | The pipeline template a part of a map sent for analysis runs. A write that changes it must name a template this deployment has that records its jobs as analysis jobs. A template a document names cannot be deleted, renamed or changed to stop recording analysis jobs. |
 | `labels` | list of text | `["embry0-map"]` |  | organization, repository | The labels on the issue a map's part opens when it is sent for a fix or a removal, beside the one naming the map: map: and its slug. At most 10, each at most 50 characters; none may be one of the deployment's trigger labels, so an issue embry0 runs itself never starts a job again. |
+
+#### `npm`
+
+Whether npm in a repository's sandboxes may install dependencies from git repositories and tarball URLs.
+
+| Key | Type | Default | Allowed | Overridable by | Description |
+|---|---|---|---|---|---|
+| `allow_git` | false or text | `false` | `false`, one of `"root"`, `"all"` | organization, repository | Dependencies that name a git repository (github:owner/repo, git+https://...), which npm 12 refuses with EALLOWGIT. false: embry0 sets nothing, so npm refuses them unless the repository's own .npmrc allows them. root: the ones the repository's package.json names, its own or a workspace's. all: also the ones its dependencies name. A git dependency's own install scripts run when npm fetches it, without the repository's allowScripts approval. A private repository cannot be fetched: the sandbox holds no forge credential. |
+| `allow_remote` | false or text | `false` | `false`, one of `"root"`, `"all"` | organization, repository | Dependencies that name a tarball by URL on a host other than the registry's, which npm 12 refuses with EALLOWREMOTE. false: embry0 sets nothing, so npm refuses them unless the repository's own .npmrc allows them. root: the ones the repository's package.json names, its own or a workspace's. all: also the ones its dependencies name. A host on a private network is not reached from a sandbox. |
 
 #### `salvage`
 

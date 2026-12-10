@@ -493,7 +493,10 @@ the shared-volume warmer and the prebaked-image builder (`POST
 /qa/images/build`); unset keeps the historical `npm ci --prefer-offline`.
 Set it when the repo's install needs flags it doesn't pin itself (e.g.
 `--legacy-peer-deps` for a repo with React 18/19 peer conflicts and no
-`.npmrc`). The warmer also runs on the repo's prebaked image when one
+`.npmrc`). A repo whose dependencies name a git repository or a tarball
+URL needs the settings document's `npm` section instead, which both installs
+read ([configuration.md](configuration.md#npm-dependencies-from-git-repositories-and-urls)).
+The warmer also runs on the repo's prebaked image when one
 exists, so its baked `~/.npm` cache turns each run's install into mostly
 link-time — bake once via `POST /qa/images/build {"repo", "branch"}`,
 rebuilds are lockfile-sha idempotent.

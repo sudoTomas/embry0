@@ -14,6 +14,7 @@ Phase-2 scope:
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -80,6 +81,7 @@ async def build_qa_image(
     proxy_mgr: Any,
     image_repo: Any,
     install_command: str | None = None,
+    install_env: Mapping[str, str] | None = None,
     image_registry: str = "",
     forge: str = "github",
     gitlab_url: str = "",
@@ -90,7 +92,10 @@ async def build_qa_image(
       1. Allocate a builder sandbox using the `slim` profile.
       2. Clone the repo (via prep_qa_sandbox_clone).
       3. Fetch lockfile from container, compute lockfile_sha via shared helper.
-      4. npm ci inside the sandbox.
+      4. npm ci inside the sandbox, with ``install_env`` (the repository's npm
+         settings, #785) on that command alone: ``docker commit`` keeps the
+         container's own environment in the image, and every QA run on it
+         would keep a value the settings have since changed.
       5. turbo run build --output-logs=hash-only (warm the turbo cache).
       6. docker commit container_id → new image tag (return value used as tag).
       7. Record the tag in qa_image_tags, with the base image it is a
@@ -206,6 +211,7 @@ async def build_qa_image(
                 docker.build_exec_cmd(
                     container_id,
                     ["bash", "-c", f"cd /workspace && {install} 2>&1"],
+                    env=dict(install_env or {}),
                 ),
                 timeout=1200,
                 # The install's output is a log: only its end (why it failed) is kept.

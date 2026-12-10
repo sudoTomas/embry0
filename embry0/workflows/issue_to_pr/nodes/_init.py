@@ -15,6 +15,8 @@ from langchain_core.runnables import RunnableConfig
 import embry0.workflows.issue_to_pr.nodes as _nodes
 from embry0.execution import events
 from embry0.services.job_log_access import analysis_job_scope, deployment_allowlist, repository_log_containers
+from embry0.services.job_settings import job_section
+from embry0.settings.sections.npm import NPM
 from embry0.storage.database import StoredValueTooDeep
 from embry0.workflows.issue_to_pr.evidence import log_scope
 from embry0.workflows.issue_to_pr.nodes._common import _filter_user_env_for_sandbox, job_repository
@@ -220,6 +222,9 @@ async def init_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, 
         )
         if git_proxy_url and ctx_type == "git":
             env["EMBRY0_GIT_PROXY_URL"] = git_proxy_url
+        # #785: whether npm here may install git and URL dependencies, as the
+        # job read its repository's npm settings when it started.
+        env.update(job_section(state, NPM).environment())
 
         # RAV-1140: mediated log drill-down for watcher analysis jobs. The
         # watcher_log_access flag can only ride the context dict via the

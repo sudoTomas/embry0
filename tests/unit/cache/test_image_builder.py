@@ -62,7 +62,13 @@ def stub_helpers(tmp_path: Path):
 
     docker = MagicMock()
     docker._build_base_cmd = lambda: ["docker"]
-    docker.build_exec_cmd = lambda cid, cmd: ["docker", "exec", cid, *cmd]
+    docker.build_exec_cmd = lambda cid, cmd, env=None, **_kw: [
+        "docker",
+        "exec",
+        *[f"--env={k}={v}" for k, v in (env or {}).items()],
+        cid,
+        *cmd,
+    ]
     docker.run_cmd = AsyncMock(side_effect=_docker_answers)
     docker.commit_container = AsyncMock(return_value="org_r1:2026-05-05T06-00")
 
@@ -431,3 +437,40 @@ async def test_build_qa_image_records_no_base_when_the_container_cannot_be_read(
     kwargs = stub_helpers["image_repo"].record.await_args.kwargs
     assert kwargs["base_image"] is None
     base_image_probes["image_digest"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_repository_s_npm_settings_reach_the_bake_s_install_alone(stub_helpers, monkeypatch):
+    """#785: the bake's install gets the repository's npm variables, and only it. ``docker commit`` keeps the
+    builder container's own environment in the image, so a value set there would stay in every QA run on the
+    image after the settings change."""
+    import inspect
+
+    from embry0.cache.image_builder_cli import run_build_qa_image
+
+    missing = [
+        f.__name__ for f in (build_qa_image, run_build_qa_image) if "install_env" not in inspect.signature(f).parameters
+    ]
+    assert not missing, f"{missing} take no install_env: the repository's npm settings cannot reach the bake"
+
+    async def fake_clone(**kw):
+        from embry0.workflows.qa._subtask_prep import ClonedSandbox
+
+        return ClonedSandbox(head_sha="abc123")
+
+    monkeypatch.setattr("embry0.cache.image_builder.prep_qa_sandbox_clone", fake_clone)
+    monkeypatch.setattr("embry0.cache.image_builder.compute_lockfile_sha", lambda root: "deadbeef" * 8)
+    allow = {"npm_config_allow_git": "root", "npm_config_allow_remote": "all"}
+    stub_helpers["image_repo"].get_active = AsyncMock(return_value=None)
+
+    await run_build_qa_image(repo="org/r1", branch="main", force=True, deps=stub_helpers, install_env=allow)
+
+    cmds = [" ".join(c.args[0]) for c in stub_helpers["runtime"].client.run_cmd.call_args_list]
+    installs = [c for c in cmds if "npm ci" in c]
+    assert len(installs) == 1, f"one install: {cmds}"
+    assert "--env=npm_config_allow_git=root" in installs[0] and "--env=npm_config_allow_remote=all" in installs[0], (
+        f"the install must run with the repository's npm variables: {installs[0]}"
+    )
+    assert not [c for c in cmds if "npm ci" not in c and "npm_config_allow" in c], f"only the install gets them: {cmds}"
+    created = stub_helpers["sandbox_mgr"].create.await_args.kwargs.get("env") or {}
+    assert not set(allow) & set(created), f"the builder container, which is committed, must not carry them: {created}"

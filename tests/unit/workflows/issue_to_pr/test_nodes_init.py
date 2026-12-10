@@ -922,3 +922,37 @@ async def test_init_node_no_profile_passes_none():
 
     _, create_kwargs = sandbox_mgr.create.call_args
     assert create_kwargs.get("profile") is None
+
+
+# --- #785: the repository's npm settings reach the job's sandbox -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_init_node_gives_the_sandbox_the_npm_settings_the_job_started_with():
+    """npm 12 refuses git and URL dependencies unless allow-git / allow-remote allow them. The job's sandbox, where
+    its agent and its checks install, gets the npm variables of the settings the job read when it started; a
+    repository's own environment variable of the same name in another case never reaches it."""
+    sandbox_mgr, docker, proxy_mgr = _watcher_init_mocks(context_proxy_url="")
+    await _run_init_with_config(
+        {
+            "job_id": "job-npm1",
+            "context": {"type": "none"},
+            "job_settings": {"npm": {"allow_git": "all", "allow_remote": "root"}},
+            "user_env_vars": [{"key": "NPM_CONFIG_ALLOW_GIT", "value": "none", "scope": "app"}],
+        },
+        sandbox_mgr,
+        docker,
+        proxy_mgr,
+    )
+    env = sandbox_mgr.create.call_args.kwargs["env"]
+    npm = {k: v for k, v in env.items() if k.lower().startswith("npm_config_allow")}
+    assert npm == {"npm_config_allow_git": "all", "npm_config_allow_remote": "root"}, (
+        f"the sandbox must get the job's npm settings and nothing else of the kind: {npm}"
+    )
+
+    sandbox_mgr, docker, proxy_mgr = _watcher_init_mocks(context_proxy_url="")
+    await _run_init_with_config({"job_id": "job-npm2", "context": {"type": "none"}}, sandbox_mgr, docker, proxy_mgr)
+    env = sandbox_mgr.create.call_args.kwargs["env"]
+    assert not [k for k in env if k.lower().startswith("npm_config_allow")], (
+        f"a job that read the defaults sets no npm variable, as before the section: {sorted(env)}"
+    )

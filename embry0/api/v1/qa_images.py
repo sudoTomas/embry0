@@ -14,6 +14,8 @@ the active tag short-circuits to ``skipped``.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -24,7 +26,11 @@ from embry0.api.schemas.repo_path import validate_repo_path
 from embry0.audit.helpers import emit_audit
 from embry0.safety.error_codes import ErrorCode
 from embry0.services.forge_resolver import resolve_forge
+from embry0.settings.sections.npm import NPM, NpmSettings
 from embry0.storage.repositories.repos import UnregisteredRepoError
+
+if TYPE_CHECKING:
+    from embry0.settings.store import SettingsStore
 
 logger = structlog.get_logger(__name__)
 
@@ -69,6 +75,20 @@ async def _forge_default_branch(request: Request, repo: str, forge: str) -> str 
 
     github = GitHubClient(default_token=getattr(config, "github_token", "") or "", credential_resolver=resolver)
     return await forge_default_branch(repo=repo, forge=forge, github_client=github)
+
+
+async def _npm_settings(request: Request, repo: str) -> NpmSettings:
+    """The repository's npm settings as they are now (#785): whether the bake's install may take git and URL
+    dependencies. Fail-open like the install command: settings that cannot be read are the defaults, which set
+    nothing."""
+    store: SettingsStore | None = getattr(request.app.state, "settings", None)
+    if store is None:
+        return NPM.defaults()
+    try:
+        return (await store.snapshot()).get(NPM, repo=repo)
+    except Exception:  # noqa: BLE001 - a bake on the defaults is a bake as before the section
+        logger.warning("qa_image_build_npm_settings_unread", repo=repo, exc_info=True)
+        return NPM.defaults()
 
 
 @router.post("/qa/images/build")
@@ -128,6 +148,7 @@ async def build_qa_cache_image(req: QAImageBuildRequest, request: Request) -> di
             force=req.force,
             deps=deps,
             install_command=install_command,
+            install_env=(await _npm_settings(request, req.repo)).environment(),
             image_registry=getattr(state.config, "image_registry", "") or "",
             forge=forge,
             gitlab_url=getattr(state.config, "gitlab_url", "") or "",

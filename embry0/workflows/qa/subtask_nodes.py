@@ -27,6 +27,8 @@ from embry0.execution import events
 from embry0.execution.docker_client import LOG_TAIL_BYTES
 from embry0.execution.runtime.egress import derive_deployed_egress_allowlist
 from embry0.json_text import json_kind
+from embry0.services.job_settings import job_section
+from embry0.settings.sections.npm import NPM
 from embry0.workflows.qa._subtask_boot_phase import (
     _boot_phase_from_state,
     _read_boot_log_tail,
@@ -227,6 +229,8 @@ async def acquire_sandbox_node(state: SubTaskState, config: RunnableConfig) -> d
         turbo_remote_config=turbo_remote_config,
         storage_state=resolved.auth is not None,
         browser_backend=resolved.browser_backend,
+        # #785: the repository's npm settings, as the job read them when it started.
+        npm_env=job_section(state, NPM).environment(),
     )
 
     # Allocate sandbox.  When the shared-volume cache layer is active, mount

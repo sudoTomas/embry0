@@ -142,6 +142,13 @@ RESERVED_ENV_KEYS: Final[frozenset[str]] = frozenset(
         "PERL5DB",
         "RUBYOPT",
         "RUBYLIB",
+        # #785: whether npm may install git and URL dependencies is the settings
+        # document's npm section, which embry0 sets in the sandbox
+        # (embry0/settings/sections/npm.py). A repo value would turn on what an
+        # admin left off, or, spelled in another case, contend with the value
+        # embry0 sets: npm reads npm_config_ variables in any case.
+        "NPM_CONFIG_ALLOW_GIT",
+        "NPM_CONFIG_ALLOW_REMOTE",
     }
 )
 

@@ -103,6 +103,9 @@ def test_reserved_env_keys_export_expected_set() -> None:
         "PERL5DB",
         "RUBYOPT",
         "RUBYLIB",
+        # #785: set by embry0 from the settings document's npm section.
+        "NPM_CONFIG_ALLOW_GIT",
+        "NPM_CONFIG_ALLOW_REMOTE",
     }
     assert RESERVED_ENV_KEYS == expected
 
