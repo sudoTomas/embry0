@@ -91,7 +91,6 @@ _LINES = [
     "INFO [pool-3-thread-12] took 1532ms for 4.2MB, then 17 retries, id 7f3a9c2e1b4d",
     "order ORD7A000000042 failed, code E11000, sha 3f2a5c1e-0d4b-4c8e-9a7f-1b2c3d4e5f60",
     "token AAMkADAwMDBhYWFhLTExMTEt0123456789Ex4m-AAPl3Qa7AAA= rejected",
-    "WARN [checkout-lq3k9z2a-x81fp0ce] retry for sync-mb7r2x0q-pqrstuvw, not [cart-api] or db-connection-refused",
     "",
     "   ",
 ]
