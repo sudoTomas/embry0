@@ -12,11 +12,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from embry0.services import log_signatures
 from embry0.services.log_signatures import (
+    TEMPLATE_MAX_CHARS,
     LogCluster,
     LogEntry,
     cluster_entries,
     cluster_stats,
+    compile_masks,
     format_cluster_table,
     normalize_line,
     signature_id,
@@ -124,6 +129,154 @@ def test_normalization_is_idempotent_and_deterministic():
     assert normalize_line(line) == once
     # Re-normalizing a template must not chew through its own placeholders.
     assert normalize_line(once) == once
+
+
+# A recurring warning that carries the request's correlation id in brackets: a
+# name, a base-36 clock and a base-36 random part. Invented values.
+_PER_REQUEST = (
+    "2026-11-02T09:14:07.311Z  WARN 1 --- [cart-api] [io-8080-exec-{n}] [checkout-{id}] "
+    "c.e.c.InventoryClient : stock lookup failed for sku=AB-{n}: upstream answered 404"
+)
+_CORRELATION_IDS = [
+    "lq3k9z2a-x81fp0ce",
+    "lr0b7c2d-q9m4n1zz",
+    "lrzyxwvu-5t6y7u8i",  # the clock part with no digit in it
+    "lr00ff11-abcdef12",  # a part that is all hex digits
+    "ls9w2k4p-pqrstuvw",  # the random part with no digit in it
+]
+
+
+def test_a_per_request_correlation_id_does_not_make_a_new_signature_per_request():
+    """One warning logged for five requests is one signature, not five.
+
+    Before, the id passed every rule: no upper case for the opaque-token rule,
+    letters past ``f`` for the hex rule, digits glued to letters for the
+    number rule. Each request's line was a new signature, so the same warning
+    was a new finding every time it came back.
+    """
+    templates = {normalize_line(_PER_REQUEST.format(n=i, id=cid)) for i, cid in enumerate(_CORRELATION_IDS)}
+    assert len(templates) == 1, f"one warning made {len(templates)} signatures, one per request: {sorted(templates)}"
+    (template,) = templates
+    assert "[checkout-<id>]" in template, f"the correlation id was not read as one, name kept: {template}"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("retry for checkout-lq3k9z2a-x81fp0ce gave up", "retry for checkout-<id> gave up"),
+        ("request_id=checkout-lq3k9z2a-x81fp0ce, status=failed", "request_id=checkout-<id>, status=failed"),
+        ("GET /v1/carts/checkout-lq3k9z2a-x81fp0ce/items failed", "GET /v1/carts/checkout-<id>/items failed"),
+        ("(job_7-mx2k8q-a9b8c7d6) timed out", "(job_7-<id>) timed out"),
+    ],
+)
+def test_a_correlation_id_is_masked_wherever_it_stands_alone(line: str, expected: str):
+    assert normalize_line(line) == expected, f"{line!r} normalised to {normalize_line(line)!r}"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "[backend]",  # an application name
+        "[cart-api]",  # a service name, two parts
+        "[order-sync-worker]",  # three parts, all words
+        "database-connection-refused",  # three long words, no digit
+        "[spring-security-oauth2-client]",  # a digit, but four parts: a longer hyphenated name
+        "es2022-module-target",  # the digit is in the name, not in the parts after it
+        "[cache-us-east-1]",  # parts too short to be an id
+        "checkout-lq3k9z2a-x81fp0ce-retry",  # an id inside a longer name is that name's
+        "x-lq3k9z2a-x81fp0ce-q1w2e3r4",  # three parts after the name: not this shape
+        "checkout-lq3k9z2a-x81fp0ce_v2",  # an underscore joins it to the next word
+    ],
+)
+def test_words_and_longer_hyphenated_names_are_not_read_as_correlation_ids(token: str):
+    """The guard against over-masking: a real distinction must survive."""
+    out = normalize_line(f"WARN 1 --- {token} c.e.c.Sync : stalled")
+    assert "<id>" not in out, f"{token!r} was read as a correlation id: {out!r}"
+
+
+def test_two_flows_with_ids_stay_two_signatures():
+    """The name before the id says which flow the request belongs to, so it is kept."""
+    a = normalize_line("WARN [checkout-lq3k9z2a-x81fp0ce] payment declined")
+    b = normalize_line("WARN [refund-lq3k9z2a-x81fp0ce] payment declined")
+    assert a != b, f"two flows collapsed into one signature: {a!r}"
+
+
+# --- a template stored under earlier rules -----------------------------------
+
+
+def same_signature(stored: str, template: str, masks: log_signatures.SignatureMasks = ()) -> bool:
+    check = getattr(log_signatures, "same_signature", None)
+    assert check is not None, (
+        "log_signatures has no same_signature: a template stored under earlier rules cannot be matched to its line"
+    )
+    return bool(check(stored, template, masks))
+
+
+def _without_correlation_rule(line: str) -> str:
+    """The template a line had before correlation ids were masked: what a case opened then stores."""
+    rule = getattr(log_signatures, "_mask_correlation_ids", None)
+    assert rule is not None, "log_signatures has no correlation id rule, so there is no earlier template to model"
+    rules = tuple(each for each in log_signatures._RULES if each is not rule)
+    assert len(rules) == len(log_signatures._RULES) - 1, "the correlation id rule is not among the rules"
+    original = log_signatures._RULES
+    log_signatures._RULES = rules
+    try:
+        return normalize_line(line)
+    finally:
+        log_signatures._RULES = original
+
+
+def test_a_template_stored_before_a_rule_existed_is_the_same_signature_now():
+    """A case opened before a rule changes its line's template keeps the old id.
+    Its stored template, normalized again, is the line's template today."""
+    stored = _without_correlation_rule(_PER_REQUEST.format(n=3, id="lq3k9z2a-x81fp0ce"))
+    now = normalize_line(_PER_REQUEST.format(n=4, id="mb7r2x0q-k4j8h2ss"))
+    assert signature_id(stored) != signature_id(now), "the fixture is meant to model a changed id"
+    assert same_signature(stored, now), f"the stored template {stored!r} did not match today's {now!r}"
+
+
+def test_a_different_line_is_not_the_same_signature():
+    stored = _without_correlation_rule(_PER_REQUEST.format(n=3, id="lq3k9z2a-x81fp0ce"))
+    other = normalize_line(_PER_REQUEST.format(n=4, id="mb7r2x0q-k4j8h2ss").replace("answered 404", "timed out"))
+    assert not same_signature(stored, other), "two different warnings were read as one signature"
+    assert not same_signature("", other) and not same_signature(stored, "")
+
+
+def test_a_mask_the_stack_added_since_is_applied_to_the_stored_template():
+    masks = compile_masks([{"pattern": r"(?a)\brec_[a-z0-9]{7}\b", "replacement": "<record>"}])
+    stored = normalize_line("WARN invoice sync failed for record rec_7hq2kx9: upstream timeout")
+    now = normalize_line("WARN invoice sync failed for record rec_m4p8zt1: upstream timeout", masks)
+    assert stored != now
+    assert same_signature(stored, now, masks), "a stack's new mask stranded the template stored before it"
+    assert not same_signature(stored, now), "without the stack's masks the two must differ"
+
+
+def _long(id_: str, tail: str) -> str:
+    """A line longer than a template keeps: the cut falls inside its message."""
+    return (
+        f"ERROR [checkout-{id_}] c.e.c.Pricing : "
+        + " ".join(f"rule{w} rejected" for w in "abcdefghijklmnopqrstuvwxyz")
+        + tail
+    )
+
+
+def test_a_cut_template_matches_by_its_head_when_the_rule_moved_the_cut():
+    stored = _without_correlation_rule(_long("lq3k9z2a-x81fp0ce", " and more"))
+    now = normalize_line(_long("mb7r2x0q-k4j8h2ss", " and more"))
+    assert stored.endswith("…") and now.endswith("…"), "the fixture must be cut to model a long line"
+    assert normalize_line(stored) != now, "the cut moved, so the templates differ as wholes"
+    assert same_signature(stored, now), "a long line's stored template no longer matched once the cut moved"
+    assert not same_signature(stored, normalize_line(_long("mb7r2x0q-k4j8h2ss", "").replace("rulea", "ruleq"))), (
+        "a cut template matched a line whose head differs"
+    )
+
+
+def test_a_cut_head_shorter_than_half_a_template_does_not_match():
+    """A head the rules shrank to a few placeholders says too little to match on."""
+    stored = "x" * TEMPLATE_MAX_CHARS + "…"
+    assert same_signature(stored, stored)
+    shrunk = "<hex> " + "y" * 20 + "…"
+    assert not same_signature(shrunk, "<hex> " + "y" * 400), "a short cut head matched any line it opens"
 
 
 def test_blank_and_non_string_lines_are_safe():

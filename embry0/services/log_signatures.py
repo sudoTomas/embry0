@@ -130,6 +130,42 @@ def _mask_emails(text: str) -> str:
     return "".join(pieces)
 
 
+#: A correlation id a service stamps on each request, job or instance: a name, then two hyphen-joined
+#: segments of six to 24 lower-case letters and digits, standing alone (no word character and no hyphen on
+#: either side). ``checkout-lq3k9z2a-x81fp0ce`` is a base-36 clock and a base-36 random part, the shape
+#: ``Date.now().toString(36)`` and ``Math.random().toString(36)`` make, joined to the name of the flow.
+#: The match is tried only where a token starts and every part is bounded, so it takes time linear in the line.
+_CORRELATION_ID = re.compile(r"(?<![\w-])([A-Za-z][A-Za-z0-9_]{0,31})-([a-z0-9]{6,24})-([a-z0-9]{6,24})(?![\w-])")
+
+
+def _correlation_id(match: re.Match[str]) -> str:
+    """``<name>-<id>`` for a correlation id, the token otherwise.
+
+    None of the other rules sees such an id whole or at all: the opaque-token
+    rule needs upper case, the hex rule stops at the first letter past ``f``,
+    and the number rule leaves digits that touch a letter. So a recurring
+    line that carried a fresh id on every request was a new signature every
+    time it was logged: never a recurrence, never deduplicated.
+
+    The name before the id is kept, since it says which flow the request
+    belongs to. A digit somewhere in the two segments is what tells an id
+    from words: ``database-connection-refused`` keeps its words. Standing
+    alone is what keeps a longer hyphenated name such as
+    ``spring-security-oauth2-client`` whole. What it does merge is a
+    three-part name whose last part counts, ``kafka-consumer-listener1``
+    and ``…-listener2``: a worker slot, which the thread-name rule merges
+    too.
+    """
+    if any(char.isdigit() for char in match.group(2) + match.group(3)):
+        return f"{match.group(1)}-<id>"
+    return match.group(0)
+
+
+def _mask_correlation_ids(text: str) -> str:
+    """``text`` with each correlation id read as ``<name>-<id>`` (:func:`_correlation_id`)."""
+    return _CORRELATION_ID.sub(_correlation_id, text)
+
+
 def _is_ascii_letter(char: str) -> bool:
     return "a" <= char <= "z" or "A" <= char <= "Z"
 
@@ -211,6 +247,10 @@ _RULES: tuple[Callable[[str], str], ...] = (
         r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
         "<uuid>",
     ),
+    # Per-request correlation ids, e.g. "[checkout-lq3k9z2a-x81fp0ce]". Before
+    # hex and numbers, which would otherwise cut a segment that happens to be
+    # all hex digits into "<hex>" and leave the id unrecognisable.
+    _mask_correlation_ids,
     # IPv4, optionally with a port.
     _sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>"),
     # Long bare hex (object ids, sha, trace ids) — before the number rule.
@@ -320,6 +360,60 @@ def signature_id(template: str) -> str:
     compared across ticks, so it has to survive one.
     """
     return hashlib.sha256(template.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+#: What :func:`normalize_line` puts after a template it cut at :data:`TEMPLATE_MAX_CHARS`.
+_CUT = "…"
+
+
+def _cut_head(template: str) -> str | None:
+    """A cut template's head up to its last whole word, or None for a template that was not cut."""
+    if not template.endswith(_CUT):
+        return None
+    return template[: -len(_CUT)].rsplit(" ", 1)[0]
+
+
+def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bool:
+    """Whether ``stored``, a template written under the rules of its day, is ``template``'s signature under these.
+
+    ``template`` is one :func:`normalize_line` makes now, with ``masks``. A
+    rule added since ``stored`` was written (a built-in one, or a mask the
+    stack added, #172) changes a line's template and so its
+    :func:`signature_id`, and whatever was keyed on the old id, an open case
+    above all, stops matching the line it is about. So ``stored`` is
+    normalized again with the same rules: a placeholder passes through every
+    rule as it is, so what the old rules masked stays masked, and what the
+    new ones mask is masked now.
+
+    A template cut at :data:`TEMPLATE_MAX_CHARS` holds only the head of its
+    line, and a rule that shortens the head moves the cut. Such a template is
+    the same signature when its head, up to its last whole word, opens the
+    other, and is at least half a template long: a head the rules shrank
+    below that says too little to match a line on.
+    """
+    if not stored or not template:
+        return False
+    return templates_match(normalize_line(stored, masks), template)
+
+
+def templates_match(again: str, template: str) -> bool:
+    """:func:`same_signature` for a stored template already normalized again (``again``), with the same masks.
+
+    For a caller that holds one stored template against many lines: it
+    normalizes each stored template once, not once per line.
+    """
+    if not again or not template:
+        return False
+    if again == template:
+        return True
+    for cut, other in ((again, template), (template, again)):
+        head = _cut_head(cut)
+        if head is None or len(head) < TEMPLATE_MAX_CHARS // 2:
+            continue
+        whole = other[: -len(_CUT)] if other.endswith(_CUT) else other
+        if whole.startswith(head):
+            return True
+    return False
 
 
 @dataclass(frozen=True)

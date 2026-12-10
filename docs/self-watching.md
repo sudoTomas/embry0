@@ -145,7 +145,9 @@ by default, or the stack's own (the deployment's to set).
 
 A finding is keyed on its log signature: the line with its variable parts
 masked (`embry0/services/log_signatures.py`). The built-in masks cover
-timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
+timestamps, pids, e-mail addresses, UUIDs, per-request correlation ids such
+as `checkout-lq3k9z2a-x81fp0ce` (a name and two segments of lower-case
+letters and digits, read as `checkout-<id>`), IP addresses, hex, long opaque
 tokens, upper-case record numbers such as `ORD00000000001`, and numbers.
 Each takes time linear in the line and reads its first 16,384 characters;
 a template keeps 320, so a longer line reads as its first 16,384 would.
@@ -230,9 +232,18 @@ failed for record <record>: upstream timeout`.
   them each time it is repeated (`\w{6}` is about 9,400), an ASCII one a
   few: write `[A-Za-z0-9_]{64}`, not `\w{64}`, for a long id.
 - **A new or changed mask re-keys the lines it matches.** Their folded
-  signature is new to the signature memory, so the next tick reads it as new
-  and analyses it; the per-id signatures it replaces go quiet. A case
-  already open on one of those keeps its signature.
+  signature is new to the signature memory, so the next tick reads it as new;
+  the per-id signatures it replaces go quiet. A case already open on one of
+  those keeps its signature and still holds the line: its stored template,
+  normalized again with today's masks, is the line's. So `skip_unchanged`
+  counts the line as held, and a proposal about it is a recurrence on that
+  case, not a new draft. The same holds when a built-in mask is added.
+
+The analysis is told what is already reported: every finding of the stack
+still open in the ledger, whatever its age (the most recently seen 50, the
+rest counted), then the titles filed in the proposal window. The tracker's
+own list of open tickets is its most recently updated, so a draft nobody
+touched for a while is not on it.
 
 ## What the analysis job carries
 

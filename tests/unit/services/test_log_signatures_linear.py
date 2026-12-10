@@ -38,6 +38,11 @@ _BEFORE: list[tuple[str, Any]] = [
     (r"\*\d+\b", "*<n>"),
     (r"[\w.+-]+@[\w-]+\.[\w.-]+", "<email>"),
     (r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "<uuid>"),
+    # Added after the rewrite, and written for re as it stands: per-request correlation ids.
+    (
+        r"(?<![\w-])([A-Za-z][A-Za-z0-9_]{0,31})-([a-z0-9]{6,24})-([a-z0-9]{6,24})(?![\w-])",
+        lambda m: f"{m.group(1)}-<id>" if any(c.isdigit() for c in m.group(2) + m.group(3)) else m.group(0),
+    ),
     (r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>"),
     (r"\b[0-9a-fA-F]{8,}\b", "<hex>"),
     (
@@ -52,7 +57,7 @@ _BEFORE: list[tuple[str, Any]] = [
 ]
 _BEFORE_COMPILED = [(re.compile(pattern), replacement) for pattern, replacement in _BEFORE]
 _EMAIL_BEFORE = re.compile(_BEFORE[4][0])
-_THREAD_BEFORE = re.compile(_BEFORE[12][0])
+_THREAD_BEFORE = re.compile(_BEFORE[13][0])
 
 
 def _before(line: str) -> str:
@@ -86,6 +91,7 @@ _LINES = [
     "INFO [pool-3-thread-12] took 1532ms for 4.2MB, then 17 retries, id 7f3a9c2e1b4d",
     "order ORD7A000000042 failed, code E11000, sha 3f2a5c1e-0d4b-4c8e-9a7f-1b2c3d4e5f60",
     "token AAMkADAwMDBhYWFhLTExMTEt0123456789Ex4m-AAPl3Qa7AAA= rejected",
+    "WARN [checkout-lq3k9z2a-x81fp0ce] retry for sync-mb7r2x0q-pqrstuvw, not [cart-api] or db-connection-refused",
     "",
     "   ",
 ]
@@ -132,6 +138,8 @@ _WORDS = [
     "7f3a9c2e1b4d",
     "AAMkADAwMDBhYWFhLTExMTEt0123",
     "ORD7A000000042",
+    "checkout-lq3k9z2a-x81fp0ce",
+    "-x81fp0ce",
     "1532ms",
     "4.2MB",
     "-17",
@@ -286,6 +294,27 @@ def test_each_rewritten_rule_reads_a_line_of_200000_characters_at_once(rule: str
     apply: Callable[[str], str] = getattr(log_signatures, rule)
     measured = cost(same(lambda: apply(line)), [line])
     assert measured < RULES_COST, f"{rule} cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a-" * 100_000,  # one token start, then hyphens that each could begin a part
+        "a-abcdef1-" * 20_000,  # parts that each could be an id's, in one token
+        "a" * 200_000 + "-abcdef1-abcdef1",  # a name far longer than a name may be
+        "a" + "-abcdef1" * 25_000,  # a name, then far more parts than an id has
+        " a-abcdef1-abcdef1" * 11_000,  # an id at every token start
+        "_a-" * 66_000,  # starts that are not token starts
+    ],
+)
+def test_the_correlation_id_rule_reads_a_line_of_200000_characters_at_once(line: str) -> None:
+    """Tried only where a token starts, with every part bounded: linear, however the line is built."""
+    apply: Callable[[str], str] | None = getattr(log_signatures, "_mask_correlation_ids", None)
+    assert apply is not None, "log_signatures has no correlation id rule to measure"
+    measured = cost(same(lambda: apply(line)), [line])
+    assert measured < RULES_COST, (
+        f"the correlation id rule cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+    )
 
 
 def test_the_rules_bound_tells_a_rule_that_backtracks() -> None:

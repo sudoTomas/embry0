@@ -930,6 +930,29 @@ class HealingCasesRepository:
         )
         return {r["signature_id"] for r in rows}
 
+    async def open_cases_of(self, *, repo: str | None) -> list[dict[str, Any]]:
+        """Every case of ``repo`` short of ``closed``, whatever its age: the most recently seen first.
+
+        Each row carries what the watcher holds a new finding against: its
+        title, origin, stage and ticket, for the analysis briefing's list of
+        what is already reported, and its signature id and template, for the
+        signature dedupe when the rules that made the id have changed since.
+        No age bound and no limit, for the reason :meth:`find_by_signature`
+        has none: a draft nobody answered for a month still holds its fault.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT id, origin, stage, title, tracker, tracker_key, signature_id, signature,
+                   detected_at, last_seen_at
+              FROM healing_cases
+             WHERE stage = ANY($1::text[]) AND ($2::text IS NULL OR repo = $2)
+             ORDER BY COALESCE(last_seen_at, detected_at) DESC, created_at DESC, id DESC
+            """,
+            list(OPEN_STAGES),
+            repo,
+        )
+        return [dict(r) for r in rows]
+
     async def deferred_watcher_findings(self, *, repo: str | None = None) -> list[dict[str, Any]]:
         """Watcher findings that were detected while the draft cap was full and
         have no ticket yet (#283), oldest first.

@@ -68,6 +68,7 @@ from embry0.services.log_signatures import (
     format_cluster_table,
     normalize_line,
     signature_id,
+    templates_match,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -140,7 +141,8 @@ at before you decide.
 Noise is NO_ISSUE. A slop proposal's TITLE reads as a cleanup ("Clean up ..."), \
 not a fix.
 
-Already-reported issues (filed by this watcher recently, likely still open):
+Already-reported issues (this watcher's findings still open, whatever their age, \
+then any it filed recently):
 {known_issues}
 Open tickets in the tracker (do not re-propose any of these, even reworded):
 {open_tickets}
@@ -472,6 +474,67 @@ def _compiled_masks(stored: Any, *, stack: str) -> SignatureMasks:
     except Exception:  # noqa: BLE001 - the built-in masks still apply
         logger.warning("watcher_signature_masks_unusable", stack=stack, exc_info=True)
         return ()
+
+
+#: Open findings the briefing names, the most recently seen first; any more are counted, not dropped unsaid.
+_KNOWN_ISSUES_MAX = 50
+
+
+def _known_issue_lines(open_cases: Sequence[dict[str, Any]] | None, recent_titles: Sequence[str]) -> list[str]:
+    """The briefing's already-reported list: this stack's open watcher findings, then the titles filed lately.
+
+    The titles alone (``watcher_runs``, the proposal window) aged a finding
+    out after ``watcher_proposal_window_days`` while its draft still waited
+    for an answer, and the tracker's list of open tickets is its newest
+    updated, which a draft nobody touched leaves. So a finding filed eight
+    days before was unknown to the analysis, which proposed it again in new
+    words. The ledger's open findings have no age bound:
+    ``open_cases`` is every case of the stack short of ``closed``, or None
+    when it could not be read, and then only the titles are listed.
+    """
+    findings = [case for case in open_cases or () if case.get("origin") == "watcher" and case.get("title")]
+    lines: list[str] = []
+    listed: set[str] = set()
+    for case in findings[:_KNOWN_ISSUES_MAX]:
+        title = str(case["title"])
+        listed.add(title)
+        ticket = case.get("tracker_key") or "no ticket yet"
+        detected = case.get("detected_at")
+        since = f", open since {detected:%Y-%m-%d}" if isinstance(detected, datetime) else ""
+        lines.append(f"- {title} ({ticket}, {case.get('stage')}{since})")
+    if len(findings) > _KNOWN_ISSUES_MAX:
+        lines.append(f"- … and {len(findings) - _KNOWN_ISSUES_MAX} more open finding(s), the least recently seen")
+    lines.extend(f"- {title}" for title in recent_titles if title not in listed)
+    return lines
+
+
+class _HeldByTemplate:
+    """Which open case holds a line by its stored template, under today's rules.
+
+    For a signature no open case is keyed on: a rule added since a case was
+    opened (a built-in mask, or one of the stack's own, #172) gives its line
+    a new id, and the case keeps the old one. Without this the line's next
+    proposal is a new finding, filed again although its draft is still open
+    (:func:`~embry0.services.log_signatures.same_signature`). Each stored
+    template is normalized again once, with the tick's ``masks``, however
+    many signatures are asked about. ``open_cases`` are rows of
+    ``open_cases_of``, the most recently seen first, so of several cases the
+    one seen last holds the line.
+    """
+
+    def __init__(self, open_cases: Sequence[dict[str, Any]], masks: SignatureMasks) -> None:
+        self._stored = [
+            (case, normalize_line(str(case["signature"]), masks)) for case in open_cases if case.get("signature")
+        ]
+
+    def case_for(self, template: str | None) -> dict[str, Any] | None:
+        """The open case holding ``template``, a template the tick's rules made, or None."""
+        if not template:
+            return None
+        for case, again in self._stored:
+            if templates_match(again, template):
+                return case
+        return None
 
 
 def _account_wait_detail(wait: Any) -> str:
@@ -827,7 +890,9 @@ class WatcherService:
         mode = str(getattr(self._config, "log_clustering_mode", "shadow") or "shadow").strip().lower()
         return mode if mode in {"off", "shadow", "on"} else "off"
 
-    async def _unchanged_window(self, delta: WindowDelta | None, settings: WatcherSettings) -> tuple[str, str] | None:
+    async def _unchanged_window(
+        self, delta: WindowDelta | None, settings: WatcherSettings, masks: SignatureMasks = ()
+    ) -> tuple[str, str] | None:
         """The action and why this window need not be analysed, or ``None`` if it must be.
 
         Three ways a window earns a skip:
@@ -839,6 +904,9 @@ class WatcherService:
           instance the tick right after a fault was filed. Paying a model to
           re-describe a finding already in the ledger buys nothing; #290's
           dedupe would discard the proposal afterwards anyway, having paid.
+          A case holds a signature by its id, or by its template when the
+          rules changed the line's id since the case was opened
+          (:class:`_HeldByTemplate`, with ``masks``, the tick's own).
         * **Everything notable was read a moment ago** (spec 2026-10-25). A
           signature an analysis found no issue in within the stack's
           ``skip_known_hours``, whose volume has not outgrown what that
@@ -866,15 +934,19 @@ class WatcherService:
         else:
             notable = delta.notable_changes
             open_ids: set[str] = set()
+            open_cases: list[dict[str, Any]] = []
             if self._ledger_on():
                 try:
                     open_ids = await self._cases.open_signature_ids(repo=self._repo or None)
+                    if any(c.signature_id not in open_ids for c in notable):
+                        open_cases = await self._cases.open_cases_of(repo=self._repo or None)
                 except Exception:
                     # A ledger that cannot be read is not evidence that nothing
                     # changed. Analyse — the expensive direction is the safe one.
                     logger.warning("watcher_open_signatures_unreadable", exc_info=True)
                     return None
-            unheld = [c for c in notable if c.signature_id not in open_ids]
+            by_template = _HeldByTemplate(open_cases, masks)
+            unheld = [c for c in notable if c.signature_id not in open_ids and by_template.case_for(c.template) is None]
             known = await self._recently_clean(unheld, hours=hours)
             if any(c.signature_id not in known for c in unheld):
                 return None
@@ -1193,7 +1265,9 @@ class WatcherService:
         except Exception:
             logger.error("watcher_deploy_sync_failed", exc_info=True)
 
-    async def _assemble_briefing_sections(self, window_days: int) -> tuple[dict[str, str], list[str]]:
+    async def _assemble_briefing_sections(
+        self, window_days: int, recent_titles: Sequence[str] = ()
+    ) -> tuple[dict[str, str], list[str]]:
         """The injected context sections, each bounded and individually
         fail-open — a Linear/GitHub/Loki hiccup degrades the briefing, never
         the tick.
@@ -1201,6 +1275,11 @@ class WatcherService:
         Returns the rendered sections plus the names of the sources that
         failed (SH-P2.4), so a verdict reached on a degraded briefing is
         recorded as such instead of hiding behind "(unavailable)".
+
+        ``known_issues`` is the ledger's open findings of this stack, of any
+        age, then ``recent_titles``, the titles filed in the proposal window
+        (:func:`_known_issue_lines`). A ledger that cannot be read is the
+        ``open_findings`` source failing; the titles are still listed.
         """
         failed: list[str] = []
 
@@ -1212,6 +1291,9 @@ class WatcherService:
                 failed.append(name)
                 return None
 
+        open_findings = (
+            await gather("open_findings", self._cases.open_cases_of(repo=self._repo)) if self._ledger_on() else []
+        )
         open_issues = await gather(
             "open_tickets",
             self._open_drafts(limit=30),
@@ -1264,6 +1346,7 @@ class WatcherService:
         if failed:
             logger.warning("watcher_briefing_degraded", failed_sections=failed)
         sections = {
+            "known_issues": fmt(_known_issue_lines(open_findings, recent_titles)),
             "open_tickets": fmt(open_lines),
             "prior_findings": fmt(finding_lines),
             "known_benign": fmt(pattern_lines),
@@ -2059,7 +2142,7 @@ class WatcherService:
 
                 # SH-P3.3: nothing new, spiking or regressed -> do not pay a
                 # model to read the window again.
-                skip = await self._unchanged_window(delta, settings)
+                skip = await self._unchanged_window(delta, settings, masks)
                 # #291: the section's skip_unchanged_mode, or the stack's own (the deployment's to set).
                 if skip is not None and settings.skip_unchanged_mode == "on":
                     action, reason = skip
@@ -2068,11 +2151,11 @@ class WatcherService:
                 # RAV-1067: syntactic fingerprints can't catch a reworded
                 # re-detection of a still-live issue — tell the analysis
                 # agent what has already been reported so it can dedup
-                # semantically and answer NO_ISSUE.
+                # semantically and answer NO_ISSUE. The briefing lists these
+                # after the ledger's open findings, which have no age bound.
                 known_titles = await self._runs.recent_proposal_titles(days=window_days, repo=self._repo)
-                known_issues = "\n".join(f"- {t}" for t in known_titles) if known_titles else "(none)"
 
-                sections, briefing_failures = await self._assemble_briefing_sections(window_days)
+                sections, briefing_failures = await self._assemble_briefing_sections(window_days, known_titles)
                 tick_fields["briefing_failures"] = briefing_failures
 
                 excerpt_block = "\n".join(lines)
@@ -2088,7 +2171,6 @@ class WatcherService:
                     window_end=window_end.strftime("%Y-%m-%d %H:%M"),
                     stack=self._repo or "watched",
                     line_count=len(lines),
-                    known_issues=known_issues,
                     excerpts=excerpt_block,
                     drilldown=self._drilldown_section(log_containers),
                     slop_guide=policy.classifier_guide,
@@ -2170,21 +2252,40 @@ class WatcherService:
                     )
 
                 prior_case = None
+                held_by_template = False
                 if signature_id and self._ledger_on():
                     prior_case = await self._cases.find_by_signature(signature_id, repo=self._repo or None)
+                    if prior_case is None or prior_case["stage"] == "closed":
+                        # No open case under this id. One may still hold the
+                        # line under the id its template had when the case was
+                        # opened, before a rule changed it.
+                        open_cases = await self._cases.open_cases_of(repo=self._repo or None)
+                        held = _HeldByTemplate(open_cases, masks).case_for(signature_template)
+                        if held is not None:
+                            prior_case, held_by_template = held, True
+                            logger.info(
+                                "watcher_signature_held_by_template",
+                                signature_id=signature_id,
+                                case_id=held["id"],
+                                case_signature_id=held.get("signature_id"),
+                            )
 
                 # An OPEN case for this signature means the finding is already
                 # held: count the recurrence, file nothing. No 7-day expiry and
                 # no 30-issue window — the case itself is the memory.
                 if prior_case is not None and prior_case["stage"] != "closed":
+                    detail = f"signature {signature_id} already open as {prior_case['id']}"
+                    if held_by_template:
+                        detail += f" (filed as signature {prior_case.get('signature_id')} under earlier rules)"
                     result = await record(
                         "skipped_duplicate",
                         log_lines=len(lines),
                         fingerprint=fingerprint,
-                        detail=f"signature {signature_id} already open as {prior_case['id']}",
+                        detail=detail,
                     )
                     await self._recorder.finding_recurred(
-                        signature_id=signature_id,
+                        # The case's own id: the recurrence is looked up by it.
+                        signature_id=prior_case.get("signature_id") or signature_id,
                         fingerprint=fingerprint,
                         occurrences=anchor.count if anchor else 1,
                         repo=self._repo,
