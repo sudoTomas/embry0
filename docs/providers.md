@@ -1588,8 +1588,8 @@ often slower per call than a hosted one (on Claude-sized budgets log analyses
 on a 27B model on one card timed out), so raise them in the overlay
 (`providers.custom.factors`). A deployment that used custom models before
 #173 keeps the old 2.0 for both, written once into its overlay at the first
-start of that release: a context audit on a `custom/` model there still gets
-80 turns and 40 minutes. A `free` custom model is not bounded by
+start of that release: a context audit on a `custom/` model there gets twice
+its Claude budget, 120 turns and 60 minutes. A `free` custom model is not bounded by
 `budget_usd`; the turn and time caps and `local_models.max_runs` are; a
 priced one is bounded like any other.
 

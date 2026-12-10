@@ -119,7 +119,12 @@ DEFAULT_AGENT_MAX_TURNS: dict[str, int] = {
     "interrogator": 40,
     "blast-radius": 40,
     "design-auditor": 40,
-    "context-auditor": 40,
+    # The context auditor checks every line of every instruction file
+    # against the code and its history, then writes and checks a patch.
+    # Audits of repositories with a single instruction file used all of
+    # 40 turns, and a generic agent that reaches its cap fails with its
+    # findings unreported.
+    "context-auditor": 60,
     "area-mapper": 40,
     "gardener": 30,
     "why": 30,

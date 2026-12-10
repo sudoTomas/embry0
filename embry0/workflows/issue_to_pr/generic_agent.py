@@ -47,7 +47,7 @@ GENERIC_AGENT_TIMEOUT_SECONDS: dict[str, int] = {
     "interrogator": 1200,
     "blast-radius": 1200,
     "design-auditor": 900,
-    "context-auditor": 1200,
+    "context-auditor": 1800,
     "area-mapper": 900,
     "gardener": 900,
 }

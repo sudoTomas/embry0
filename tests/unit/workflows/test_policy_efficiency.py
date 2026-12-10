@@ -35,6 +35,9 @@ class _Sentinel(Exception):
         ("developer", None, {}, 40),
         ("review", None, {}, 25),
         ("qa", None, {}, 40),
+        # It checks every instruction file against the code and its history:
+        # audits of repositories with one instruction file used all of 40.
+        ("context-auditor", None, {}, 60),
         ("explorer", None, {}, 40),  # unknown role -> flat fallback
         ("triage", None, {"agent_max_turns": {"triage": 22}}, 22),  # triage-emitted
         ("qa", 250, {"agent_max_turns": {"qa": 10}}, 250),  # explicit caller wins
@@ -57,7 +60,7 @@ async def test_max_turns_precedence(agent_type, explicit, pipeline_cfg, expected
             )
         except _Sentinel:
             pass
-    assert captured["max_turns"] == expected
+    assert captured["max_turns"] == expected, f"{agent_type} runs with {captured['max_turns']} turns, not {expected}"
 
 
 def test_default_map_covers_pipeline_roles():
