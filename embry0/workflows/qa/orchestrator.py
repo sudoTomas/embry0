@@ -31,6 +31,8 @@ from embry0.orchestration.budget import BudgetCallRefusedError, BudgetOverrunErr
 from embry0.orchestration.nodes.agent import evaluate_job_cap
 from embry0.safety.error_codes import ACCOUNT_FAILURE_CODES, ErrorCode
 from embry0.services.account_waits import AccountWait, AccountWaitInterrupt
+from embry0.services.job_settings import STATE_KEY, job_section
+from embry0.settings.sections.npm import NPM
 from embry0.workflows.pipeline_graphs import qa_pipeline_graph
 from embry0.workflows.qa._orchestrator_workspace import (
     compute_changed_files_via_diff,
@@ -508,6 +510,8 @@ async def _init_orchestrator_node_impl(
                         requested_head=str(qa.get("head_sha") or ""),
                         keep=sv_cfg.keep,
                         install_command=cfg.cache.install_command,
+                        # #785: the repository's npm settings, on the install alone.
+                        install_env=job_section(state, NPM).environment(),
                         prebaked_image_tag=warm_image_tag,
                         forge=forge,
                         gitlab_url=gitlab_url,
@@ -1207,6 +1211,7 @@ async def _qa_orchestrator_node_impl(
         shared_volume_name=shared_volume_name,
         turbo_remote_enabled=cfg.cache.turbo_remote.enabled,
         expected_head_sha=str(qa_state.get("head_sha") or ""),
+        job_settings=state.get(STATE_KEY),
         max_concurrent=cfg.parallelism.max_concurrent_apps,
         config=child_config,
         budget_spent=_job_budget_spent,

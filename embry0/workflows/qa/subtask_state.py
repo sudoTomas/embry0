@@ -40,6 +40,9 @@ class SubTaskState(TypedDict, total=False):
     # Sub-task states are built fresh per app, so the parent's override must be
     # threaded explicitly for run_agent_node to see it.
     agent_models_override: dict[str, str] | None
+    # #785: the settings the job read when it started (embry0.services.job_settings), threaded in for the same
+    # reason, so a sub-task node reads them with job_section as the job's own nodes do: its npm settings.
+    job_settings: dict[str, Any] | None
     prebaked_image_tag: str | None
     # Phase-2 C3: shared-volume cache layer.  Set by qa_orchestrator_node when
     # cfg.cache.shared_volume.enabled and the volume has been warmed.  When set,
@@ -110,6 +113,7 @@ def initial_state_for_app(
     shared_volume_name: str | None = None,
     turbo_remote_enabled: bool = False,
     expected_head_sha: str | None = None,
+    job_settings: dict[str, Any] | None = None,
 ) -> SubTaskState:
     return {
         "app_name": resolved.app_name,
@@ -119,6 +123,7 @@ def initial_state_for_app(
         "branch_name": branch_name,
         "user_env_vars": user_env_vars,
         "agent_models_override": agent_models_override,
+        "job_settings": job_settings,
         "prebaked_image_tag": prebaked_image_tag,
         "shared_volume_name": shared_volume_name,
         "turbo_remote_enabled": turbo_remote_enabled,

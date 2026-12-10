@@ -274,7 +274,8 @@ async def _fail_the_run(self: IssueExecutor, job_id: str, **fields: Any) -> bool
 
 
 async def _runner_settings(self: IssueExecutor, repo: str) -> dict[str, dict[str, Any]]:
-    """The settings a qa, onboard or pr-review job keeps from its start: ``account_wait``, for its repository.
+    """The settings a qa, onboard or pr-review job keeps from its start: ``account_wait`` and ``npm``, for its
+    repository.
 
     These pipelines start again from their beginning when they go on, so each
     start reads them again. getattr: unit tests build the executor via

@@ -8,6 +8,7 @@ A `--force` flag bypasses the check.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -108,6 +109,7 @@ async def run_build_qa_image(
     force: bool,
     deps: dict[str, Any],
     install_command: str | None = None,
+    install_env: Mapping[str, str] | None = None,
     image_registry: str = "",
     forge: str = "github",
     gitlab_url: str = "",
@@ -124,6 +126,8 @@ async def run_build_qa_image(
         force:  When ``True``, bypass the idempotency check and always rebuild.
         deps:   Dict of injected service objects (see ``build_qa_image`` for the
                 full set; must additionally include ``image_repo``).
+        install_env: Variables for the install command alone: the
+                repository's npm settings (#785).
     """
     image_repo = deps["image_repo"]
 
@@ -160,6 +164,7 @@ async def run_build_qa_image(
         proxy_mgr=deps["proxy_mgr"],
         image_repo=image_repo,
         install_command=install_command,
+        install_env=install_env,
         image_registry=image_registry,
         forge=forge,
         gitlab_url=gitlab_url,

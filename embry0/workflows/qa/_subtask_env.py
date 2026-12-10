@@ -4,6 +4,7 @@ QA sandbox allocation (init_orchestrator_node, acquire_sandbox_node) and the
 onboarding smoke boot use the same env shape:
 
   - User-supplied env vars (filtered for safety via _filter_user_env_for_sandbox)
+  - The npm variables of the repository's npm settings (#785)
   - EMBRY0_GIT_PROXY_URL (if proxy is configured)
   - QA_JOB_ID, QA_ATTEMPT_N, QA_NETWORK_NAME (infrastructure vars consumed by
     in-sandbox code and post-run log capture)
@@ -11,6 +12,7 @@ onboarding smoke boot use the same env shape:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from embry0.workflows.qa.browser_backends import DEFAULT_BROWSER_BACKEND, backend_for
@@ -33,6 +35,7 @@ def build_qa_sandbox_env(
     turbo_remote_config: Any = None,
     storage_state: bool = False,
     browser_backend: str = DEFAULT_BROWSER_BACKEND,
+    npm_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the env dict passed to SandboxManager.create() for QA sandboxes.
 
@@ -53,6 +56,10 @@ def build_qa_sandbox_env(
     block (EMB-40); adds QA_STORAGE_STATE_PATH + PLAYWRIGHT_MCP_STORAGE_STATE
     so the login step knows where to write and playwright-mcp seeds the
     browser context from that file.
+
+    `npm_env` — the variables of the repository's npm settings
+    (``NpmSettings.environment``, #785): whether npm in the sandbox may
+    install git and URL dependencies. Empty or None sets none.
     """
     from embry0.cache.turbo_remote import turbo_env_vars
     from embry0.workflows.issue_to_pr.nodes import _filter_user_env_for_sandbox
@@ -61,6 +68,7 @@ def build_qa_sandbox_env(
         user_env_vars or [],
         qa_active=True,
     )
+    env.update(npm_env or {})
     if git_proxy_url:
         env["EMBRY0_GIT_PROXY_URL"] = git_proxy_url
     env.update(

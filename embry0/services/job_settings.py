@@ -12,10 +12,12 @@ try again (#179), and the ``budget`` section's ``continue_past_ceiling_max``,
 how many of those continues may take a job past the deployment's ceiling; the
 job reads the budget's other keys when it checks them. So is the
 ``account_wait`` section, whether a job waits for a spent account and how
-long. A job reads them for its repository when it starts (``_run_workflow``,
-one snapshot) and keeps what it read on its state, under :data:`STATE_KEY`.
-The qa, onboard and pr-review runners read only :data:`RUNNER_SECTIONS`:
-their jobs read no other.
+long, and the ``npm`` section, whether npm in the job's sandboxes may install
+git and URL dependencies. A job reads them for its repository when it starts
+(``_run_workflow``, one snapshot) and keeps what it read on its state, under
+:data:`STATE_KEY`. The qa, onboard and pr-review runners read only
+:data:`RUNNER_SECTIONS`: their jobs read no other. A qa app's sub-graph gets
+the job's values on its own state (``initial_state_for_app``).
 The state is checkpointed, so every node of the job reads the same values,
 and so does the job after a pause, an answer or a restart: a change to the
 document reaches the next job that starts, never one that is running. The
@@ -45,6 +47,7 @@ from embry0.settings.sections.agent_questions import AGENT_QUESTIONS
 from embry0.settings.sections.budget import BUDGET
 from embry0.settings.sections.context_audit import CONTEXT_AUDIT
 from embry0.settings.sections.done_when import DONE_WHEN
+from embry0.settings.sections.npm import NPM
 from embry0.settings.sections.salvage import SALVAGE
 from embry0.settings.sections.slop_policy import SLOP_POLICY
 
@@ -60,11 +63,12 @@ JOB_SECTIONS: Final[tuple[Section[Any], ...]] = (
     BUDGET,
     CONTEXT_AUDIT,
     DONE_WHEN,
+    NPM,
     SALVAGE,
     SLOP_POLICY,
 )
 #: The sections a qa, onboard or pr-review job reads when it starts: the others are an issue job's.
-RUNNER_SECTIONS: Final[tuple[Section[Any], ...]] = (ACCOUNT_WAIT,)
+RUNNER_SECTIONS: Final[tuple[Section[Any], ...]] = (ACCOUNT_WAIT, NPM)
 #: Where a job keeps them: a ``JobState`` key, each section's values as plain JSON under its name.
 STATE_KEY: Final = "job_settings"
 
