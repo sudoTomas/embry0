@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import string
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -86,6 +87,8 @@ _DONE = frozenset({"completed", "failed", "partial", "cancelled", "expired", "sk
 #: Kintsugi grades to lead severities (embry0/workflows/issue_to_pr/specialist_agents.py, Grades).
 _GRADES = {"break": "high", "fracture": "medium", "hairline": "low"}
 _SIZES = ("small", "medium", "large")
+#: What a backslash escapes in Markdown: any ASCII punctuation (CommonMark, "Backslash escapes").
+_ESCAPABLE = frozenset(string.punctuation)
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][\w]{0,7})(?::(\d+))?")
 #: Extensions that make a bare name a file, not ``userInfo.name`` or ``console.log`` in a quoted line.
 _FILE_EXTENSIONS = frozenset(
@@ -155,6 +158,34 @@ def due(
 # ---- what a finished job found ----
 
 
+def table_cells(row: str) -> list[str]:
+    """The cells of one Markdown table row, as GitHub's tables read them: a pipe a backslash escapes
+    (``\\|``) belongs to its cell and reads as ``|``, as in a ``grep "a\\|b"`` quoted as evidence; a
+    backslash that escapes a backslash does not escape the pipe after it. The row's opening and closing
+    pipes hold no cell."""
+    cells: list[str] = []
+    cell: list[str] = []
+    i = 0
+    while i < len(row):
+        char = row[i]
+        if char == "\\" and i + 1 < len(row) and row[i + 1] in _ESCAPABLE:
+            cell.append(row[i : i + 2])
+            i += 2
+            continue
+        if char == "|":
+            cells.append("".join(cell))
+            cell = []
+        else:
+            cell.append(char)
+        i += 1
+    cells.append("".join(cell))
+    if row.startswith("|"):
+        cells = cells[1:]
+    if len(cells) > 1 and not cells[-1].strip():
+        cells = cells[:-1]
+    return [c.replace("\\|", "|").strip() for c in cells]
+
+
 def _clean(text: str) -> str:
     return " ".join(re.sub(r"\*\*|`", "", text).split())
 
@@ -182,7 +213,7 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             if header is not None and rows:
                 break
             continue
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        cells = table_cells(stripped)
         lowered = [c.lower() for c in cells]
         if header is None:
             if "crack" in lowered and "grade" in lowered:
