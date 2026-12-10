@@ -1675,7 +1675,9 @@ Everything below narrows to the repositories the key covers:
   notifications go and the chat, `slack_webhook_url`, `telegram_chat_id`,
   `webhook_notify_url`; which tracker team files which repository's work,
   `linear_repo_map`; a tracker target, `tracker_target`, `team_id`,
-  `project_id`) reads `null` to it. An issue's activity
+  `project_id`; embry0's own Teams bot, `teams_app_id`, `teams_tenant_id`,
+  `teams_catalog_app_id`, `bot_public_base_url`, `teams_bot_name`,
+  `teams_bot_short_description`) reads `null` to it. An issue's activity
   (`GET /issues/{id}/activity`) is its rows read the same way, but for
   these: it is a collaboration view, and reads its actors and details to
   every reader of the issue.

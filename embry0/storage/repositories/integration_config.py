@@ -1,10 +1,14 @@
-"""Integration config repository — webhook, Slack, and Telegram settings.
+"""Integration config repository — webhook, Slack, Telegram and Teams settings.
 
 Defaults are derived from environment variables on every read, so changes
 to ``.env`` (TRIGGER_LABELS, GITHUB_WEBHOOK_SECRET, SLACK_WEBHOOK_URL,
 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID) flow through to the Settings UI on a
 fresh DB. Once the user saves changes via the UI a row exists in
 ``integration_config`` and that row takes precedence forever.
+
+The Teams fields (question cards, spec 2026-12-10) have no environment
+variable: they live in this row alone. The bot's name and short description
+read as the project's own while the row holds none.
 """
 
 import os
@@ -12,6 +16,7 @@ from typing import Any, Literal, NamedTuple
 
 import structlog
 
+from embry0.branding import BOT_NAME, BOT_SHORT_DESCRIPTION
 from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
@@ -30,8 +35,30 @@ _UPDATABLE_FIELDS = frozenset(
         "linear_api_key",
         "linear_webhook_secret",
         "linear_repo_map",
+        # Question cards (spec 2026-12-10, section 6): embry0's own Teams bot.
+        "teams_app_id",
+        "teams_tenant_id",
+        "teams_catalog_app_id",
+        "bot_public_base_url",
+        "teams_bot_name",
+        "teams_bot_short_description",
     }
 )
+
+#: The Teams fields (question cards) as an unconfigured deployment reads them: no app, the project's name and tagline.
+TEAMS_DEFAULTS: dict[str, str] = {
+    "teams_app_id": "",
+    "teams_tenant_id": "",
+    "teams_catalog_app_id": "",
+    "bot_public_base_url": "",
+    "teams_bot_name": BOT_NAME,
+    "teams_bot_short_description": BOT_SHORT_DESCRIPTION,
+}
+
+
+def _teams(row: dict[str, Any]) -> dict[str, str]:
+    """The Teams fields of a stored row: each stored value, else its default (an empty name reads as the default)."""
+    return {key: str(row.get(key) or "") or default for key, default in TEAMS_DEFAULTS.items()}
 
 
 _SECRET_FIELDS = {
@@ -110,6 +137,7 @@ def _env_derived_defaults() -> dict[str, Any]:
         "linear_webhook_secret_set": bool(linear_secret),
         "linear_webhook_secret_masked": _mask(linear_secret),
         "linear_repo_map": os.environ.get("LINEAR_REPO_MAP", ""),
+        **TEAMS_DEFAULTS,
     }
 
 
@@ -160,6 +188,7 @@ class IntegrationConfigRepository:
             "linear_webhook_secret_set": bool(linear_webhook_secret),
             "linear_webhook_secret_masked": _mask(linear_webhook_secret),
             "linear_repo_map": linear_repo_map,
+            **_teams(row_map),
         }
 
     async def get_trigger_labels(self) -> list[str]:

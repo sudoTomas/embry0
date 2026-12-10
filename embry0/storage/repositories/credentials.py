@@ -24,12 +24,14 @@ from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
 
-KINDS = ("forge_token", "llm_oauth", "llm_api_key", "ssh_key", "tailnet_api_key")
+#: ``bot_app`` is a chat bot's app credential (a Teams app's client secret or certificate) and ``signing_key`` a key
+#: embry0 signs with (card image URLs): question cards, spec 2026-12-10. Neither is bound to a role.
+KINDS = ("forge_token", "llm_oauth", "llm_api_key", "ssh_key", "tailnet_api_key", "bot_app", "signing_key")
 #: The kinds of an LLM provider's credential. Its provider is one of the provider catalogue's (#173), which names
 #: the LLM providers, so none is listed here: the API checks it against the catalogue in force.
 LLM_KINDS = ("llm_oauth", "llm_api_key")
 #: Every provider a credential of another kind can be for. No LLM provider takes one of these names.
-NOT_LLM_PROVIDERS = ("github", "gitlab", "ssh", "tailscale")
+NOT_LLM_PROVIDERS = ("github", "gitlab", "ssh", "tailscale", "teams", "card_images")
 #: An LLM provider's name: the provider catalogue's rule (``embry0.agents.catalogue.Name``).
 LLM_PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 FORGE_PROVIDERS = ("github", "gitlab")
@@ -57,8 +59,8 @@ SCOPES_FOR_ROLE: dict[str, set[str]] = {
 
 
 def known_provider(kind: str, provider: str) -> bool:
-    """Whether a credential of ``kind`` may be for ``provider``, as ``credentials_provider_check`` says (migration
-    158): an LLM kind's provider is any name the catalogue's rule allows but those of the other kinds."""
+    """Whether a credential of ``kind`` may be for ``provider``, as ``credentials_provider_check`` says (migrations
+    158 and 166): an LLM kind's provider is any name the catalogue's rule allows but those of the other kinds."""
     if kind in LLM_KINDS:
         return provider not in NOT_LLM_PROVIDERS and LLM_PROVIDER_NAME.fullmatch(provider) is not None
     return provider in NOT_LLM_PROVIDERS

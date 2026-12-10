@@ -94,6 +94,9 @@ OWN: dict[str, str] = {
     "the old job's QA image": OLD_IMAGE,
     "a host of none of the key's repositories": "build-farm.own-records.example.test",
     "a person's chat handle": "ops-chat-handle-000000000001",
+    "the Teams bot's hostname": "https://bot.own-records.example.test",
+    "the Teams tenant": "00000000-0000-4000-8000-000000000007",
+    "the Teams bot's name": "own-records-bot",
 }
 #: The planted person (#179): linked to no user, so the planted user is one of the people API's suggestions.
 PERSON_ID = "per-0000000ops1"
@@ -216,6 +219,9 @@ class Deployment:
             "telegram_chat_id": OWN["the notifications chat"],
             "webhook_notify_url": OWN["where events are sent"],
             "linear_repo_map": OWN["which tracker team files on which repository"],
+            "bot_public_base_url": OWN["the Teams bot's hostname"],
+            "teams_tenant_id": OWN["the Teams tenant"],
+            "teams_bot_name": OWN["the Teams bot's name"],
         }
         await _ok(app, "PUT", "/api/v1/config/integrations", ops, integrations)
         await self._retention_candidates()

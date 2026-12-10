@@ -3108,6 +3108,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.background_tasks.add(ask_task)
     ask_task.add_done_callback(app.state.background_tasks.discard)
 
+    # Question cards (spec 2026-12-10): the outbox of interactive chat cards.
+    # The sender always runs and reads the settings document's question_cards
+    # section every tick, so turning it on, or into a dry run, needs no
+    # restart; it sends nothing while question_cards.enabled is false. No
+    # interactive channel is set up in this release, so with dry_run off a
+    # queued card waits.
+    from embry0.interactive.sender import CardSender
+    from embry0.settings.sections.question_cards import QUESTION_CARDS as _QUESTION_CARDS
+    from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+    from embry0.storage.repositories.question_cards import QuestionCardsRepository
+
+    app.state.question_cards_repo = QuestionCardsRepository(db)
+    app.state.chat_conversations_repo = ChatConversationsRepository(db)
+    app.state.card_sender = CardSender(
+        settings=_scoped_reader(app.state.settings, _QUESTION_CARDS),
+        cards=app.state.question_cards_repo,
+        conversations=app.state.chat_conversations_repo,
+    )
+    card_sender_task = asyncio.create_task(app.state.card_sender.start())
+    app.state.background_tasks.add(card_sender_task)
+    card_sender_task.add_done_callback(app.state.background_tasks.discard)
+
     logger.info("embry0_started")
     yield
 

@@ -199,6 +199,14 @@ ROWS: dict[str, dict[str, str]] = {
     },
     "agent_definitions": {},
     "provider_catalogue": {},
+    "question_cards": {
+        "id": "'qcard-00000000dee9'",
+        "subject_kind": "'pause'",
+        "subject_id": f"'{JOB}'",
+        "job_id": f"'{JOB}'",
+        "card": """'{"title": "Deep"}'""",
+        "channel": "'teams'",
+    },
     "settings_carried": {
         "key": "'local_models.max_runs'",
         "value": "'2'",
