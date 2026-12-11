@@ -136,25 +136,65 @@ LEDGER_ESCAPED_PIPES = r"""## Ledger
 | ID | Crack | Evidence | Grade | Seal |
 |---|---|---|---|---|
 | K-01 | The README names a flag the CLI does not take | `README.md:12`; `grep -rn "\-\-fast\|\-\-quick" src` prints nothing | hairline | Drop the flag from the README (small) |
-| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error; a cell ending in a backslash: `C:\\` | fracture | Return the error (small) |
+| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error; `grep "ok\\|saved" api` finds no check | fracture | Return the error (small) |
 """
 
 
 def test_an_escaped_pipe_stays_in_its_cell_and_the_columns_after_it_keep_their_place() -> None:
-    """GitHub's tables read ``\\|`` as a pipe inside the cell: a grep alternation quoted as evidence must not
-    shift the grade and the seal one column right, which made a hairline a medium crack with no seal."""
+    """GitHub's tables read a pipe right after a backslash as part of its cell, whatever precedes the backslash:
+    a grep alternation quoted as evidence must not shift the grade and the seal one column right, which made a
+    hairline a medium crack with no seal (#796)."""
     first, second = parse_ledger(LEDGER_ESCAPED_PIPES)
     assert first["grade"] == "hairline", f"the escaped pipe split the evidence cell: grade read as {first['grade']!r}"
     assert first["seal"] == "Drop the flag from the README (small)", f"the seal moved: {first['seal']!r}"
     assert r'"\-\-fast|\-\-quick"' in first["evidence"], f"the evidence lost its pipe: {first['evidence']!r}"
-    assert second["grade"] == "fracture" and second["evidence"].endswith(r"`C:\\`"), (
-        "an escaped backslash does not escape the pipe after it: that pipe still ends the cell"
+    assert second["grade"] == "fracture", (
+        rf"a pipe after \\ is still escaped, as GitHub reads it: grade read as {second['grade']!r}"
+    )
+    assert r'`grep "ok\|saved" api`' in second["evidence"], (
+        rf"the code span reads grep \"ok\|saved\" as GitHub renders it: {second['evidence']!r}"
     )
     fracture, hairline = crack_leads("acme/app", "", "job-1", LEDGER_ESCAPED_PIPES)
     assert (fracture.severity, fracture.data["grade"]) == ("medium", "fracture")
     assert (hairline.severity, hairline.data["seal"]) == ("low", "Drop the flag from the README (small)"), (
         "a hairline whose evidence quotes an escaped pipe is a low lead with its own seal, not a medium one"
     )
+
+
+LEDGER_UNESCAPED_PIPE = """## Ledger
+
+| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A worker leaks its child processes | `ps aux | grep worker` lists 40 after a day | hairline | Reap them (small) |
+| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error | fracture | Return the error (small) |
+"""
+
+
+def test_a_row_whose_cells_do_not_line_up_with_the_columns_is_dropped_and_logged() -> None:
+    """An unescaped pipe inside a code span splits the cell, as GitHub's tables do: every column after it slides
+    right, so the grade would be read from the evidence (#796). Such a row is dropped, and the log says so."""
+    with capture_logs() as logs:
+        rows = parse_ledger(LEDGER_UNESCAPED_PIPE)
+    assert [row["id"] for row in rows] == ["K-02"], (
+        f"a row with more cells than the ledger has columns is no crack: {[(r['id'], r['grade']) for r in rows]}"
+    )
+    skipped = [entry for entry in logs if entry["event"] == "scout_ledger_row_skipped"]
+    assert [(e["row"], e["cells"], e["columns"]) for e in skipped] == [("K-01", 6, 5)], skipped
+
+
+def test_markdown_escapes_read_as_github_renders_them_outside_code_spans_only() -> None:
+    r"""A model escapes Markdown in a cell (``my\_mod.py``): the path is ``my_mod.py``, not ``_mod.py``. Inside a
+    code span a backslash is itself."""
+    ledger = r"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A helper swallows errors | my\_mod.py:7 catches \*every\* error; `re.split("a\_b")` | fracture | Re-raise (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert row["evidence"] == r'my_mod.py:7 catches *every* error; `re.split("a\_b")`', (
+        f"backslash escapes are read outside code spans and kept inside them: {row['evidence']!r}"
+    )
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.paths == ("my_mod.py",), f"the escaped underscore is part of the path: {lead.paths}"
 
 
 def test_cracks_become_leads_graded_by_severity_sized_by_their_seal_and_placed_by_their_files() -> None:
