@@ -204,6 +204,7 @@ ROWS: dict[str, dict[str, str]] = {
         "subject_kind": "'pause'",
         "subject_id": f"'{JOB}'",
         "job_id": f"'{JOB}'",
+        "recipient_key": "'chat:deep'",
         "card": """'{"title": "Deep"}'""",
         "channel": "'teams'",
     },

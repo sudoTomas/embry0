@@ -15,6 +15,7 @@ import importlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 
 from embry0.settings.layers import resolve
@@ -124,16 +125,30 @@ async def test_each_outcome_writes_only_a_card_being_sent(db_with_migrations: Da
     card_id = await cards.queue(_built(), channel="teams", recipient_person_id="per-ada")
     await cards.sent(card_id, conversation_ref="chat-000000000001", activity_id="m-1", now=NOW)
     assert (await _state(db, card_id))["state"] == "queued", "a card nobody claimed is not marked sent"
+    assert not await cards.begin_attempt(card_id, attempt_id="a-0", now=NOW), "nor is an attempt begun for it"
     await cards.claim(now=datetime.now(UTC), limit=1)
+    assert await cards.begin_attempt(card_id, attempt_id="a-1", now=NOW)
+    row = await _state(db, card_id)
+    assert (row["attempt_id"], row["attempts"]) == ("a-1", 1), "an attempt is recorded, and counted, before the send"
     await cards.failed_attempt(card_id, error="503", retry_at=NOW + timedelta(seconds=20), now=NOW)
     row = await _state(db, card_id)
-    assert (row["state"], row["attempts"], row["failing_since"], row["last_error"]) == ("queued", 1, NOW, "503")
+    assert (row["state"], row["attempts"], row["failing_since"], row["last_error"], row["attempt_id"]) == (
+        "queued",
+        1,
+        NOW,
+        "503",
+        None,
+    ), "a failed send is counted once, when it began"
     await cards.claim(now=NOW + timedelta(seconds=20), limit=1)
     await cards.failed_attempt(
-        card_id, error="429", retry_at=NOW + timedelta(minutes=1), now=NOW + timedelta(seconds=20)
+        card_id, error="handling failed", retry_at=NOW + timedelta(minutes=1), now=NOW + timedelta(seconds=20)
     )
-    assert (await _state(db, card_id))["failing_since"] == NOW, "the run of failures keeps its first time"
+    row = await _state(db, card_id)
+    assert (row["attempts"], row["failing_since"]) == (2, NOW), (
+        "a card whose handling failed before any send is counted too, and the run of failures keeps its first time"
+    )
     await cards.claim(now=NOW + timedelta(minutes=1), limit=1)
+    await cards.begin_attempt(card_id, attempt_id="a-3", now=NOW)
     later = NOW + timedelta(minutes=2)
     await cards.sent(card_id, conversation_ref="chat-000000000001", activity_id="m-1", now=later)
     row = await _state(db, card_id)
@@ -144,19 +159,75 @@ async def test_each_outcome_writes_only_a_card_being_sent(db_with_migrations: Da
         None,
         3,
     ), "a send that worked clears the run of failures"
+    assert row["attempt_id"] is None, "and its attempt"
     with pytest.raises(ValueError, match="not 'sent'"):
-        await cards.end_unsent(card_id, state="sent", error=None, now=NOW, attempted=False)
+        await cards.end_unsent(card_id, state="sent", error=None, now=NOW)
 
 
-async def test_a_card_a_stopped_sender_held_goes_back_in_the_queue(db_with_migrations: DatabasePool) -> None:
+async def test_a_card_a_stopped_sender_held_is_never_sent_twice(db_with_migrations: DatabasePool) -> None:
+    """A sender that stopped before it called the channel leaves a card that goes back in the queue as a failed
+    attempt; one that stopped mid-send leaves a card whose send may have landed, which is failed, not sent again."""
+    repo_module = _module("embry0.storage.repositories.question_cards")
     db = db_with_migrations
     await _people(db)
     cards = _cards(db)
-    card_id = await cards.queue(_built(), channel="teams", recipient_person_id="per-ada")
-    await cards.claim(now=datetime.now(UTC), limit=1)
-    assert await cards.requeue_stale(before=datetime.now(UTC) - timedelta(minutes=10), now=NOW) == 0
-    assert await cards.requeue_stale(before=datetime.now(UTC) + timedelta(seconds=1), now=NOW) == 1
-    assert (await _state(db, card_id))["state"] == "queued"
+    before = await cards.queue(_built("job-1"), channel="teams", recipient_person_id="per-ada")
+    during = await cards.queue(_built("job-2"), channel="teams", recipient_person_id="per-ada")
+    long_failing = await cards.queue(_built("job-3"), channel="teams", recipient_person_id="per-ada")
+    await db.execute(
+        "UPDATE question_cards SET failing_since = $2 WHERE id = $1", long_failing, NOW - timedelta(hours=2)
+    )
+    await cards.claim(now=datetime.now(UTC), limit=3)
+    await cards.begin_attempt(during, attempt_id="a-1", now=datetime.now(UTC))
+    fresh = await cards.recover_stale(
+        before=datetime.now(UTC) - timedelta(minutes=10), now=NOW, fail_before=NOW - timedelta(hours=1)
+    )
+    assert fresh == {"failed": 0, "requeued": 0}, "a claim younger than the lease is left alone"
+    done = await cards.recover_stale(
+        before=datetime.now(UTC) + timedelta(seconds=1), now=NOW, fail_before=NOW - timedelta(hours=1)
+    )
+    assert done == {"failed": 2, "requeued": 1}, done
+    requeued = await _state(db, before)
+    assert (requeued["state"], requeued["attempts"], requeued["failing_since"], requeued["last_error"]) == (
+        "queued",
+        1,
+        NOW,
+        repo_module.SENDER_STOPPED,
+    ), "stopped before the send: a failed attempt, tried again"
+    unknown = await _state(db, during)
+    assert (unknown["state"], unknown["last_error"], unknown["attempt_id"]) == (
+        "failed",
+        repo_module.OUTCOME_UNKNOWN,
+        None,
+    ), "stopped mid-send: the send may have landed, so it is not sent again"
+    assert (await _state(db, long_failing))["state"] == "failed", "an hour of failed attempts fails it"
+
+
+async def test_the_live_set_is_as_the_repository_says(db_with_migrations: DatabasePool) -> None:
+    """Each state of a question card and of an information card: a second card of its subject to its recipient is
+    refused exactly while the repository's is_live says the first is live."""
+    repo_module = _module("embry0.storage.repositories.question_cards")
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    info = _module("embry0.interactive.builders.info")
+    builders = _module("embry0.interactive.builders")
+    wrong: list[str] = []
+    for kind in ("pause", "info"):
+        for state in repo_module.STATES:
+            built = (
+                builders.build(
+                    info.AccountWaitNotice(job_id=f"j-{state}", repo="a/b", title="t", provider="p", reason="r")
+                )
+                if kind == "info"
+                else _built(f"j-{state}")
+            )
+            first = await cards.queue(built, channel="teams", recipient_person_id="per-ada")
+            await db.execute("UPDATE question_cards SET state = $2 WHERE id = $1", first, state)
+            second = await cards.queue(built, channel="teams", recipient_person_id="per-ada")
+            if (second is None) != repo_module.is_live(kind, state):
+                wrong.append(f"{kind}/{state}")
+    assert wrong == [], f"the index and is_live disagree on: {wrong}"
 
 
 async def test_the_conversations_a_sender_reads_and_marks(db_with_migrations: DatabasePool) -> None:
@@ -206,3 +277,91 @@ async def test_a_dry_run_end_to_end_stores_the_card_as_built(db_with_migrations:
         )
     card = _module("embry0.interactive.card").Card.model_validate((await _state(db, ada))["card"])
     assert card == built.card, "the stored card reads back as it was built"
+
+
+async def _delivered(cards: Any, card_id: str, conversation_ref: str) -> None:
+    """``card_id`` claimed and sent to ``conversation_ref``, as the sender records a send that worked."""
+    claimed = [r["id"] for r in await cards.claim(now=datetime.now(UTC) + timedelta(seconds=1), limit=50)]
+    assert card_id in claimed, f"{card_id} was due"
+    await cards.sent(card_id, conversation_ref=conversation_ref, activity_id="m-1", now=NOW)
+
+
+async def test_a_sent_card_keeps_its_subject_live_for_its_person(db_with_migrations: DatabasePool) -> None:
+    """Sending a card records the conversation it went to; the card stays the one live card of its subject for its
+    person, so the same subject queued again is not a second one."""
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    first = await cards.queue(_built(), channel="teams", recipient_person_id="per-ada")
+    await _delivered(cards, first, "chat-000000000001")
+    assert await cards.queue(_built(), channel="teams", recipient_person_id="per-ada") is None, (
+        "a card already sent to ada is live: the same subject queued for her again is not a second live card"
+    )
+
+
+async def test_a_reminder_waits_for_its_original_to_leave_the_live_set(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    first = await cards.queue(_built(), channel="teams", recipient_person_id="per-ada")
+    await _delivered(cards, first, "chat-000000000001")
+    assert await cards.queue(_built(), channel="teams", recipient_person_id="per-ada", reminder_of=first) is None, (
+        "a reminder is queued only once its original has left the live set"
+    )
+    await db.execute("UPDATE question_cards SET state = 'superseded' WHERE id = $1", first)
+    assert await cards.queue(_built(), channel="teams", recipient_person_id="per-ada", reminder_of=first), (
+        "once its original is superseded, the reminder is queued"
+    )
+
+
+async def test_deleting_people_or_chats_never_fails_on_their_cards(db_with_migrations: DatabasePool) -> None:
+    """Two people, and two chats, each with a live card about one subject: deleting all four rows succeeds, and the
+    cards stay."""
+    db = db_with_migrations
+    await _people(db)
+    await db.execute(
+        "INSERT INTO chat_conversations (id, channel, kind, name, conversation_id, state) VALUES "
+        "('chat-00000000000a', 'teams', 'group', 'room-a', '19:a@thread', 'active'), "
+        "('chat-00000000000b', 'teams', 'group', 'room-b', '19:b@thread', 'active')"
+    )
+    cards = _cards(db)
+    for person in ("per-ada", "per-bob"):
+        assert await cards.queue(_built(), channel="teams", recipient_person_id=person)
+    for chat in ("chat-00000000000a", "chat-00000000000b"):
+        assert await cards.queue(_built(), channel="teams", conversation_ref=chat)
+    try:
+        await db.execute("DELETE FROM people WHERE id IN ('per-ada', 'per-bob')")
+        await db.execute("DELETE FROM chat_conversations WHERE id IN ('chat-00000000000a', 'chat-00000000000b')")
+    except asyncpg.UniqueViolationError as exc:
+        pytest.fail(f"deleting a person or a chat failed on the cards it had: {exc}")
+    assert await db.fetchval("SELECT count(*) FROM question_cards WHERE state = 'queued'") == 4, "the cards stay"
+
+
+async def test_an_information_card_leaves_the_live_set_once_sent(db_with_migrations: DatabasePool) -> None:
+    """An information card has no button, so nothing ever answers it: once sent, the next notice about the same
+    subject to the same chat is a card of its own. A question card sent there is not."""
+    db = db_with_migrations
+    await _people(db)
+    await db.execute(
+        "INSERT INTO chat_conversations (id, channel, kind, name, conversation_id, state) "
+        "VALUES ('chat-00000000000a', 'teams', 'group', 'room-a', '19:a@thread', 'active')"
+    )
+    cards = _cards(db)
+    builders = _module("embry0.interactive.builders")
+    info = _module("embry0.interactive.builders.info")
+    notice = builders.build(
+        info.AccountWaitNotice(job_id="job-1", repo="acme/widgets", title="Fix", provider="Claude", reason="rate")
+    )
+    first = await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a")
+    assert await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a") is None, (
+        "while the first notice waits to be sent it is the live one"
+    )
+    await _delivered(cards, first, "chat-00000000000a")
+    assert await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a"), (
+        "a sent information card is not live: the next notice about the same job is sent"
+    )
+    question = await cards.queue(_built(), channel="teams", conversation_ref="chat-00000000000a")
+    await _delivered(cards, question, "chat-00000000000a")
+    assert await cards.queue(_built(), channel="teams", conversation_ref="chat-00000000000a") is None, (
+        "a sent question card stays live until it is answered or ends"
+    )

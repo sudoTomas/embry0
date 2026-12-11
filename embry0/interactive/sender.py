@@ -9,17 +9,27 @@ go to one conversation at once:
 
 - a card past its expiry is ``expired``, unsent, and one whose stored card
   this release does not read is ``failed``;
-- with ``dry_run`` on, a card is stored ``dry_run`` and logged, and nothing is sent;
-- a card whose person has no conversation with the bot yet, or whose channel
-  is not set up here, waits, and is looked at again later;
+- with ``dry_run`` on, a card is stored ``dry_run`` and logged by its id,
+  kind, subject and counts, and nothing is sent;
+- a card whose person has no conversation with the bot yet, whose channel is
+  not set up here, or whose named approvers none of whom can be reached yet,
+  waits, and is looked at again 10 minutes later;
 - a card whose person removed the app, or whose chat removed the bot, is
   ``undeliverable``, and so is one whose person or chat is gone;
 - otherwise it is sent through its channel: ``sent``, with the platform's
-  id of the message. A channel that is busy or failing (:class:`RetryLater`,
-  or any error it did not name) is tried again later, after exponential
-  backoff with jitter or the wait the platform named, and an hour of failed
-  sends fails the card. A card the platform finds too large is sent once
-  more without its images and with a shorter body.
+  id of the message.
+
+A send is recorded before the channel is called (``attempt_id``), and is
+given 30 seconds. One the channel refuses for now (:class:`RetryLater`), or
+that fails or times out, is tried again after exponential backoff with
+jitter, from 10 seconds up to 10 minutes, or after the wait the platform
+named; an hour of failures fails the card. A card the platform finds too
+large is sent once more without its images and with a shorter body. A card
+whose handling fails before any send counts as a failed attempt, so it ends
+too. After a send that worked, the write of its outcome is tried 3 times. A
+card a sender claimed and left for 10 minutes (it stopped) is failed if its
+send was under way, since the send may have reached the chat, and otherwise
+goes back in the queue as a failed attempt.
 
 While ``enabled`` is false a tick sends nothing, and queued cards wait.
 """
@@ -28,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -39,7 +50,7 @@ from pydantic import ValidationError
 
 from embry0.interactive.builders import BuiltCard
 from embry0.interactive.card import Card
-from embry0.interactive.channel import Address, ChannelError, InteractiveChannel, TooLarge, Undeliverable
+from embry0.interactive.channel import Address, ChannelError, Delivery, InteractiveChannel, TooLarge, Undeliverable
 from embry0.settings.layers import PerRepository
 from embry0.settings.sections.question_cards import QuestionCardsSettings
 
@@ -49,15 +60,22 @@ logger = structlog.get_logger(__name__)
 POLL_SECONDS: Final = 5.0
 #: The most cards one tick claims.
 BATCH: Final = 50
-#: A card claimed this long ago and never finished was claimed by a sender that stopped: it goes back in the queue.
+#: A card claimed this long ago and never finished was claimed by a sender that stopped.
 SENDING_LEASE: Final = timedelta(minutes=10)
-#: How long a card that cannot be sent yet (no conversation, no channel) waits before it is looked at again.
+#: How long a card that cannot be sent yet (no conversation, no channel, no approver reachable) waits before it is
+#: looked at again.
 WAIT_RECHECK: Final = timedelta(minutes=10)
-#: How long a run of failed sends lasts before the card fails.
+#: How long a run of failed attempts lasts before the card fails.
 FAIL_AFTER: Final = timedelta(hours=1)
 #: The first retry's delay, doubled for each attempt after it up to :data:`RETRY_MAX`, before jitter.
 RETRY_BASE: Final = timedelta(seconds=10)
 RETRY_MAX: Final = timedelta(minutes=10)
+#: How long one send may take before it is abandoned and tried again.
+SEND_TIMEOUT: Final = timedelta(seconds=30)
+#: How many times the outcome of a send that worked is written before the sender gives up on it.
+OUTCOME_WRITE_TRIES: Final = 3
+#: The pause between those writes.
+OUTCOME_WRITE_PAUSE: Final = timedelta(seconds=1)
 
 
 class _Cards(Protocol):
@@ -73,14 +91,13 @@ class _Cards(Protocol):
         conn: asyncpg.Connection | None = ...,
     ) -> str | None: ...
     async def claim(self, *, now: datetime, limit: int) -> list[dict[str, Any]]: ...
-    async def requeue_stale(self, *, before: datetime, now: datetime) -> int: ...
+    async def recover_stale(self, *, before: datetime, now: datetime, fail_before: datetime) -> dict[str, int]: ...
+    async def begin_attempt(self, card_id: str, *, attempt_id: str, now: datetime) -> bool: ...
     async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> None: ...
     async def dry_run(self, card_id: str, *, conversation_ref: str | None, now: datetime) -> None: ...
     async def failed_attempt(self, card_id: str, *, error: str, retry_at: datetime, now: datetime) -> None: ...
     async def wait(self, card_id: str, *, why: str, until: datetime, now: datetime) -> None: ...
-    async def end_unsent(
-        self, card_id: str, *, state: str, error: str | None, now: datetime, attempted: bool
-    ) -> None: ...
+    async def end_unsent(self, card_id: str, *, state: str, error: str | None, now: datetime) -> None: ...
 
 
 class _Conversations(Protocol):
@@ -99,6 +116,10 @@ class _Where:
     final: bool = False
 
 
+async def _pause(delay: float) -> None:
+    await asyncio.sleep(delay)
+
+
 @dataclass
 class CardSender:
     #: The ``question_cards`` section of the current snapshot, read at the top of every tick and every enqueue:
@@ -111,6 +132,10 @@ class CardSender:
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     #: A number in [0, 1) for each retry's jitter.
     jitter: Callable[[], float] = field(default=random.random)
+    #: How the sender waits between writes of an outcome.
+    sleep: Callable[[float], Awaitable[None]] = field(default=_pause)
+    #: How long one send may take: :data:`SEND_TIMEOUT`.
+    send_timeout: timedelta = SEND_TIMEOUT
     _enabled: bool | None = field(default=None, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
@@ -125,7 +150,7 @@ class CardSender:
         conn: asyncpg.Connection | None = None,
     ) -> str | None:
         """Queue ``built`` for one person (``person_id``) or one chat (``conversation_ref``), on the deployment's
-        first channel; the card's id, or None when a live card of the same subject goes there already.
+        first channel; the card's id, or None when its subject's live card goes there already.
 
         ``conn`` writes it in the caller's transaction. ``approvers`` are the people a group card shows its
         buttons to (at most 60).
@@ -171,33 +196,39 @@ class CardSender:
         if not section.enabled:
             return done
         now = self.clock()
-        stale = await self.cards.requeue_stale(before=now - SENDING_LEASE, now=now)
-        if stale:
-            logger.warning("question_cards_requeued", count=stale, reason="claimed by a sender that stopped")
+        stale = await self.cards.recover_stale(before=now - SENDING_LEASE, now=now, fail_before=now - FAIL_AFTER)
+        if any(stale.values()):
+            logger.warning("question_cards_recovered", reason="claimed by a sender that stopped", **stale)
         for row in await self.cards.claim(now=now, limit=BATCH):
             try:
                 outcome = await self._one(row, section)
-            except Exception:
-                # The card stays claimed, and goes back in the queue once its claim is stale; the others go on.
-                logger.warning("question_card_send_error", card_id=row.get("id"), exc_info=True)
-                outcome = "error"
+            except Exception as exc:  # noqa: BLE001 - one card's failure is a failed attempt; the others go on
+                logger.warning("question_card_handling_failed", card_id=row.get("id"), exc_info=True)
+                outcome = await self._failed_handling(row, exc)
             done[outcome] = done.get(outcome, 0) + 1
         return done
+
+    async def _failed_handling(self, row: Mapping[str, Any], exc: Exception) -> str:
+        """A card whose handling raised is a failed attempt, so it ends after an hour of them; when even that cannot
+        be written, it stays claimed and the stale recovery counts it."""
+        try:
+            return await self._retry(row, exc)
+        except Exception:  # noqa: BLE001 - the recovery of stale claims takes it from here
+            logger.warning("question_card_attempt_unrecorded", card_id=row.get("id"), exc_info=True)
+            return "error"
 
     async def _one(self, row: Mapping[str, Any], section: QuestionCardsSettings) -> str:
         card_id = str(row["id"])
         now = self.clock()
         expires_at = row.get("expires_at")
         if isinstance(expires_at, datetime) and expires_at <= now:
-            await self.cards.end_unsent(card_id, state="expired", error=None, now=now, attempted=False)
+            await self.cards.end_unsent(card_id, state="expired", error=None, now=now)
             return "expired"
         try:
             card = Card.model_validate(row["card"])
         except ValidationError:
             # A stored card this release does not read can never be sent: say so once, rather than every tick.
-            await self.cards.end_unsent(
-                card_id, state="failed", error="the stored card does not read", now=now, attempted=False
-            )
+            await self.cards.end_unsent(card_id, state="failed", error="the stored card does not read", now=now)
             logger.warning("question_card_unreadable", card_id=card_id)
             return "failed"
         where = await self._where(row)
@@ -211,15 +242,17 @@ class CardSender:
                 subject_kind=row["subject_kind"],
                 subject_id=row["subject_id"],
                 channel=row["channel"],
-                person_id=row.get("recipient_person_id"),
-                conversation_ref=where.address.conversation_ref if where.address else row.get("conversation_ref"),
-                not_reachable=where.why or None,
-                card=card.model_dump(mode="json"),
+                reachable=where.address is not None,
+                options=len(card.options),
+                items=len(card.items),
+                facts=len(card.facts),
+                images=len(card.images),
+                links=len(card.links),
             )
             return "dry_run"
         if where.address is None:
             if where.final:
-                await self.cards.end_unsent(card_id, state="undeliverable", error=where.why, now=now, attempted=False)
+                await self.cards.end_unsent(card_id, state="undeliverable", error=where.why, now=now)
                 return "undeliverable"
             await self.cards.wait(card_id, why=where.why, until=now + WAIT_RECHECK, now=now)
             return "waiting"
@@ -230,46 +263,75 @@ class CardSender:
             return "waiting"
         return await self._send(row, card, where.address, channel)
 
+    async def _send_once(self, channel: InteractiveChannel, card: Card, address: Address, card_id: str) -> Delivery:
+        """One attempt, recorded before the channel is called and given ``send_timeout``."""
+        attempt_id = f"{card_id}.{secrets.token_hex(6)}"
+        if not await self.cards.begin_attempt(card_id, attempt_id=attempt_id, now=self.clock()):
+            raise RuntimeError("the card is not being sent any more")
+        try:
+            return await asyncio.wait_for(
+                channel.send(card, address, card_id=card_id, attempt_id=attempt_id),
+                timeout=self.send_timeout.total_seconds(),
+            )
+        except TimeoutError:
+            seconds = self.send_timeout.total_seconds()
+            raise TimeoutError(f"the send took longer than {seconds:g} seconds") from None
+
     async def _send(self, row: Mapping[str, Any], card: Card, address: Address, channel: InteractiveChannel) -> str:
         card_id = str(row["id"])
         try:
             try:
-                delivery = await channel.send(card, address)
+                delivery = await self._send_once(channel, card, address, card_id)
             except TooLarge:
                 logger.info("question_card_too_large", card_id=card_id, channel=channel.name)
                 try:
-                    delivery = await channel.send(card.shrunk(), address)
+                    delivery = await self._send_once(channel, card.shrunk(), address, card_id)
                 except TooLarge as again:
-                    now = self.clock()
-                    await self.cards.end_unsent(card_id, state="failed", error=again.reason, now=now, attempted=True)
+                    await self.cards.end_unsent(card_id, state="failed", error=again.reason, now=self.clock())
                     logger.warning("question_card_failed", card_id=card_id, reason=again.reason)
                     return "failed"
         except Undeliverable as exc:
             now = self.clock()
             gone = "uninstalled_by_user" if address.kind == "personal" else "removed"
             await self.conversations.mark_gone(address.conversation_ref, state=gone, now=now)
-            await self.cards.end_unsent(card_id, state="undeliverable", error=exc.reason, now=now, attempted=True)
+            await self.cards.end_unsent(card_id, state="undeliverable", error=exc.reason, now=now)
             logger.info("question_card_undeliverable", card_id=card_id, conversation_ref=address.conversation_ref)
             return "undeliverable"
         except Exception as exc:  # noqa: BLE001 - any other failure is a send to try again
             return await self._retry(row, exc)
-        now = self.clock()
-        await self.cards.sent(
-            card_id, conversation_ref=address.conversation_ref, activity_id=delivery.message_id, now=now
-        )
-        logger.info("question_card_sent", card_id=card_id, channel=channel.name)
-        return "sent"
+        return await self._record_sent(card_id, address, delivery)
+
+    async def _record_sent(self, card_id: str, address: Address, delivery: Delivery) -> str:
+        """Write a send that worked. A write that fails is tried again; one that never lands leaves the attempt
+        recorded with no outcome, which the stale recovery fails rather than sending the card again."""
+        for attempt in range(1, OUTCOME_WRITE_TRIES + 1):
+            try:
+                await self.cards.sent(
+                    card_id,
+                    conversation_ref=address.conversation_ref,
+                    activity_id=delivery.message_id,
+                    now=self.clock(),
+                )
+            except Exception:  # noqa: BLE001 - tried again, then left to the stale recovery
+                logger.warning("question_card_outcome_write_failed", card_id=card_id, attempt=attempt, exc_info=True)
+                if attempt < OUTCOME_WRITE_TRIES:
+                    await self.sleep(OUTCOME_WRITE_PAUSE.total_seconds())
+                continue
+            logger.info("question_card_sent", card_id=card_id, channel=address.channel)
+            return "sent"
+        logger.error("question_card_outcome_unrecorded", card_id=card_id, reason="sent, but its outcome never wrote")
+        return "unrecorded"
 
     async def _retry(self, row: Mapping[str, Any], exc: Exception) -> str:
         card_id = str(row["id"])
         now = self.clock()
-        reason = exc.reason if isinstance(exc, ChannelError) else f"{type(exc).__name__} while sending"
+        reason = exc.reason if isinstance(exc, ChannelError) else (str(exc) or type(exc).__name__)
         if not isinstance(exc, ChannelError):
-            logger.warning("question_card_send_error", card_id=card_id, exc_info=True)
+            reason = f"{type(exc).__name__}: {reason}" if str(exc) else reason
         since = row.get("failing_since")
         started = since if isinstance(since, datetime) else now
         if now - started >= FAIL_AFTER:
-            await self.cards.end_unsent(card_id, state="failed", error=reason, now=now, attempted=True)
+            await self.cards.end_unsent(card_id, state="failed", error=reason, now=now)
             logger.warning("question_card_failed", card_id=card_id, reason=reason)
             return "failed"
         await self.cards.failed_attempt(card_id, error=reason, retry_at=now + self._delay(row, exc), now=now)
@@ -306,6 +368,17 @@ class CardSender:
         users: dict[str, str] = {}
         if found["kind"] == "group" and approvers:
             users = await self.conversations.platform_users(approvers, channel=channel)
+            if not users:
+                # Shown with no approver's view, the card's buttons would be everyone's in the chat: it waits.
+                logger.warning("question_card_no_approver_reachable", card_id=row.get("id"), approvers=len(approvers))
+                return _Where(None, f"none of its {len(approvers)} approvers can be reached in {channel} yet")
+            if len(users) < len(approvers):
+                logger.info(
+                    "question_card_approvers_unreachable",
+                    card_id=row.get("id"),
+                    approvers=len(approvers),
+                    reachable=len(users),
+                )
         return _Where(
             Address(
                 conversation_ref=str(found["id"]),

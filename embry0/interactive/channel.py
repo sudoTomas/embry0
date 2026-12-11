@@ -2,10 +2,18 @@
 
 A channel sends a :class:`~embry0.interactive.card.Card` to an
 :class:`Address`, edits a card it sent, and reads what a person did: a press
-is an :class:`Action`, and anything else the platform tells the bot (an
+is an :class:`Action`; a group chat asking for one person's own view of a
+card (the approvers' buttons, Teams' ``embry0.view`` refresh) is a
+:class:`ViewRequest`; and anything else the platform tells the bot (an
 install, a removal, the bot added to or removed from a chat) is a
 :class:`ChannelEvent`. The platform's adapter turns its own requests into
 these, after its own authentication (:class:`VerifiedRequest`).
+
+Every send names the card's id, which the platform's card data carries back
+on a press (``{card: <id>, choice: <id>}``) and which a card's image tokens
+are minted for, and the attempt's id, the same for nothing else: a platform
+that takes a client key for a message can be given it, so a send repeated
+under one attempt is one message.
 
 A send that fails raises one of the :class:`ChannelError` kinds, so the
 outbox (:mod:`embry0.interactive.sender`) decides what happens next without
@@ -45,7 +53,11 @@ class Capabilities:
 
 @dataclass(frozen=True)
 class Address:
-    """Where a card goes: one row of ``chat_conversations``, as the channel reaches it."""
+    """Where a card goes: one row of ``chat_conversations``, as the channel reaches it.
+
+    ``view_users`` empty means the card names no approvers, so everyone in a group sees its buttons. A card that
+    names approvers is never sent with none of them reachable (the sender holds it instead).
+    """
 
     #: The ``chat_conversations`` row's id.
     conversation_ref: str
@@ -63,8 +75,9 @@ class Address:
 
 @dataclass(frozen=True)
 class Delivery:
-    """A card the channel sent: where it went, and the platform's id of the message, to edit it by."""
+    """A card the channel sent: which card, where it went, and the platform's id of the message, to edit it by."""
 
+    card_id: str
     address: Address
     message_id: str
 
@@ -87,6 +100,18 @@ class Action:
     delivery: Delivery
     item_id: str | None = None
     note: str = ""
+
+
+@dataclass(frozen=True)
+class ViewRequest:
+    """A group chat asking for one person's own view of a card it shows: an approver's buttons on a merge approval.
+
+    The answer is that person's view; nothing is applied.
+    """
+
+    card_id: str
+    actor: PlatformIdentity
+    delivery: Delivery
 
 
 @dataclass(frozen=True)
@@ -145,14 +170,18 @@ class InteractiveChannel(Protocol):
     name: str
     capabilities: Capabilities
 
-    async def send(self, card: Card, to: Address) -> Delivery:
-        """Send ``card`` to ``to``; the delivery names the message, to edit it by. Raises a :class:`ChannelError`."""
+    async def send(self, card: Card, to: Address, *, card_id: str, attempt_id: str) -> Delivery:
+        """Send ``card``, the card ``card_id``, to ``to``; the delivery names the message, to edit it by.
+
+        ``attempt_id`` names this attempt: a platform that takes a client key for a message is given it. Raises a
+        :class:`ChannelError`.
+        """
         ...
 
     async def update(self, delivery: Delivery, card: Card, view: View) -> None:
-        """Edit the card ``delivery`` names in place, to show ``card`` as ``view``."""
+        """Edit the card ``delivery`` names (its ``card_id``, its message) in place, to show ``card`` as ``view``."""
         ...
 
-    def parse_action(self, request: VerifiedRequest) -> Action | ChannelEvent:
+    def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent:
         """What a person did, from a request the adapter verified."""
         ...

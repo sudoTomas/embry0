@@ -5394,8 +5394,18 @@ deliverable under an "Assumptions" heading.$seed$
         # chat, whose card data carries ids only); items are a digest's rows,
         # each with its own subject and state. failing_since is when the
         # current run of failed sends began: an hour of them fails the card.
-        # One live card per subject, person and chat. A deleted person's
-        # cards stay, without them: one still queued is then undeliverable.
+        # attempt_id names the send in flight, written before the channel is
+        # called, so a sender that stopped mid-send is told from one that
+        # stopped before it.
+        #
+        # One live card per subject and recipient. The recipient is
+        # recipient_key, written once at enqueue (person:<id> or chat:<ref>):
+        # recipient_person_id and conversation_ref change after it (a send
+        # records its conversation; a deleted person or chat sets them NULL),
+        # so a key built on them would let a sent card's subject be queued
+        # again, and make a person's delete collide two cards into one key.
+        # An information card has no button, so once sent it leaves the live
+        # set: the next notice about its subject is a card of its own.
         """
         CREATE TABLE IF NOT EXISTS question_cards (
             id                    TEXT PRIMARY KEY CHECK (id ~ '^qcard-[0-9a-f]{12}$'),
@@ -5404,6 +5414,7 @@ deliverable under an "Assumptions" heading.$seed$
             job_id                TEXT,
             decision_id           TEXT,
             repo                  TEXT,
+            recipient_key         TEXT NOT NULL CHECK (recipient_key ~ '^(person|chat):[^:[:space:]]+$'),
             recipient_person_id   TEXT REFERENCES people (id) ON DELETE SET NULL,
             conversation_ref      TEXT REFERENCES chat_conversations (id) ON DELETE SET NULL,
             approvers             TEXT[] NOT NULL DEFAULT '{}' CHECK (cardinality(approvers) <= 60),
@@ -5419,6 +5430,7 @@ deliverable under an "Assumptions" heading.$seed$
             attempts              INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
             next_attempt_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
             failing_since         TIMESTAMPTZ,
+            attempt_id            TEXT,
             last_error            TEXT,
             sent_at               TIMESTAMPTZ,
             expires_at            TIMESTAMPTZ,
@@ -5433,8 +5445,8 @@ deliverable under an "Assumptions" heading.$seed$
             updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
         );
         CREATE UNIQUE INDEX IF NOT EXISTS uq_question_cards_live
-            ON question_cards (subject_kind, subject_id, recipient_person_id, conversation_ref) NULLS NOT DISTINCT
-            WHERE state IN ('queued', 'sending', 'sent', 'answered');
+            ON question_cards (subject_kind, subject_id, recipient_key)
+            WHERE state IN ('queued', 'sending') OR (state IN ('sent', 'answered') AND subject_kind <> 'info');
         CREATE INDEX IF NOT EXISTS idx_question_cards_due ON question_cards (next_attempt_at, created_at)
             WHERE state = 'queued';
         CREATE INDEX IF NOT EXISTS idx_question_cards_subject ON question_cards (subject_kind, subject_id);
@@ -5445,6 +5457,10 @@ deliverable under an "Assumptions" heading.$seed$
             '[{id, label, action, value}]: the buttons sent and what each does; never sent to the chat';
         COMMENT ON COLUMN question_cards.failing_since IS
             'when the current run of failed sends began; NULL after a send that worked. An hour of failures fails the card';
+        COMMENT ON COLUMN question_cards.recipient_key IS
+            'person:<person id> or chat:<chat_conversations id>, written at enqueue and never changed: the key of one live card per subject and recipient';
+        COMMENT ON COLUMN question_cards.attempt_id IS
+            'the send in flight, written before the channel is called and cleared by its outcome; set on a card whose sender stopped, it means the send may have landed';
         """,
     ),
 ]

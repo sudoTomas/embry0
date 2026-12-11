@@ -2,10 +2,12 @@
 
 Every tier is off, and so is the master switch, until an operator turns them
 on. Each tier is its own top-level key, so a layer that turns one on need not
-restate the others; the keys each layer may set are the spec's table. A
-repository's layer can turn a tier off, but turns nothing on while the
-deployment's switch is off. The section is read through the catalog, so each
-test fails with its own message on a tree that has none.
+restate the others; the keys each layer may set are the spec's table. The
+deployment's switch is required for any tier; with it on, an organization's
+or a repository's layer turns a tier on or off for its own scope. A tier is
+read only through ``tier_on``, which applies the switch: reading the field is
+refused. The section is read through the catalog, so each test fails with
+its own message on a tree that has none.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ def test_nothing_is_sent_until_an_operator_turns_it_on() -> None:
     defaults = _section().defaults()
     assert defaults.enabled is False, "the master switch is off by default"
     assert defaults.dry_run is False
-    assert {tier: getattr(defaults, tier) for tier in TIERS} == dict.fromkeys(TIERS, False), "every tier is off"
+    assert {tier: defaults.model_dump()[tier] for tier in TIERS} == dict.fromkeys(TIERS, False), "every tier is off"
     assert defaults.channels == ("teams",), "Teams is the channel there is"
     assert (defaults.group, defaults.approval_group) == ("", ""), "no chat takes cards until one is named"
     assert (defaults.send_blocking_outside_hours, defaults.remind_hours) == (True, 24.0)
@@ -71,16 +73,32 @@ def test_each_tier_is_its_own_top_level_switch() -> None:
     )
 
 
-def test_a_tier_sends_only_under_the_deployment_s_switch() -> None:
+def test_a_tier_is_on_only_under_the_deployment_s_switch() -> None:
     section = _section()
-    off = resolve(section, {}, [("repo:acme/widgets", {"pauses": True})]).model
-    assert off.pauses is True and off.sends("pauses") is False, (
-        "a repository's layer turns nothing on while the deployment's switch is off"
+    off = resolve(section, {}, [("org:acme", {"pauses": True}), ("repo:acme/widgets", {"pauses": True})]).model
+    assert off.tier_on("pauses") is False, "while the deployment's switch is off, no layer turns a tier on"
+    assert off.model_dump()["pauses"] is True, "the layers' values are kept as they were written"
+    on = resolve(
+        section,
+        {"enabled": True},
+        [("org:acme", {"merge_approvals": True}), ("repo:acme/widgets", {"pauses": True})],
+    ).model
+    assert (on.tier_on("pauses"), on.tier_on("merge_approvals"), on.tier_on("offers")) == (True, True, False), (
+        "with the switch on, a repository's layer or an organization's turns a tier on for its own scope"
     )
-    on = resolve(section, {"enabled": True}, [("repo:acme/widgets", {"pauses": True})]).model
-    assert on.sends("pauses") is True, "under the switch, a repository's layer turns its tier on"
     out = resolve(section, {"enabled": True, "pauses": True}, [("repo:acme/widgets", {"pauses": False})]).model
-    assert out.sends("pauses") is False, "a repository's layer turns a tier off"
+    assert out.tier_on("pauses") is False, "and a repository's layer turns one off"
+
+
+def test_a_tier_is_never_read_without_the_switch() -> None:
+    """Reading a tier's field would skip the master switch, so it is refused; the stored keys read as usual."""
+    model = resolve(_section(), {"pauses": True}, []).model
+    for tier in TIERS:
+        with pytest.raises(AttributeError, match=rf"tier_on\('{tier}'\)"):
+            getattr(model, tier)
+    with pytest.raises(ValueError, match="not a tier"):
+        model.tier_on("enabled")
+    assert (model.model_dump()["pauses"], model.enabled, model.tier_on("pauses")) == (True, False, False)
 
 
 @pytest.mark.parametrize(

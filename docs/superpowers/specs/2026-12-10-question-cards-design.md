@@ -163,14 +163,23 @@ Non-goals:
   class InteractiveChannel(Protocol):
       name: str                                   # "teams"
       capabilities: Capabilities                  # max_options, note, images, group_views, edit, max_view_users
-      async def send(self, card: Card, to: Address) -> Delivery          # Delivery: conversation + message ref
+      async def send(self, card: Card, to: Address, *, card_id: str, attempt_id: str) -> Delivery
       async def update(self, delivery: Delivery, card: Card, view: str) -> None   # edit in place
-      def parse_action(self, request: VerifiedRequest) -> Action | ChannelEvent   # inbound, after auth
+      def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent   # inbound, after auth
   ```
 
-  An `Action` is a card id, an optional item id, a choice id, a note, the actor's platform identity (kind and
-  value), and the delivery it came from. A `ChannelEvent` covers installs, removals, and the bot being added to or
-  removed from a chat.
+  - **Ids.** `send` is told the card's id, which each button's data carries back (7.5) and which the card's image
+    tokens are minted for (section 11), and the attempt's id, which a platform that takes a client key for a
+    message can be given. A `Delivery` is the card's id, its `Address` and the platform's message id, so `update`
+    knows the card too.
+  - An `Action` is a card id, an optional item id, a choice id, a note, the actor's platform identity (kind and
+    value), and the delivery it came from.
+  - A `ViewRequest` is a group chat asking for one person's own view of a card (the `embry0.view` refresh, 7.5): the
+    card id, the person's platform identity and the delivery. It is answered with that person's view; nothing is
+    applied.
+  - A `ChannelEvent` covers installs, removals, and the bot being added to or removed from a chat.
+  - An `Address` whose `view_users` is empty names no approvers, so everyone in a group sees the buttons. A card
+    that names approvers none of whom can be reached is never sent: it waits (section 12).
 - **Teams** (`embry0/interactive/teams/`) consists of five parts:
   - a renderer, from `Card` to an Adaptive Card;
   - a Connector client;
@@ -288,7 +297,7 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
 | `enabled` | false | deployment | Master switch. While false nothing is sent; live cards are still kept true (edited on expiry or supersession). |
-| `dry_run` | false | deployment | Build, render and store each card, and log it. Send nothing. |
+| `dry_run` | false | deployment | Build, render and store each card, and log its id, kind, subject and counts (never its text or its recipient). Send nothing. |
 | `channels` | `[teams]` | deployment | The interactive channels to use, in order of preference per person. |
 | `agent_questions` | false | all | Card each blocking `ask_user` question. |
 | `pauses` | false | all | Card each pause. |
@@ -304,9 +313,12 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 
 - **Tiers:** each tier is its own top-level key, as the `background` section's switches are: a layer replaces a key
   whole, so a layer that turns one tier on must not restate the others (settings layers spec, L2).
-- **Layering:** a tier reads as on only while the deployment's `enabled` is true, whatever a layer sets: a repository
-  layer may turn a tier off, but turns nothing on while the deployment's switch is off. Nothing refuses the write;
-  it reads as off.
+- **Layering:** the deployment's `enabled` is required for any tier. While it is off, no tier is on anywhere,
+  whatever a layer sets. With it on, the deployment's document, an organization's layer or a repository's layer turns
+  a tier on or off for its own scope, the repository's winning for it: that is how step 4 turns a tier on for one
+  repository first. A tier is read only through `tier_on(tier)` on the section's values (as one repository reads
+  them, or the deployment), which applies the master switch; reading a tier's field is refused, so no reader can skip
+  the switch. Nothing refuses a layer's write, which is kept as written.
 - **Group names:** `group` and `approval_group` name a row of `chat_conversations` (section 7.4), not a raw
   platform id.
 
@@ -509,6 +521,8 @@ The presser sees the text and the card keeps its buttons.
   check refuses more.
 - When a group card has no named approvers (a blocking card for an ownerless job, D4), everyone sees the buttons.
   Authorization happens on press.
+- A card that names approvers none of whom can be reached is held (section 12), never sent as a card anyone in the
+  chat could answer.
 
 **Editing in place:** when a card's subject changes anywhere, embry0 updates the sent activity (`PUT`):
 - answered on the dashboard, by API, or by another approver;
@@ -590,6 +604,7 @@ the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the t
 | `subject_kind` | `input`, `pause`, `merge`, `ask`, `digest`, `info` |
 | `subject_id` | |
 | `job_id`, `decision_id`, `repo` | |
+| `recipient_key` | `person:<id>` or `chat:<ref>`, written at enqueue and never changed: the key of the live card. |
 | `recipient_person_id` | For direct cards. |
 | `conversation_ref` | FK to `chat_conversations`. |
 | `approvers` | The person ids for a group card. |
@@ -599,6 +614,7 @@ the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the t
 | `state` | `queued`, `sending`, `sent`, `answered`, `applied`, `apply_failed`, `timed_out`, `expired`, `superseded`, `withdrawn`, `refused`, `undeliverable`, `failed`, `dry_run` |
 | `channel`, `activity_id` | |
 | `attempts`, `next_attempt_at`, `last_error` | |
+| `attempt_id` | The send in flight, written before the channel is called and cleared by its outcome (section 12). |
 | `failing_since` | When the current run of failed sends began, cleared by a send that works: an hour of them fails the card (section 12). |
 | `sent_at`, `expires_at`, `answered_at`, `applied_at` | |
 | `choice_id`, `note`, `answered_by_person_id` | |
@@ -606,8 +622,11 @@ the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the t
 | `reminder_of` | |
 | `created_at`, `updated_at` | |
 
-A partial unique index on `(subject_kind, subject_id, recipient_person_id, conversation_ref)`, with `NULLS NOT
-DISTINCT`, covers the live states: `queued`, `sending`, `sent` and `answered`.
+A partial unique index on `(subject_kind, subject_id, recipient_key)` covers the live states: `queued`, `sending`,
+`sent` and `answered`, and for an information card only `queued` and `sending`, since nothing answers it once sent.
+The key is never built from `recipient_person_id` or `conversation_ref`: a send records its conversation, and
+deleting a person or a chat sets them NULL, so a key built on them would let a sent card's subject be queued again
+and make such a delete fail on two cards with one key.
 
 A deleted person's cards stay, without them (`ON DELETE SET NULL`); one still queued is then undeliverable. A
 `chat_conversations` row's id is `chat-<12hex>`; a deleted person's personal conversation stays, as an account no
@@ -672,8 +691,20 @@ person holds.
 
 - **Outbox:** the card row is written `queued` in the same transaction as the subject's change, where there is one.
   A worker renders and sends it. A crash leaves a queued row, never a question without a card.
-- **Retries:** section 7.3's rules. After an hour of failures the card goes `failed` and is counted. The delivery
-  state, attempts and last error are on the card row and shown on the dashboard.
+- **Attempts:** each send is recorded on the card row (`attempt_id`, counted in `attempts`) before the channel is
+  called, and given 30 seconds; a send that takes longer is abandoned and tried again. A card whose handling fails
+  before any send is a failed attempt too.
+- **Retries:** section 7.3's rules, with exponential backoff from 10 seconds, doubling to at most 10 minutes, and
+  jitter that takes up to half of each wait off; a wait the platform names (`Retry-After`) is honoured, up to an
+  hour. After an hour of failed attempts the card goes `failed` and is counted. The delivery state, attempts and last
+  error are on the card row and shown on the dashboard.
+- **Never twice:** after a send that worked, its outcome is written up to 3 times, a second apart. A card a sender
+  claimed and left for 10 minutes (it stopped) is `failed` when its send was under way, since it may have reached the
+  chat, and otherwise goes back in the queue as a failed attempt.
+- **Waiting:** a card with no conversation yet, no channel set up, or named approvers none of whom can be reached is
+  looked at again every 10 minutes, without a failed attempt. A group card's approvers who can be reached see their
+  own view; the others see the base view.
+- **The loop:** every 5 seconds, or at once when a card is queued, up to 50 cards a tick.
 - **Pacing:**
   - Blocking cards go out at once, unless `send_blocking_outside_hours` is false.
   - Offers follow the ask loop.

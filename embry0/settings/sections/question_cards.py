@@ -15,9 +15,16 @@ writes::
 Each tier is its own top-level key, never one object, because a layer
 replaces a field whole: an organization that turns pauses on must not restate
 the other tiers (spec 2026-10-29, L2). Every tier is off until an operator
-turns it on, and every key the master switch governs reads as off while
-``enabled`` is false, whatever a layer sets: a repository's layer can turn a
-tier off, but turns nothing on while the deployment's switch is off.
+turns it on.
+
+The deployment's ``enabled`` is required for any tier: while it is off, no
+tier is on anywhere, whatever a layer sets. With it on, the deployment's
+document, an organization's layer or a repository's layer turns a tier on or
+off for its own scope, so a tier can be turned on for one repository first.
+A tier is read only through :meth:`QuestionCardsSettings.tier_on`, which
+applies the master switch: reading the field itself is refused, so no reader
+can skip the switch. The document, the API and the layers read the stored
+keys as usual (``model_dump``).
 
 ``group`` and ``approval_group`` name a row of ``chat_conversations`` (the
 name an admin gave a chat the bot was added to), never a platform's own id.
@@ -25,7 +32,7 @@ name an admin gave a chat the bot was added to), never a platform's own id.
 
 from __future__ import annotations
 
-from typing import Final, Literal, get_args
+from typing import Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
@@ -43,6 +50,8 @@ TIERS: Final[tuple[Tier, ...]] = get_args(Tier)
 GROUP_NAME_PATTERN: Final = r"^[A-Za-z0-9_.-]*$"
 #: The longest a chat's name may be.
 GROUP_NAME_MAX: Final = 64
+#: Why reading a tier's field is refused.
+_TIER_READ: Final = "question_cards.{name} is read with tier_on({name!r}), under the master switch"
 #: The longest an hours key may be: a year.
 _MAX_HOURS: Final = 8760
 
@@ -133,13 +142,27 @@ class QuestionCardsSettings(SectionModel):
             raise ValueError("name each channel once")
         return value
 
-    def sends(self, tier: Tier) -> bool:
-        """Whether cards of ``tier`` are sent as these values read: the tier on, and the master switch on.
+    def __getattribute__(self, name: str) -> Any:
+        # A tier read on its own would skip the master switch: tier_on() is its one reading.
+        if name in TIERS:
+            raise AttributeError(_TIER_READ.format(name=name))
+        return super().__getattribute__(name)
 
-        ``enabled`` is the deployment's alone, so for a repository's values (``PerRepository.repo``) this is
-        its tier under the deployment's switch: a layer that turns a tier on sends nothing while it is off.
+    def __getattr__(self, name: str) -> Any:
+        # Python calls this once __getattribute__ refuses; pydantic's own would replace the refusal's words.
+        if name in TIERS:
+            raise AttributeError(_TIER_READ.format(name=name))
+        return super().__getattr__(name)  # type: ignore[misc]
+
+    def tier_on(self, tier: Tier) -> bool:
+        """Whether cards of ``tier`` are sent as these values read: the master switch on, and the tier on.
+
+        ``enabled`` is the deployment's alone, so for one repository's values (``PerRepository.repo``) this is
+        its tier, as its organization's and its own layer set it, under the deployment's switch.
         """
-        return self.enabled and bool(getattr(self, tier))
+        if tier not in TIERS:
+            raise ValueError(f"{tier!r} is not a tier of question cards: {', '.join(TIERS)}")
+        return bool(self.enabled) and bool(self.__dict__[tier])
 
 
 QUESTION_CARDS = Section(

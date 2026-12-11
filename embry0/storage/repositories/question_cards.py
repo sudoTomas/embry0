@@ -3,8 +3,13 @@
 A card is written ``queued`` by whoever asks the question, in the same
 transaction as its subject's change when there is one (``conn``), and the
 sender (:mod:`embry0.interactive.sender`) takes it from there: it claims a
-due card (``sending``), and records what became of it. One card per subject,
-person and chat is live (queued, sending, sent or answered) at a time.
+due card (``sending``), records the attempt before it calls the channel, and
+records what became of it.
+
+One card per subject and recipient is live at a time (:func:`is_live`). The
+recipient is ``recipient_key``, written once at enqueue: ``person:<id>`` or
+``chat:<ref>``. The columns a send or a delete changes later
+(``conversation_ref``, ``recipient_person_id``) are not part of the key.
 """
 
 from __future__ import annotations
@@ -19,9 +24,14 @@ import asyncpg
 from embry0.interactive.builders import BuiltCard
 from embry0.storage.database import DatabasePool
 
-#: The states a card is live in: waiting to be sent, being sent, sent and waiting for a press, or pressed and being
-#: applied. ``uq_question_cards_live`` allows one such card per subject, person and chat.
+#: The states a question card is live in: waiting to be sent, being sent, sent and waiting for a press, or pressed
+#: and being applied.
 LIVE_STATES: Final = ("queued", "sending", "sent", "answered")
+#: The states an information card is live in: it has no button, so once sent nothing is left to do with it.
+INFO_LIVE_STATES: Final = ("queued", "sending")
+#: ``uq_question_cards_live``'s predicate, as migration 168 writes it: an INSERT ... ON CONFLICT names it to use the
+#: index, so the two must say the same.
+LIVE_SQL: Final = "state IN ('queued', 'sending') OR (state IN ('sent', 'answered') AND subject_kind <> 'info')"
 #: Every state a card can be in (``question_cards.state``).
 STATES: Final = (
     *LIVE_STATES,
@@ -38,6 +48,24 @@ STATES: Final = (
 )
 #: The states the sender ends a card it could not send in.
 UNSENT_ENDS: Final = ("expired", "undeliverable", "failed")
+#: Why a card whose sender stopped mid-send is failed rather than sent again.
+OUTCOME_UNKNOWN: Final = (
+    "a send was attempted and its outcome is unknown: it may have reached the chat, so it is not sent again"
+)
+#: Why a card whose sender stopped before it called the channel goes back in the queue.
+SENDER_STOPPED: Final = "its sender stopped while handling it"
+
+
+def is_live(subject_kind: str, state: str) -> bool:
+    """Whether a card of ``subject_kind`` in ``state`` is its subject's live card for its recipient."""
+    return state in (INFO_LIVE_STATES if subject_kind == "info" else LIVE_STATES)
+
+
+def recipient_key(*, person_id: str | None, conversation_ref: str | None) -> str:
+    """The card's recipient as the live index keys it: ``person:<id>`` or ``chat:<ref>``, exactly one of them."""
+    if (person_id is None) == (conversation_ref is None):
+        raise ValueError("a card goes to a person or a chat")
+    return f"person:{person_id}" if person_id is not None else f"chat:{conversation_ref}"
 
 
 def new_card_id() -> str:
@@ -59,23 +87,22 @@ class QuestionCardsRepository:
         reminder_of: str | None = None,
         conn: asyncpg.Connection | None = None,
     ) -> str | None:
-        """Write ``built`` as a queued card, due now; its id, or None when a live card of the same subject goes to
-        the same person and chat already.
+        """Write ``built`` as a queued card, due now; its id, or None when its subject's live card goes to the same
+        recipient already.
 
         ``conn`` writes it in the caller's transaction, so it commits, or not, with the subject's change.
         """
-        if recipient_person_id is None and conversation_ref is None:
-            raise ValueError("a card goes to a person or a chat")
+        key = recipient_key(person_id=recipient_person_id, conversation_ref=conversation_ref)
         card_id = new_card_id()
-        sql = """
+        sql = f"""
             INSERT INTO question_cards (
-                id, subject_kind, subject_id, job_id, decision_id, repo, recipient_person_id, conversation_ref,
-                approvers, card, options, items, channel, expires_at, reminder_of
+                id, subject_kind, subject_id, job_id, decision_id, repo, recipient_key, recipient_person_id,
+                conversation_ref, approvers, card, options, items, channel, expires_at, reminder_of
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10::jsonb, $11::jsonb, $12::jsonb, $13, $14, $15)
-            ON CONFLICT (subject_kind, subject_id, recipient_person_id, conversation_ref)
-                WHERE state IN ('queued', 'sending', 'sent', 'answered')
-                DO NOTHING
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text[], $11::jsonb, $12::jsonb, $13::jsonb, $14, $15, $16
+            )
+            ON CONFLICT (subject_kind, subject_id, recipient_key) WHERE {LIVE_SQL} DO NOTHING
             RETURNING id
         """
         args = (
@@ -85,6 +112,7 @@ class QuestionCardsRepository:
             built.job_id,
             built.decision_id,
             built.repo,
+            key,
             recipient_person_id,
             conversation_ref,
             list(approvers),
@@ -108,7 +136,7 @@ class QuestionCardsRepository:
         takes them meanwhile."""
         rows = await self._db.fetch(
             """
-            UPDATE question_cards SET state = 'sending', updated_at = $1
+            UPDATE question_cards SET state = 'sending', attempt_id = NULL, updated_at = $1
              WHERE id IN (
                 SELECT id FROM question_cards
                  WHERE state = 'queued' AND next_attempt_at <= $1
@@ -123,20 +151,67 @@ class QuestionCardsRepository:
         )
         return sorted((dict(r) for r in rows), key=lambda r: (r["next_attempt_at"], r["created_at"], r["id"]))
 
-    async def requeue_stale(self, *, before: datetime, now: datetime) -> int:
-        """Put back in the queue each card a sender claimed before ``before`` and never finished (it stopped)."""
+    async def begin_attempt(self, card_id: str, *, attempt_id: str, now: datetime) -> bool:
+        """Record a send about to be made, before the channel is called: counted, and named, so a sender that stops
+        mid-send leaves a card whose send may have landed. False when the card is not being sent any more."""
         status = await self._db.execute(
-            "UPDATE question_cards SET state = 'queued', updated_at = $2 WHERE state = 'sending' AND updated_at < $1",
-            before,
+            """
+            UPDATE question_cards SET attempt_id = $2, attempts = attempts + 1, updated_at = $3
+             WHERE id = $1 AND state = 'sending'
+            """,
+            card_id,
+            attempt_id,
             now,
         )
-        return int(status.rsplit(" ", 1)[-1])
+        return status.endswith(" 1")
+
+    async def recover_stale(self, *, before: datetime, now: datetime, fail_before: datetime) -> dict[str, int]:
+        """Each card a sender claimed before ``before`` and never finished (it stopped).
+
+        One whose send was under way is ``failed``, never sent again: the send may have reached the chat
+        (:data:`OUTCOME_UNKNOWN`). One whose sender stopped before it called the channel is a failed attempt: it
+        goes back in the queue, counted, and fails once its run of failures began before ``fail_before``.
+        """
+        unknown = await self._db.execute(
+            """
+            UPDATE question_cards SET state = 'failed', last_error = $3, attempt_id = NULL, updated_at = $2
+             WHERE state = 'sending' AND updated_at < $1 AND attempt_id IS NOT NULL
+            """,
+            before,
+            now,
+            OUTCOME_UNKNOWN,
+        )
+        exhausted = await self._db.execute(
+            """
+            UPDATE question_cards SET state = 'failed', attempts = attempts + 1, last_error = $3, updated_at = $2
+             WHERE state = 'sending' AND updated_at < $1 AND attempt_id IS NULL AND failing_since <= $4
+            """,
+            before,
+            now,
+            SENDER_STOPPED,
+            fail_before,
+        )
+        requeued = await self._db.execute(
+            """
+            UPDATE question_cards
+               SET state = 'queued', attempts = attempts + 1, last_error = $3, next_attempt_at = $2,
+                   failing_since = COALESCE(failing_since, $2), updated_at = $2
+             WHERE state = 'sending' AND updated_at < $1 AND attempt_id IS NULL
+            """,
+            before,
+            now,
+            SENDER_STOPPED,
+        )
+        return {
+            "failed": _count(unknown) + _count(exhausted),
+            "requeued": _count(requeued),
+        }
 
     async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> None:
         await self._db.execute(
             """
             UPDATE question_cards
-               SET state = 'sent', conversation_ref = $2, activity_id = $3, sent_at = $4, attempts = attempts + 1,
+               SET state = 'sent', conversation_ref = $2, activity_id = $3, sent_at = $4, attempt_id = NULL,
                    failing_since = NULL, last_error = NULL, updated_at = $4
              WHERE id = $1 AND state = 'sending'
             """,
@@ -151,7 +226,7 @@ class QuestionCardsRepository:
         await self._db.execute(
             """
             UPDATE question_cards SET state = 'dry_run', conversation_ref = COALESCE($2, conversation_ref),
-                   updated_at = $3
+                   attempt_id = NULL, updated_at = $3
              WHERE id = $1 AND state = 'sending'
             """,
             card_id,
@@ -160,11 +235,13 @@ class QuestionCardsRepository:
         )
 
     async def failed_attempt(self, card_id: str, *, error: str, retry_at: datetime, now: datetime) -> None:
-        """A send that failed and is tried again at ``retry_at``; the first of a run of failures starts its clock."""
+        """A failed attempt, tried again at ``retry_at``: a send that failed (counted when it began), or a card whose
+        handling failed before any send (counted here). The first of a run of failures starts its clock."""
         await self._db.execute(
             """
             UPDATE question_cards
-               SET state = 'queued', attempts = attempts + 1, last_error = $2, next_attempt_at = $3,
+               SET state = 'queued', attempts = attempts + CASE WHEN attempt_id IS NULL THEN 1 ELSE 0 END,
+                   attempt_id = NULL, last_error = $2, next_attempt_at = $3,
                    failing_since = COALESCE(failing_since, $4), updated_at = $4
              WHERE id = $1 AND state = 'sending'
             """,
@@ -178,7 +255,8 @@ class QuestionCardsRepository:
         """Back in the queue until ``until``, without a failed attempt: its recipient cannot be reached yet."""
         await self._db.execute(
             """
-            UPDATE question_cards SET state = 'queued', last_error = $2, next_attempt_at = $3, updated_at = $4
+            UPDATE question_cards SET state = 'queued', attempt_id = NULL, last_error = $2, next_attempt_at = $3,
+                   updated_at = $4
              WHERE id = $1 AND state = 'sending'
             """,
             card_id,
@@ -187,19 +265,22 @@ class QuestionCardsRepository:
             now,
         )
 
-    async def end_unsent(self, card_id: str, *, state: str, error: str | None, now: datetime, attempted: bool) -> None:
+    async def end_unsent(self, card_id: str, *, state: str, error: str | None, now: datetime) -> None:
         """Ended without being sent: ``expired``, ``undeliverable`` or ``failed`` (:data:`UNSENT_ENDS`)."""
         if state not in UNSENT_ENDS:
             raise ValueError(f"a card that was not sent ends {', '.join(UNSENT_ENDS)}, not {state!r}")
         await self._db.execute(
             """
-            UPDATE question_cards SET state = $2, last_error = COALESCE($3, last_error),
-                   attempts = attempts + $5::int, updated_at = $4
+            UPDATE question_cards SET state = $2, last_error = COALESCE($3, last_error), attempt_id = NULL,
+                   updated_at = $4
              WHERE id = $1 AND state = 'sending'
             """,
             card_id,
             state,
             error,
             now,
-            1 if attempted else 0,
         )
+
+
+def _count(status: str) -> int:
+    return int(status.rsplit(" ", 1)[-1])
