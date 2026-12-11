@@ -34,9 +34,9 @@ being asked in chat (``embry0.services.proposal_briefs.held``).
 A finder closes the leads it no longer sees; the scout cannot, since a model
 leaving a finding out of one run is no proof it is gone. So each tick expires
 the scout's leads that nobody answered within ``scout.lead_expiry_days`` of
-being found (#798): they leave the feed, are asked no more, and a run that
-finds one again does not reopen it. An expiry is no decision: what people
-declined stays apart from what nobody answered.
+being found, days set per severity (#798): they leave the feed, are asked no
+more, and a run that finds one again does not reopen it. An expiry is no
+decision: what people declined stays apart from what nobody answered.
 
 Which repositories it reads is ``background.scout`` of the settings document,
 read from the same snapshot (#165): a registered, active repository whose
@@ -363,7 +363,9 @@ def tick_settings(store: Any) -> Callable[[], Awaitable[TickSettings]]:
 
 
 class _ScoutLeads(_Leads, Protocol):
-    async def expire(self, *, before: datetime, now: datetime, templates: Collection[str]) -> list[dict[str, Any]]: ...
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]: ...
 
 
 @dataclass
@@ -545,22 +547,23 @@ class ScoutLoop:
         return {"harvested_leads": harvested, "started": started}
 
     async def expire(self, read: TickSettings | None = None) -> int:
-        """Expire the scout's open leads nobody answered within the deployment's ``scout.lead_expiry_days`` of
-        being found, whichever repository they are of and whether or not it is still scouted; how many. None
-        expire while the key is null."""
+        """Expire the scout's open leads nobody answered within the deployment's ``scout.lead_expiry_days`` for
+        their severity, whichever repository they are of and whether or not it is still scouted; how many. None
+        expire while the key is null, and no lead of a severity it sets to null."""
         if read is None:
             read = await self.settings()
         days = read.section.deployment().lead_expiry_days
-        if days is None:
+        if not days:
             return 0
         now = self.clock()
-        expired = await self.leads.expire(before=now - timedelta(days=days), now=now, templates=TEMPLATES)
+        before: dict[str, datetime] = {s: now - timedelta(days=n) for s, n in days.items() if n is not None}
+        expired = await self.leads.expire(before=before, now=now, templates=TEMPLATES) if before else []
         if expired:
             logger.info(
                 "scout_leads_expired",
                 leads=len(expired),
+                by_severity={s: sum(1 for r in expired if r["severity"] == s) for s in sorted(before)},
                 repos=sorted({str(r["repo"]) for r in expired}),
-                days=days,
                 reason="nobody answered them",
             )
         return len(expired)

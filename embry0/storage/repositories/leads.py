@@ -9,7 +9,7 @@ again stays expired.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -113,20 +113,29 @@ class LeadsRepository:
         )
         return str(result).endswith(" 1")
 
-    async def expire(self, *, before: datetime, now: datetime, templates: Collection[str]) -> list[dict[str, Any]]:
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
         """Expire, at ``now``, every open lead a scouting job of one of ``templates`` stored that was first seen
-        before ``before`` and that no person answered: no accept, decline or snooze in ``proposal_decisions``.
-        An expiry writes no decision there, so what people decided stays apart from what nobody answered.
-        The leads expired, ``{id, repo, kind}`` each."""
+        before its severity's cutoff in ``before`` (a severity it does not name never expires) and that no person
+        answered: no accept, decline or snooze in ``proposal_decisions``. An expiry writes no decision there, so
+        what people decided stays apart from what nobody answered. The leads expired, ``{id, repo, kind,
+        severity}`` each."""
+        severities = sorted(before)
+        if not severities:
+            return []
         rows = await self._db.fetch(
             """
-            UPDATE leads SET state = 'expired', gone_at = $2
-            WHERE state = 'open' AND first_seen < $1 AND data->>'template' = ANY($3::text[])
+            UPDATE leads SET state = 'expired', gone_at = $1
+            FROM unnest($2::text[], $3::timestamptz[]) AS cutoff(severity, before)
+            WHERE leads.state = 'open' AND leads.severity = cutoff.severity AND leads.first_seen < cutoff.before
+              AND leads.data->>'template' = ANY($4::text[])
               AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
-            RETURNING id, repo, kind
+            RETURNING leads.id, leads.repo, leads.kind, leads.severity
             """,
-            before,
             now,
+            severities,
+            [before[severity] for severity in severities],
             sorted(templates),
         )
         return [dict(r) for r in rows]

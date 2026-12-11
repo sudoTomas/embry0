@@ -47,7 +47,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         "  max_leads_per_job: 3\n"
         "  job_budget_usd: 0.5\n"
         "  max_jobs_per_day: 20\n"
-        "  lead_expiry_days: 30\n"
+        "  lead_expiry_days: {low: 14, medium: 21, high: 60, critical: 90}\n"
     )
     data = _stored(load_yaml(text))
     assert data == {
@@ -58,7 +58,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
             "max_leads_per_job": 3,
             "job_budget_usd": 0.5,
             "max_jobs_per_day": 20,
-            "lead_expiry_days": 30,
+            "lead_expiry_days": {"low": 14, "medium": 21, "high": 60, "critical": 90},
         }
     }, f"the scout section is stored as written: {data}"
     assert _read(data) == data["scout"], "and read back the same by a tick"
@@ -72,21 +72,28 @@ def test_nothing_written_is_how_the_scout_ran_before_the_section() -> None:
         "max_leads_per_job": 5,
         "job_budget_usd": 1.0,
         "max_jobs_per_day": None,
-        "lead_expiry_days": 21,
+        "lead_expiry_days": {"low": 21, "medium": 21, "high": 90, "critical": 90},
     }, (
         "every default is the value the scout used before: SCOUT_* defaults, the 1.0 budget, no daily cap; "
-        "and an unanswered lead expires after 21 days (#798), where it used to stay open for ever"
+        "and an unanswered lead expires after 21 days when low or medium, 90 when high or critical (#798), where "
+        "it used to stay open for ever"
     )
 
 
-def test_lead_expiry_days_is_a_number_of_days_or_null_for_never() -> None:
-    assert (_read({"scout": {"lead_expiry_days": 30}}) or {}).get("lead_expiry_days") == 30, (
-        "scout.lead_expiry_days is read as the days an unanswered scout lead stays offered (#798)"
+def test_lead_expiry_days_sets_the_days_per_severity_or_null_for_never() -> None:
+    read = (_read({"scout": {"lead_expiry_days": {"high": 120}}}) or {}).get("lead_expiry_days")
+    assert read == {"low": 21, "medium": 21, "high": 120, "critical": 90}, (
+        f"scout.lead_expiry_days sets the days per severity; one it does not name keeps its default (#798): {read}"
     )
-    assert _read({"scout": {"lead_expiry_days": None}}) is not None, "null is a value: no lead expires"
-    for refused in (0, 3651, 1.5, "21"):
+    never = (_read({"scout": {"lead_expiry_days": {"critical": None}}}) or {}).get("lead_expiry_days")
+    assert never == {"low": 21, "medium": 21, "high": 90, "critical": None}, f"a severity set to null never: {never}"
+    off = _read({"scout": {"lead_expiry_days": None}})
+    assert off is not None and off["lead_expiry_days"] is None, "the whole key null: no scout lead expires"
+    for refused in ({"high": 0}, {"high": 3651}, {"high": 1.5}, {"high": "90"}, {"severe": 30}, 21):
         found = _problems({"lead_expiry_days": refused})
-        assert [loc for loc, _ in found] == [("scout", "lead_expiry_days")], f"{refused!r} is no number of days"
+        assert found and {loc[:2] for loc, _ in found} == {("scout", "lead_expiry_days")}, (
+            f"{refused!r} is no mapping of severity to days: {found}"
+        )
 
 
 @pytest.mark.parametrize(
