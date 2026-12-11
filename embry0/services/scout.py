@@ -89,6 +89,8 @@ _GRADES = {"break": "high", "fracture": "medium", "hairline": "low"}
 _SIZES = ("small", "medium", "large")
 #: What a backslash escapes in Markdown: any ASCII punctuation (CommonMark, "Backslash escapes").
 _ESCAPABLE = frozenset(string.punctuation)
+#: A pipe that ends a table cell: any pipe not right after a backslash.
+_CELL_BOUNDARY = re.compile(r"(?<!\\)\|")
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][\w]{0,7})(?::(\d+))?")
 #: Extensions that make a bare name a file, not ``userInfo.name`` or ``console.log`` in a quoted line.
 _FILE_EXTENSIONS = frozenset(
@@ -159,31 +161,63 @@ def due(
 
 
 def table_cells(row: str) -> list[str]:
-    """The cells of one Markdown table row, as GitHub's tables read them: a pipe a backslash escapes
-    (``\\|``) belongs to its cell and reads as ``|``, as in a ``grep "a\\|b"`` quoted as evidence; a
-    backslash that escapes a backslash does not escape the pipe after it. The row's opening and closing
-    pipes hold no cell."""
-    cells: list[str] = []
-    cell: list[str] = []
-    i = 0
-    while i < len(row):
-        char = row[i]
-        if char == "\\" and i + 1 < len(row) and row[i + 1] in _ESCAPABLE:
-            cell.append(row[i : i + 2])
+    """The cells of one Markdown table row, read the way GitHub reads a table (GFM, "Tables"): a pipe right after
+    a backslash belongs to its cell, whatever comes before that backslash, and ``\\|`` reads as ``|`` (so
+    ``grep "a\\\\|b"`` is one cell holding ``grep "a\\|b"``); every other pipe ends a cell. The row's opening and
+    closing pipes hold no cell. Each cell's text is then read as GitHub renders it (:func:`unescape_inline`)."""
+    text = row.strip()
+    cells = _CELL_BOUNDARY.split(text)
+    if text.startswith("|"):
+        cells = cells[1:]
+    if len(cells) > 1 and text.endswith("|") and not text.endswith("\\|"):
+        cells = cells[:-1]
+    return [unescape_inline(cell.replace("\\|", "|")).strip() for cell in cells]
+
+
+def unescape_inline(text: str) -> str:
+    """``text`` with its Markdown backslash escapes read as GitHub renders them (CommonMark, "Backslash escapes"):
+    outside a code span ``\\_`` is ``_`` and ``\\\\`` is ``\\``; inside one a backslash is itself. Code spans keep
+    their backticks."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\" and i + 1 < n and text[i + 1] in _ESCAPABLE:
+            out.append(text[i + 1])
             i += 2
             continue
-        if char == "|":
-            cells.append("".join(cell))
-            cell = []
-        else:
-            cell.append(char)
+        if char == "`":
+            run_end = i
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            closer = _closing_backticks(text, run_end, run_end - i)
+            if closer < 0:
+                # No closing run of the same length: the backticks are text.
+                out.append(text[i:run_end])
+                i = run_end
+                continue
+            out.append(text[i : closer + run_end - i])
+            i = closer + run_end - i
+            continue
+        out.append(char)
         i += 1
-    cells.append("".join(cell))
-    if row.startswith("|"):
-        cells = cells[1:]
-    if len(cells) > 1 and not cells[-1].strip():
-        cells = cells[:-1]
-    return [c.replace("\\|", "|").strip() for c in cells]
+    return "".join(out)
+
+
+def _closing_backticks(text: str, start: int, length: int) -> int:
+    """Where the first run of exactly ``length`` backticks at or after ``start`` begins; -1 when there is none."""
+    i, n = start, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        end = i
+        while end < n and text[end] == "`":
+            end += 1
+        if end - i == length:
+            return i
+        i = end
+    return -1
 
 
 def _clean(text: str) -> str:
@@ -221,7 +255,16 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             continue
         if all(set(c) <= set("-: ") for c in cells):
             continue
-        if len(cells) < len(header):
+        if len(cells) != len(header):
+            # An unescaped pipe inside a cell (a pipeline quoted as evidence) splits it, and every column after it
+            # would slide right: the grade read from the evidence, the seal from the grade. Such a row is no crack.
+            logger.warning(
+                "scout_ledger_row_skipped",
+                row=cells[0][:16] if cells else "",
+                cells=len(cells),
+                columns=len(header),
+                reason="its cells do not line up with the ledger's columns",
+            )
             continue
         row = dict(zip(header, cells, strict=False))
         if row.get("crack"):
