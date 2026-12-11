@@ -304,6 +304,7 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
     # Question cards (spec 2026-12-10): no route reads these tables yet.
     "chat_conversations.person_id": (_UNSERVED, "no route returns it: it links a chat to the person it reaches"),
     "question_cards.recipient_person_id": (_UNSERVED, "no route returns it: whom a card was sent to"),
+    "question_cards.recipient_key": (_UNSERVED, "no route returns it: whom a card was sent to, as its live key"),
     "question_cards.answered_by_person_id": (_UNSERVED, "no route returns it: who answered a card"),
     "api_keys.created_by": (_UNSERVED, "GET /apikeys shows a caller who is not an admin only its own keys"),
     "credentials.created_by": (_UNSERVED, "no route returns it: CredentialOut leaves it out"),
