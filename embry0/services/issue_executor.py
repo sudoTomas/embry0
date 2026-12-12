@@ -152,8 +152,14 @@ class IssueExecutor:
         # waits for a person. None in tests / legacy callers: a map's result
         # is logged and dropped.
         areas_proposals: RepoAreasProposalsRepository | None = None,
+        # VerificationRunEngine (spec 2026-12-10): the graph's verification_run node runs a job's runs through it,
+        # and a job's cancel stops them. None in tests / legacy callers: a job whose section has a command then
+        # ends each run without a verdict, never as a pass. Production passes it
+        # (tests/unit/api/test_verification_runs_wiring.py).
+        verification_runs: Any = None,
     ) -> None:
         self._metrics = metrics
+        self._verification_runs = verification_runs
         self._settings = settings
         self._case_recorder = case_recorder
         self._credential_resolver = credential_resolver
@@ -388,6 +394,8 @@ class IssueExecutor:
                 "pipeline_templates_repo": templates_repo,
                 "qa_configs_repo": qa_configs_repo,
                 "job_verifications_repo": job_verifications_repo,
+                # Spec 2026-12-10: the verification-run engine (getattr: tests build the executor via __new__).
+                "verification_runs": getattr(self, "_verification_runs", None),
                 "pr_reviews_repo": pr_reviews_repo,
                 "db": self._db,
                 # load_budget_settings reads the job's cap through it at every
@@ -1354,6 +1362,16 @@ class IssueExecutor:
             except asyncio.CancelledError:
                 # Task finished cancelling — expected path.
                 pass
+
+        # Spec 2026-12-10, 7.6: a job cancelled while its verification run is active cancels the run, in the
+        # background (a stop may take until the run's deadline). The graph's task is cancelled above, so its node
+        # no longer waits on the run.
+        verification_runs = getattr(self, "_verification_runs", None)
+        if verification_runs is not None:
+            try:
+                verification_runs.cancel_job(job_id)
+            except Exception:
+                logger.warning("verification_runs_cancel_failed", job_id=job_id, exc_info=True)
 
         # 2. Destroy sandbox (idempotent)
         container_name = f"sandbox-{job_id}"

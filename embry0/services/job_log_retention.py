@@ -22,6 +22,11 @@ else stays: the other events (agent prose, cost, nodes), the job row with its
 summary, cost and status, and in each rewritten event its ids, tool name, file
 path and error flag. Unset, nothing is touched.
 
+A job's verification runs (spec 2026-12-10, section 10) keep the end of their
+command's output, the failing test names and the out files' excerpts: the
+same sweep blanks those columns of each run that ended before the cutoff, in
+jobs that have ended, and counts them (``verification_runs``).
+
 The agents' saved sessions (``agent_sessions``) hold the same code and more;
 they have their own setting, ``AGENT_SESSION_RETENTION_DAYS``
 (``embry0/services/agent_session_retention.py``), because deleting one also
@@ -46,6 +51,7 @@ import structlog
 
 from embry0.execution.events import EventType
 from embry0.storage.repositories.job_log_retention import JobLogRetentionRepository, LogRow
+from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 
 logger = structlog.get_logger(__name__)
 
@@ -97,9 +103,17 @@ class JobLogRetentionResult:
     jobs: int = 0
     events: int = 0
     bytes: int = 0
+    #: Verification runs whose code-bearing columns were blanked (spec 2026-12-10, section 10).
+    verification_runs: int = 0
 
     def as_dict(self) -> dict[str, Any]:
-        return {"retention_days": self.retention_days, "jobs": self.jobs, "events": self.events, "bytes": self.bytes}
+        return {
+            "retention_days": self.retention_days,
+            "jobs": self.jobs,
+            "events": self.events,
+            "bytes": self.bytes,
+            "verification_runs": self.verification_runs,
+        }
 
 
 def _digest(value: Any) -> dict[str, Any]:
@@ -227,8 +241,10 @@ class JobLogRetentionSweep:
         retention_days: int | None,
         interval_seconds: int = _DAY_SECONDS,
         batch_jobs: int = 50,
+        verification_runs: VerificationRunsRepository | None = None,
     ) -> None:
         self._repo = repo
+        self._verification_runs = verification_runs
         self._days = retention_days
         self._interval = interval_seconds
         self._batch = batch_jobs
@@ -275,6 +291,12 @@ class JobLogRetentionSweep:
                 result.bytes += sum(r.bytes_removed for r in rewrites)
             after = (page[-1].created_at, page[-1].job_id)
             await asyncio.sleep(0)  # let other tasks run between batches
+        if self._verification_runs is not None:
+            from embry0.storage.repositories.jobs import TERMINAL_JOB_STATUSES
+
+            result.verification_runs = await self._verification_runs.blank_code(
+                ended_before=cutoff, ended_jobs=TERMINAL_JOB_STATUSES, dry_run=dry_run
+            )
         logger.info("job_log_retention_swept", dry_run=dry_run, cutoff=cutoff.isoformat(), **result.as_dict())
         return result
 
