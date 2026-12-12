@@ -160,8 +160,8 @@ async def test_a_certificate_signs_in_with_a_client_assertion() -> None:
     assert "client_secret" not in form
     assert form["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
     public = RSAKey.import_key(_public_pem(key))
-    token = jwt.decode(form["client_assertion"][0], public, algorithms=["RS256"])
-    assert token.header["alg"] == "RS256"
+    token = jwt.decode(form["client_assertion"][0], public, algorithms=["PS256"])
+    assert token.header["alg"] == "PS256", "certificate credentials are signed PS256 with x5t#S256"
     assert token.header["x5t#S256"] == credential.secret.certificate_thumbprint
     claims = token.claims
     assert claims["aud"] == TOKEN_URL and claims["iss"] == APP_ID and claims["sub"] == APP_ID
@@ -257,6 +257,17 @@ async def test_a_token_that_cannot_be_had_is_retried_later_without_repeating_the
         await tokens.token(teams("connector").CONNECTOR_SCOPE)
 
 
+async def test_a_response_whose_header_cannot_be_read_is_retried_later() -> None:
+    def odd(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "at", "expires_in": 3600})
+        raise UnicodeEncodeError("ascii", "\u00b2", 0, 1, "ordinal not in range(128)")
+
+    client, _ = _client(_Service(odd))
+    with pytest.raises(teams("connector").RetryLater, match="UnicodeEncodeError"):
+        await client.send(SERVICE_URL, CONVERSATION, {})
+
+
 async def test_a_call_that_cannot_connect_is_retried_later() -> None:
     def down(request: httpx.Request) -> httpx.Response:
         if str(request.url) == TOKEN_URL:
@@ -273,9 +284,39 @@ async def test_a_call_that_cannot_connect_is_retried_later() -> None:
     [
         ("https://evil.example.com/emea/", CONVERSATION),
         ("http://smba.trafficmanager.net/emea/", CONVERSATION),
+        ("https://attacker.trafficmanager.net/emea/", CONVERSATION),
+        ("https://smba.trafficmanager.net:8443/emea/", CONVERSATION),
+        ("https://smba.trafficmanager.net:0/", CONVERSATION),
+        ("https://smba.trafficmanager.net:evil/emea/", CONVERSATION),
+        ("https://smba.traffic\tmanager.net/emea/", CONVERSATION),
+        ("https://smba.trafficmanager.net\n/", CONVERSATION),
+        (" https://smba.trafficmanager.net/", CONVERSATION),
+        ("https://smba.trafficmanager.net?x=", CONVERSATION),
+        ("https://smba.trafficmanager.net#", CONVERSATION),
+        ("https://smba.trafficmanager.net/amer/../../../evil", CONVERSATION),
+        ("https://smba.trafficmanager.net/amer/%2e%2e/%2e%2e/x", CONVERSATION),
         (SERVICE_URL, "a:1/../../v3/conversations/x"),
+        (SERVICE_URL, ".."),
+        (SERVICE_URL, "."),
     ],
-    ids=["another-host", "plain-http", "a-path-in-the-conversation-id"],
+    ids=[
+        "another-host",
+        "plain-http",
+        "a-host-under-the-allowed-domain",
+        "a-port",
+        "port-zero",
+        "a-port-not-a-number",
+        "a-tab",
+        "a-newline",
+        "a-leading-blank",
+        "a-query",
+        "a-fragment",
+        "dot-dot-segments",
+        "encoded-dot-dot-segments",
+        "a-path-in-the-conversation-id",
+        "conversation-id-dot-dot",
+        "conversation-id-dot",
+    ],
 )
 async def test_the_bot_s_token_goes_nowhere_but_a_bot_framework_conversation(
     service_url: str, conversation: str
@@ -285,3 +326,132 @@ async def test_the_bot_s_token_goes_nowhere_but_a_bot_framework_conversation(
     with pytest.raises(teams("connector").Undeliverable):
         await client.send(service_url, conversation, {})
     assert service.requests == [] and reads == [], "nothing was sent, not even a token request"
+
+
+async def test_the_request_goes_to_the_service_url_rebuilt_from_its_parts() -> None:
+    service = _Service()
+    client, _ = _client(service)
+    await client.send("https://SMBA.trafficmanager.net/emea", CONVERSATION, {})
+    (call,) = service.calls()
+    assert str(call.url) == f"https://smba.trafficmanager.net/emea/v3/conversations/{CONVERSATION}/activities"
+
+
+@pytest.mark.parametrize("bad", ["..", ".", "a/b", "x?y", ""])
+async def test_an_update_or_a_member_lookup_with_an_id_that_is_not_a_segment_sends_nothing(bad: str) -> None:
+    service = _Service()
+    client, reads = _client(service)
+    with pytest.raises(teams("connector").ChannelError, match="message id"):
+        await client.update(SERVICE_URL, CONVERSATION, bad, {"type": "message"})
+    with pytest.raises(teams("connector").ChannelError, match="user id"):
+        await client.member(SERVICE_URL, CONVERSATION, bad)
+    assert service.requests == [] and reads == [], "nothing was sent, not even a token request"
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        ("5", 5.0),
+        (" 7 ", 7.0),
+        ("999999999", 3600.0),
+        ("9" * 25, 3600.0),
+        ("Fri, 31 Dec 9999 23:59:59 GMT", 3600.0),
+        ("Wed, 21 Oct 2015 07:28:00 -0000", 0.0),
+        ("Fri, 15 Jan 2027 08:00:30 GMT", 30.0),
+        ("\u00b2", None),
+        ("\u0663", None),
+        ("-5", None),
+        ("1.5", None),
+        ("soon", None),
+        ("9" * 65, None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_retry_after_is_bounded_and_anything_malformed_leaves_the_default(value: Any, seconds: float | None) -> None:
+    from email.utils import parsedate_to_datetime
+
+    now = parsedate_to_datetime("Fri, 15 Jan 2027 08:00:00 GMT").timestamp()
+    assert teams("connector").retry_after_seconds(value, now=now) == seconds
+
+
+async def test_a_429_with_a_header_byte_outside_ascii_is_retried_with_the_default_backoff() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == TOKEN_URL:
+            return httpx.Response(200, json={"access_token": "at", "expires_in": 3600})
+        return httpx.Response(429, headers=[(b"Retry-After", b"\xb2")])
+
+    client, _ = _client(_Service(answer))
+    with pytest.raises(teams("connector").RetryLater) as later:
+        await client.send(SERVICE_URL, CONVERSATION, {})
+    assert later.value.retry_after is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda: httpx.Response(200, text="not json"),
+        lambda: httpx.Response(200, json=[1]),
+        lambda: httpx.Response(200, json={"access_token": "t", "expires_in": "abc"}),
+        lambda: httpx.Response(200, json={"access_token": "t", "expires_in": True}),
+        lambda: httpx.Response(200, json={"access_token": "t"}),
+        lambda: httpx.Response(200, json={"access_token": 5, "expires_in": 3600}),
+        lambda: httpx.Response(200, json={"expires_in": 3600}),
+    ],
+    ids=[
+        "not-json",
+        "a-list",
+        "lifetime-not-a-number",
+        "lifetime-a-boolean",
+        "no-lifetime",
+        "token-a-number",
+        "no-token",
+    ],
+)
+async def test_a_token_response_unlike_the_identity_platform_s_is_retried_later(reply: Any) -> None:
+    import structlog
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: reply()))
+
+    async def read() -> Any:
+        return _credential()
+
+    tokens = teams("connector").TokenProvider(http, read, clock=lambda: NOW)
+    with structlog.testing.capture_logs() as logs, pytest.raises(teams("connector").RetryLater):
+        await tokens.token(teams("connector").CONNECTOR_SCOPE)
+    assert [e["event"] for e in logs] == ["teams_token_failed"]
+
+
+async def test_a_lifetime_written_as_digits_is_taken() -> None:
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"access_token": "t", "expires_in": "3600"})
+        )
+    )
+
+    async def read() -> Any:
+        return _credential()
+
+    assert await teams("connector").TokenProvider(http, read, clock=lambda: NOW).token("scope") == "t"
+
+
+async def test_tokens_are_kept_per_scope_so_graph_s_never_reaches_the_connector() -> None:
+    service = _Service()
+    client, _ = _client(service)
+    tokens = client._tokens
+    graph = await tokens.token(teams("connector").GRAPH_SCOPE)
+    await client.send(SERVICE_URL, CONVERSATION, {})
+    scopes = [form["scope"] for form in service.token_requests()]
+    assert scopes == [["https://graph.microsoft.com/.default"], ["https://api.botframework.com/.default"]]
+    (call,) = service.calls()
+    assert call.headers["Authorization"] == f"Bearer {service.tokens[1]}" != f"Bearer {graph}"
+
+
+async def test_the_request_goes_to_the_rebuilt_url_never_the_string_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check and the request read one value: the URL bot_framework_url returns, not the stored string."""
+    module = teams("connector")
+    monkeypatch.setattr(module, "bot_framework_url", lambda url: "https://smba.trafficmanager.net/rebuilt/")
+    service = _Service()
+    client, _ = _client(service)
+    await client.send(SERVICE_URL, CONVERSATION, {})
+    (call,) = service.calls()
+    assert str(call.url).startswith("https://smba.trafficmanager.net/rebuilt/v3/conversations/")
