@@ -687,13 +687,13 @@ scout:
 
   # Days a crack or weed the scout found stays offered while nobody answers it
   # (no accept, decline or snooze), by its severity. Then it expires: it
-  # leaves the page and the chat, is never asked again, and the scout finding
-  # it again does not reopen it, unless graded worse, which offers it again
-  # for its new severity's days. An expiry is no decision, so it never reads
-  # as a decline. A severity the key does not name keeps its default (21 days
-  # for low and medium, 90 for high and critical), so a document that names
-  # only high changes only high. A severity set to null never expires; the
-  # whole key null keeps every scout lead open until someone answers it.
+  # leaves the page and the chat, is never asked again, and the scout never
+  # reopens it: what it finds beside it graded otherwise or at another line is
+  # a new lead. An expiry is no decision, so it never reads as a decline. A
+  # severity the key does not name keeps its default (21 days for low and
+  # medium, 90 for high and critical), so a document that names only high
+  # changes only high. A severity set to null never expires; the whole key
+  # null keeps every scout lead open until someone answers it.
   # lead_expiry_days:
   #   low: 21
   #   medium: 21

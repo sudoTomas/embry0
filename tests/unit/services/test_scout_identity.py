@@ -52,6 +52,7 @@ def _known(
         area=area,
         state=state,
         job_id="job-1",
+        grade="fracture",
         place=place,
         claim=claim_of(title),
     )
@@ -76,12 +77,37 @@ def test_a_claim_is_its_words_as_written_numbers_and_negations_included() -> Non
     assert claim_of("The export checks the role") != claim_of("The export does not check the role")
 
 
+def test_a_claim_keeps_its_signs_operators_any_script_and_the_case_of_its_code() -> None:
+    for one, other in (
+        ("if (user != null)", "if (user == null)"),
+        ("`i <= len` reads past the end", "`i < len` reads past the end"),
+        ("returns -1 for an empty string", "returns 1 for an empty string"),
+        ("`getUser` is never awaited", "`getuser` is never awaited"),
+        ("Пароль хранится открытым текстом", "Сессия не истекает никогда"),
+        ("Le mot de passe n'est pas haché", "Le mot de passe n'est pas salé"),
+    ):
+        assert claim_of(one) != claim_of(other), (one, other)
+    assert claim_of("Пароль хранится открытым текстом"), "a claim in another script is not empty"
+    assert claim_of("The STATUS filter, only.") == claim_of("the status filter only"), "prose case is folded"
+
+
+def test_a_finding_s_whole_crack_decides_never_its_cut_title() -> None:
+    stem = "A long claim that runs on " * 9
+    stored = _known(stem + "and ends one way", Place("a.py", 1))
+    finding = _crack((stem + "and ends another")[:200], Place("a.py", 1))
+    finding = Lead(**{**finding.__dict__, "data": {**finding.data, "crack": stem + "and ends another"}})
+    assert finding.title == (stem + "and ends one way")[:200], "cut at 200 characters, the two titles are one"
+    assert not repeats(finding, stored, ""), "the whole cracks differ, so the findings do"
+
+
 def test_a_diff_s_fingerprint_is_its_changes_file_by_file() -> None:
     def diff(path: str, line: str, header: str = "@@ -1,1 +1,0 @@") -> str:
         return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n{line}\n"
 
     removed = diff("app/a.py", "-import os")
     assert diff_fingerprint(removed) == diff_fingerprint(diff("app/a.py", "-import  os", "@@ -9,1 +9,0 @@"))
+    assert diff_fingerprint(removed) != diff_fingerprint(diff("app/a.py", "-    import os")), "indentation counts"
+    assert diff_fingerprint(diff("a.py", '-print("a b")')) != diff_fingerprint(diff("a.py", '-print("ab")'))
     assert diff_fingerprint(removed) != diff_fingerprint(diff("app/b.py", "-import os"))
     assert diff_fingerprint(diff("db/x.sql", "--- one")) != diff_fingerprint(diff("db/x.sql", "--- two")), (
         "a removed SQL comment is a change, not a header"
@@ -143,3 +169,22 @@ def test_a_lead_stored_before_places_were_kept_is_read_from_its_evidence_and_say
     assert kept.patch == {} and len(read) == 1, "a lead that holds its places is not read again"
     weed = Known.of({"id": "weed:1", "kind": "weed", "first_seen": T0, "pull": "@@ -1 +0,0 @@\n-x\n"}, read_places)
     assert weed.fingerprint and weed.patch == {"fingerprint": weed.fingerprint, "anchor": weed.fingerprint}
+
+
+def test_a_crack_graded_nothing_the_ledger_gives_is_never_a_repeat() -> None:
+    stored = _known("Status filter matches one spelling only", Place("server.mjs", 221))
+    finding = _crack("Status filter matches one spelling only", Place("server.mjs", 222))
+    assert repeats(finding, stored, ""), "graded fracture both times, it is the stored lead found again"
+    unread = Lead(**{**finding.__dict__, "data": {**finding.data, "grade": "guest`"}})
+    assert not repeats(unread, stored, ""), "a finding whose grade could not be read is not graded no worse"
+    assert not repeats(finding, Known(**{**stored.__dict__, "grade": ""}), ""), "nor is a stored lead without one"
+
+
+def test_a_crack_s_title_is_what_the_scout_writes() -> None:
+    from embry0.services.scout import crack_leads
+    from embry0.services.scout_identity import title_of
+
+    crack = "**`getUser`** is   never awaited " + "and keeps going " * 20
+    ledger = f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n| K-01 | {crack} | `a.py:1` | break | Fix |\n"
+    (lead,) = crack_leads("acme/a", "", "job-1", ledger)
+    assert title_of(lead.data["crack"]) == lead.title, "a stored title is compared as the scout wrote it"

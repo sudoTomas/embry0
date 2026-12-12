@@ -5,16 +5,18 @@ can anything that reads alike, or anything nearby, be the same crack: two claims
 DELETE route does not check the session", "the PATCH route does not check the session") are two cracks, and so is a
 worse crack beside a stored one. So a repeat is told only where nothing a run found can be lost:
 
-- a **crack** repeats a stored one when it makes the same claim, word for word once case, punctuation and spacing
-  are set aside (numbers and negations count), at the same primary place (the same path in the same area, lines at
-  most :data:`NEAR_LINES` apart, or neither citing a line), graded no worse, found by another job. A lead that
-  expired is repeated only by its own id;
+- a **crack** repeats a stored one when it makes the same claim, word for word once the case of its prose,
+  punctuation and spacing are set aside (numbers, signs, operators, negations and the case of quoted code count; any
+  script's letters count), at the same primary place (the same path in the same area, lines at
+  most :data:`NEAR_LINES` apart, or neither citing a line), graded no worse, both graded one of :data:`GRADES`,
+  found by another job. A lead that expired is repeated only by its own id;
 - a **weed** repeats a stored one when its diff makes the same changes to the same files.
 
 Everything else is a new lead. A crack reworded, moved, or cited at another line comes back as a new lead, not as a
 lost one, until a reader of the code (the scout v2 spec's verify step) can tell; the expiry (#798) bounds how long
-such duplicates stay offered. What a repeat found is never thrown away: its job and its claim are recorded on the
-lead it repeats.
+such duplicates stay offered. What a repeat found is never thrown away: the places it cites join the lead's, and
+its job, its whole claim, its grade and its evidence are recorded on the lead it repeats (the last few in full, all
+of them counted).
 """
 
 from __future__ import annotations
@@ -63,6 +65,11 @@ class Place:
         return cls(stored[0], first, last)
 
 
+#: The kintsugi ledger's grades. A crack graded anything else, or nothing, had its row misread or its grade left out:
+#: whether it is graded worse than a stored lead cannot be told, so it neither repeats one nor is repeated.
+GRADES = frozenset({"break", "fracture", "hairline"})
+
+
 def path_of(path: str) -> str:
     """A cited path as one file is always named: no leading ``./`` or ``/``, single slashes. Never a tail of another
     path: ``index.ts`` and ``apps/web/src/index.ts`` are two files."""
@@ -87,10 +94,35 @@ def same_place(a: Place | None, b: Place | None) -> bool:
     return one[0] <= other[1] + NEAR_LINES and other[0] <= one[1] + NEAR_LINES
 
 
+#: A claim's tokens: words of any script, and the signs and operators a claim about code turns on (``!=`` and ``==``,
+#: ``<=`` and ``<``, ``-1`` and ``1``, ``!token``); a sentence's own ``!`` is punctuation.
+_CLAIM_TOKEN = re.compile(r"\w+|[!=<>]=|&&|\|\||->|=>|!(?=[\w(])|[-+*/%<>=^~&|]")
+#: An inline code span in a claim, whose words keep their case: ``getUser`` and ``getuser`` are two names.
+_CODE_SPAN = re.compile(r"(`+)(.+?)\1")
+
+
+#: How long a lead's title is: a crack longer than this is cut to make it.
+TITLE_LENGTH = 200
+
+
+def title_of(crack: str) -> str:
+    """A crack's title as the scout writes it: no bold or backticks, spacing collapsed, cut at :data:`TITLE_LENGTH`.
+    A lead stored before its whole crack was kept has only this to compare."""
+    return " ".join(re.sub(r"\*\*|`", "", crack or "").split())[:TITLE_LENGTH]
+
+
 def claim_of(text: str) -> str:
-    """A claim as two runs that make it word for word write it: lower case, every run of punctuation and spacing one
-    space. Numbers and negations stay: "not 10" and "100" are other claims."""
-    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+    """A claim as two runs that make it word for word write it: its tokens, one space apart, the prose case-folded
+    and quoted code as written; every other mark and spacing set aside. Numbers, signs, operators and negations stay:
+    "not 10", "100", "-1" and "!=" are other claims than "10", "1" and "==", in any script."""
+    tokens: list[str] = []
+    at = 0
+    for code in _CODE_SPAN.finditer(text or ""):
+        tokens += _CLAIM_TOKEN.findall(text[at : code.start()].casefold())
+        tokens += _CLAIM_TOKEN.findall(code.group(2))
+        at = code.end()
+    tokens += _CLAIM_TOKEN.findall((text or "")[at:].casefold())
+    return " ".join(tokens)
 
 
 def crack_key(area: str, found: Sequence[Place], grade: str, crack: str) -> str:
@@ -103,9 +135,9 @@ def crack_key(area: str, found: Sequence[Place], grade: str, crack: str) -> str:
 
 
 def diff_fingerprint(diff: str) -> str:
-    """The changes a diff makes, file by file, whatever its context, hunk order, line numbers or whitespace: '' for a
-    diff that changes nothing. A removed line that reads ``-- a comment`` (``--- a comment`` in the diff) is a change,
-    not a header: a header is a ``---`` line followed by a ``+++`` line."""
+    """The changes a diff makes, file by file, whatever its context, hunk order, line numbers or runs of spacing: ''
+    for a diff that changes nothing. Indentation counts. A removed line that reads ``-- a comment`` (``--- a comment``
+    in the diff) is a change, not a header: a header is a ``---`` line followed by a ``+++`` line."""
     lines = (diff or "").splitlines()
     changes: set[str] = set()
     path = ""
@@ -123,10 +155,12 @@ def diff_fingerprint(diff: str) -> str:
             i += 1
         elif line.startswith("@@"):
             in_hunk = True
-        elif in_hunk and line[:1] in ("+", "-"):
-            text = "".join(line[1:].split())
-            if text:
-                changes.add(f"{path}\t{line[0]}{text}")
+        elif in_hunk and line[:1] in ("+", "-") and line[1:].strip():
+            body = line[1:]
+            # Its indentation counts (a nested import is not the module's), and so does every word; a run of
+            # spaces inside the line, or trailing ones, does not.
+            indent = body[: len(body) - len(body.lstrip())]
+            changes.add(f"{path}\t{line[0]}{indent}{' '.join(body.split())}")
         i += 1
     return hashlib.sha256("\n".join(sorted(changes)).encode()).hexdigest()[:16] if changes else ""
 
@@ -167,9 +201,15 @@ class Known:
     state: str = "open"
     #: The job that found it; '' for none recorded.
     job_id: str = ""
+    #: A crack's grade as the ledger gave it, one of :data:`GRADES` when it could be read.
+    grade: str = ""
     place: Place | None = None
-    #: Its claim, as :func:`claim_of` writes it.
+    #: Its claim, as :func:`claim_of` writes it, of its whole crack; for a lead stored before that was kept, of its
+    #: title, and '' when the title may have been cut, so nothing is compared with a claim not known whole.
     claim: str = ""
+    #: Whether :attr:`claim` is of the whole crack (False: of a title, which a finding is compared with as its own
+    #: :func:`title_of`).
+    whole: bool = True
     #: A weed's :func:`diff_fingerprint`; '' for a crack, or a weed without a diff.
     fingerprint: str = ""
     #: What to write back to a lead stored before places, anchors and fingerprints were kept, so it is read from its
@@ -180,6 +220,7 @@ class Known:
     def of(cls, row: Mapping[str, Any], read_places: Callable[[str], Sequence[Place]]) -> Known:
         """A stored scout lead (``LeadsRepository.scout_leads``). One stored before #797's places and fingerprints
         is read from its evidence (``read_places``) and its diff, and says what to write back."""
+        crack, title = str(row.get("crack") or ""), str(row.get("title") or "")
         stored = row.get("places")
         if isinstance(stored, str):
             stored = read_jsonb_text(stored)
@@ -203,8 +244,10 @@ class Known:
             area=str(row.get("area") or ""),
             state=str(row.get("state") or "open"),
             job_id=str(row.get("job_id") or ""),
+            grade=str(row.get("grade") or ""),
             place=primary(found),
-            claim=claim_of(str(row.get("title") or "")),
+            claim=claim_of(crack) if crack else (claim_of(title) if len(title) < TITLE_LENGTH else ""),
+            whole=bool(crack),
             fingerprint=fingerprint,
             patch=patch,
         )
@@ -219,25 +262,54 @@ def repeats(lead: Lead, known: Known, area: str) -> bool:
     if lead.kind == "weed":
         mine = str(lead.data.get("fingerprint") or "")
         return bool(mine) and mine == known.fingerprint
+    if str(lead.data.get("grade") or "") not in GRADES or known.grade not in GRADES:
+        return False
     if known.job_id and known.job_id == str(lead.data.get("job_id") or ""):
         return False
     if severity_rank(lead.severity) > severity_rank(known.severity) or area != known.area:
         return False
     where = primary([p for p in (Place.of(stored) for stored in lead.data.get("places") or ()) if p])
-    return same_place(where, known.place) and claim_of(lead.title) == known.claim
+    claim = full_claim(lead) if known.whole else title_of(full_claim(lead))
+    return bool(known.claim) and same_place(where, known.place) and claim_of(claim) == known.claim
+
+
+def full_claim(lead: Lead) -> str:
+    """What a lead claims, whole: its crack as the ledger wrote it, never its title, which is cut short."""
+    return str(lead.data.get("crack") or lead.title)
 
 
 @dataclass(frozen=True)
 class Repeat:
-    """What a job found again, kept on the lead it repeats: which job, and what it said."""
+    """What a job found again, kept on the lead it repeats: which job, what it said, where and on what evidence."""
 
     lead_id: str
     job_id: str
     claim: str
     grade: str
+    places: tuple[tuple[str, int | None, int | None], ...] = ()
+    evidence: str = ""
 
-    def to_dict(self) -> dict[str, str]:
-        return {"job_id": self.job_id, "claim": self.claim, "grade": self.grade}
+    @classmethod
+    def of(cls, lead_id: str, lead: Lead) -> Repeat:
+        found = tuple(
+            (p.path, p.first, p.last) for p in (Place.of(stored) for stored in lead.data.get("places") or ()) if p
+        )
+        return cls(
+            lead_id,
+            str(lead.data.get("job_id") or ""),
+            full_claim(lead),
+            str(lead.data.get("grade") or ""),
+            found,
+            str(lead.data.get("evidence") or "")[:1000],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"job_id": self.job_id, "claim": self.claim, "grade": self.grade}
+        if self.places:
+            out["places"] = [list(p) for p in self.places]
+        if self.evidence:
+            out["evidence"] = self.evidence
+        return out
 
 
 def sort_out(found: Sequence[Lead], known: Sequence[Known], limit: int, area: str) -> tuple[list[Lead], list[Repeat]]:
@@ -246,19 +318,18 @@ def sort_out(found: Sequence[Lead], known: Sequence[Known], limit: int, area: st
 
     A repeat of several is the repeat of the one a person answered, else of the oldest, so an answer holds for every
     run that makes the same claim at the same place. The rows of one job are never compared with one another: two of
-    them are two leads, unless they are the same row twice (one id)."""
+    them are two leads, unless they share one id, when the second is recorded as a repeat of the first."""
     order = sorted(known, key=lambda k: (not k.decided, k.first_seen, k.id))
     new: list[Lead] = []
     taken: set[str] = set()
     again: list[Repeat] = []
     for lead in by_severity(found):
         if lead.id in taken:
+            again.append(Repeat.of(lead.id, lead))
             continue
         twin = next((k.id for k in order if repeats(lead, k, area)), None)
         if twin is not None:
-            again.append(
-                Repeat(twin, str(lead.data.get("job_id") or ""), lead.title, str(lead.data.get("grade") or ""))
-            )
+            again.append(Repeat.of(twin, lead))
         elif len(new) < limit:
             new.append(lead)
             taken.add(lead.id)
