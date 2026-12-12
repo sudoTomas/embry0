@@ -22,7 +22,10 @@ describe("the providers the dashboard knows match the backend's", () => {
       /^NOT_LLM_PROVIDERS = \(([^)]*)\)/m,
       "NOT_LLM_PROVIDERS in embry0/storage/repositories/credentials.py",
     );
-    expect([...NOT_LLM_PROVIDERS]).toEqual([...tuple.matchAll(/"([a-z]+)"/g)].map((m) => m[1]));
+    // Every name the tuple quotes, by the provider name rule: "card_images" has an underscore.
+    const backend = [...tuple.matchAll(/"([a-z][a-z0-9_-]*)"/g)].map((m) => m[1]);
+    expect(backend.length).toBe(tuple.split(",").filter((part) => part.trim()).length);
+    expect([...NOT_LLM_PROVIDERS]).toEqual(backend);
   });
 
   it("keeps no list of the LLM providers: the catalogue is the list", () => {
@@ -69,9 +72,16 @@ describe("llmProviderStates", () => {
 });
 
 describe("isLlmProvider", () => {
-  it("takes any provider but the forges', SSH's and the tailnet's", () => {
+  it("takes any provider but the forges', SSH's, the tailnet's and the question cards'", () => {
     expect(["anthropic", "mistral", "custom"].map(isLlmProvider)).toEqual([true, true, true]);
-    expect(["github", "gitlab", "ssh", "tailscale"].map(isLlmProvider)).toEqual([false, false, false, false]);
+    expect(["github", "gitlab", "ssh", "tailscale", "teams", "card_images"].map(isLlmProvider)).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+    ]);
   });
 });
 

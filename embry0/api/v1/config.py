@@ -33,7 +33,11 @@ from embry0.audit.helpers import emit_audit
 from embry0.config import Embry0Config
 from embry0.services.provider_readiness import PROBE_AUDIT_ACTION, catalog_provider_for_model, readiness_by_provider
 from embry0.storage.repositories.context_config import ContextConfigRepository
-from embry0.storage.repositories.integration_config import _SECRET_FIELDS, IntegrationConfigRepository
+from embry0.storage.repositories.integration_config import (
+    _SECRET_FIELDS,
+    TEAMS_DEFAULTS,
+    IntegrationConfigRepository,
+)
 from embry0.storage.repositories.provider_config import ProviderConfigRepository
 
 router = APIRouter(route_class=ServedRoute)
@@ -285,11 +289,15 @@ async def get_integrations(
     repo: IntegrationConfigRepository = Depends(get_integration_repo),
 ) -> dict[str, Any]:
     """The integrations. A key with a repository allowlist reads the trigger labels, and every other field as a
-    deployment that set none: where notifications go, the chat, the tracker's keys and which of its teams files work
-    on which repository are the deployment's own (embry0.api.deployment_reads)."""
+    deployment that set none: where notifications go, the chat, the tracker's keys, which of its teams files work
+    on which repository and its Teams bot are the deployment's own (embry0.api.deployment_reads). The bot's name and
+    description then read as their defaults, as they do where none was set."""
     found = await repo.get()
     if deployment_hidden(request):
-        return {key: value if key in _INTEGRATIONS_READ else nothing_like(value) for key, value in found.items()}
+        return {
+            key: value if key in _INTEGRATIONS_READ else TEAMS_DEFAULTS.get(key, nothing_like(value))
+            for key, value in found.items()
+        }
     return found
 
 

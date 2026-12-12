@@ -140,8 +140,8 @@ PERSON_DETAIL_KEYS: frozenset[str] = frozenset(
     }
 )
 #: Detail keys naming the deployment's own configuration, never one repository's: the integrations' destinations
-#: (a chat, a notification or event URL), the tracker's team map, a tracker target. A key with an allowlist reads
-#: each as null.
+#: (a chat, a notification or event URL), the tracker's team map, a tracker target, and embry0's own Teams bot (its
+#: app, tenant and catalog ids, its hostname, its name). A key with an allowlist reads each as null.
 DEPLOYMENT_CONFIG_DETAIL_KEYS: frozenset[str] = frozenset(
     {
         "slack_webhook_url",
@@ -151,6 +151,12 @@ DEPLOYMENT_CONFIG_DETAIL_KEYS: frozenset[str] = frozenset(
         "tracker_target",
         "team_id",
         "project_id",
+        "teams_app_id",
+        "teams_tenant_id",
+        "teams_catalog_app_id",
+        "bot_public_base_url",
+        "teams_bot_name",
+        "teams_bot_short_description",
     }
 )
 

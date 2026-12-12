@@ -633,6 +633,67 @@ npm:
   # host on a private network is not reached from a sandbox.
   # allow_remote: false
 
+# Which questions embry0 sends people as interactive chat cards, and where. No
+# tier sends a card yet: each takes effect with the release that builds it
+# (the question cards spec, section 18).
+question_cards:
+  # The master switch. While false no card is sent and every tier below reads
+  # as off, whatever a layer sets; cards already queued wait.
+  # enabled: false
+
+  # Build and store each card, and log it, but send nothing: its card is
+  # stored as dry_run.
+  # dry_run: false
+
+  # The interactive channels cards go through, in order of preference. teams
+  # is the one there is.
+  # channels:
+  # - teams
+
+  # Send a card for each blocking question an agent asks a person (ask_user).
+  # agent_questions: false
+
+  # Send a card for each job that pauses for a person's choice.
+  # pauses: false
+
+  # Send a card for each merge approval embry0 asks for.
+  # merge_approvals: false
+
+  # Send a card for each ask the ask loop finds due: work on offer, and
+  # finished work to review.
+  # offers: false
+
+  # The name of the chat that takes the blocking cards of a job with no known
+  # starter (the watcher's, the scout's, a webhook's). Empty: those cards are
+  # sent to nobody and wait on the dashboard.
+  # group: ''
+
+  # The name of the chat merge approvals go to, where the repository's named
+  # approvers answer them. Empty: each goes as a direct card to the pull
+  # request's owner.
+  # approval_group: ''
+
+  # Send a blocking card (an agent's question, a pause, a merge approval) at
+  # once, whatever the hour. False: it waits for its recipient's working
+  # hours.
+  # send_blocking_outside_hours: true
+
+  # Hours a card waits unanswered before its one reminder, which is sent in
+  # working hours.
+  # remind_hours: 24.0
+
+  # Attach the QA run's screenshots to this repository's cards. Anyone holding
+  # an image's address can open it until it expires or is revoked, so turn it
+  # on only where the screenshots may be shown so.
+  # images: false
+
+  # How long a card image's address works, never longer than its card does.
+  # image_ttl_hours: 48.0
+
+  # The most cards one person is sent in any hour, across every tier. Offers
+  # wait before blocking cards do.
+  # max_cards_per_person_per_hour: 10
+
 # Whether the work of a coding run that stopped before it committed is
 # committed and pushed, and that commit's subject.
 salvage:

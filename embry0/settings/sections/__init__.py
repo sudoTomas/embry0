@@ -27,6 +27,7 @@ from embry0.settings.sections.leads import LEADS
 from embry0.settings.sections.local_models import LOCAL_MODELS
 from embry0.settings.sections.maps import MAPS
 from embry0.settings.sections.npm import NPM
+from embry0.settings.sections.question_cards import QUESTION_CARDS
 from embry0.settings.sections.salvage import SALVAGE
 from embry0.settings.sections.scout import SCOUT
 from embry0.settings.sections.slop_meter import SLOP_METER
@@ -49,6 +50,7 @@ CATALOG: Catalog = Catalog(
         LOCAL_MODELS,
         MAPS,
         NPM,
+        QUESTION_CARDS,
         SALVAGE,
         SCOUT,
         SLOP_METER,

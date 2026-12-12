@@ -674,6 +674,27 @@ Whether npm in a repository's sandboxes may install dependencies from git reposi
 | `allow_git` | false or text | `false` | `false`, one of `"root"`, `"all"` | organization, repository | Dependencies that name a git repository (github:owner/repo, git+https://...), which npm 12 refuses with EALLOWGIT. false: embry0 sets nothing, which is not a refusal: npm's default refuses them, unless something else in the sandbox allows them (the repository's .npmrc, a config file an NPM_CONFIG_USERCONFIG variable names, a flag in an install or boot command, the agent). root: the ones the repository's package.json names, its own or a workspace's, and what npm installs to build such a git dependency: it builds one with a prepare or install script in a nested npm install where that dependency is the root project, so its own git dependencies, devDependencies too, are admitted. all: every one. A git dependency's own install scripts run when npm fetches it, without the repository's allowScripts approval. A private repository cannot be fetched: the sandbox holds no forge credential. |
 | `allow_remote` | false or text | `false` | `false`, one of `"root"`, `"all"` | organization, repository | Dependencies that name a tarball by URL on a host other than the registry's, which npm 12 refuses with EALLOWREMOTE. false: embry0 sets nothing, which is not a refusal: npm's default refuses them, unless something else in the sandbox allows them, as for allow_git. root: the ones the repository's package.json names, its own or a workspace's, and those that npm installs to build a root git dependency. all: every one. A host on a private network is not reached from a sandbox. |
 
+#### `question_cards`
+
+Which questions embry0 sends people as interactive chat cards, and where. No tier sends a card yet: each takes effect with the release that builds it (the question cards spec, section 18).
+
+| Key | Type | Default | Allowed | Overridable by | Description |
+|---|---|---|---|---|---|
+| `enabled` | true or false | `false` |  |  | The master switch. While false no card is sent and every tier below reads as off, whatever a layer sets; cards already queued wait. |
+| `dry_run` | true or false | `false` |  |  | Build and store each card, and log it, but send nothing: its card is stored as dry_run. |
+| `channels` | list of text | `["teams"]` | at least 1 entries, each `"teams"` |  | The interactive channels cards go through, in order of preference. teams is the one there is. |
+| `agent_questions` | true or false | `false` |  | organization, repository | Send a card for each blocking question an agent asks a person (ask_user). |
+| `pauses` | true or false | `false` |  | organization, repository | Send a card for each job that pauses for a person's choice. |
+| `merge_approvals` | true or false | `false` |  | organization, repository | Send a card for each merge approval embry0 asks for. |
+| `offers` | true or false | `false` |  | organization | Send a card for each ask the ask loop finds due: work on offer, and finished work to review. |
+| `group` | text | `""` | at most 64 characters, matches `^[A-Za-z0-9_.-]*$` | organization | The name of the chat that takes the blocking cards of a job with no known starter (the watcher's, the scout's, a webhook's). Empty: those cards are sent to nobody and wait on the dashboard. |
+| `approval_group` | text | `""` | at most 64 characters, matches `^[A-Za-z0-9_.-]*$` | organization | The name of the chat merge approvals go to, where the repository's named approvers answer them. Empty: each goes as a direct card to the pull request's owner. |
+| `send_blocking_outside_hours` | true or false | `true` |  | organization, repository | Send a blocking card (an agent's question, a pause, a merge approval) at once, whatever the hour. False: it waits for its recipient's working hours. |
+| `remind_hours` | number | `24.0` | > 0, ≤ 8760 | organization, repository | Hours a card waits unanswered before its one reminder, which is sent in working hours. |
+| `images` | true or false | `false` |  | repository | Attach the QA run's screenshots to this repository's cards. Anyone holding an image's address can open it until it expires or is revoked, so turn it on only where the screenshots may be shown so. |
+| `image_ttl_hours` | number | `48.0` | > 0, ≤ 8760 |  | How long a card image's address works, never longer than its card does. |
+| `max_cards_per_person_per_hour` | whole number | `10` | ≥ 1 |  | The most cards one person is sent in any hour, across every tier. Offers wait before blocking cards do. |
+
 #### `salvage`
 
 Whether the work of a coding run that stopped before it committed is committed and pushed, and that commit's subject.

@@ -5276,6 +5276,204 @@ deliverable under an "Assumptions" heading.$seed$
             'the end of the command''s output, scrubbed, at most output_tail_kib (512 KiB)';
         """,
     ),
+    (
+        166,
+        "Teams integration configuration, and the bot_app and signing_key credential kinds (question cards)",
+        # Question cards (spec 2026-12-10): embry0 is its own Teams bot. The
+        # operator registers one single-tenant Entra app and an Azure Bot in
+        # their own tenant; the ids are integration configuration beside
+        # webhook_notify_url, and the bot's own hostname is the HTTPS origin
+        # its messaging endpoint and card images are published on. The name
+        # and short description override the manifest's defaults ('' keeps
+        # them); their limits are the Teams manifest's (30 and 80). An id is
+        # a GUID, stored lowercase. The registry gains two kinds: bot_app
+        # (provider teams), the app's client secret or certificate, and
+        # signing_key (provider card_images), the key card image URLs are
+        # signed with. Neither is an LLM provider's name. The CHECKs are
+        # migration 158's with the two kinds and providers added.
+        """
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS teams_app_id TEXT NOT NULL DEFAULT ''
+            CHECK (teams_app_id ~ '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$');
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS teams_tenant_id TEXT NOT NULL DEFAULT ''
+            CHECK (teams_tenant_id ~ '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$');
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS teams_catalog_app_id TEXT NOT NULL DEFAULT ''
+            CHECK (teams_catalog_app_id ~ '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$');
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS bot_public_base_url TEXT NOT NULL DEFAULT ''
+            CHECK (bot_public_base_url ~ '^(https://[^/?#@[:space:]]+)?$');
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS teams_bot_name TEXT NOT NULL DEFAULT ''
+            CHECK (char_length(teams_bot_name) <= 30);
+        ALTER TABLE integration_config ADD COLUMN IF NOT EXISTS teams_bot_short_description TEXT NOT NULL DEFAULT ''
+            CHECK (char_length(teams_bot_short_description) <= 80);
+        COMMENT ON COLUMN integration_config.teams_app_id IS
+            'question cards: the Entra application (client) id, which is also the bot id; '''' when Teams is not set up';
+        COMMENT ON COLUMN integration_config.teams_tenant_id IS
+            'question cards: the one Microsoft tenant this deployment serves; activities from any other are refused';
+        COMMENT ON COLUMN integration_config.teams_catalog_app_id IS
+            'question cards: the id the organization''s Teams app catalog gave the uploaded app, which installs name';
+        COMMENT ON COLUMN integration_config.bot_public_base_url IS
+            'question cards: the HTTPS origin of the bot''s own hostname (messaging endpoint, card images, validDomains)';
+        COMMENT ON COLUMN integration_config.teams_bot_name IS
+            'question cards: the bot''s name in Teams; '''' is the default, embry0';
+        COMMENT ON COLUMN integration_config.teams_bot_short_description IS
+            'question cards: the bot''s short description in Teams; '''' is the default, the project''s tagline';
+
+        ALTER TABLE credentials DROP CONSTRAINT IF EXISTS credentials_kind_check;
+        ALTER TABLE credentials ADD CONSTRAINT credentials_kind_check CHECK (
+            kind IN ('forge_token', 'llm_oauth', 'llm_api_key', 'ssh_key', 'tailnet_api_key', 'bot_app', 'signing_key')
+        );
+        ALTER TABLE credentials DROP CONSTRAINT IF EXISTS credentials_provider_check;
+        ALTER TABLE credentials ADD CONSTRAINT credentials_provider_check CHECK (
+            CASE WHEN kind IN ('llm_oauth', 'llm_api_key')
+                THEN provider ~ '^[a-z][a-z0-9_-]{0,39}$'
+                     AND provider NOT IN ('github', 'gitlab', 'ssh', 'tailscale', 'teams', 'card_images')
+                ELSE provider IN ('github', 'gitlab', 'ssh', 'tailscale', 'teams', 'card_images')
+            END
+        );
+        """,
+    ),
+    (
+        167,
+        "chat_conversations: every chat a question card may go to (question cards)",
+        # A bot can message a person only once its app is installed for them,
+        # and post in a group chat only once it was added there, so embry0
+        # keeps each conversation it may use (spec 2026-12-10, 7.4). A
+        # personal conversation is one person's (person_id), or an account no
+        # person holds yet (person_id NULL, listed for an admin to link); a
+        # deleted person's goes back to that. A group is named by an admin,
+        # and the settings' group and approval_group name it, never a
+        # platform id: a named group is unique by its name without regard to
+        # case. A personal row is installing (no conversation yet) until the
+        # install event names its conversation.
+        """
+        CREATE TABLE IF NOT EXISTS chat_conversations (
+            id                   TEXT PRIMARY KEY CHECK (id ~ '^chat-[0-9a-f]{12}$'),
+            channel              TEXT NOT NULL CHECK (channel IN ('teams')),
+            kind                 TEXT NOT NULL CHECK (kind IN ('personal', 'group')),
+            person_id            TEXT REFERENCES people (id) ON DELETE SET NULL,
+            name                 TEXT CHECK (name IS NULL OR name ~ '^[A-Za-z0-9_.-]{1,64}$'),
+            conversation_id      TEXT CHECK (conversation_id IS NULL OR conversation_id <> ''),
+            service_url          TEXT NOT NULL DEFAULT '',
+            tenant_id            TEXT NOT NULL DEFAULT '',
+            platform_user_id     TEXT,
+            entra_object_id      TEXT,
+            state                TEXT NOT NULL
+                                 CHECK (state IN ('installing', 'active', 'removed', 'uninstalled_by_user', 'pending_name')),
+            install_attempted_at TIMESTAMPTZ,
+            installed_at         TIMESTAMPTZ,
+            removed_at           TIMESTAMPTZ,
+            created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT chat_conversations_known CHECK (conversation_id IS NOT NULL OR state = 'installing'),
+            CONSTRAINT chat_conversations_named_group CHECK (name IS NULL OR kind = 'group'),
+            CONSTRAINT chat_conversations_active_group_named CHECK (kind <> 'group' OR state <> 'active' OR name IS NOT NULL),
+            CONSTRAINT chat_conversations_state_of_kind CHECK (
+                CASE kind
+                    WHEN 'personal' THEN state IN ('installing', 'active', 'removed', 'uninstalled_by_user')
+                    ELSE state IN ('pending_name', 'active', 'removed')
+                END
+            )
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_conversations_conversation
+            ON chat_conversations (channel, conversation_id) WHERE conversation_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_conversations_person
+            ON chat_conversations (channel, person_id) WHERE kind = 'personal' AND person_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_conversations_name
+            ON chat_conversations (LOWER(name)) WHERE name IS NOT NULL;
+        COMMENT ON TABLE chat_conversations IS
+            'question cards (spec 2026-12-10, 7.4): a chat embry0 may send cards to: one person''s, once its app is installed for them, or a group the bot was added to, named by an admin';
+        """,
+    ),
+    (
+        168,
+        "question_cards: the outbox and record of every question card (question cards)",
+        # One row per card sent to one person or one chat (spec 2026-12-10,
+        # section 10). It is written queued in the transaction that changes
+        # its subject, and a worker sends it, so a crash leaves a queued row,
+        # never a question without a card. card is what the card shows;
+        # options are its buttons and what each one does (never sent to the
+        # chat, whose card data carries ids only); items are a digest's rows,
+        # each with its own subject and state. failing_since is when the
+        # current run of failed sends began: an hour of them fails the card.
+        # attempt_id names the send in flight, written before the channel is
+        # called, so a sender that stopped mid-send is told from one that
+        # stopped before it.
+        #
+        # One live card per subject and recipient. The recipient is
+        # recipient_key, written once at enqueue (person:<id> or chat:<ref>):
+        # recipient_person_id and conversation_ref change after it (a send
+        # records its conversation; a deleted person or chat sets them NULL),
+        # so a key built on them would let a sent card's subject be queued
+        # again, and make a person's delete collide two cards into one key.
+        # A dry run's card is live as a sent one is, so a dry run counts what
+        # would be sent. An information card's subject names its episode
+        # (an account wait's job and when it was parked), so one is sent per
+        # episode. Each column that references another row is indexed, so a
+        # delete of a person, a chat or a card reads only its own cards.
+        """
+        CREATE TABLE IF NOT EXISTS question_cards (
+            id                    TEXT PRIMARY KEY CHECK (id ~ '^qcard-[0-9a-f]{12}$'),
+            subject_kind          TEXT NOT NULL CHECK (subject_kind IN ('input', 'pause', 'merge', 'ask', 'digest', 'info')),
+            subject_id            TEXT NOT NULL CHECK (subject_id <> ''),
+            job_id                TEXT,
+            decision_id           TEXT,
+            repo                  TEXT,
+            recipient_key         TEXT NOT NULL CHECK (recipient_key ~ '^(person|chat):[^:[:space:]]+$'),
+            recipient_person_id   TEXT REFERENCES people (id) ON DELETE SET NULL,
+            conversation_ref      TEXT REFERENCES chat_conversations (id) ON DELETE SET NULL,
+            approvers             TEXT[] NOT NULL DEFAULT '{}' CHECK (cardinality(approvers) <= 60),
+            card                  JSONB NOT NULL CHECK (jsonb_typeof(card) = 'object'),
+            options               JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(options) = 'array'),
+            items                 JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(items) = 'array'),
+            state                 TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+                                      'queued', 'sending', 'sent', 'answered', 'applied', 'apply_failed', 'timed_out',
+                                      'expired', 'superseded', 'withdrawn', 'refused', 'undeliverable', 'failed',
+                                      'dry_run')),
+            channel               TEXT NOT NULL CHECK (channel IN ('teams')),
+            activity_id           TEXT,
+            attempts              INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            next_attempt_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+            failing_since         TIMESTAMPTZ,
+            attempt_id            TEXT,
+            last_error            TEXT,
+            sent_at               TIMESTAMPTZ,
+            expires_at            TIMESTAMPTZ,
+            answered_at           TIMESTAMPTZ,
+            applied_at            TIMESTAMPTZ,
+            choice_id             TEXT,
+            note                  TEXT,
+            answered_by_person_id TEXT REFERENCES people (id) ON DELETE SET NULL,
+            via                   TEXT,
+            reminder_of           TEXT REFERENCES question_cards (id) ON DELETE SET NULL,
+            created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_question_cards_live
+            ON question_cards (subject_kind, subject_id, recipient_key)
+            WHERE state IN ('queued', 'sending', 'sent', 'answered', 'dry_run');
+        CREATE INDEX IF NOT EXISTS idx_question_cards_recipient_person ON question_cards (recipient_person_id)
+            WHERE recipient_person_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_conversation ON question_cards (conversation_ref)
+            WHERE conversation_ref IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_answered_by ON question_cards (answered_by_person_id)
+            WHERE answered_by_person_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_reminder_of ON question_cards (reminder_of)
+            WHERE reminder_of IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_due ON question_cards (next_attempt_at, created_at)
+            WHERE state = 'queued';
+        CREATE INDEX IF NOT EXISTS idx_question_cards_subject ON question_cards (subject_kind, subject_id);
+        CREATE INDEX IF NOT EXISTS idx_question_cards_job ON question_cards (job_id) WHERE job_id IS NOT NULL;
+        COMMENT ON TABLE question_cards IS
+            'question cards (spec 2026-12-10, section 10): one card to one person or chat, its delivery (the outbox) and its answer';
+        COMMENT ON COLUMN question_cards.options IS
+            '[{id, label, action, value}]: the buttons sent and what each does; never sent to the chat';
+        COMMENT ON COLUMN question_cards.failing_since IS
+            'when the current run of failed sends began; NULL after a send that worked. An hour of failures fails the card';
+        COMMENT ON COLUMN question_cards.recipient_key IS
+            'person:<person id> or chat:<chat_conversations id>, written at enqueue and never changed: the key of one live card per subject and recipient';
+        COMMENT ON COLUMN question_cards.attempt_id IS
+            'the send in flight, written before the channel is called and cleared by its outcome; set on a card whose sender stopped, it means the send may have landed';
+        """,
+    ),
 ]
 
 

@@ -13,8 +13,12 @@ A credential has a `kind`, a `provider`, a `host`, a `label` unique per provider
 | `llm_api_key` | `openai`, `openrouter`, `google`, `groq`, `deepseek`, `custom`, each while the provider catalogue turns it on ([providers.md](providers.md#openai-compatible-providers)) | agent runs |
 | `ssh_key` | `ssh` | orchestrator-side deploys (later release) |
 | `tailnet_api_key` | `tailscale` | reading a tailnet's devices to import and probe [hosts](hosts.md) |
+| `bot_app` | `teams` | the Teams app's client secret or certificate, which embry0's own bot signs in with to send [question cards](superpowers/specs/2026-12-10-question-cards-design.md) |
+| `signing_key` | `card_images` | the key card image URLs are signed with; embry0 makes it the first time it needs it |
 
 **This release stores forge tokens and LLM accounts.** `POST /api/v1/credentials` accepts `forge_token`, `llm_oauth` and `llm_api_key`. xAI `llm_oauth` is the exception: that route answers 422, and the row is created by device-code login or by `embry0 credentials import-env`. `ssh_key` is still a later release. Env values remain the last step when no binding matches.
+
+The registry stores `bot_app` and `signing_key` credentials from this release, and neither is bound to a role: there is one Teams app per deployment, and one signing key. `POST /api/v1/credentials` does not take either yet. The Teams adapter adds the `bot_app` one, and embry0 writes the `signing_key` itself.
 
 A `tailnet_api_key` is created with `POST /api/v1/credentials` at host `api.tailscale.com`, with `metadata` `{"tailnet": "<name>"}` (`-`, the key's own tailnet, when omitted). A `custom` LLM key carries `{"base_url": "<API root>"}` and its host is that URL's; `metadata` is refused on every other credential. It binds only at global scope, with role `tailnet`, and has no env fallback. [hosts.md](hosts.md) has the scope the key needs.
 
@@ -64,7 +68,7 @@ Least privilege is a fine-grained personal access token whose resource owner is 
 
 ## LLM accounts
 
-An LLM account is `llm_oauth` or `llm_api_key` on `anthropic` or `xai`, or `llm_api_key` on an OpenAI-compatible provider the deployment enables (`docs/providers.md`). The provider catalogue names the LLM providers: `POST /credentials` checks an `llm_*` credential's provider against the catalogue in force, and the table holds only the other kinds' providers (`github`, `gitlab`, `ssh`, `tailscale`) and the catalogue's rule for a provider's name (migration 158), so a provider a release adds takes a key with no other change. The resolver picks one per provider before the sandbox exists, records it on `credential_uses`, and reuses that row for the rest of the job. Precedence, for one provider:
+An LLM account is `llm_oauth` or `llm_api_key` on `anthropic` or `xai`, or `llm_api_key` on an OpenAI-compatible provider the deployment enables (`docs/providers.md`). The provider catalogue names the LLM providers: `POST /credentials` checks an `llm_*` credential's provider against the catalogue in force, and the table holds only the other kinds' providers (`github`, `gitlab`, `ssh`, `tailscale`, `teams`, `card_images`) and the catalogue's rule for a provider's name (migrations 158 and 166), so a provider a release adds takes a key with no other change. The resolver picks one per provider before the sandbox exists, records it on `credential_uses`, and reuses that row for the rest of the job. Precedence, for one provider:
 
 ```
 the job's chosen key > repo > owner > global pool > env

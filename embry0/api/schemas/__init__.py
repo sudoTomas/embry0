@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
@@ -16,6 +17,7 @@ from embry0.execution.profile_isolation import ISOLATION_FIELDS, field_problem
 from embry0.git_refs import REF_RULE, valid_ref
 from embry0.json_text import STORED_DEPTH, nested_deeper_than
 from embry0.services.tool_catalog import check_agent_tools
+from embry0.settings.registry import refuse_unprintable
 from embry0.workflows._validation import FIXED_NODE_TYPES
 from embry0.workflows.row_behaviour import (
     checked_delivers,
@@ -801,6 +803,37 @@ class TemplateDuplicateRequest(BaseModel):
 
 # --- Integration Config ---
 
+#: A Microsoft Entra or Teams app catalog id.
+_GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+#: The Teams app manifest's limits for a bot's short name and short description.
+TEAMS_BOT_NAME_MAX = 30
+TEAMS_BOT_SHORT_DESCRIPTION_MAX = 80
+
+
+def https_origin(value: str) -> str:
+    """``value`` as an HTTPS origin, ``https://<host>[:<port>]`` with its host lowercased; "" when it is blank.
+
+    The bot's own hostname (question cards, D10): the messaging endpoint and the card images are published under
+    it, so a path, a query, a fragment or credentials in it are refused rather than dropped. The message never
+    repeats the value.
+    """
+    text = value.strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() != "https" or not parsed.hostname or any(c.isspace() for c in text):
+        raise ValueError("bot_public_base_url is an https:// address with a host, such as https://bot.example.com")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError("bot_public_base_url must not carry credentials, a query or a fragment")
+    if parsed.path not in ("", "/"):
+        raise ValueError("bot_public_base_url is an origin only: no path after the host")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("bot_public_base_url has a port that is not a number from 0 to 65535") from None
+    host = parsed.hostname if ":" not in parsed.hostname else f"[{parsed.hostname}]"
+    return f"https://{host}" + (f":{port}" if port is not None else "")
+
 
 class IntegrationConfigUpdate(BaseModel):
     # #750: a field this route does not know is refused (422 naming it), never dropped with a 200 that changed
@@ -818,6 +851,36 @@ class IntegrationConfigUpdate(BaseModel):
     linear_api_key: str | None = None
     linear_webhook_secret: str | None = None
     linear_repo_map: str | None = None
+    # Question cards (spec 2026-12-10, section 6): embry0's own Teams bot, its ids from the operator's Entra app and
+    # Teams app catalog, and its hostname. "" clears a field; an empty name or description reads as the default.
+    teams_app_id: str | None = None
+    teams_tenant_id: str | None = None
+    teams_catalog_app_id: str | None = None
+    bot_public_base_url: str | None = None
+    teams_bot_name: str | None = Field(default=None, max_length=TEAMS_BOT_NAME_MAX)
+    teams_bot_short_description: str | None = Field(default=None, max_length=TEAMS_BOT_SHORT_DESCRIPTION_MAX)
+
+    @field_validator("teams_app_id", "teams_tenant_id", "teams_catalog_app_id")
+    @classmethod
+    def _teams_id(cls, v: str | None, info: ValidationInfo) -> str | None:
+        if v is None or not v.strip():
+            return None if v is None else ""
+        if not _GUID.fullmatch(v.strip()):
+            raise ValueError(f"{info.field_name} is a GUID, 8-4-4-4-12 hexadecimal digits; empty clears it")
+        return v.strip().lower()
+
+    @field_validator("bot_public_base_url")
+    @classmethod
+    def _bot_origin(cls, v: str | None) -> str | None:
+        return None if v is None else https_origin(v)
+
+    @field_validator("teams_bot_name", "teams_bot_short_description")
+    @classmethod
+    def _teams_text(cls, v: str | None, info: ValidationInfo) -> str | None:
+        if v is None:
+            return None
+        refuse_unprintable(v, what=str(info.field_name))
+        return v.strip()
 
 
 # --- Provider Config ---

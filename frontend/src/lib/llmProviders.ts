@@ -9,7 +9,7 @@
  * the backend (embry0/storage/repositories/credentials.py);
  * lib/__tests__/llmProviderParity.test.ts pins the two lists together.
  */
-export const NOT_LLM_PROVIDERS = ["github", "gitlab", "ssh", "tailscale"] as const;
+export const NOT_LLM_PROVIDERS = ["github", "gitlab", "ssh", "tailscale", "teams", "card_images"] as const;
 
 /** An LLM provider's name: whatever the provider catalogue calls it. */
 export type LlmProviderName = string;
@@ -17,7 +17,8 @@ export type LlmProviderName = string;
 /** Where a provider is turned on: the provider catalogue's write (no restart). */
 export const ENABLE_ROUTE = "PUT /api/v1/config/providers/catalog";
 
-/** Whether a credential's provider is an LLM provider: any provider but the forges', SSH's and the tailnet's. */
+/** Whether a credential's provider is an LLM provider: any provider but the forges', SSH's, the tailnet's and the
+ * question cards' (the Teams bot's app, the card images' signing key). */
 export function isLlmProvider(name: string): boolean {
   return !(NOT_LLM_PROVIDERS as readonly string[]).includes(name);
 }
