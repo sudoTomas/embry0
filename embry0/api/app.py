@@ -2500,7 +2500,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if loop_metrics is not None:
         # #285: the DB-backed gauges. #448: the cap gauges are per stack, read through the same view the stack's
         # watcher reads its cap and window from, as it reads it now (#746).
-        from embry0.metrics.wiring import build_snapshot
+        from embry0.metrics.wiring import build_snapshot, verification_runs_state
 
         loop_metrics.watcher_configured(enabled=config.watcher_enabled, max_open_proposals={})
         app.state.loop_snapshot = build_snapshot(
@@ -2510,6 +2510,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             jobs_repo=app.state.jobs_repo,
             stacks=fleet.views,
             reconciler_actor=_RECONCILER_ACTOR,
+            # Spec 2026-12-10, section 12: the verification runs' state gauges, the overdue dead-man's among them.
+            verification_runs=verification_runs_state(
+                app.state.verification_runs.repo,
+                app.state.verification_backends,
+                app.state.settings,
+                app.state.repos_repo,
+            ),
         )
     fleet_task = asyncio.create_task(fleet.run())
     app.state.background_tasks.add(fleet_task)
