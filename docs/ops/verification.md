@@ -121,7 +121,10 @@ forks run it, so it must never be given a self-hosted runner. Jobs:
   `infra/trivy/orchestrator.trivyignore.yaml` or
   `infra/trivy/sandbox.trivyignore.yaml` accepts it with a reason and an
   expiry date. `build-qa-sandbox-image` runs the same two Trivy gates on the
-  QA image, its library gate with the sandbox allowlist.
+  QA image, its library gate with the sandbox allowlist. gitleaks scans
+  the whole history of the commit under test (`--log-opts` names `HEAD`),
+  not every branch the checkout fetched: a pull request's merge commit,
+  or `main` on a push.
 - `integration`: the integration suite against its own Postgres, with the
   proxy image on the runner's daemon.
 - `denylist`: the name denylist, above.

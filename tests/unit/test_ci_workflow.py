@@ -100,6 +100,37 @@ def test_only_the_denylist_step_reads_a_secret_and_only_with_secrets():
     assert "scripts/check_denylist.py --public" in check["run"], check["run"]
 
 
+#: The `gitleaks detect` command of the security job, word for word. --log-opts replaces the options gitleaks 8.30.1
+#: gives `git log -p -U0` without it (`--full-history --all --diff-filter=tuxdb`, sources/git.go), so it repeats them
+#: with HEAD for --all, and `--` so a tracked file named HEAD cannot make git log fail: gitleaks then scans nothing and
+#: exits 0.
+_GITLEAKS_DETECT = [
+    "$RUNNER_TEMP/gitleaks",
+    "detect",
+    "--config",
+    ".gitleaks.toml",
+    "--source",
+    ".",
+    "--log-opts=--full-history --diff-filter=tuxdb HEAD --",
+    "--redact",
+    "--no-banner",
+    "--verbose",
+]
+
+
+def test_gitleaks_scans_the_whole_history_of_the_commit_under_test_and_no_other_branch():
+    """With git log's --all, gitleaks read every branch the full-depth checkout fetched, so a flagged commit on one
+    open pull request failed every other pull request and main. HEAD is the merge commit on a pull request (its
+    commits and the base's history) and main on a push; fetch-depth 0 keeps all of that history to scan."""
+    steps = _jobs()["security"]["steps"]
+    (checkout,) = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert checkout.get("with", {}).get("fetch-depth") == 0, "a shallow checkout scans only part of HEAD's history"
+    (step,) = [step for step in steps if "gitleaks" in str(step.get("run", ""))]
+    lines = str(step["run"]).replace("\\\n", " ").splitlines()
+    commands = [shlex.split(line) for line in lines if re.search(r"\bgitleaks\S*\s+detect\b", line)]
+    assert commands == [_GITLEAKS_DETECT], f"gitleaks runs as {commands}"
+
+
 _RESULTS = ("success", "failure", "cancelled", "skipped")
 #: The jobs behind the required "Backend Lint & Test": the lint, the parts of the unit suite, and the gate.
 _BACKEND_JOBS = ("backend-lint", "backend-tests", "backend")
