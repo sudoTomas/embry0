@@ -246,6 +246,37 @@ async def test_a_destroy_does_not_take_the_rules_of_a_create_given_its_address(m
     assert _serial(chain.log), f"the two writes overlapped: {chain.log}"
 
 
+@pytest.mark.asyncio
+async def test_a_create_given_the_address_between_the_check_and_the_clear_keeps_its_block(monkeypatch) -> None:
+    """The destroy's check that no container holds the address and its clear are one write: a sandbox that joins
+    with the address while the destroy reads the network waits for the clear, and its own block survives it."""
+    chain = _Chain(_block("172.20.0.2", []))
+    runtime, network = _runtime(monkeypatch, chain, {"sbx-b": "172.20.0.2"})
+    inspected = asyncio.Event()
+    plain = network.inspect
+
+    async def inspect_slowly(name: str) -> dict[str, object]:
+        listing = await plain(name)
+        inspected.set()
+        await chain.gap()
+        return listing
+
+    runtime.client.inspect_network = inspect_slowly
+
+    async def join_and_attach() -> str:
+        network.holders["sbx-b"] = "172.20.0.2"
+        return await runtime.attach_policy("sbx-b", allowed_destinations=[], reachable_containers=[])
+
+    destroy = asyncio.ensure_future(runtime.detach_policy("sbx-a", address="172.20.0.2"))
+    await asyncio.wait_for(inspected.wait(), timeout=5)
+    results = await asyncio.gather(destroy, join_and_attach(), return_exceptions=True)
+
+    assert results == [None, "172.20.0.2"], f"an operation failed: {results}"
+    assert chain.of("172.20.0.2") == _block("172.20.0.2", []), (
+        f"the sandbox given the address lost its block to a clear decided before it joined: {chain.rules}"
+    )
+
+
 @pytest.mark.parametrize(
     "operation",
     [
