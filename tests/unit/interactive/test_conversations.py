@@ -1,0 +1,113 @@
+"""What a channel's install and membership events store (spec 2026-12-10, section 7.4)."""
+
+from __future__ import annotations
+
+import importlib
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
+
+NOW = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+PAT = PlatformIdentity(kind="teams", value="00000000-aaaa-bbbb-cccc-000000000001", user_id="29:1PatUser")
+
+
+def _record() -> Any:
+    try:
+        return importlib.import_module("embry0.interactive.conversations").record_event
+    except ModuleNotFoundError:
+        pytest.fail("embry0.interactive.conversations stores the install and membership events (step 2)")
+
+
+class _Conversations:
+    def __init__(self, stored: dict[str, Any] | None = None) -> None:
+        self.stored = stored
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    async def record_personal(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("record_personal", args, kwargs))
+        return {"id": "chat-0123456789ab", "state": "active", "kind": "personal"}
+
+    async def record_group(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("record_group", args, kwargs))
+        return {"id": "chat-0123456789ac", "state": "pending_name", "kind": "group"}
+
+    async def by_conversation(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        self.calls.append(("by_conversation", args, kwargs))
+        return self.stored
+
+    async def mark_gone(self, *args: Any, **kwargs: Any) -> None:
+        self.calls.append(("mark_gone", args, kwargs))
+
+    async def get(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        self.calls.append(("get", args, kwargs))
+        return self.stored
+
+
+def _address(kind: str, conversation_id: str = "a:1Personal") -> Address:
+    return Address(
+        conversation_ref="",
+        channel="teams",
+        kind=kind,
+        conversation_id=conversation_id,
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+    )
+
+
+@pytest.mark.parametrize("kind", ["installed", "added_to_chat"])
+async def test_a_person_s_install_stores_their_conversation_with_their_ids(kind: str) -> None:
+    conversations = _Conversations()
+    row = await _record()(
+        conversations, ChannelEvent(kind=kind, address=_address("personal"), actor=PAT), channel="teams", now=NOW
+    )
+    assert row is not None and row["state"] == "active"
+    ((name, args, kwargs),) = conversations.calls
+    assert (name, args) == ("record_personal", ("a:1Personal",))
+    assert kwargs == {
+        "channel": "teams",
+        "service_url": "https://smba.trafficmanager.net/emea/",
+        "tenant_id": "11111111-2222-3333-4444-555555555555",
+        "platform_user_id": "29:1PatUser",
+        "entra_object_id": "00000000-aaaa-bbbb-cccc-000000000001",
+        "now": NOW,
+    }
+
+
+@pytest.mark.parametrize("kind", ["installed", "added_to_chat"])
+async def test_the_bot_joining_a_group_stores_the_chat(kind: str) -> None:
+    conversations = _Conversations()
+    event = ChannelEvent(kind=kind, address=_address("group", "19:abc@thread.v2"), actor=PAT)
+    await _record()(conversations, event, channel="teams", now=NOW)
+    ((name, args, kwargs),) = conversations.calls
+    assert (name, args, kwargs["tenant_id"]) == ("record_group", ("19:abc@thread.v2",), _address("group").tenant_id)
+
+
+@pytest.mark.parametrize(
+    ("stored_kind", "gone"), [("personal", "uninstalled_by_user"), ("group", "removed")], ids=["person", "group"]
+)
+@pytest.mark.parametrize("kind", ["uninstalled", "removed_from_chat"])
+async def test_leaving_marks_the_stored_conversation_gone_by_its_own_kind(
+    kind: str, stored_kind: str, gone: str
+) -> None:
+    conversations = _Conversations({"id": "chat-0123456789ab", "kind": stored_kind, "state": "active"})
+    await _record()(conversations, ChannelEvent(kind=kind, address=_address("personal")), channel="teams", now=NOW)
+    marks = [call for call in conversations.calls if call[0] == "mark_gone"]
+    assert marks == [("mark_gone", ("chat-0123456789ab",), {"state": gone, "now": NOW})]
+
+
+async def test_leaving_a_conversation_embry0_never_stored_writes_nothing() -> None:
+    conversations = _Conversations(None)
+    row = await _record()(
+        conversations, ChannelEvent(kind="uninstalled", address=_address("personal")), channel="teams", now=NOW
+    )
+    assert row is None and [c[0] for c in conversations.calls] == ["by_conversation"]
+
+
+async def test_an_event_with_no_conversation_writes_nothing() -> None:
+    conversations = _Conversations()
+    event = ChannelEvent(kind="installed", address=_address("personal", ""), actor=PAT)
+    assert await _record()(conversations, event, channel="teams", now=NOW) is None
+    assert conversations.calls == []
