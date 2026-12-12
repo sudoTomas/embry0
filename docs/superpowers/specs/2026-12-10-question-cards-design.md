@@ -522,7 +522,8 @@ permission allows, on the person's next card.
 - Each also has a `fallback` `Action.Submit` with the same data, as Microsoft's compatibility guidance asks; the
   endpoint handles both.
 - The note is an `Input.Text` (`id: note`, multiline, `isRequired` when the answer needs it).
-- Facts are a `FactSet`, and images are `Image` elements (section 11).
+- Facts are label and value columns of `TextRun`s, and images are `Image` elements (section 11). A `FactSet` is not
+  used: Teams reads its values as markdown, which could carry a link.
 - Digest rows are a `Container` with an `ActionSet` each.
 - The dashboard link is an `Action.OpenUrl`.
 - No user-supplied text is rendered as markdown that could carry links, except embry0's own links.
@@ -541,7 +542,7 @@ A refusal, such as "you aren't one of the approvers", answers with `type: "appli
 The presser sees the text and the card keeps its buttons.
 
 **Group views** (merge approvals, and group cards generally):
-- The sent card is the base view, which everyone sees: no buttons, "Waiting for: <approvers>".
+- The sent card is the base view, which everyone sees: no buttons, "Waiting for an approver" (section 5.3).
 - It carries `refresh: {action: Action.Execute verb embry0.view, userIds: [<approvers' 29: ids>]}`. Teams then asks
   the bot for those users' view, which embry0 answers with the buttons.
 - Microsoft limits a card to 60 user-specific views, so a group card names at most 60 approvers; the configuration
@@ -956,7 +957,12 @@ Each step is one pull request, shippable with its tier off:
 2. The Teams adapter: the verifier with its contract tests, the Connector client, the renderer, the install and
    conversation events, the Graph installer, the manifest generator, the route and the bot-hostname ingress rows,
    the `bot_app` credential's create route, and `docs/teams.md`. Dry-run, plus the manual smoke on a development
-   tenant.
+   tenant. Built in two pull requests, each one review's worth:
+   - **2a**, what talks to Microsoft: the verifier, the Connector client with its token acquisition, the `bot_app`
+     credential (create and rotate, a client secret or a certificate bundle), the renderer, and the `teams`
+     channel that reads each verified activity. Nothing calls them yet.
+   - **2b**, what the world reaches: the route, the install and conversation events stored in `chat_conversations`,
+     the Graph installer, the manifest generator, the ingress rows and `docs/teams.md` with the smoke steps.
 3. Card actions and the shared service functions (D6), identity mapping, editing in place, and the sweep.
 4. Pauses and merge approvals for one repository, then all repositories, with the pacing and the breaker of
    section 12, and the metrics and alerts.
