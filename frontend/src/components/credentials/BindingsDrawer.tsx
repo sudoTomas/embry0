@@ -8,7 +8,7 @@ import { Overlay } from "@/components/ui/Overlay";
 import { Select } from "@/components/ui/Select";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { useCredentials, useScopedBindings, useSetScopedBindings } from "@/hooks/useCredentials";
-import { ROLES_FOR_KIND, SCOPES_FOR_ROLE } from "@/lib/bindingRoles";
+import { SCOPES_FOR_ROLE, rolesFor } from "@/lib/bindingRoles";
 import { createFocusTrap } from "@/lib/focus-trap";
 import { cn } from "@/lib/utils";
 import type { Binding, BindingInput, BindingRole, Credential, ScopeKind } from "@/lib/types/credentials";
@@ -96,7 +96,7 @@ function AdminFields({ isAdmin, children }: { isAdmin: boolean; children: ReactN
  */
 export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const roles = ROLES_FOR_KIND[credential.kind].filter((candidate) => drawerScopes(candidate).length > 0);
+  const roles = rolesFor(credential.kind).filter((candidate) => drawerScopes(candidate).length > 0);
   const [role, setRole] = useState<BindingRole>(roles[0]);
   const scopes = drawerScopes(role);
   const [scopeKind, setScopeKind] = useState<DrawerScope>(scopes[0]);

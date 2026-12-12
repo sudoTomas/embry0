@@ -976,3 +976,101 @@ async def test_verifying_a_credential_the_catalogue_no_longer_takes_is_422_not_a
         r = await client.post(f"/api/v1/credentials/{row['id']}/verify")
     assert (r.status_code, said in r.json().get("detail", "")) == (422, True), r.text
     assert probe.await_count == 0, "nothing is probed for a provider the catalogue does not take"
+
+
+# The Teams bot's app credential (question cards, spec 2026-12-10, D5 and section 7.3).
+
+
+async def _bot(client, secret, **over):
+    body = {"kind": "bot_app", "provider": "teams", "label": "bot", "secret": secret}
+    body.update(over)
+    return await client.post("/api/v1/credentials", json=body)
+
+
+async def test_a_bot_app_is_created_with_a_client_secret_or_a_certificate_bundle(client, app):
+    from tests.unit.interactive.teams import keys
+
+    secret = keys.client_secret()
+    r = await _bot(client, secret)
+    assert r.status_code == 201, r.text
+    assert (r.json()["kind"], r.json()["host"]) == ("bot_app", "login.microsoftonline.com")
+    assert secret not in r.text
+    assert app.state.credentials_repo.rows[r.json()["id"]]["secret_ciphertext"] == "enc:" + secret
+
+    key = keys.rsa_key()
+    cert = keys.certificate(key)
+    bundle = "Bag Attributes\n    localKeyID: 01 02\n" + keys.cert_pem(cert) + "\n" + keys.key_pem(key)
+    r = await _bot(client, bundle, label="bot-cert")
+    assert r.status_code == 201, r.text
+    stored = app.state.credentials_repo.rows[r.json()["id"]]["secret_ciphertext"].removeprefix("enc:")
+    assert stored == keys.key_pem(key).strip() + "\n" + keys.cert_pem(cert).strip() + "\n", (
+        "the key and the certificate are stored, and nothing else of the bundle"
+    )
+    assert keys.key_pem(key).splitlines()[1] not in r.text
+
+
+async def test_a_bot_app_is_teams_only_and_teams_takes_nothing_else(client):
+    from tests.unit.interactive.teams import keys
+
+    r = await _bot(client, keys.client_secret())
+    assert r.status_code == 201, r.text
+    refusals = [
+        ({"provider": "github"}, "bot_app credentials use provider teams"),
+        ({"kind": "forge_token"}, "forge_token credentials must use provider github or gitlab"),
+        ({"kind": "llm_api_key"}, "credentials must use a provider of the provider catalogue"),
+        ({"metadata": {"tenant": "x"}}, "metadata is only accepted"),
+        ({"host": "graph.microsoft.com"}, "host for teams must be 'login.microsoftonline.com'"),
+    ]
+    for over, says in refusals:
+        r = await _bot(client, keys.client_secret(), label="other", **over)
+        assert r.status_code == 422 and says in r.text, (over, r.text)
+
+
+async def test_a_bot_app_secret_that_cannot_sign_in_is_refused_without_repeating_it(client):
+    from tests.unit.interactive.teams import keys
+
+    key_only = keys.key_pem(keys.rsa_key())
+    r = await _bot(client, key_only)
+    assert r.status_code == 422 and "bundle of a private key and its certificate" in r.text, r.text
+    assert key_only.splitlines()[1] not in r.text, "422 echoed the key"
+    r = await _bot(client, "two words")
+    assert r.status_code == 422 and "one line" in r.text and "two words" not in r.text, r.text
+
+
+async def test_the_signing_key_is_embry0_s_own_and_never_created_by_hand(client):
+    r = await client.post(
+        "/api/v1/credentials",
+        json={"kind": "signing_key", "provider": "card_images", "label": "k", "secret": "x" * 32},
+    )
+    assert r.status_code == 422, r.text
+    expected = "'forge_token', 'llm_oauth', 'llm_api_key', 'tailnet_api_key' or 'bot_app'"
+    assert expected in r.text, "the kinds a person may create, bot_app among them"
+
+
+async def test_a_bot_app_rotates_to_a_bundle_and_no_other_kind_takes_one(client, app):
+    from tests.unit.interactive.teams import keys
+
+    r = await _bot(client, keys.client_secret())
+    assert r.status_code == 201, r.text
+    cid = r.json()["id"]
+    bundle = keys.bundle()
+    r = await client.post(f"/api/v1/credentials/{cid}/rotate", json={"secret": bundle})
+    assert r.status_code == 200, r.text
+    assert app.state.credentials_repo.rows[cid]["secret_ciphertext"].startswith("enc:-----BEGIN PRIVATE KEY-----")
+    r = await client.post(f"/api/v1/credentials/{cid}/rotate", json={"secret": keys.key_pem(keys.rsa_key())})
+    assert r.status_code == 422 and "certificate" in r.text, r.text
+
+    forge = (await _create(client, label="forge")).json()["id"]
+    r = await client.post(f"/api/v1/credentials/{forge}/rotate", json={"secret": bundle})
+    assert r.status_code == 422 and "whitespace" in r.text, r.text
+    assert bundle.splitlines()[1] not in r.text
+    assert app.state.credentials_repo.rows[forge]["secret_ciphertext"] == "enc:ghp_abcdefghijklmnop"
+
+
+async def test_a_bot_app_secret_larger_than_16_kib_is_refused_at_once(client):
+    import time
+
+    started = time.monotonic()
+    r = await _bot(client, "-----BEGIN A-----x" * 32_000)
+    assert r.status_code == 422 and "larger than 16 KiB" in r.text, r.text[:300]
+    assert time.monotonic() - started < 2, "refused before any parsing"
