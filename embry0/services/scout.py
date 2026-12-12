@@ -179,11 +179,6 @@ def cell_text(segment: str) -> str:
     return unescape_inline(segment.replace("\\|", "|")).strip()
 
 
-def table_cells(row: str) -> list[str]:
-    """The cells of one Markdown table row, as GitHub reads and renders them."""
-    return [cell_text(segment) for segment in row_segments(row)]
-
-
 def unescape_inline(text: str) -> str:
     """``text`` with its Markdown backslash escapes read as GitHub renders them (CommonMark, "Backslash escapes"):
     outside a code span ``\\_`` is ``_`` and ``\\\\`` is ``\\``; inside one a backslash is itself. Code spans keep
@@ -230,6 +225,47 @@ def _closing_backticks(text: str, start: int, length: int) -> int:
     return -1
 
 
+def _open_run(text: str) -> int:
+    """The length of a backtick run in ``text`` that no run of the same length closes after it (an inline code span
+    a pipe cut short), 0 when every code span in it closes."""
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in _ESCAPABLE:
+            i += 2
+            continue
+        if text[i] != "`":
+            i += 1
+            continue
+        end = i
+        while end < n and text[end] == "`":
+            end += 1
+        closer = _closing_backticks(text, end, end - i)
+        if closer < 0:
+            return end - i
+        i = closer + end - i
+    return 0
+
+
+def _rejoin_code_spans(segments: Sequence[str]) -> list[str]:
+    """``segments`` with each inline code span a pipe split put back together: a segment that opens a code span
+    is joined, pipe and all, to the segments after it up to the one that closes it (``ps aux | grep x``,
+    ``if (a || b)``), never across a cell that holds a grade. A span nothing closes leaves its segment as it is."""
+    out: list[str] = []
+    i = 0
+    while i < len(segments):
+        joined, j = segments[i], i
+        while _open_run(joined) and j + 1 < len(segments) and not _GRADE_CELL.fullmatch(cell_text(segments[j + 1])):
+            j += 1
+            joined = f"{joined}|{segments[j]}"
+            if not _open_run(joined):
+                break
+        if _open_run(joined) and j > i:
+            joined, j = segments[i], i
+        out.append(joined)
+        i = j + 1
+    return out
+
+
 def _clean(text: str) -> str:
     return " ".join(re.sub(r"\*\*|`", "", text).split())
 
@@ -250,12 +286,10 @@ def _key_text(text: str) -> str:
 def parse_ledger(report: str | None) -> list[dict[str, str]]:
     """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger.
 
-    A model quotes commands and code in the evidence, pipes and all, often unescaped (``ps aux | grep x``,
-    ``if (!a || !b)``). GitHub's table splits such a cell; read as split, every column after it would slide right.
-    A row with more cells than the ledger has columns therefore keeps the columns before the evidence from the left
-    and those after it from the right, and joins what is between back into the evidence, as long as the grade's
-    cell still reads as a grade. A row that cannot be read so, or that has fewer cells than the columns, is dropped,
-    and the log says so."""
+    A model quotes commands and code in its cells, pipes and all, often unescaped (``ps aux | grep x``,
+    ``if (!a || !b)``), and GitHub's table splits such a cell, so each row is read for what its cells say rather
+    than where they stand (:func:`_columns`). A row is never dropped: one whose grade cannot be told is kept with
+    no grade, for the grade rule of :func:`crack_leads` to place."""
     rows: list[dict[str, str]] = []
     header: list[str] | None = None
     for line in (report or "").splitlines():
@@ -265,46 +299,64 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
                 break
             continue
         segments = row_segments(stripped)
-        cells = [cell_text(segment) for segment in segments]
-        lowered = [c.lower() for c in cells]
         if header is None:
+            lowered = [cell_text(segment).lower() for segment in segments]
             if "crack" in lowered and "grade" in lowered:
                 header = lowered
             continue
-        if all(set(c) <= set("-: ") for c in cells):
+        if all(set(cell_text(segment)) <= set("-: ") for segment in segments):
             continue
-        # Empty cells past the last column, as a row closed with || has: GitHub leaves them out, and so does this.
-        while len(cells) > len(header) and not cells[-1]:
-            segments, cells = segments[:-1], cells[:-1]
-        row = dict(zip(header, cells, strict=True)) if len(cells) == len(header) else _rejoined(header, segments)
-        if row is None:
-            logger.warning(
-                "scout_ledger_row_skipped",
-                row=cells[0][:16] if cells else "",
-                cells=len(cells),
-                columns=len(header),
-                reason="its cells do not line up with the ledger's columns",
-            )
-            continue
+        row = _columns(header, _rejoin_code_spans(segments))
+        if row.get("crack") and not row.get("grade"):
+            logger.info("scout_ledger_row_ungraded", row=row.get("id", "")[:16], cells=len(segments))
         if row.get("crack"):
             rows.append({k: row.get(k, "") for k in ("id", "crack", "evidence", "grade", "seal")})
     return rows
 
 
-def _rejoined(header: Sequence[str], segments: Sequence[str]) -> dict[str, str] | None:
-    """A row an unescaped pipe in its evidence split into more cells than ``header`` has columns, read with that
-    pipe back in the evidence; None for a row with too few cells, with no evidence column, or whose grade, so read,
-    is no grade."""
-    if len(segments) <= len(header) or "evidence" not in header:
-        return None
-    at = header.index("evidence")
-    after = len(header) - at - 1
-    row = {name: cell_text(segment) for name, segment in zip(header[:at], segments[:at], strict=True)}
-    row["evidence"] = cell_text("|".join(segments[at : len(segments) - after]))
-    tail = segments[len(segments) - after :] if after else []
-    row.update({name: cell_text(segment) for name, segment in zip(header[at + 1 :], tail, strict=True)})
-    if "grade" in header and _clean(row["grade"]).lower().split(" ")[0] not in _GRADES:
-        return None
+#: A cell that is a grade and nothing else: one grade word, perhaps bold, perhaps with a note in brackets.
+_GRADE_CELL = re.compile(
+    r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(\([^()]*\))?\s*\.?\s*", re.IGNORECASE
+)
+
+
+def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
+    """One row's cells under ``header``'s columns.
+
+    The grade is found by what its cell says: the one cell that holds a grade and nothing else. The columns
+    before it are read from the left, a pipe the code-span repair left over joining the last of them (the
+    evidence) to what follows; the columns after it from the right of the grade, an extra cell past them ignored,
+    as GitHub ignores it. With no such cell, or more than one, the row is read as GitHub reads it (extra cells
+    ignored, missing ones empty) and keeps a grade only if its grade cell holds one; a row short of cells keeps its
+    last cells for the columns after the grade, so a missing grade costs no seal."""
+    cells = [cell_text(segment) for segment in segments]
+    if "grade" not in header:
+        return dict(zip(header, [*cells, *[""] * len(header)], strict=False))
+    at = header.index("grade")
+    before, after = header[:at], header[at + 1 :]
+    graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
+    if len(graded) == 1:
+        g = graded[0]
+        left = list(segments[:g])
+        if len(left) > len(before) and before:
+            left = [*left[: len(before) - 1], "|".join(left[len(before) - 1 :])]
+        row = dict(zip(before, [*(cell_text(segment) for segment in left), *[""] * len(before)], strict=False))
+        row["grade"] = cells[g]
+        row.update(zip(after, [*cells[g + 1 :], *[""] * len(after)], strict=False))
+        return row
+    if len(cells) < len(header):
+        # No grade cell and too few cells: the grade is what is missing, so the cells keep their sides.
+        tail = len(after) if len(cells) > len(before) else 0
+        row = dict(zip(before, [*cells[: len(cells) - tail], *[""] * len(before)], strict=False))
+        row.update(zip(after, [*[""] * (len(after) - tail), *cells[len(cells) - tail :]], strict=False))
+        row["grade"] = ""
+        return row
+    row = dict(zip(header, cells, strict=False))
+    if not _GRADE_CELL.fullmatch(row["grade"]):
+        # What stood where the grade belongs is kept with the evidence, never read as a grade.
+        if row["grade"] and "evidence" in row:
+            row["evidence"] = f"{row['evidence']} | {row['grade']}".strip(" |")
+        row["grade"] = ""
     return row
 
 
