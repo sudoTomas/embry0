@@ -92,3 +92,23 @@ def test_a_job_s_cancel_cancels_its_verification_runs() -> None:
 
     asyncio.run(go())
     engine.cancel_job.assert_called_once_with("job-1")
+
+
+def test_production_hands_the_engine_its_metrics() -> None:
+    """The #369 class again: the engine counts nothing without its metrics, and then the alerts on errors and
+    timeouts read counters that never move."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.metrics.loop import LoopMetrics
+
+    app = create_app()
+    if getattr(app.state, "loop_metrics", None) is None:
+        app.state.loop_metrics = LoopMetrics()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    assert app.state.verification_runs.metrics is app.state.loop_metrics, "the engine must count on the app's metrics"

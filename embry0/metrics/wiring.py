@@ -176,18 +176,25 @@ def verification_runs_state(
     repo: Any, backends: Mapping[str, Any], settings_store: Any, repos_repo: Any
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """The verification runs' state gauges' source (spec 2026-12-10, section 12): active runs by backend and state,
-    runs past their deadline plus 15 minutes, the backends a registered repository's effective section uses, and the
-    backends this process runs."""
+    runs past their deadline plus 15 minutes, the backends a registered repository's effective section uses (a section
+    whose command says where it runs: one that does not is verification off), and the backends this process runs."""
 
     async def fetch() -> dict[str, Any]:
         from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+        from embry0.workflows.verification_runs.config import configuration_refusal
 
         in_use: set[str] = set()
         if settings_store is not None and repos_repo is not None:
             snapshot = await settings_store.snapshot()
             for row in await repos_repo.list_all():
-                section = snapshot.get(VERIFICATION_RUNS, repo=str(row["repo"]))
-                if section.command:
+                repo_name = str(row["repo"])
+                section = snapshot.get(VERIFICATION_RUNS, repo=repo_name)
+                if not section.command:
+                    continue
+                # A command with no place to run is verification off for the repository (section 17): no backend
+                # is in use for it, so a backend this process does not run is not down for it either.
+                refusal = configuration_refusal(repo_name, str(row.get("forge") or "github"), section)
+                if refusal is None or refusal.reason != "not_configured":
                     in_use.add(section.backend)
         return {
             "active": await repo.active_counts(),
