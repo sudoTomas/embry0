@@ -5217,6 +5217,8 @@ deliverable under an "Assumptions" heading.$seed$
         # has its finished_at; error, and only error, says why in reason; passed
         # is exit 0 and failed any other exit. The repository is stored
         # lowercased, so one repository is one branch key whatever its case.
+        # One external run (a workflow run, a container) is adopted by one row at
+        # most, so two rows never read, cancel or judge the same run.
         # Rows go with their job. Nothing writes a row yet: the engine does.
         """
         ALTER TABLE credential_bindings DROP CONSTRAINT IF EXISTS credential_bindings_role_check;
@@ -5262,6 +5264,8 @@ deliverable under an "Assumptions" heading.$seed$
             WHERE status IN ('queued', 'dispatched', 'running');
         CREATE UNIQUE INDEX IF NOT EXISTS verification_runs_one_active_per_branch ON verification_runs (repo, branch)
             WHERE status IN ('queued', 'dispatched', 'running');
+        CREATE UNIQUE INDEX IF NOT EXISTS verification_runs_one_row_per_external_run
+            ON verification_runs (backend, external_id) WHERE external_id IS NOT NULL;
         COMMENT ON TABLE verification_runs IS
             'spec 2026-12-10: embry0 running a repository''s configured command (the verification_runs section) on the head a job pushed, outside its sandbox, on a GitHub workflow of a verify repository or a container on the verify daemon; at most one active run per repository and branch (D11)';
         COMMENT ON COLUMN verification_runs.reason IS

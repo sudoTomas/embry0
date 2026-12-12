@@ -27,7 +27,11 @@ import pytest
 
 from embry0.storage.database import DatabasePool
 from embry0.storage.migrations.runner import MIGRATIONS, run_migrations
-from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, ENDED_STATUSES, new_run_id
+from embry0.workflows.verification_runs.backend import (
+    ACTIVE_STATUSES,
+    ENDED_STATUSES,
+    new_run_id,
+)
 
 #: This migration's number.
 VERSION = 165
@@ -214,6 +218,8 @@ async def test_the_indexes_the_spec_names_exist(db_with_migrations: DatabasePool
     )
     found = {row["indexname"]: row["indexdef"] for row in rows}
     assert {"verification_runs_head", "verification_runs_job", "verification_runs_active"} <= set(found), found
+    per_run = found.get("verification_runs_one_row_per_external_run", "")
+    assert "UNIQUE" in per_run and "(backend, external_id)" in per_run and "IS NOT NULL" in per_run, per_run
     unique = found.get("verification_runs_one_active_per_branch", "")
     assert "UNIQUE" in unique and "(repo, branch)" in unique and "queued" in unique, unique
 
@@ -248,3 +254,15 @@ async def test_the_table_s_index_and_checks_name_the_same_statuses(db_with_migra
     assert _quoted(checks["verification_runs_status_check"]) == set(ACTIVE) | set(ENDED), checks[
         "verification_runs_status_check"
     ]
+
+
+async def test_one_external_run_is_adopted_by_one_row(db_with_migrations: DatabasePool) -> None:
+    """Two rows that found the same workflow run (or container) would both read, cancel and judge it."""
+    db = db_with_migrations
+    await _run(db, external_id="4242", branch="one")
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _run(db, external_id="4242", branch="two")
+    await _run(db, external_id="4242", branch="three", backend="local_runner")  # another backend's id space
+    for branch in ("four", "five"):
+        await _run(db, branch=branch)  # dispatched and not found yet: no id, any number of them
+    assert await db.fetchval("SELECT count(*) FROM verification_runs WHERE external_id IS NULL") == 2
