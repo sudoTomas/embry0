@@ -168,7 +168,7 @@ class BindingInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     credential_id: str = Field(pattern=r"^cred-[0-9a-f]{12}$")
-    role: Literal["forge", "llm", "deploy", "tailnet"]
+    role: Literal["forge", "llm", "deploy", "tailnet", "verify"]
     pinned: bool = False
     priority: int = 0
 

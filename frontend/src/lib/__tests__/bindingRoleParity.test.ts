@@ -4,7 +4,7 @@
 // host scope) fails here instead of on save.
 import { describe, expect, it } from "vitest";
 import credentialsPy from "../../../../embry0/storage/repositories/credentials.py?raw";
-import { ROLE_FOR_KIND, SCOPES_FOR_ROLE } from "../bindingRoles";
+import { ROLES_FOR_KIND, SCOPES_FOR_ROLE } from "../bindingRoles";
 
 /** A `NAME: dict[str, set[str]] = {...}` table of embry0/storage/repositories/credentials.py, values sorted. */
 function backendTable(name: string): Record<string, string[]> {
@@ -16,12 +16,15 @@ function backendTable(name: string): Record<string, string[]> {
 }
 
 describe("binding roles match the backend", () => {
-  it("binds each credential kind with the one role the backend takes it at", () => {
-    const backend = Object.entries(backendTable("KIND_FOR_ROLE")).flatMap(([role, kinds]) =>
-      kinds.map((kind) => [kind, role] as const),
+  it("binds each credential kind with exactly the roles the backend takes it at", () => {
+    const backend: Record<string, string[]> = {};
+    for (const [role, kinds] of Object.entries(backendTable("KIND_FOR_ROLE"))) {
+      for (const kind of kinds) (backend[kind] ??= []).push(role);
+    }
+    const frontend = Object.fromEntries(
+      Object.entries(ROLES_FOR_KIND).map(([kind, roles]) => [kind, [...roles].sort()]),
     );
-    expect(new Set(backend.map(([kind]) => kind)).size).toBe(backend.length);
-    expect(ROLE_FOR_KIND).toEqual(Object.fromEntries(backend));
+    expect(frontend).toEqual(Object.fromEntries(Object.entries(backend).map(([kind, roles]) => [kind, roles.sort()])));
   });
 
   it("gives each role exactly the scopes the backend takes it at", () => {

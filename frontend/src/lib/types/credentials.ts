@@ -4,7 +4,7 @@ export type CredentialKind = "forge_token" | "llm_oauth" | "llm_api_key" | "ssh_
 /** github, gitlab, ssh or tailscale, or an LLM provider: any the provider catalogue names (#173). */
 export type CredentialProvider = "github" | "gitlab" | "ssh" | "tailscale" | LlmProviderName;
 export type CredentialStatus = "ok" | "disabled" | "quarantined";
-export type BindingRole = "forge" | "llm" | "deploy" | "tailnet";
+export type BindingRole = "forge" | "llm" | "deploy" | "tailnet" | "verify";
 export type ScopeKind = "repo" | "owner" | "host" | "global";
 
 export interface Credential {

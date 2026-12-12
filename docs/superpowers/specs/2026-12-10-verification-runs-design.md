@@ -1,0 +1,1087 @@
+# Verification runs: checks a sandbox cannot run, run by embry0 on the pushed head
+
+**Why.** Some repositories have checks that an agent's sandbox cannot run. The common case is a test gate that needs a Docker daemon: its integration tests start a database through Testcontainers, and a few start other containers.
+
+- embry0 can give a sandbox Docker today only through `dind_enabled` plus an admin's per-repository grant. That hands the repository's code the shared daemon that also runs the credential proxies ([provisioning.md](../../ops/provisioning.md), [SECURITY.md](../../../SECURITY.md)).
+- So a job on such a repository cannot meet a done-when item such as "the gate passes". The developer reports the item unmet, and the retries are spent on something no run can fix.
+- The job then pauses at `done_when_unmet`. With `done_when.on_unmet: review` it goes to review with the item listed unmet instead. That is a backstop, not verification.
+- Some of these repositories have no hosted CI, and their maintainers may not want any added.
+
+A **verification run** is embry0 running such a check itself, on the head the job pushed, in a place built for it, and feeding the result back into the job:
+
+- a failure becomes a fix round for the developer;
+- a pass meets the done-when items the check shows;
+- merge approvals wait for it.
+
+Two backends do the running, both behind one setting per repository:
+
+- **`github_workflow`**: a `workflow_dispatch` run of a workflow that lives in a **separate private repository of the same owner** (the *verify repository*), on GitHub's hosted runners, which have Docker. Nothing is added to the repository being verified.
+- **`local_runner`**: a container on a **dedicated rootless Docker daemon** on the embry0 host. The daemon is owned by an unprivileged account of its own. The container gets no credentials and has no route to the LAN, to the stack or to the proxies.
+
+## 1. What exists, and how this differs
+
+| | Verification gate (#298, #299) | Done when (spec 2026-10-26) | Verification runs (this spec) |
+|---|---|---|---|
+| When | after an approved review (`verify` node) | after every coding run that pushed | after a coding run that pushed and met its other done-when items, before review |
+| Where | the job's dev sandbox | the developer's own report | a workflow run in the verify repository, or a container on the verify daemon |
+| What | the repository's test targets on base and on head, compared | the developer's claim, read strictly | one command on head; its exit status is the verdict |
+| On failure | a new failure fails the job (`ERR_VERIFY_NEW_TEST_FAILURES`), no fix round | the coding step goes again (`done_when.retries`), then `done_when.on_unmet` | fix rounds with the failing output (`fix_rounds`), then `done_when.on_unmet` |
+| Configured in | `repo_preferences.verification` | the `done_when` section | the `verification_runs` section |
+
+The three are independent and can all be on for one repository. The gate cannot run a target that needs Docker either: a repository that uses verification runs leaves such targets out of `test_targets`. Running a gate target on these backends, with base and head compared, is out of scope (section 16).
+
+## 2. Goals and non-goals
+
+Goals:
+
+1. **Run the checks without touching the repository.** A repository whose checks need Docker gets them run on every head its jobs push. The repository is not changed, and its code never gets a daemon that can reach embry0's proxies or credentials.
+2. **Fix before asking.** A failing run becomes a bounded fix round, with the failing output as guidance, before any person is asked.
+3. **Count the items honestly.** A passing run meets the done-when items it shows. A run that cannot pass leaves them unmet, and `done_when.on_unmet` decides, as it does today.
+4. **Show it and wait for it.** Merge approvals wait for the run, and the job page, the pull request and a commit status show it.
+5. **One setting, both backends.** Operator policy lives in the settings document, with organization and repository layers. Secrets live in the credential registry.
+6. **Nothing ends silently.** Every way a run can end, including never answering, shows in metrics and alerts.
+
+Non-goals:
+
+- Comparing base with head (the gate does that).
+- A verdict that a hostile change cannot game (D12).
+- A GitHub App credential kind in the registry: embry0's own side uses a fine-grained token (section 6).
+- Self-hosted Actions runners, and other forges' pipelines. The backend interface leaves room for them; none is built here.
+
+## 3. Decisions
+
+- **D1. One section, two backends.**
+  - The `verification_runs` section names `backend` (`github_workflow` or `local_runner`) and `command`.
+  - An empty `command` turns the feature off, and the default is empty.
+- **D2. Order: after the push, before review.**
+  - The run happens after the developer pushes and the done-when check of the items it reports passes.
+  - A failure is then a fix round before anyone, reviewer or person, is asked.
+  - Waiting until the pull request opens would put the check outside the job's loop: embry0 opens its pull request when the job ends.
+- **D3. Finding and waiting for a GitHub run.**
+  - The dispatch response's run id is primary. A run name that carries embry0's run id is the fallback.
+  - Polling with backoff decides.
+  - The `workflow_run` webhook only wakes the waiter early; the waiter still reads the run through the API.
+- **D4. embry0 posts the commit status, for both backends.**
+  - One code path, and the status covers embry0's own outcomes: timeouts, cancellations, unreadable results.
+  - The verify repository needs no `statuses` permission.
+  - The example workflow's report job exists for runs a person dispatches by hand.
+- **D5. A dedicated daemon for the local runner.**
+  - It is a rootless daemon under an account of its own.
+  - Never the DinD service, the rootless sandbox daemon (`AGENT_RUNTIME=rootless`) or the host's daemon: code that holds a daemon's socket controls everything on it.
+- **D6. The orchestrator does the local checkout.**
+  - It fetches from the forge into its own mirror, with the job's forge credential, then copies a git bundle into the run's work directory.
+  - No token enters the runner.
+  - The git-proxy is not used: it serves enrolled sandboxes on the sandbox network, which the runner must not reach.
+- **D7. Egress rules on the host, keyed on the account.**
+  - The runner's egress is limited by rules on the host's `OUTPUT` chain, matched by the account's uid.
+  - They reject private, loopback, link-local and CGNAT addresses and the host's own addresses; the public internet is open.
+  - Rules inside the daemon's namespace would not hold: code with the socket can rewrite them (8.3).
+- **D8. Rootless, not sysbox** (8.7).
+- **D9. How items are matched to the run.**
+  - A done-when item is shown by the run when it carries `checked_by: verification_run`, which triage or a person sets.
+  - Failing that, its text names one of the section's `covers` phrases.
+- **D10. When fix rounds run out, `done_when.on_unmet` decides.**
+  - A run that gives no verdict is retried `error_retries` times.
+  - After that, `on_unmet` applies directly, with no fix rounds: the code was never judged, so a developer cannot fix it.
+- **D11. One active run per branch.** Per repository and branch, a newer run supersedes the older one, which is cancelled.
+- **D12. A verdict is evidence, not proof.**
+  - A passed run says the change passes its own checks. A change can make its own checks pass in any CI, for example by editing a test.
+  - The backends protect secrets, the host and other repositories, not the honesty of the verdict.
+  - Review still reads the diff.
+- **D13. Each job keeps the settings it started with.** A job reads the section once, at start (`embry0.services.job_settings`), and keeps that copy for its life.
+
+The maintainer's answers to the questions this design left open (2026-12-10):
+
+- **D14. Both backends, in this order.** `github_workflow` first, then `local_runner` (section 14).
+- **D15. Credentials.** The verify repository's workflow reads the repositories it verifies through a GitHub App of its own (section 6). embry0 dispatches and reads runs with a fine-grained token bound with role `verify`. No GitHub App credential kind enters the registry.
+- **D16. Local-runner egress.** The host rules reject private ranges, CGNAT (Tailscale and the like), loopback, link-local and the host's own addresses; the public internet stays open. No allowlist proxy is built (8.3).
+- **D17. The status context is a setting.** embry0 posts under the context the repository's `status_context` names, which may be a context the repository already uses, such as its own gate's. Nothing hard-codes one.
+- **D18. The standard hosted runner.** The example workflow runs on GitHub's standard Linux runner (`ubuntu-24.04`, 2 vCPU for a private repository), never a larger one (7.7).
+- **D19. Two fix rounds by default** (`fix_rounds: 2`).
+
+## 4. Where it runs in a job
+
+```
+developer ──push──▶ done-when check ──other items met──▶ verification_run ──passed──▶ next route step (review, QA, …)
+   ▲                    │ unmet: retry (done_when.retries)        │ failed, rounds left
+   │                    ▼                                         │
+   └──────────────── developer ◀──────── fix round ───────────────┘
+                                                                  │ failed with no rounds left, or no verdict after error retries
+                                                                  ▼
+                                                      done_when.on_unmet: pause | review | fail
+```
+
+**How the job gets there.**
+
+- The developer node finishes its done-when check. When that check lets the route go on, and the job's copy of the section has a command, the node routes to a new `verification_run` node instead of the next step. It carries the target it would have gone to, in `verification_run_next`.
+- This applies to any coder step that pushed, the Slopmaster's included, and to the review loop's retries. Every head that reaches review therefore has a verdict.
+- A route with no coder step never runs one.
+
+**What the `verification_run` node is.**
+
+- It is agent-free and spends nothing on a model.
+- Its graph destinations are `developer`, `max_retries`, `review`, `init_orchestrator`, `finalize_output`, `generic_agent` and `END`.
+
+**Which commit it verifies.**
+
+- It reads the job's branch tip on the forge, with the gate's tip read: `git ls-remote` to the URL embry0 cloned from, three tries.
+- The tip must be the commit the coding run pushed. Otherwise the run is `error` (`head_moved`).
+
+**Resumes and long waits.**
+
+- The node is idempotent:
+  - a run for the same job, head and command digest that is still active is re-attached;
+  - a finished one is reused.
+  - A resumed job therefore does not re-run a verdict it already has, unlike the gate.
+- A run can take an hour. Meanwhile:
+  - the job stays `running` at stage `verification_running` and keeps its sandbox;
+  - the run's deadline is stored on its row, so a deploy or a restart re-attaches to it.
+
+## 5. Settings: the `verification_runs` section
+
+```yaml
+verification_runs:                  # PUT /config/settings?repo=acme/backend
+  backend: github_workflow
+  command: |
+    bash scripts/gate.sh
+  status_context: ci/gate
+  covers: [gate]
+  timeout_minutes: 90
+  fix_rounds: 2
+  error_exit_codes: [2]
+  workflow_repository: acme/verify
+```
+
+Layers: **D** the deployment's document only, **O** an organization's layer may set it, **R** a repository's layer may set it (spec 2026-10-29). Every key is flat, so a layer that sets one restates nothing else (L2).
+
+**What runs, and how the job reacts.**
+
+| Key | Default | Layers | Meaning |
+|---|---|---|---|
+| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control character but newline and tab, no format character and no space but the plain one (so no NUL, no `\r`, no bidirectional override, no no-break space). Not only whitespace, which would pass every head. No credential written in, since it is a workflow input that readers of the verify repository read: a best effort that reads the text with a small model of the shell (quotes, backslash line continuations, separators outside quotes, the script of `sh -c`), not a shell's parse (`embry0/command_credentials.py`), so a secret belongs in the credential registry or the job's environment. It refuses a known token shape anywhere (the redactor's and Stripe, Google, npm, Slack `xapp-`, AWS key ids and legacy OpenAI keys glued to a word, an AWS secret after its name), a private key block, a URL with a password, a credential header or a bearer token, a value assigned to a secret's name (also as a reference's default or a JSON key), and a password given to a flag (a `--…password`/`token`/`api-key`/`secret` flag, and named commands' own: curl's user option, `mysql -p`, `sshpass -p`, `docker login -p`, …), read where the command word is the command's own. `docs/configuration.md` lists each, the known misses, and the commands refused though they carry none, which go in a repository script the command runs. A reference (`$NAME`, `${NAME}`, `$(…)`) unquoted or in double quotes is never refused; in single quotes `$` is literal, but in an `sh -c` script it is the inner shell's. A refusal never repeats the command. |
+| `backend` | `github_workflow` | D, O, R | `github_workflow` or `local_runner`. |
+| `status_context` | `""` | D, O, R | The commit status context embry0 posts on the head; empty posts none. Pattern `[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}`. |
+| `covers` | `[]` | D, O, R | Up to 5 phrases of 2–60 characters once trimmed, one line each, each named once in any case. A done-when item whose text contains one, at a word boundary and in any case, is shown by the run (9.3). |
+| `timeout_minutes` | `60` | D, O, R | 5–360, at most `timeout_minutes_max`. The command's wall clock, from start. GitHub's hosted job limit is 6 hours. |
+| `queue_timeout_minutes` | `30` | D, O, R | 1–240. Longest wait for the run to start: a GitHub queue, or the local runner's queue. |
+| `fix_rounds` | `2` | D, O, R | 0–5, at most `fix_rounds_max`. Developer runs a failed verdict may start before `done_when.on_unmet` applies. |
+| `error_retries` | `1` | D, O, R | 0–3, at most `error_retries_max`. Re-runs of a run that ended with no verdict. |
+| `error_exit_codes` | `[]` | D, O, R | Up to 10 exit codes, 1–255, each once, that mean "could not judge" (a gate's INCONCLUSIVE, say). They count as `error`, not `failed`. |
+
+**Backend details.**
+
+| Key | Default | Layers | Meaning |
+|---|---|---|---|
+| `workflow_repository` | `""` | D, O, R | `owner/name` of the verify repository on GitHub (7.1). |
+| `workflow_file` | `verify.yml` | D, O, R | The workflow's file name under `.github/workflows/`, ending `.yml` or `.yaml`; never a path. |
+| `workflow_ref` | `main` | D, O, R | The branch the workflow runs from. A branch name (`embry0.git_refs`), never a full commit id or a `refs/` path such as `refs/tags/…`, so the verify repository can protect it. |
+| `runner_image` | `""` | D, O, R | `sha256:<64 hex>`: an image id on the verify daemon (8.2). |
+| `runner_cpus` | `4` | D, O, R | 1 or more. CPU limit of the runner container. Must not exceed `runner_cpus_max`. |
+| `runner_memory_gib` | `8` | D, O, R | 1 or more. Memory limit of the runner container. Must not exceed `runner_memory_gib_max`. |
+| `runner_pids` | `4096` | D, O, R | 64–32768, at most `runner_pids_max`. Process limit of the runner container. |
+
+**The deployment's own keys.**
+
+| Key | Default | Layers | Meaning |
+|---|---|---|---|
+| `runner_cpus_max`, `runner_memory_gib_max` | `8`, `16` | D | 1–256 and 1–1024. The ceiling a layer may ask for. |
+| `timeout_minutes_max`, `fix_rounds_max`, `error_retries_max`, `runner_pids_max` | `120`, `3`, `2`, `8192` | D | Within the bounds of the key each caps. The most a layer may set: every repository's runs spend the deployment's runner minutes, coding runs and processes. |
+| `local_max_concurrent` | `1` | D | 0–8. Local runs at once. 0 starts none: queued runs wait, then time out. |
+| `output_tail_kib` | `64` | D | 4–512. How much of the end of the output is kept. |
+| `poll_seconds_min`, `poll_seconds_max` | `15`, `60` | D | 5–600 each, min at most max. GitHub polling backoff (7.3). |
+| `cache_max_age_days` | `7` | D | 1–90. Age at which a repository's local cache volume is replaced (8.4). |
+| `local_egress_blocked_probes` | `[]` | D | Up to 20 `host:port` targets, each once, the egress self-test must find unreachable (8.3). An IPv6 address goes in brackets. |
+| `local_egress_open_probe` | `registry-1.docker.io:443` | D | A `host:port` target the self-test must reach; never empty. |
+
+**Checks across keys.**
+
+- **Cross-field, on the combined values.** `timeout_minutes`, `fix_rounds`, `error_retries`, `runner_pids`, `runner_cpus` and `runner_memory_gib` may not exceed their `_max` ceilings, and `poll_seconds_min` may not exceed `poll_seconds_max`. A combination that breaks this has the offending layer's value dropped and logged as `settings_layer_value_refused`, as section 2 of the layers spec describes. The bounded key is the one refused, and it is checked at its default too: a deployment that lowers `runner_cpus_max` below 4 sets `runner_cpus` with it.
+- **Per repository, at read time** (`embry0/workflows/verification_runs/config.py`).
+  - `workflow_repository` must have the same owner as the repository and must not be the repository itself; both are compared after `REPO_RENAMES` is applied, in any case. A violation makes the run `error` (`verify_repository_refused`), and the readiness check says why.
+  - `github_workflow` verifies GitHub repositories only; any other is `error` (`forge_unsupported`).
+  - Without `workflow_repository` (github_workflow) or `runner_image` (local_runner), runs are `error` (`not_configured`).
+- **Module rules.** The section module imports only the registry, pydantic, the standard library and leaf modules, like every section: here `embry0.git_refs` (the branch rule) and `embry0.command_credentials` (the command's credential rules, built on `embry0.safety.redaction`'s token shapes). The registry's refusal of a secret-shaped key name applies to it; no key is named like one.
+
+## 6. Credentials
+
+**embry0 to the verify repository** (`github_workflow`):
+
+- A `forge_token` bound with a new role, **`verify`**, at repository or owner scope only.
+- There is no host, global or environment step: a verify credential is never guessed. When none resolves, the run is `error` (`no_verify_credential`).
+- Least privilege is a fine-grained personal access token:
+  - resource owner: the organization;
+  - repository access: the verify repository only;
+  - permissions: **Actions: read and write** (dispatch, cancel, read runs, jobs and artifacts), **Contents: read** (the readiness check reads the workflow file) and **Metadata: read**;
+  - nothing on any target repository.
+- The organization's token policy decides its lifetime; GitHub's default org policy caps fine-grained tokens at 366 days.
+- `CredentialHealth` quarantines it on 401, as for forge tokens.
+
+**embry0 to the target repository** (the commit status, and the local runner's fetch):
+
+- The job's own forge credential (role `forge`), unchanged.
+- A status needs **Commit statuses: write** on a fine-grained token, or `repo` on a classic one.
+- A refused post (403) is logged, counted and shown on the readiness check; the run itself goes on.
+
+**The verify repository to the target repository**:
+
+- A GitHub App installed on the target repositories only, with **Contents: read**. Add **Commit statuses: write** only if the optional report job is used.
+- Its client id is an Actions variable. Its private key is a secret of a GitHub environment whose deployment branches are the protected default branch alone.
+- Each job mints its own token for one repository, with only the permission it needs. The token lives at most an hour and is revoked when the job ends.
+- A machine account's fine-grained token (Contents: read on the targets) also works, but it lives up to a year and belongs to an account: second choice.
+
+**The local runner** gets no credential. Nothing that resolves a credential runs inside it.
+
+**Everywhere:** no token goes in a workflow input, a run name, a log, an artifact or the runner. A test pins that the dispatch body and the runner's create payload hold no value from the credential registry.
+
+**Registry change:**
+
+- The table's role check names `verify` (migration 165). `PUT /credentials/bindings`, `PUT /repos/{owner}/{repo}/-/credentials`, the bindings drawer and the MCP binding tools accept role `verify` for a `forge_token` at repo or owner scope, on the scope's forge. One token may be a scope's `forge` and `verify` credential at once. The drawer picks the role beside the scope.
+- `CredentialResolver.resolve_verify(repo, forge)` walks the repository's binding, then its owner's. A registry it cannot read resolves nothing (`CredentialUnavailableError`): there is no step to fall back to. Its message names no credential and points at the dry run.
+- `GET /credentials/resolve?repo=&role=verify` (and the MCP `credential_resolve`) is that dry run.
+- A release before the role refuses to save a scope that holds a `verify` binding, so a rollback past it deletes them first (`docs/ops/deploy.md`).
+- `GET /repos/{owner}/{repo}/-/credentials` shows the effective verify credential beside the forge one, as `effective.verify`, when one resolves: most repositories run no verification runs.
+
+## 7. Backend `github_workflow`
+
+### 7.1 The verify repository
+
+- **What it is.** A private repository of the same owner as its targets, holding the workflow.
+  - One workflow can serve several targets: an Actions variable, `VERIFY_TARGETS`, allowlists them.
+  - Or keep one workflow per toolchain.
+- **Protect it like a deploy key.** Anyone who can change a workflow on its protected branch can mint the App's tokens. So:
+  - changes go in by reviewed pull request only;
+  - write access is for administrators.
+- **Actions settings:**
+  - `GITHUB_TOKEN` read-only by default;
+  - artifact retention of at least 3 days;
+  - workflows may not create or approve pull requests.
+- **What the workflow must do.** The readiness check verifies the first two:
+  1. `on: workflow_dispatch` with the inputs of 7.2;
+  2. a `run-name` that contains `inputs.run_id`;
+  3. upload the result artifact of 7.4;
+  4. in the job that runs the command, reference no secret and set `permissions: {}`;
+  5. pin every third-party action by commit sha.
+
+### 7.2 Dispatch
+
+`POST /repos/{verify}/actions/workflows/{workflow_file}/dispatches`, with header `X-GitHub-Api-Version: 2022-11-28`, body `ref: <workflow_ref>`, `return_run_details: true`, and these inputs:
+
+| Input | Value |
+|---|---|
+| `repository` | `owner/name` of the target |
+| `sha` | the head, 40 hex |
+| `branch` | the job's branch |
+| `base` | its base branch |
+| `pr` | the pull request number, or `""` |
+| `run_id` | embry0's run id (`vr_` and 26 characters) |
+| `command` | the section's `command` |
+| `timeout_minutes` | the section's `timeout_minutes` (a `number` input) |
+
+That is eight of the 25 inputs GitHub allows. The whole input payload may hold 65,535 characters, and the 2,000-character command leaves room to spare. Input values are visible to anyone who can read the verify repository's runs, so none is ever a secret.
+
+### 7.3 Finding the run, and waiting for it
+
+**Finding it.**
+
+- **Primary: the dispatch response.** Since 2026, the dispatch endpoint returns `workflow_run_id`, `run_url` and `html_url`:
+  - under API version 2022-11-28, with `return_run_details: true`;
+  - always, under 2026-03-10.
+- **Fallback: the run name.** For a server that answers 204 (an older GitHub Enterprise Server):
+  - embry0 lists the workflow's runs (`event=workflow_dispatch`, `created>=` the dispatch time less one minute);
+  - it adopts the one whose `display_title` contains the run id, trying for `queue_timeout_minutes`;
+  - a run with another id is never adopted, and two with the same id make the run `error` (`run_ambiguous`).
+  - This is the backend's `find`, on at least embry0's run id (14.1). It also re-attaches a run dispatched before a crash that came before its id was stored: the row is `dispatched` with no `external_id`.
+
+**Waiting for it.**
+
+- **Polling decides.**
+  - `GET /repos/{verify}/actions/runs/{id}` every `poll_seconds_min` while the run is queued, then doubling up to `poll_seconds_max`.
+  - Each poll is a conditional request with the last ETag; a `304` sent with authorization does not count against the rate limit.
+  - `Retry-After` and the secondary limits are honoured.
+  - A 30-minute run costs about 40 requests, against 5,000 an hour for a personal token.
+- **The webhook only wakes.** The organization webhook embry0 installs already subscribes `workflow_run`.
+  - A delivery for a run id an active run is waiting on wakes that waiter at once. The waiter then reads the run through the API, as on any poll; the payload decides nothing.
+  - The receiver today opens a `ci` healing case for a workflow that fails on a default branch. It must skip runs of any repository that a layer names as `workflow_repository`, and any run whose `display_title` carries a run id embry0 dispatched. A test pins both.
+- **Why not the webhook alone.** A missed delivery would leave the job waiting until its deadline, and a deployment with no public ingress gets no deliveries at all.
+
+### 7.4 Reading the result
+
+When the run is `completed`:
+
+1. **The conclusion.**
+   - `cancelled` is `superseded` when embry0 cancelled the run for a newer one (D11), else `error`.
+   - `timed_out` is `timed_out`.
+   - `startup_failure`, `action_required`, `stale` and `skipped` are `error`.
+2. **The artifact.** embry0 lists the run's artifacts and downloads `verification-result`:
+   - the download is a 302 to a URL valid for one minute, followed without the `Authorization` header;
+   - it is refused above 8 MiB compressed, 32 MiB inflated or 2,000 entries, or with an entry whose path leaves the archive's root;
+   - no artifact means `error`.
+3. **`result.json`.** It must read `{"schema": 1, "run_id", "sha", "exit_code", "tail"}`.
+   - `run_id` and `sha` must be the ones dispatched; otherwise `error` (`result_mismatch`).
+   - Files under `out/` are read as in 8.2, step 6.
+4. **Cross-check.** The `run` job's conclusion, from the jobs endpoint, must agree with `exit_code`: `success` exactly when it is 0. Otherwise `error` (`result_disagrees`).
+5. **The verdict** comes from `exit_code` (9.1).
+
+Every text kept is scrubbed (`embry0/workflows/verification/scrub.py`) before it is stored, logged or shown.
+
+### 7.5 Tokens, jobs and least privilege in the workflow
+
+**Three jobs:**
+
+- **`fetch`** runs none of the target's code.
+  - It checks the inputs: `sha` is 40 hex, and `repository` has this owner and is listed in `VERIFY_TARGETS`.
+  - It mints a Contents-read token for that one repository and checks the target out with `persist-credentials: false`.
+  - It checks that `HEAD` is `sha`, bundles the head and the base branch, and uploads the bundle.
+  - The token is revoked when the job ends.
+- **`run`** runs the target's code.
+  - It references no secret and has `permissions: {}`.
+  - It rebuilds the repository from the bundle, with `origin` a local bare repository holding the base branch and the head, so a command that fetches `origin <base>` works offline.
+  - It runs the command and uploads the result.
+- **`report`** (optional) runs none of the target's code. It posts a status, for runs dispatched by hand.
+
+**Why the target's code never shares a job with a token.**
+
+- A job's runner process receives every secret the job references.
+- A step on a hosted runner has passwordless sudo, so code in any step of the job can read the runner's memory.
+- So dropping a token from the environment or from `.git/config` before the target's code runs does not put it out of reach.
+- A separate job runs on a separate machine.
+
+**Inputs are untrusted inside the workflow.** `command` reaches the shell through `env:`, never as `${{ inputs.command }}` inside `run:` (script injection). The other inputs are checked before any token is minted.
+
+**What the target's code in `run` can still do:**
+
+- anything on its throwaway machine, until the job's timeout;
+- reach the internet;
+- read its own source;
+- upload artifacts and cache entries for its own run, with the runtime token every job has. If a run restores caches, a run can plant an entry that a later run restores. A planted dependency can change a later run's verdict, but it never reveals a secret. Restore-only caches, saved by a scheduled workflow on the base branch, narrow this. The example uses no cache.
+
+**What it cannot do:** read a secret (the job has none), write to the verify repository (`GITHUB_TOKEN` has no permission), or reach the embry0 host.
+
+### 7.6 Concurrency, cancel and timeouts
+
+- **One active run per branch (D11).**
+  - A newer run for the same repository and branch supersedes the older one.
+  - embry0 cancels the older one (`POST …/runs/{id}/cancel`, then `…/force-cancel` if it is still running two minutes later) and marks it `superseded`.
+  - It posts `error` "superseded by <sha>" on the older head when `status_context` is set.
+  - The workflow's own `concurrency` group (repository and branch, `cancel-in-progress: true`) is a backstop.
+- **Timeouts and deadlines.**
+  - The `run` job's `timeout-minutes` is the input.
+  - embry0's deadline is the dispatch time plus `queue_timeout_minutes`, plus `timeout_minutes`, plus 10 minutes. Past it, embry0 cancels the run and records `timed_out`.
+  - A run still queued after `queue_timeout_minutes` is cancelled and recorded `error` (`queue_timeout`).
+- **A job cancelled while its run is active** cancels the run.
+
+### 7.7 Cost model
+
+- **Billing rules.**
+  - On a private repository, hosted runner minutes count against the plan's included Actions usage first, then are billed per minute.
+  - Each job is rounded up to a whole minute.
+  - Larger runners are billed from the first minute.
+  - Prices: GitHub's "Actions runner pricing" page.
+- **Per run.** One run is `fetch` (about a minute) plus `run` (toolchain setup plus the command), plus `report` when it is used: about **command minutes + 3**.
+- **Per month.** Jobs × runs per job × (command minutes + 3). Runs per job are 1, plus the fix rounds used, plus review retries.
+- **Runner size.** The example runs on the standard Linux runner (D18), which for a private repository has 2 vCPU, 8 GB of RAM and a 14 GB SSD. A gate that takes N minutes on a large host can take 1.5–3 N there. Size `timeout_minutes` for that, and read the first runs' `embry0_verification_run_seconds`.
+- **Artifacts** are kilobytes to a few megabytes, kept 1–3 days.
+
+### 7.8 Example workflow
+
+Shipped in `docs/verification-runs.md` and `docs/examples/verify-workflow.yml`. Pin each action by its full commit sha. The version comments are what was current when this was written.
+
+```yaml
+name: verify
+run-name: verify ${{ inputs.repository }}@${{ inputs.sha }} (${{ inputs.run_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository: {type: string, required: true, description: "owner/name of the repository to verify"}
+      sha: {type: string, required: true, description: "the commit, 40 hex"}
+      branch: {type: string, required: true}
+      base: {type: string, required: true}
+      pr: {type: string, required: false, default: ""}
+      run_id: {type: string, required: true, description: "embry0's id for this run"}
+      command: {type: string, required: true}
+      timeout_minutes: {type: number, required: true}
+      status_context: {type: string, required: false, default: "", description: "only for a run dispatched by hand"}
+
+permissions: {}
+
+concurrency:
+  group: verify-${{ inputs.repository }}-${{ inputs.branch }}
+  cancel-in-progress: true
+
+jobs:
+  fetch:                       # runs no code of the target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: verify        # holds the App key; deployment branches: the default branch only
+    outputs:
+      name: ${{ steps.check.outputs.name }}
+    steps:
+      - id: check
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          SHA: ${{ inputs.sha }}
+          OWNER: ${{ github.repository_owner }}
+          TARGETS: ${{ vars.VERIFY_TARGETS }}
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha is not 40 hex"; exit 1; }
+          [[ ${REPOSITORY%%/*} == "$OWNER" ]] || { echo "::error::not this owner's repository"; exit 1; }
+          tr ', ' '\n\n' <<<"$TARGETS" | grep -qxF "$REPOSITORY" || { echo "::error::not in VERIFY_TARGETS"; exit 1; }
+          echo "name=${REPOSITORY#*/}" >>"$GITHUB_OUTPUT"
+      - id: token
+        uses: actions/create-github-app-token@<commit-sha>   # v3
+        with:
+          client-id: ${{ vars.VERIFY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VERIFY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.check.outputs.name }}
+          permission-contents: read
+      - uses: actions/checkout@<commit-sha>                 # v7
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: src
+      - env:
+          SHA: ${{ inputs.sha }}
+          BASE: ${{ inputs.base }}
+        run: |
+          cd src
+          [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::HEAD is not $SHA"; exit 1; }
+          git rev-parse -q --verify "refs/remotes/origin/$BASE" >/dev/null || { echo "::error::no branch $BASE"; exit 1; }
+          git update-ref refs/verify/head "$SHA"
+          git bundle create "$RUNNER_TEMP/target.bundle" refs/verify/head "refs/remotes/origin/$BASE"
+      - uses: actions/upload-artifact@<commit-sha>          # v4 or later
+        with: {name: target, path: "${{ runner.temp }}/target.bundle", retention-days: 1}
+
+  run:                         # runs the target's code: no secret, no token permission
+    needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions: {}
+    env:
+      SHA: ${{ inputs.sha }}
+      BRANCH: ${{ inputs.branch }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - uses: actions/download-artifact@<commit-sha>
+        with: {name: target, path: "${{ runner.temp }}"}
+      - name: rebuild the repository with a local origin
+        run: |
+          origin="$RUNNER_TEMP/origin.git"
+          git init -q --bare "$origin"
+          git -C "$origin" fetch -q "$RUNNER_TEMP/target.bundle" \
+            "refs/verify/head:refs/heads/$BRANCH" "refs/remotes/origin/$BASE:refs/heads/$BASE"
+          git clone -q --no-checkout "$origin" work
+          git -C work checkout -q --detach "$SHA"
+          [[ $(git -C work rev-parse HEAD) == "$SHA" ]]
+      # Install what the command needs, each action pinned by commit sha, for example:
+      # - uses: actions/setup-java@<commit-sha>
+      #   with: {distribution: temurin, java-version: '21'}
+      # - uses: actions/setup-node@<commit-sha>
+      #   with: {node-version: '22'}
+      - name: run the command
+        id: command
+        working-directory: work
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+          EMBRY0_VERIFY_RUN_ID: ${{ inputs.run_id }}
+          EMBRY0_VERIFY_HEAD: ${{ inputs.sha }}
+          EMBRY0_VERIFY_BRANCH: ${{ inputs.branch }}
+          EMBRY0_VERIFY_BASE: ${{ inputs.base }}
+          EMBRY0_VERIFY_PR: ${{ inputs.pr }}
+          CI: "true"
+        run: |
+          export EMBRY0_VERIFY_OUT="$RUNNER_TEMP/result/out"
+          mkdir -p "$EMBRY0_VERIFY_OUT"
+          set +e
+          bash -c "$VERIFY_COMMAND" >"$RUNNER_TEMP/output.log" 2>&1
+          code=$?
+          set -e
+          tail -c 65536 "$RUNNER_TEMP/output.log" | iconv -f utf-8 -t utf-8 -c >"$RUNNER_TEMP/tail.txt"
+          jq -n --arg run_id "$EMBRY0_VERIFY_RUN_ID" --arg sha "$SHA" --argjson exit_code "$code" \
+            --rawfile tail "$RUNNER_TEMP/tail.txt" \
+            '{schema: 1, run_id: $run_id, sha: $sha, exit_code: $exit_code, tail: $tail}' \
+            >"$RUNNER_TEMP/result/result.json"
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@<commit-sha>
+        if: always()
+        with:
+          name: verification-result
+          path: ${{ runner.temp }}/result
+          retention-days: 3
+          if-no-files-found: error
+      - name: end with the command's status
+        if: always()
+        env:
+          CODE: ${{ steps.command.outputs.code }}
+        run: exit "${CODE:-1}"
+
+  report:                      # optional; embry0 posts its own status and never sets status_context
+    needs: [fetch, run]
+    if: always() && inputs.status_context != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: verify
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@<commit-sha>
+        with:
+          client-id: ${{ vars.VERIFY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VERIFY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.fetch.outputs.name }}
+          permission-statuses: write
+      - uses: actions/download-artifact@<commit-sha>
+        with: {name: verification-result, path: "${{ runner.temp }}/result"}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          SHA: ${{ inputs.sha }}
+          CONTEXT: ${{ inputs.status_context }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # result.json was written next to the target's code: read one integer from it, nothing else.
+          code=$(jq -er '.exit_code | numbers' "$RUNNER_TEMP/result/result.json" 2>/dev/null) || code=""
+          case $code in 0) state=success ;; "") state=error ;; *) state=failure ;; esac
+          gh api -X POST "repos/$REPOSITORY/statuses/$SHA" -f state="$state" -f context="$CONTEXT" \
+            -f description="verify run: $state" -f target_url="$URL" >/dev/null
+```
+
+## 8. Backend `local_runner`
+
+### 8.1 The verify daemon
+
+- **What it is.** A rootless dockerd under rootlesskit, owned by its own account (`embry0-verify` by default). It has:
+  - its own unix socket, `/run/embry0-verify/docker.sock`, and no TCP listener;
+  - its own user slice, container slice and address pool;
+  - a data root on a filesystem of fixed size.
+- **What it is not.** It is never the DinD service, the rootless sandbox daemon or the host's daemon (D5).
+- **How the orchestrator reaches it.**
+  - A compose overlay, `infra/docker-compose.verify.yml`, mounts the socket's directory and adds the socket's group.
+  - `VERIFY_RUNNER_DOCKER_HOST` names the socket. It is an infrastructure address, like `DOCKER_HOST`, not policy.
+  - With it unset, `local_runner` runs are `error` (`no_runner_daemon`).
+- **Health probe**, at startup and every 10 minutes:
+  - `docker info` must report rootless, cgroup v2 and memory, CPU and process limits;
+  - the daemon must not be one embry0 runs sandboxes or proxies on: no `embry0.role=proxy` or `embry0.role=sandbox` containers, and not the `AGENT_RUNTIME` daemon's socket;
+  - the egress self-test (8.3) must pass.
+
+  A failure turns the readiness check red, sets `embry0_verification_backend_up{backend="local_runner"}` to 0 and stops new local runs: each is recorded `error` (`backend_down`).
+
+### 8.2 A run, step by step
+
+1. **Queue.** At most `local_max_concurrent` runs at once; the rest wait first-in, first-out within `queue_timeout_minutes`.
+2. **Sweep** (8.5).
+3. **Checkout.**
+   - The orchestrator fetches the target's head and base branch into its bare mirror:
+     - the Slop-O-Meter's `GitMirror`, moved to `embry0/services/git_mirror.py` and shared;
+     - with the job's forge credential, passed through git's environment config so no token is written to disk;
+     - the fetched branch tip must equal the run's sha.
+   - It writes a `git bundle` holding the head (as `refs/heads/<branch>`) and the base branch.
+   - The orchestrator writes the bundle into a new work directory, `/var/lib/embry0-verify/work/<run_id>`, through the Docker archive API, owned by the runner image's user.
+   - A helper container then runs the runner image as that user, with `--network none` and `--cap-drop ALL`, and builds in the work directory:
+     - `origin.git`, a bare repository holding the base branch and the head;
+     - a work tree checked out detached at the sha, whose `HEAD` must equal it.
+   - No credential, network or proxy is involved.
+4. **The runner container.**
+   - **Image and mounts:**
+     - the pinned image, by id;
+     - the work directory bind-mounted at the **same path** as on the host, because Testcontainers resolves file binds on the daemon's side;
+     - the working directory set to the work tree.
+   - **Docker access:**
+     - the daemon's socket mounted at its own path, with `DOCKER_HOST` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` naming that path;
+     - `--network host`, which on this daemon is rootlesskit's own namespace, since the daemon is pinned to `DETACH_NETNS=false`;
+     - `TESTCONTAINERS_HOST_OVERRIDE=localhost`, so containers the tests publish are reached on that namespace's loopback.
+   - **Limits:** `--cap-drop ALL`, `no-new-privileges`, and `--cpus`, `--memory` and `--pids-limit` from the section.
+   - **Labels:** `embry0.managed=true`, `embry0.role=verification_run`, and the run and job ids.
+   - **Environment:** `EMBRY0_VERIFY_RUN_ID`, `_HEAD`, `_BRANCH`, `_BASE`, `_PR` and `_OUT`, `CI=true`, and the cache variables (8.4). Nothing else: a test pins that the create payload holds no variable from the job's environment, from the reserved list or from the registry.
+   - **Entry:** an embry0-owned entry script runs `bash -c "$command"` and exits with its status.
+5. **Wait.**
+   - On exit, go on.
+   - At `timeout_minutes`, kill the container and sweep: `timed_out`.
+   - On supersede or job cancel, kill and sweep: `superseded` or `cancelled`.
+6. **Collect.**
+   - The exit code comes from the container's state, never from its output.
+   - The last `output_tail_kib` of its log is kept.
+   - The regular files under `$EMBRY0_VERIFY_OUT` are read through the archive API: at most 1 MiB in all, no links. Everything is scrubbed.
+7. **Clean up.** Sweep, then remove the work directory.
+
+**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`).
+
+**One mechanism to prove.** Step 4's route from the runner to the containers its tests start leans on rootless networking. The provisioning check proves it: a container that a runner on the daemon's network publishes is reached at `localhost`. If it fails there, the fallback is Testcontainers' default, the bridge gateway, proved the same way.
+
+### 8.3 Network policy
+
+**What a run needs:** package registries (Maven Central, npm, PyPI, the Go proxy), the container registries its tests pull from, and DNS.
+
+**What it must not reach:**
+
+- the LAN;
+- overlay networks in the CGNAT range `100.64.0.0/10` (Tailscale and the like);
+- the host's loopback and its compose networks, and with them the stack's services and the proxies;
+- link-local addresses (cloud metadata);
+- the host's own public address.
+
+**How: rules on the host, keyed on the account.**
+
+- Every packet a rootless container sends leaves through slirp4netns, a process of the account. So the host's `OUTPUT` chain sees it as the account's.
+- A root-owned unit installs the chain and jumps to it from `OUTPUT` with `-m owner --uid-owner <account>`.
+- The unit is ordered before the account's user manager and required by it (`Before=` and `RequiredBy=user@<uid>.service`): without the rules, the daemon does not start.
+- The chain:
+  - accepts DNS (udp and tcp 53) to the host's resolver;
+  - rejects `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` and the host's own addresses;
+  - rejects all IPv6, unless the host has global IPv6, in which case it rejects loopback, ULA, link-local and multicast;
+  - lets everything else through.
+
+**Why on the host.** Code that holds the socket can start a privileged container on the daemon's host network, with every capability inside the account's user namespace, and rewrite any rule in rootlesskit's namespace. It cannot touch the host's tables.
+
+**The daemon's own settings.**
+
+- Host loopback is off (`DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true`).
+- `dns` is set to public resolvers for containers.
+- `ip: 127.0.0.1` makes a published port bind loopback unless a run asks otherwise.
+
+**What is left: inbound ports.**
+
+- A run can publish a port of 1024 or above on the host's addresses, for its own lifetime: rootlesskit's port driver binds as the account, and a run may name `0.0.0.0` explicitly.
+- Hosts that can reach the embry0 host can then connect to it. Nothing on the runner is secret, the sweep closes the port, and the host's inbound firewall decides who gets there.
+- The provisioning check reports what a published port reaches.
+
+**Self-test.** On every health probe, a throwaway container on the daemon's default network:
+
+- tries each `local_egress_blocked_probes` target, each of which must refuse or time out;
+- tries `local_egress_open_probe`, which must connect.
+
+The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green.
+
+**Allowlist alternative, not built.** An egress proxy that allows only the registries' domains is stricter, but needs upkeep. The maintainer chose the rules above with the public internet open (D16).
+
+### 8.4 Caches
+
+- **One cache volume per repository** on the daemon: `embry0-verify-cache-<sha256 of the slug, 16 hex>`, mounted at `/cache`.
+- The runner gets:
+  - `MAVEN_ARGS=-Dmaven.repo.local=/cache/m2`;
+  - `npm_config_cache=/cache/npm`;
+  - `PIP_CACHE_DIR=/cache/pip` and `POETRY_CACHE_DIR=/cache/poetry`;
+  - `GOMODCACHE=/cache/go/mod` and `GOCACHE=/cache/go/build`;
+  - `GRADLE_USER_HOME=/cache/gradle`;
+  - `XDG_CACHE_HOME=/cache/xdg`.
+- **Poisoning.** The volume is writable, so a run can plant something that a later run of the same repository uses. That can change a verdict but never reveals a secret. Two things bound it:
+  - the volume is replaced after `cache_max_age_days`;
+  - `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` (admin) replaces it at once.
+- **Images.** Images pulled from registries are the daemon's image cache (8.5 keeps them).
+- **One daemon is one trust domain.** A run can reach every volume and image on its daemon, another repository's cache included. Repositories that must not be able to affect each other's verdicts need daemons of their own. In this release every `local_runner` repository uses the deployment's one daemon.
+
+### 8.5 Resource caps, concurrency and cleanup
+
+**Caps at three levels.** Root sets each where the account cannot raise it:
+
+- **The account's user slice:** `MemoryMax`, `TasksMax`, `CPUQuota`, and a low `CPUWeight` and `IOWeight`, so the host's other work wins when both want the same core.
+- **The daemon's container slice** (`cgroup-parent`). It caps the runner together with every container its tests start, which carry no limits of their own.
+- **The runner container's own limits.**
+- **Disk:** the data root and the work directories sit on a filesystem of fixed size.
+
+**Concurrency:** `local_max_concurrent`, default 1.
+
+**The sweep** runs before and after every run, and at startup. It:
+
+- removes every container, and every network the daemon did not create;
+- removes every volume except the cache volumes;
+- removes every image tag whose image was not pulled from that tag's repository (no matching `RepoDigests` entry), and every image built during a run, so a run cannot plant an image under a name a later run pulls;
+- removes every plugin (finding one also raises an alarm) and prunes the build cache;
+- checks that swarm mode is inactive.
+
+It then lists everything again and must find nothing left.
+
+- If something is left, the run is `error` (`sweep_failed`) and the backend is paused: new runs are recorded `error` until a sweep comes back clean.
+- That raises `Embry0VerificationSweepFailed`.
+
+Pulled images stay.
+
+**Timeouts:** the runner is killed at `timeout_minutes`, then swept.
+
+### 8.6 Threat model
+
+Assume the change under test is hostile: an agent can be steered by what it reads.
+
+**What it gets.** It runs as the account, and it holds the daemon's socket. Through the socket it can:
+
+- run containers with every capability inside the account's user namespace;
+- bind-mount any host directory the account can read;
+- reach the account's user manager, and so start host processes as the account.
+
+The account's own configuration (its user units, `daemon.json`) is therefore **not** a boundary.
+
+**What holds.** Root sets every control below, and the account cannot change any of them.
+
+| Control | What it stops |
+|---|---|
+| The account itself: an unprivileged uid, a user namespace, in no group that owns another socket | root on the host; other users' private files; the other daemons' sockets |
+| Mount masks on the account's user manager (`InaccessiblePaths=` on `user@<uid>.service`; masks that a user namespace inherits are locked, so they cannot be unmounted) | reading world-readable trees the daemon does not need: other homes, data disks, backups, overlay-network control sockets |
+| A device policy on `user@<uid>.service` (`DevicePolicy=closed`, with `/dev/net/tun`, `/dev/fuse` and ptys allowed) | world-accessible devices, such as a GPU node of mode 0666 |
+| The host egress chain, by uid | the LAN, overlay networks, the host's loopback and compose networks, cloud metadata |
+| The slices and the fixed-size filesystem | starving the host of CPU, memory, processes or disk |
+| No credential and no route to the proxies | forge tokens, LLM accounts, other repositories' code |
+
+**What it can still do:**
+
+- reach the internet, and send there anything it can read: its own source, the caches and images on the daemon, and whatever world-readable files on the host the masks do not cover;
+- spend its CPU, memory and time up to the caps;
+- publish ports on the host's addresses for its own lifetime (8.3);
+- affect later runs through the cache and the image store (8.4, 8.5);
+- try a kernel exploit. User namespaces widen the kernel's attack surface, and a kernel exploit is outside this design: keep the kernel patched;
+- make its own checks pass (D12).
+
+### 8.7 Why rootless and not sysbox
+
+Sysbox would give the runner a real dockerd inside a system container, and it hides the host's filesystem by default.
+
+The case against it:
+
+- **It is an OCI runtime of a rootful dockerd, with root daemons of its own** (sysbox-mgr, sysbox-fs). The rootful daemon is either:
+  - the host's, where adding a runtime needs a daemon restart under production containers; or
+  - a second one, which is root on the host.
+- **An escape from a sysbox container is root's problem; an escape from rootless is an unprivileged account's.**
+- **Its kernel support trails new kernels.**
+
+Rootless reaches the same filesystem isolation with root-set mount masks on one account, and adds nothing to the host's daemon. embry0 already runs and documents a rootless daemon (provisioning.md, §10), so this one reuses its recipe.
+
+A microVM runner (Kata, Firecracker) would isolate better than either, with a kernel of its own. The `github_workflow` backend is that option in practice: GitHub's runners are throwaway VMs.
+
+### 8.8 Provisioning
+
+`infra/rootless/provision-verify-daemon.sh` shares a library with `provision-sandbox-daemon.sh` and is idempotent. Its settings come from the environment:
+
+- `VERIFY_USER`, default `embry0-verify`;
+- `VERIFY_DATA_SIZE`, default `200G`;
+- `VERIFY_MEMORY_MAX`, `VERIFY_CPU_QUOTA` and `VERIFY_TASKS_MAX`;
+- `VERIFY_ADDRESS_POOL`, default `10.214.0.0/16`;
+- `VERIFY_DNS`.
+
+It:
+
+1. checks the prerequisites: cgroup v2, `newuidmap`, `slirp4netns`, `dockerd-rootless.sh`, iptables, and an AppArmor profile allowing rootlesskit user namespaces where AppArmor restricts them;
+2. creates the account, with no login shell and a home outside `/home`, and refuses one with no subordinate uid and gid range;
+3. creates the data filesystem as a fixed-size image, mounted `nodev,nosuid` at the data root, with a `work/` directory under it;
+4. installs the egress unit, ordered before and required by `user@<uid>.service`;
+5. installs a `user@<uid>.service` drop-in with:
+   - the controller delegation;
+   - `InaccessiblePaths=` for the operator's list (by default `/home`, `/root`, `/srv`, `/mnt`, `/media`, `/opt`, `/var/backups`, `/var/log`, and every mount point under which the host keeps data, which the operator names);
+   - `DevicePolicy=closed`, with `DeviceAllow=` for `/dev/net/tun`, `/dev/fuse` and `char-pts`;
+6. caps the user slice, enables lingering, and installs the user unit and the `daemon.json`:
+   - slirp4netns, the builtin port driver, host loopback off, `DETACH_NETNS=false`;
+   - socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent` and `data-root`.
+7. with `--check`, runs the probes and refuses to report ready unless each passes. Each probe has its positive control:
+
+| Probe | Must | Positive control, which must succeed (the probe can fail) |
+|---|---|---|
+| `docker info` | rootless, cgroup v2, all limits | — |
+| a probe container's cgroup | under the container slice | — |
+| egress: each blocked target | refused or timed out | the same connect from the host as another user succeeds |
+| egress: the open probe | connects | — |
+| a container bind-mounting `/` reads a masked path | fails | it reads `/usr/bin` |
+| a privileged container opens a GPU node, or another 0666 device the host has | fails | the same open by another user succeeds |
+| a runner on the daemon's network reaches a published test container at `localhost` | connects | — |
+| `-p 0.0.0.0:<port>` from a container | reported: what binds where | — |
+
+`docs/ops/provisioning.md` gains §11, "A verification runner daemon": requirements, setup, the overlay, the image build (`DOCKER_HOST=unix:///run/embry0-verify/docker.sock docker build …`, then the image id into `runner_image`), and these probes.
+
+## 9. How the result feeds the job
+
+### 9.1 Outcomes
+
+| Outcome | When | What the job does |
+|---|---|---|
+| `passed` | exit 0 | Covered items are met; the route goes on to `verification_run_next`. |
+| `failed` | any other exit code not in `error_exit_codes` | A fix round while rounds remain, else `done_when.on_unmet`. |
+| `timed_out` | past `timeout_minutes` | Same as `failed`: a hung test is the change's until shown otherwise. The guidance says it timed out. |
+| `error` | exit code in `error_exit_codes`; the command could not start; the result was missing, mismatched or disagreeing; the backend refused or was down; queue timeout; head moved | Re-run up to `error_retries`, then `done_when.on_unmet` with no fix round (D10). Except `not_configured`, which is verification off for that repository: no retry, no `on_unmet`, and the route goes on (17). |
+| `superseded` | a newer run for the branch | Nothing: the newer run decides. |
+| `cancelled` | the job was cancelled | Nothing. |
+
+### 9.2 Fix rounds
+
+- **A counter of its own.** `verification_fix_rounds` on the job state, separate from `done_when_retries` and from review's `retry_count`.
+- **The developer is told in advance.** When the section is on, the developer's contract says so, on every run:
+  - after it pushes, embry0 runs `<command>` on a runner with Docker, and that command cannot run in the sandbox;
+  - it should run what it can before pushing (unit tests, type checks);
+  - the items marked as checked by the run need no report from it.
+
+  This alone ends the pattern of a developer spending its turns failing to start a daemon.
+- **What a fix round gets** (`verification_followup`):
+  - the command, the outcome and the sha;
+  - the failing test names, read from the output and the `out/` files with the gate's parsers (pytest, Surefire, `go test`, vitest);
+  - the last 200 lines of the output and of each `out/` file that names a failure;
+  - all scrubbed, at most 12 KiB, and framed as output of the repository's code, not as instructions.
+- **Inside the job.** Each fix round is a coding run within the job's budget. After it pushes, the done-when check runs again, then a new verification run.
+
+### 9.3 Done-when items the run shows
+
+- **The marker.** A done-when item may carry `checked_by: "verification_run"`.
+- **Who sets it:**
+  - **triage**: its done-when guide, when the repository's section has a command, names the check and asks it to mark the items the check shows;
+  - **a person**: `PUT /jobs/{id}/done-when` accepts the field;
+  - **the `covers` phrases**: for a list without the marker (from the ticket, or a triage that set none), an item whose `done` or `shown_by` contains one, at a word boundary and in any case, is marked when the list is stored.
+- **The developer does not report these items.** `check_report` leaves them out of `unmet` and records them `pending_verification`.
+- **What the run decides:**
+  - on `passed`, they become met, with evidence "verification run <id> passed on <sha>";
+  - on any other outcome, they stay unmet, with the outcome as evidence.
+- **A run with no covered items still gates the job.**
+
+### 9.4 When the rounds run out
+
+A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after `error_retries`, applies the job's `done_when.on_unmet` (D13). The stage is `verification_run_failed` or `verification_run_errored`, and `unmet_action` applies its rule that `review` with no review step ahead becomes `pause`.
+
+| `on_unmet` | What happens |
+|---|---|
+| `pause` | The `max_retries` pause, naming the outcome. `continue_retrying` runs one more fix round (`failed`) or one more run (`errored`); `merge_as_is` and `abandon` behave as today. |
+| `review` | The route goes on as it stands. Review judges with the outcome in front of it, the pull request lists it, and merge approvals refuse while it is not green (9.5). |
+| `fail` | `ERR_VERIFICATION_RUN_FAILED`. The pushed branch gets the pull request of a job that did not finish, labelled human-merge-only, as `on_unmet: fail` does today. |
+
+### 9.5 Merge approvals
+
+- **One more check.** For an ask on a repository whose section has a command, the CI picture (`classify_checks`) gains one entry, named `status_context` (or "verification run"). It comes from the latest run row for the ask's head sha:
+  - an active run is pending;
+  - `passed` passes;
+  - anything else fails.
+
+  A commit status with the same context is skipped: the row is the source.
+- **A head with no run** (a person pushed after the job ended): the sweep starts a run for it, attributed to the job, with no fix rounds.
+- **The CI wait** for an ask whose run is active extends to the run's deadline, instead of `MERGE_APPROVAL_CI_WAIT_MINUTES` alone.
+- **Approving.** `decide` refuses an approve while the entry has not passed, as for a red check. The ask stays `pending`.
+- **The recommendation** names the run.
+
+### 9.6 Question cards
+
+- A failed run while fix rounds remain starts a fix round: no pause, no question, no card.
+- Only the exhausted case with `on_unmet: pause` pauses the job. The question-cards spec's pause tier (its 5.2) cards that pause, with the pause's own options. No new card kind is needed.
+
+## 10. Data model
+
+**Table `verification_runs`** (migration 165, with the role of section 6; the number is rechecked against `main` and open pull requests at merge):
+
+| Column | |
+|---|---|
+| `id` | text, `vr_` + a ULID: 26 characters of lowercase Crockford base32 (no `i`, `l`, `o`, `u`), 48 bits of milliseconds then 80 random bits, so ids sort by creation (`new_run_id`) |
+| `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified. `job_id` references the job, and a row goes with it. `repo` is stored lowercased, so one repository is one branch key. `head_sha` is 40 lowercase hex. `pr_number` is null or 1 or more |
+| `backend`, `command_digest` (sha256, hex), `round` (0 for a first run), `attempt` (1 for a first try) | |
+| `status` | `queued`, `dispatched`, `running` (active); `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` (ended) |
+| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost`, `run_ambiguous` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
+| `exit_code` | 0–255; 0 for `passed`, set and not 0 for `failed` |
+| `external_id`, `external_url` | GitHub run id and URL, or container id; null on a `dispatched` row until the backend's `find` names it |
+| `queued_at`, `started_at`, `finished_at`, `deadline_at` | `finished_at` is set exactly when the run has ended; `deadline_at` is set when the row is written |
+| `output_tail` | scrubbed, at most 512 KiB |
+| `failing_tests` | jsonb array |
+| `report` | jsonb object: the out-file excerpts and the status posts |
+| `status_posted` | the commit status state embry0 last posted on `head_sha` (`pending`, `success`, `failure`, `error`), null when none, so a waiter that re-attaches knows what it still owes |
+
+Indexes:
+
+- `(repo, head_sha)`;
+- `(job_id)`;
+- a partial index on `(backend, deadline_at)` for the active statuses, which the overdue gauge and the waiter's re-attach read;
+- a partial unique index on `(repo, branch)` for the active statuses, which enforces D11;
+- a partial unique index on `(backend, external_id)` where `external_id` is set, so one external run is adopted by one row at most.
+
+**Job state:** `verification_run` (the latest run's summary), `verification_fix_rounds`, `verification_followup` and `verification_run_next`.
+
+**Done-when list:** items gain `checked_by`, and the report gains `pending_verification`.
+
+**Retention:** rows follow their job: they are deleted with it (`ON DELETE CASCADE`), and the job log retention sweep (`JOB_LOG_RETENTION_DAYS`, `embry0/services/job_log_retention.py`) blanks the code-bearing columns (`output_tail`, `failing_tests`, `report`) of an ended job's runs when it redacts the job's events. The sweep's part comes with the engine, the first writer of a row (14.2).
+
+## 11. Surfaces
+
+**Job page.** The Verification tab gains "Verification runs". For each run it shows:
+
+- the sha, backend, round, outcome and duration;
+- a link to the GitHub run or to the run's log;
+- the failing tests and the output tail.
+
+An operate-tier session also gets "Run again on the current head".
+
+**Pull request body.** A "Verification run" block, for example:
+
+```
+Verification run (ci/gate): passed on abc1234 after 1 fix round, 31 min. <link>
+```
+
+For a red run, the block also gives the failing test names.
+
+**Commit status.** When `status_context` is set:
+
+- `pending` at dispatch or start;
+- `success`, `failure` or `error` at the end, with `target_url` set to the GitHub run or the job page.
+
+**API:**
+
+- `GET /api/v1/jobs/{id}/verification-runs` and `GET /api/v1/verification-runs/{id}` (read);
+- `POST /api/v1/jobs/{id}/verification-runs` and `POST /api/v1/verification-runs/{id}/cancel` (operate);
+- `GET /api/v1/repos/{owner}/{repo}/-/verification-runs/readiness` (read);
+- `DELETE …/-/verification-runs/cache` (admin).
+
+A key with a repository allowlist reads only its repositories' runs, as for every job read.
+
+**MCP:** `verification_runs_list` and `verification_run_rerun` (the latter with `confirm=true`).
+
+**Readiness**, shown on the repository's setup checklist:
+
+| Backend | What it checks |
+|---|---|
+| `github_workflow` | The credential resolves. The verify repository is private, has the same owner and is not the target. The workflow exists and is active on `workflow_ref`, with `workflow_dispatch` and the inputs of 7.2. Its `run-name` holds `inputs.run_id`. |
+| `local_runner` | The daemon passes the health probe. The image id exists on it. The egress self-test passes. |
+| both | The forge credential can post a status, when `status_context` is set: the outcome of the latest post, since a post is the only way to know (6). |
+
+How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "enabled", "backend", "ready", "checks", "credential"}`, each check `{"name", "ok", "detail", "reason"}`, where `reason` is the error a run would end in while the check fails.
+
+- The checks go in order, each only once the ones before it hold: `configuration` (section 5's rules at read time), then `credential` for `github_workflow`, then the backend's own. A process that runs no such backend answers one `backend` check with `backend_down`.
+- They are made whether or not the section has a command, so a repository can be made ready before its command turns its runs on. `enabled` says whether it has one; `ready` is `enabled` with every check holding.
+- The verify credential is shown as every credential resolution is (`embry0.services.credentials.shown`). A repository nobody registered, or one the caller's key does not cover, answers 404.
+
+**Job events:** a progress line at dispatch, at start, on the outcome, and for each fix round.
+
+## 12. Metrics and alerts
+
+**Metrics.** Every label is an enum.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `embry0_verification_runs_total` | counter | `backend`, `outcome`. Seeded 0 for every pair when the process starts (the counter first-increment trap) |
+| `embry0_verification_run_seconds` | histogram | `backend`, `outcome`. Buckets from 1 minute to 6 hours |
+| `embry0_verification_queue_seconds` | histogram | `backend` |
+| `embry0_verification_backend_errors_total` | counter | `backend`, `reason`. Seeded |
+| `embry0_verification_runs_active` | state gauge | `backend`, `state` (`queued`, `running`) |
+| `embry0_verification_runs_overdue` | state gauge | `backend`. Active runs past `deadline_at` plus 15 minutes |
+| `embry0_verification_backend_in_use` | state gauge | `backend`. 1 when any repository's effective section uses it |
+| `embry0_verification_backend_up` | gauge | `backend`. The last health probe (8.1), or a GitHub API reachability probe |
+| `embry0_verification_egress_selftest_ok` | gauge | none |
+| `embry0_verification_backend_paused` | gauge | `backend`. 1 after a failed sweep |
+
+State gauges come from Postgres, through the loop snapshot. The snapshot's existing staleness alert covers a gauge that stops being refreshed.
+
+**Alerts,** in `infra/prometheus/verification-runs.rules.yml`, each with a promtool test in `verification-runs.rules.test.yml`:
+
+| Alert | Expression, in words | Why |
+|---|---|---|
+| `Embry0VerificationRunOverdue` | `runs_overdue > 0` for 10 minutes | The dead-man: a run past its own deadline means the waiter or the backend never answered. |
+| `Embry0VerificationBackendDown` | `backend_up == 0 and on(backend) backend_in_use == 1`, for 15 minutes | Both sides carry the `backend` label, which a test pins (the `and on()` trap of #371). |
+| `Embry0VerificationEgressOpen` (critical) | `egress_selftest_ok == 0` | A blocked target answered, or the self-test tested nothing. |
+| `Embry0VerificationRunsErroring` | `increase(runs_total{outcome="error"}[6h]) >= 3`, per backend | |
+| `Embry0VerificationRunsTimingOut` | `increase(runs_total{outcome="timed_out"}[6h]) >= 2`, per backend | |
+| `Embry0VerificationSweepFailed` | `backend_paused == 1` | |
+
+Each rule's test shows it firing, including from a series created at 0 when the process started. Each rule is also shown capable of firing with only its threshold relaxed to always-true (the guardrails' two ways to be dead).
+
+## 13. Testing
+
+Every new test is shown failing on the tree before its change, with its own assertion message, run from a clean archive of that tree.
+
+- **Settings.**
+  - The section refuses: a command over 2000 characters, a bad `status_context`, a non-branch `workflow_ref`, a `runner_image` that is not an id, and `runner_cpus` above `runner_cpus_max` in the combined values.
+  - At read time, a `workflow_repository` equal to the repository, or of another owner, is refused.
+- **Credentials.** A `verify` binding resolves at repo and owner scope only. Nothing falls back to host, global or env.
+- **Dispatch.**
+  - The body holds the eight inputs and no registry value.
+  - A response with `workflow_run_id` is adopted directly.
+  - A 204 falls back to `display_title`: a decoy run without the id is never adopted, and two runs with the id are `error`.
+- **The waiter.**
+  - Backoff and ETags are used, and a 304 costs nothing.
+  - A webhook wakes the waiter, but its payload's conclusion is ignored.
+  - Deadline: past it, the run is cancelled, then force-cancelled, and recorded `timed_out`.
+  - A newer run supersedes an older one, and the unique index refuses a second active run for a branch.
+- **Results.** Each of these is `error`: a mismatched `run_id` or `sha`; a disagreeing conclusion; an oversized or traversing archive; a missing artifact.
+- **The CI receiver.** A failing `workflow_run` of a verify repository opens no `ci` case.
+- **The graph.**
+  - A failed run sends the developer a fix round, with guidance that is scrubbed and capped.
+  - The cap leads to each of the three `on_unmet` actions, including `review` with no review step ahead, which pauses.
+  - An `error` takes no fix round.
+  - A covered item is not sent back to the developer. On the tree before the change, the done-when check sends it back: that is the bug this fixes.
+  - Resume re-attaches to an active run and reuses a finished one.
+- **Production passes the service in.** The app's wiring hands the verification-run service to the graph and to merge approvals. The #369 class: it constructs fine without it.
+- **Merge approvals.**
+  - An active run is pending, a failed run is red, and a passed run is green.
+  - A status with the same context is not counted twice.
+  - The CI wait extends to the run's deadline.
+  - `decide` refuses while the run is not green.
+- **The local runner,** against a fake daemon:
+  - the create payload: no extra environment, no proxy network, the same-path mount, the image by id, the labels;
+  - the sweep removes each kind of leftover and refuses to pass when one survives;
+  - the exit code is taken from container state, never from output.
+
+  Against a real rootless daemon (marked, and skipped when there is none): a probe container cannot read a masked path, and reaches a published container at `localhost`.
+- **Egress self-test.** With an empty blocked list it fails. A blocked target that answers fails it. The provisioning `--check` shows each probe's positive control succeeding.
+- **Alerts.** promtool tests for every rule, each shown firing.
+- **The example workflow.** `actionlint` passes on `docs/examples/verify-workflow.yml`, and a test pins that its `run` job has `permissions: {}` and references no `secrets.` expression.
+
+## 14. Delivery
+
+The spec ships on this branch with its implementation; it gets no pull request of its own. Five pull requests, in order. Each is reviewed and merged before the next starts.
+
+1. **Foundation.** Every repository is off, and nothing runs.
+   - The section (`embry0/settings/sections/verification_runs.py`), with `docs/configuration.md`'s generated reference and the example document.
+   - The credential role: the binding rules, `resolve_verify`, the dry run, `effective.verify`, the bindings drawer and the MCP tools' descriptions (section 6).
+   - One migration, 165: the role in the bindings' check, and the `verification_runs` table.
+   - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, find, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
+     - A request names the repository's `forge`, which the local runner fetches from.
+     - A handle's external id is None until the run is found: `start` may answer one without it (a 204), and `find` finds a run on at least embry0's run id, answering `run_ambiguous` for two. `poll` takes a found handle.
+     - `cancel` answers whether it stopped any run. Given an unfound handle it finds the run first, and stops every run carrying the id when more than one does: run ids are embry0's own. False promises nothing, since a dispatched run may not be found yet, so the engine repeats find-then-cancel until the run's deadline, and records the row only then.
+     - An output tail is answered as its end, at most the request's `output_tail_kib`, cut by bytes on a character boundary (`trim_tail`); an observation refuses one over 512 KiB, the column's cap. A backend decodes a run's output with `errors="replace"`: `trim_tail` raises on a lone surrogate, which `surrogateescape` would leave.
+   - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
+   - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
+2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), the paragraph in `docs/architecture.md`, and section 17's engine items.
+3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, section 17's `github_workflow` items, `docs/verification-runs.md` and the example workflow.
+4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
+5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
+
+`docs/configuration.md` gets the section through the generated settings reference (14.1). `docs/architecture.md` gets one paragraph (14.2).
+
+## 15. Glossary entry
+
+**Verification run.** embry0 running one configured command on the head a job pushed, outside the job's sandbox:
+
+- in a workflow of a separate private verify repository (`github_workflow`), or in a container on a dedicated rootless daemon (`local_runner`);
+- configured by the `verification_runs` section.
+
+Its outcome:
+
+- is exit 0 or not; codes listed as "could not judge", a timeout and an unreadable result are told apart;
+- meets the done-when items marked `checked_by: verification_run`;
+- sends a failure back as a fix round, up to `fix_rounds`, before `done_when.on_unmet` decides;
+- is something merge approvals wait for.
+
+It is not the verification gate: the gate compares base with head inside the sandbox after review. (2026-12)
+
+## 16. Out of scope
+
+- Gate test targets on these backends (base and head compared outside the sandbox).
+- A GitHub App credential kind in embry0's registry, for embry0's own side.
+- More than one local daemon per deployment (per-organization trust domains), and an egress allowlist proxy.
+- GitLab pipelines and other forges' CI as backends.
+- Sharding a long command across several runners.
+
+## 17. Recorded for later pull requests
+
+Found in review of 14.1, and left to the pull request that owns each.
+
+**The engine (14.2).**
+
+- **A deployment-wide command is not an error fleet-wide.** A command in the deployment's document reaches every repository, and one without `workflow_repository` (or `runner_image`) is `not_configured`. The engine treats that as verification off for the repository: no run row's retries, no `on_unmet`, the route goes on as if the section had no command, and the job events say once why. Every other `error` keeps D10.
+- **Cancel before the cascade.** A job's runs go with it (`ON DELETE CASCADE`), so the job delete cancels each active run at its backend first, else a workflow run or a container outlives the row that would have found it.
+- **A rename and the one-active-run index.** The unique index keys on the slug stored, so during a rename (`REPO_RENAMES`) a run under the old slug and one under the new are both active. The engine writes the current slug (`normalize_repo_slug`) and supersedes an active run under any of `repo_slug_variants`.
+
+- **Scrub, then trim.** Redaction can lengthen a text (a short token becomes `***REDACTED***`), so the engine scrubs a backend's tail and only then trims it to `output_tail_kib`; trimmed first, a scrubbed tail can pass the column's cap.
+- **Cancel until the deadline, whatever `cancel` answers.** `find` is strict (on `github_workflow`, the workflow, ref, event and actor), but `cancel` given an unfound handle stops every run carrying the id, a copy someone else dispatched included. So neither answer ends the engine's find-then-cancel loop for a superseded or cancelled run: False is no proof that nothing runs, and True may have stopped only a copy. The loop ends when `find` sees the run itself ended, or at the run's deadline, and the row is recorded then (14.1).
+
+**`github_workflow` (14.3).**
+
+- **`find` checks more than the run id**: the run's workflow path and `head_branch` (the `workflow_ref`), its event (`workflow_dispatch`) and its actor (the verify credential's login), so a run someone else dispatched with a copied run name is never adopted. `result.json` carries the command's digest too, and a result whose digest is not the run's is `result_mismatch`.
+
+- **Readiness refuses a verify repository that embry0 itself maintains**: one registered in `repos`, whose jobs would run and push there.
+- **Repositories are compared by GitHub id, not slug**, for the same owner and not-the-target rules: a slug can be renamed or transferred to the same name; the id cannot.
+- **Discovery leaves verify-only credentials out.** Repository discovery fans out across every forge token, so a token bound only with role `verify` offers its verify repository to be registered as a job target.
+- **Binding a verify token on the verify repository itself** (`PUT /repos/{verify}/-/credentials`) registers that repository, as any repository binding does. The binding path refuses it for a repository some layer names as `workflow_repository`.
+
+**Smaller.**
+
+- `credential.bound` audit rows name the credential ids, not the role each was bound with. Recording the role says when a token became a `verify` one.

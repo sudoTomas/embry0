@@ -8,7 +8,7 @@ import { Overlay } from "@/components/ui/Overlay";
 import { Select } from "@/components/ui/Select";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { useCredentials, useScopedBindings, useSetScopedBindings } from "@/hooks/useCredentials";
-import { ROLE_FOR_KIND, SCOPES_FOR_ROLE } from "@/lib/bindingRoles";
+import { ROLES_FOR_KIND, SCOPES_FOR_ROLE } from "@/lib/bindingRoles";
 import { createFocusTrap } from "@/lib/focus-trap";
 import { cn } from "@/lib/utils";
 import type { Binding, BindingInput, BindingRole, Credential, ScopeKind } from "@/lib/types/credentials";
@@ -27,14 +27,26 @@ export interface BindingsDrawerProps {
 
 /**
  * An owner scope is always '<forge>:<owner>'. A forge token's is on its own
- * forge; an LLM account's is looked up under github: and gitlab: alike
- * (CredentialResolver._resolve_llm_fresh), so it starts at github:.
+ * forge, at either of its roles; an LLM account's is looked up under github:
+ * and gitlab: alike (CredentialResolver._resolve_llm_fresh), so it starts at
+ * github:.
  */
-function prefill(kind: DrawerScope, credential: Credential, role: BindingRole): string {
-  if (kind === "owner") return role === "forge" ? `${credential.provider}:` : "github:";
+function prefill(kind: DrawerScope, credential: Credential): string {
+  if (kind === "owner") return credential.kind === "forge_token" ? `${credential.provider}:` : "github:";
   if (kind === "host") return credential.host;
   return "";
 }
+
+/** The scopes this drawer offers `role` at, in the drawer's order. */
+function drawerScopes(role: BindingRole): DrawerScope[] {
+  return DRAWER_SCOPES.filter((scope) => SCOPES_FOR_ROLE[role].includes(scope));
+}
+
+/** What a role is for, beside its picker. */
+const ROLE_HINTS: Partial<Record<BindingRole, string>> = {
+  forge: "forge: embry0 clones, pushes and opens pull requests with it.",
+  verify: "verify: embry0 dispatches and reads verification runs on the verify repository with it; an owner only here.",
+};
 
 function asScope(value: string, offered: readonly DrawerScope[]): DrawerScope {
   return offered.find((scope) => scope === value) ?? offered[0];
@@ -76,17 +88,19 @@ function AdminFields({ isAdmin, children }: { isAdmin: boolean; children: ReactN
 
 /**
  * PUT /credentials/bindings replaces every row of one scope. Save sends the
- * other credentials' rows plus this one, at the role its kind binds with.
- * Remove sends that scope without this credential. `useScopedBindings` is
- * keyed by the value we send, so its data is that scope after the server
+ * scope's other rows plus this credential at the chosen role: the role its
+ * kind binds with, or for a forge token forge or verify. Remove sends that
+ * scope without this credential's row at the chosen role. `useScopedBindings`
+ * is keyed by the value we send, so its data is that scope after the server
  * normalizes the lookup.
  */
 export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const role = ROLE_FOR_KIND[credential.kind];
-  const scopes = DRAWER_SCOPES.filter((scope) => SCOPES_FOR_ROLE[role].includes(scope));
+  const roles = ROLES_FOR_KIND[credential.kind].filter((candidate) => drawerScopes(candidate).length > 0);
+  const [role, setRole] = useState<BindingRole>(roles[0]);
+  const scopes = drawerScopes(role);
   const [scopeKind, setScopeKind] = useState<DrawerScope>(scopes[0]);
-  const [scopeValue, setScopeValue] = useState(() => prefill(scopes[0], credential, role));
+  const [scopeValue, setScopeValue] = useState(() => prefill(scopes[0], credential));
 
   const scopeValueForApi = scopeValue.trim();
   const credentialsQuery = useCredentials();
@@ -95,7 +109,8 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
 
   const rows = Array.isArray(bindingsQuery.data) ? bindingsQuery.data : null;
   const ready = rows !== null && bindingsQuery.isFetching !== true;
-  const mine = rows?.filter((binding) => binding.credential_id === credential.id) ?? [];
+  const isThis = (binding: Binding) => binding.credential_id === credential.id && binding.role === role;
+  const mine = rows?.filter(isThis) ?? [];
   const listed = credentialsQuery.data?.find((row) => row.id === credential.id);
   const bindingCount = listed?.binding_count ?? credential.binding_count;
   const formError = alertFromError(mutation.error);
@@ -129,7 +144,15 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
   function onKind(value: string) {
     const next = asScope(value, scopes);
     setScopeKind(next);
-    setScopeValue(prefill(next, credential, role));
+    setScopeValue(prefill(next, credential));
+  }
+
+  function onRole(value: string) {
+    const next = roles.find((candidate) => candidate === value) ?? roles[0];
+    const first = drawerScopes(next)[0];
+    setRole(next);
+    setScopeKind(first);
+    setScopeValue(prefill(first, credential));
   }
 
   function onAdd(event: FormEvent) {
@@ -138,10 +161,7 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
     mutation.mutate({
       scope_kind: scopeKind,
       scope_value: scopeValueForApi,
-      bindings: [
-        ...rows.filter((binding) => binding.credential_id !== credential.id).map(toInput),
-        { credential_id: credential.id, role },
-      ],
+      bindings: [...rows.filter((binding) => !isThis(binding)).map(toInput), { credential_id: credential.id, role }],
     });
   }
 
@@ -150,7 +170,7 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
     mutation.mutate({
       scope_kind: scopeKind,
       scope_value: scopeValueForApi,
-      bindings: rows.filter((binding) => binding.credential_id !== credential.id).map(toInput),
+      bindings: rows.filter((binding) => !isThis(binding)).map(toInput),
     });
   }
 
@@ -194,7 +214,9 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
             <p className="text-sm text-muted-foreground">Loading bindings...</p>
           )}
           {rows !== null && mine.length === 0 && (
-            <p className="text-sm text-muted-foreground">Not bound at this scope.</p>
+            <p className="text-sm text-muted-foreground">
+              Not bound at this scope{roles.length > 1 ? ` as ${role}` : ""}.
+            </p>
           )}
           {rows !== null && rows.length > 0 && (
             <ul className="space-y-2 text-sm">
@@ -230,6 +252,28 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
         <form onSubmit={onAdd} noValidate autoComplete="off" className="mt-6 space-y-4">
           <h3 className="text-sm font-medium">Add binding</h3>
           <AdminFields isAdmin={isAdmin}>
+            {roles.length > 1 && (
+              <div>
+                <Label htmlFor="binding-role">Role</Label>
+                <Select
+                  id="binding-role"
+                  className={cn("mt-1", lockClass)}
+                  value={role}
+                  disabled={!isAdmin}
+                  aria-describedby="binding-role-hint"
+                  onChange={(event) => onRole(event.target.value)}
+                >
+                  {roles.map((candidate) => (
+                    <option key={candidate} value={candidate}>
+                      {candidate}
+                    </option>
+                  ))}
+                </Select>
+                <p id="binding-role-hint" className="mt-1 text-xs text-muted-foreground">
+                  {ROLE_HINTS[role]}
+                </p>
+              </div>
+            )}
             <div>
               <Label htmlFor="binding-scope-kind">Scope kind</Label>
               <Select
@@ -263,7 +307,7 @@ export function BindingsDrawer({ credential, isAdmin, onClose }: BindingsDrawerP
                 {scopeKind === "host" && "Host is the credential host."}
               </p>
             </div>
-            <p className="text-sm text-muted-foreground">Role is {role}.</p>
+            {roles.length === 1 && <p className="text-sm text-muted-foreground">Role is {role}.</p>}
             <p className="text-xs text-muted-foreground">
               Saving keeps other credentials already bound at this scope.
             </p>

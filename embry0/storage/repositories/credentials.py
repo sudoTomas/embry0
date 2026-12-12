@@ -33,20 +33,26 @@ NOT_LLM_PROVIDERS = ("github", "gitlab", "ssh", "tailscale")
 #: An LLM provider's name: the provider catalogue's rule (``embry0.agents.catalogue.Name``).
 LLM_PROVIDER_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 FORGE_PROVIDERS = ("github", "gitlab")
-ROLES = ("forge", "llm", "deploy", "tailnet")
+ROLES = ("forge", "llm", "deploy", "tailnet", "verify")
 SCOPE_KINDS = ("repo", "owner", "host", "global")
+#: The roles a forge token binds with, each on the forge of the scope it is bound at.
+FORGE_ROLES = ("forge", "verify")
 KIND_FOR_ROLE: dict[str, set[str]] = {
     "forge": {"forge_token"},
     "llm": {"llm_oauth", "llm_api_key"},
     "deploy": {"ssh_key"},
     # ADR 0013: the key embry0 reads a tailnet's devices with, to find and probe hosts.
     "tailnet": {"tailnet_api_key"},
+    # Spec 2026-12-10, section 6: the token embry0 dispatches and reads verification runs with, on the verify repository.
+    "verify": {"forge_token"},
 }
 SCOPES_FOR_ROLE: dict[str, set[str]] = {
     "forge": {"repo", "owner", "host", "global"},
     "llm": {"repo", "owner", "global"},
     "deploy": {"host"},
     "tailnet": {"global"},
+    # Never guessed: a verify credential is the repository's or its owner's, with no host, global or env step.
+    "verify": {"repo", "owner"},
 }
 
 
@@ -482,11 +488,11 @@ class CredentialsRepository:
                 )
             if pinned and not pin_allowed(role, scope_kind):
                 raise BindingValidationError("pinned is only valid on llm bindings at repo or owner scope")
-            if role == "forge" and owner_forge and cred["provider"] != owner_forge:
+            if role in FORGE_ROLES and owner_forge and cred["provider"] != owner_forge:
                 raise BindingValidationError(
                     f"owner scope is on forge '{owner_forge}' but credential '{cred['label']}' is for '{cred['provider']}'"
                 )
-            if role == "forge" and repo_forge and cred["provider"] != repo_forge:
+            if role in FORGE_ROLES and repo_forge and cred["provider"] != repo_forge:
                 raise BindingValidationError(
                     f"repo is on forge '{repo_forge}' but credential '{cred['label']}' is for '{cred['provider']}'"
                 )

@@ -138,6 +138,7 @@ NO_ACTOR_ROUTES: dict[str, tuple[str, ...]] = {
         "/api/v1/repos/{full_repo:repo}/-/qa-config",
         "/api/v1/repos/{full_repo:repo}/-/setup/cost",
         "/api/v1/repos/{full_repo:repo}/-/readiness",
+        "/api/v1/repos/{full_repo:repo}/-/verification-runs/readiness",
         "/api/v1/setup/proposals",
         "/api/v1/areas/proposals",
         "/api/v1/repos",

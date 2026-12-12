@@ -78,8 +78,21 @@ describes what embry0 does rather than listing changes.
   per-repo volumes nothing has used for that long. All three are off by
   default, and an admin can preview each first ([SECURITY.md](SECURITY.md#data-retention),
   [ADR 0017](docs/adr/0017-code-retention.md)).
+- **Verification runs, the groundwork.** For a check a job's sandbox cannot
+  run, such as a gate that needs Docker: the settings document's
+  `verification_runs` section, off until a repository has a `command`; the
+  `verify` credential role, a forge token bound to a repository or its owner
+  and never guessed ([docs/credentials.md](docs/credentials.md#the-verify-role));
+  and `GET /repos/{repo}/-/verification-runs/readiness`. Nothing runs yet: the
+  engine and the backends follow
+  ([the design](docs/superpowers/specs/2026-12-10-verification-runs-design.md)).
 
 ### Upgrade notes
+
+- **Rolling back past verification runs.** A release before them refuses to
+  save a credential scope that holds a `verify` binding, so delete those
+  bindings before rolling back
+  ([docs/ops/deploy.md](docs/ops/deploy.md#deploy-a-change)).
 
 - **The sandbox runner keeps a finished agent's result when its event loop
   cannot close.** A run whose loop failed to close (`can't start new thread`

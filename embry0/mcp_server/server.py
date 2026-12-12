@@ -1848,9 +1848,10 @@ async def credential_list() -> list[dict[str, Any]]:
 
 @_tool
 async def credential_resolve(repo: str, role: str = "forge", provider: str = "") -> dict[str, Any]:
-    """Dry run: which account a job on this repo would use for `role` ("forge" or "llm"),
-    with the precedence trace (repo > owner > host > global > env). Role "llm" needs the
-    model `provider`, such as "anthropic". Never returns a secret.
+    """Dry run: which account a job on this repo would use for `role` ("forge", "llm" or
+    "verify"), with the precedence trace (repo > owner > host > global > env; "verify" reads
+    only repo > owner). Role "llm" needs the model `provider`, such as "anthropic".
+    Never returns a secret.
 
     repo is "group/name", or a GitLab subgroup path like "group/subgroup/project".
     """
@@ -1862,8 +1863,10 @@ async def credential_bind(
     repo: str, credential_id: str, role: str = "forge", pinned: bool = False, confirm: bool = False
 ) -> dict[str, Any]:
     """Bind a registered credential to a repo for `role` (replacing that role's binding, keeping
-    others). Requires confirm=true and an admin-scope key — it changes which account every future
-    job on the repo pushes and opens PRs as. Never returns a secret.
+    others). Role "forge" (the default) is the account every future job on the repo pushes and
+    opens PRs as; "verify" is the forge token embry0 dispatches and reads the repo's
+    verification runs with, on its verify repository. Requires confirm=true and an admin-scope
+    key. Never returns a secret.
 
     repo is "group/name", or a GitLab subgroup path like "group/subgroup/project".
     """
@@ -1888,7 +1891,8 @@ async def credential_bindings_set(
 ) -> dict[str, Any]:
     """Replace every binding of one owner, host or global scope. Each binding is
     {"credential_id", "role", "pinned" (default false), "priority" (default 0)}; role is
-    "forge" or "llm", or "deploy" on a host and "tailnet" on the global scope. The list
+    "forge" or "llm", or "deploy" on a host, "tailnet" on the global scope and "verify" (a
+    forge token for verification runs) on an owner. The list
     replaces the scope's bindings whole: read them first with credential_bindings_get
     and send back every binding you read, whatever its role, with the new one added.
     An owner's forge binding makes every repo under it push and open PRs as that

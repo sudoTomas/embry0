@@ -165,14 +165,27 @@ async def _seed_repository(app: FastAPI, db: DatabasePool, repo: str) -> None:
     )
     forge = await _credential(app, f"{mark}-forge")
     llm = await _credential(app, f"{mark}-llm", kind="llm_api_key", provider="anthropic")
+    # The forge token is the repository's verify credential too (spec 2026-12-10, section 6): one token may be both.
     await _ok(
         app,
         "PUT",
         f"/api/v1/repos/{repo}/-/credentials",
-        {"bindings": [{"role": "forge", "credential_id": forge}, {"role": "llm", "credential_id": llm}]},
+        {
+            "bindings": [
+                {"role": "forge", "credential_id": forge},
+                {"role": "llm", "credential_id": llm},
+                {"role": "verify", "credential_id": forge},
+            ]
+        },
     )
     await _ok(app, "PUT", f"/api/v1/config/context/repos/{repo}", {"system_context": mark, "assistant_context": mark})
-    await _ok(app, "PUT", f"/api/v1/config/settings?repo={repo}", f"# {mark}\nbackground:\n  slop_meter: true\n")
+    await _ok(
+        app,
+        "PUT",
+        f"/api/v1/config/settings?repo={repo}",
+        f"# {mark}\nbackground:\n  slop_meter: true\n"
+        f"verification_runs:\n  command: make {mark}\n  workflow_repository: {owner}/verify-{mark}\n",
+    )
     await db.execute(
         "INSERT INTO slop_meter_scores (repo, area, score, level, name) VALUES ($1, '', 0.5, 2, $2), ($1, 'api', 0.4, 2, $2)",
         repo,
@@ -286,6 +299,8 @@ async def _seed_owner(app: FastAPI, db: DatabasePool, owner: str) -> None:
         [hidden, UNLISTED[owner]],
     )
     credential = await _credential(app, f"{mark}-forge")
+    # The owner's verify credential, which its repositories' own verify bindings stand before.
+    verify = await _credential(app, f"{mark}-verify")
     # Disabled: a resolution of one of the owner's repositories names it, skipped, and goes on to the global pool.
     account = await _credential(app, f"{POOL_MARK}-{owner}", kind="llm_api_key", provider=POOL_PROVIDER)
     await _ok(app, "PUT", f"/api/v1/credentials/{account}", {"status": "disabled"})
@@ -299,6 +314,7 @@ async def _seed_owner(app: FastAPI, db: DatabasePool, owner: str) -> None:
             "bindings": [
                 {"role": "forge", "credential_id": credential},
                 {"role": "llm", "credential_id": account},
+                {"role": "verify", "credential_id": verify},
             ],
         },
     )

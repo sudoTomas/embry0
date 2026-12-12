@@ -5203,6 +5203,79 @@ deliverable under an "Assumptions" heading.$seed$
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS offered_at TIMESTAMPTZ;
         """,
     ),
+    (
+        165,
+        "verification runs (spec 2026-12-10): the verify credential role, and verification_runs, one row per run",
+        # Spec 2026-12-10, section 6: a forge token bound with role verify, at a
+        # repository or its owner only, is what embry0 acts with on the verify
+        # repository. Which kind and which scopes a role takes is checked by
+        # CredentialsRepository.replace_bindings; the table names the roles.
+        #
+        # Section 10: one row per run. A run is active while queued, dispatched or
+        # running; at most one is active per repository and branch (D11), which
+        # the partial unique index holds even against two writers. A finished run
+        # has its finished_at; error, and only error, says why in reason; passed
+        # is exit 0 and failed any other exit. The repository is stored
+        # lowercased, so one repository is one branch key whatever its case.
+        # One external run (a workflow run, a container) is adopted by one row at
+        # most, so two rows never read, cancel or judge the same run.
+        # Rows go with their job. Nothing writes a row yet: the engine does.
+        """
+        ALTER TABLE credential_bindings DROP CONSTRAINT IF EXISTS credential_bindings_role_check;
+        ALTER TABLE credential_bindings ADD CONSTRAINT credential_bindings_role_check
+            CHECK (role IN ('forge', 'llm', 'deploy', 'tailnet', 'verify'));
+        CREATE TABLE IF NOT EXISTS verification_runs (
+            id             TEXT PRIMARY KEY CHECK (id ~ '^vr_[0-9a-hjkmnp-tv-z]{26}$'),
+            job_id         TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+            repo           TEXT NOT NULL CHECK (repo <> '' AND repo = lower(repo)),
+            branch         TEXT NOT NULL CHECK (branch <> ''),
+            head_sha       TEXT NOT NULL CHECK (head_sha ~ '^[0-9a-f]{40}$'),
+            base_branch    TEXT NOT NULL CHECK (base_branch <> ''),
+            pr_number      INTEGER CHECK (pr_number > 0),
+            backend        TEXT NOT NULL CHECK (backend IN ('github_workflow', 'local_runner')),
+            command_digest TEXT NOT NULL CHECK (command_digest ~ '^[0-9a-f]{64}$'),
+            round          INTEGER NOT NULL DEFAULT 0 CHECK (round >= 0),
+            attempt        INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+            status         TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                'queued', 'dispatched', 'running',
+                'passed', 'failed', 'error', 'timed_out', 'superseded', 'cancelled')),
+            reason         TEXT CHECK (reason ~ '^[a-z][a-z_]{0,63}$'),
+            exit_code      INTEGER CHECK (exit_code BETWEEN 0 AND 255),
+            external_id    TEXT,
+            external_url   TEXT,
+            queued_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+            started_at     TIMESTAMPTZ,
+            finished_at    TIMESTAMPTZ,
+            deadline_at    TIMESTAMPTZ NOT NULL,
+            output_tail    TEXT NOT NULL DEFAULT '' CHECK (octet_length(output_tail) <= 524288),
+            failing_tests  JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(failing_tests) = 'array'),
+            report         JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(report) = 'object'),
+            status_posted  TEXT CHECK (status_posted IN ('pending', 'success', 'failure', 'error')),
+            CONSTRAINT verification_runs_reason_is_error CHECK ((status = 'error') = (reason IS NOT NULL)),
+            CONSTRAINT verification_runs_finished CHECK (
+                (status IN ('queued', 'dispatched', 'running')) = (finished_at IS NULL)),
+            CONSTRAINT verification_runs_passed_exit CHECK (status <> 'passed' OR exit_code = 0),
+            CONSTRAINT verification_runs_failed_exit CHECK (
+                status <> 'failed' OR (exit_code IS NOT NULL AND exit_code <> 0))
+        );
+        CREATE INDEX IF NOT EXISTS verification_runs_head ON verification_runs (repo, head_sha);
+        CREATE INDEX IF NOT EXISTS verification_runs_job ON verification_runs (job_id);
+        CREATE INDEX IF NOT EXISTS verification_runs_active ON verification_runs (backend, deadline_at)
+            WHERE status IN ('queued', 'dispatched', 'running');
+        CREATE UNIQUE INDEX IF NOT EXISTS verification_runs_one_active_per_branch ON verification_runs (repo, branch)
+            WHERE status IN ('queued', 'dispatched', 'running');
+        CREATE UNIQUE INDEX IF NOT EXISTS verification_runs_one_row_per_external_run
+            ON verification_runs (backend, external_id) WHERE external_id IS NOT NULL;
+        COMMENT ON TABLE verification_runs IS
+            'spec 2026-12-10: embry0 running a repository''s configured command (the verification_runs section) on the head a job pushed, outside its sandbox, on a GitHub workflow of a verify repository or a container on the verify daemon; at most one active run per repository and branch (D11)';
+        COMMENT ON COLUMN verification_runs.reason IS
+            'why an error run gave no verdict (head_moved, queue_timeout, not_configured, no_verify_credential, ...); set exactly when status is error';
+        COMMENT ON COLUMN verification_runs.status_posted IS
+            'the commit status state embry0 last posted on head_sha under the section''s status_context; null when it posted none';
+        COMMENT ON COLUMN verification_runs.output_tail IS
+            'the end of the command''s output, scrubbed, at most output_tail_kib (512 KiB)';
+        """,
+    ),
 ]
 
 
