@@ -224,6 +224,177 @@ async def test_a_window_its_open_case_held_under_an_earlier_id_is_not_paid_for_a
     assert tasks == [], "an analysis ran for a window the ledger already holds"
 
 
+_SETTLEMENT = (
+    "payment provider rejected the settlement request because the merchant account configuration is incomplete "
+    "for this region and the request cannot be completed until the onboarding steps are finished by the account "
+    "owner in the merchant dashboard"
+)
+
+
+def _settlement(cid: str) -> str:
+    line = f"WARN [checkout-{cid}] c.e.p.SettlementClient : {_SETTLEMENT}"
+    while len(normalize_line(line)) < 296:
+        line += " again"
+    return line
+
+
+async def test_a_case_is_not_moved_to_a_line_that_goes_on_past_its_own(db_with_migrations: DatabasePool) -> None:
+    """A draft for line A, stored whole before the rule. Only line B fires: A and then a long exception name,
+    cut at 320. B is another finding: it is filed, and A's case stays on A."""
+    stored = _template_before_the_correlation_rule(_settlement("lq3k9z2a-x81fp0ce"))
+    case_id = await _open_draft(
+        db_with_migrations,
+        title="Settlement rejected for incomplete onboarding",
+        key="ENG-41",
+        days_ago=9,
+        signature=stored,
+    )
+    longer = [
+        _settlement(cid) + " SettlementGatewayTimeoutExceptionRaisedByWorker while retrying the capture"
+        for cid in _LATER_IDS
+    ]
+    assert normalize_line(longer[0]).endswith("…") and not stored.endswith("…"), "the fixture: whole, then cut"
+    svc, linear, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        first_ticket=50,
+        max_open=4,
+        deliverables=[_proposal("Settlement worker times out at the gateway", "gateway timeout", longer[0])],
+    )
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries(longer))  # type: ignore[method-assign]
+
+    out = await svc.run_once()
+    row = await db_with_migrations.fetchrow("SELECT signature_id FROM healing_cases WHERE id = $1", case_id)
+    assert row["signature_id"] == signature_id(stored), "the case for line A was moved to line B's signature"
+    assert out["action"] == "proposed", f"line B, another finding, was not filed: {out}"
+
+
+def _json_pair() -> tuple[str, str]:
+    """Two JSON lines that open the same way past where a template stored before the rule was cut."""
+    opening = (
+        '{"level":"warn","rid":"checkout-lq3k9z2a-x81fp0ce","parent":"orders-lq3k9z2b-a81fp0cf",'
+        '"span":"pay-lq3k9z2c-b81fp0cg","logger":"c.e.payments.SettlementClient","msg":"payment provider rejected '
+        "the settlement request because the merchant account configuration is"
+    )
+    while len(_template_before_the_correlation_rule(opening + " z")) <= 320:
+        opening += " x"
+    return (
+        opening + ' incomplete for region eu-west","code":"MERCHANT_INCOMPLETE","retry":"scheduled"}',
+        opening + ' suspended for review","code":"ACCOUNT_SUSPENDED","retry":"never"}',
+    )
+
+
+async def test_a_case_whose_cut_template_opens_two_lines_of_a_window_stays_where_it_is(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The stored template was cut before the two lines part ways; under today's rules both are longer than its
+    head. It says which of them it is no more than the other: the case is not moved, once or twice."""
+    first, second = _json_pair()
+    stored = _template_before_the_correlation_rule(first)
+    assert stored == _template_before_the_correlation_rule(second) and stored.endswith("…"), "the fixture"
+    case_id = await _open_draft(
+        db_with_migrations, title="Settlement rejected", key="ENG-41", days_ago=9, signature=stored
+    )
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([first, second, first, second]))  # type: ignore[method-assign]
+
+    await svc.run_once()
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    moves = [e for e in case["events"] if e["event"] == "signature_rekeyed"]
+    assert moves == [] and case["signature_id"] == signature_id(stored), (
+        f"a case whose template opens two lines was moved: {[m['detail'] for m in moves]}"
+    )
+
+
+async def test_a_case_on_today_s_cut_template_is_not_pulled_to_a_line_that_opens_the_same_way(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Today's template of a long line, cut inside a token whose head reads otherwise (``deadbeef`` of
+    ``deadbeefcafez``). It is not a template an earlier rule made: another line that opens the same way is not
+    its line."""
+    opening = "WARN payment provider responded slowly while settling batch " + "abcdefgh " * 28
+    lengths = [
+        k for k in range(200, 320) if normalize_line(opening[:k] + " id deadbeefcafez and more").endswith("deadbeef…")
+    ]
+    assert lengths, "the fixture: no prefix puts the cut inside the token"
+    prefix = opening[: lengths[0]]
+    today = normalize_line(prefix + " id deadbeefcafez and more")
+    assert today.endswith("deadbeef…"), f"the fixture: the cut must fall inside the token, got ...{today[-20:]!r}"
+    case_id = await _open_draft(
+        db_with_migrations, title="Batch settles slowly", key="ENG-41", days_ago=2, signature=today
+    )
+    sibling = prefix + " id cafebabe timed out instead"
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([sibling] * 3))  # type: ignore[method-assign]
+
+    await svc.run_once()
+    row = await db_with_migrations.fetchrow("SELECT signature_id FROM healing_cases WHERE id = $1", case_id)
+    assert row["signature_id"] == signature_id(today), "a case on today's own template was moved to another line"
+
+
+async def test_the_recorder_says_whether_the_case_moved(db_with_migrations: DatabasePool) -> None:
+    from embry0.services.healing.recorder import CaseRecorder
+
+    case_id = await _open_draft(db_with_migrations, title="Batch settles slowly", key="ENG-41", days_ago=2)
+    recorder = CaseRecorder(_service(db_with_migrations))
+    assert await recorder.signature_rekeyed(case_id, signature_id="a" * 16, signature="t") is True
+    assert await recorder.signature_rekeyed(case_id, signature_id="a" * 16, signature="t") is False, (
+        "a second call that moved nothing reported a move"
+    )
+
+
+async def test_a_rare_line_re_keyed_on_a_burst_is_not_confirmed_healed(db_with_migrations: DatabasePool) -> None:
+    """Ten times in ten weeks under the old id; the move comes on a burst of three lines a second apart. The new
+    id alone reads thousands an hour, and six hours after the fix would read as healed. With the old id's history
+    the line is as rare as it was: too rare to judge yet."""
+    service = _service(db_with_migrations)
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    old_id = signature_id(stored)
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail for retired items", key="ENG-41", days_ago=60, signature=stored
+    )
+    signatures = LogSignaturesRepository(db_with_migrations)
+    await signatures.record_window(
+        [
+            LogCluster(
+                signature_id=old_id,
+                template=stored,
+                count=10,
+                first_seen=now - timedelta(days=72),
+                last_seen=now - timedelta(days=2),
+            )
+        ],
+        repo=REPO,
+        observed_at=now - timedelta(days=2),
+    )
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = _window(_LATER_IDS, base=now - timedelta(hours=30))  # type: ignore[method-assign]
+    await svc.run_once()
+    await service.record_merge(
+        case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - timedelta(hours=7)
+    )
+    await service.record_deploy(case_id, sha="d1", marker_at=now - timedelta(hours=6))
+
+    tally = await ConfirmHealedSweep(
+        cases_repo=HealingCasesRepository(db_with_migrations),
+        cases_service=service,
+        signatures_repo=signatures,
+        config=SimpleNamespace(watcher_repo=REPO),
+        commenter=AsyncMock(),
+    ).run_once()
+    case = await service.get(case_id)
+    assert case is not None
+    assert tally["healed"] == 0, f"a line that fires every week was confirmed healed six hours after the fix: {tally}"
+    assert case["healed_verdict"] == "inconclusive", f"expected too rare to judge, got {case['healed_verdict']!r}"
+    assert case["verdict_evidence"]["earlier_signature_ids"] == [old_id], case["verdict_evidence"]
+
+
 async def test_only_the_watcher_s_own_cases_follow_a_line(db_with_migrations: DatabasePool) -> None:
     """Another origin's ``signature`` is not a watcher template (an alert's is its rule's expression), so it is
     never read as one, whatever it happens to say."""

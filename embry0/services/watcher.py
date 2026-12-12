@@ -967,28 +967,39 @@ class WatcherService:
         So the case is moved to the line's id now, in the ledger, before any of
         them reads it this tick. Only a case whose stored template today's
         rules change is a candidate (:func:`_earlier_templates`); once moved,
-        its template is today's, so it is not read again. Best effort: a
+        its template is today's, so it is not read again. A case moves to one
+        line at most, and only when exactly one of the window's lines is its:
+        a cut template that opens two of them stays put. Best effort: a
         ledger that cannot be read or written costs no tick.
         """
         if not clusters or not self._ledger_on():
             return
         try:
-            candidates = _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
-            for cluster in clusters:
-                for case, earlier in [pair for pair in candidates if pair[1].holds(cluster.template)]:
-                    candidates.remove((case, earlier))
-                    moved = await self._recorder.signature_rekeyed(
-                        str(case["id"]), signature_id=cluster.signature_id, signature=cluster.template
-                    )
+            for case, earlier in _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks):
+                holding = [cluster for cluster in clusters if earlier.holds(cluster.template)]
+                if len(holding) > 1:
+                    # A cut template's head that opens two of this window's lines
+                    # says which of them it is no more than it says the other: the
+                    # case stays where it is rather than follow a guess.
                     logger.info(
-                        "watcher_case_signature_rekeyed",
+                        "watcher_case_rekey_ambiguous",
                         case_id=case["id"],
-                        from_signature_id=case.get("signature_id"),
-                        signature_id=cluster.signature_id,
-                        written=moved,
+                        signature_ids=[cluster.signature_id for cluster in holding],
                     )
-                if not candidates:
-                    return
+                    continue
+                if not holding:
+                    continue
+                [cluster] = holding
+                moved = await self._recorder.signature_rekeyed(
+                    str(case["id"]), signature_id=cluster.signature_id, signature=cluster.template
+                )
+                logger.info(
+                    "watcher_case_signature_rekeyed",
+                    case_id=case["id"],
+                    from_signature_id=case.get("signature_id"),
+                    signature_id=cluster.signature_id,
+                    written=moved,
+                )
         except Exception:
             logger.warning("watcher_case_rekey_failed", stack=self._repo, exc_info=True)
 

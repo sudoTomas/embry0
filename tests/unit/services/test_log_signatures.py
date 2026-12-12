@@ -140,10 +140,11 @@ _CORRELATION_IDS = [
     "lq3k9z2a-x81fp0ce",
     "lr0b7c2d-q9m4n1zz",
     "lrzyxwvu-5t6y7u8i",  # the clock part with no digit in it
-    "lr00ff11-abcdef12",  # a part that is all hex digits, which the hex rule folds first
+    "lq7w2x9c-abcdef12",  # a part that is all hex digits, which the hex rule folds first
     "ls9w2k4p-pqrstuvw",  # the random part with no digit in it
     "lrfgt72k-qwdn58zz",  # each part one run of digits between letters
     "lstkwqzm-4h8r2c6y",  # the clock part a word to look at, the random part interleaved
+    "lrfgt72k-hokwenu4",  # one run of digits between letters no name holds, beside a word
 ]
 
 
@@ -214,17 +215,35 @@ def test_words_and_longer_hyphenated_names_are_not_read_as_correlation_ids(token
         ("opentelemetry-instrumentation-psycopg2", "opentelemetry-instrumentation-urllib3"),
         ("[kafka-consumer-listener1]", "[kafka-producer-sender1]"),
         ("card-3dsecure-challenge", "card-3dsecure-fallback"),
+        ("'react-i18next-provider'", "'react-i18next-backend'"),
+        ("bcprov-jdk18on-1.78.jar", "bcprov-jdk15on-1.70.jar"),
+        ("node-c5xlarge-useast1", "node-m5xlarge-useast1"),
+        ("db-pg15primary-useast", "db-pg16primary-useast"),
+        ("audio-pcm16le-stereo", "audio-pcm24le-stereo"),
+        ("video-h264main-profile", "video-h265main-profile"),
+        ("apache-log4j2-appender", "apache-commons2x-appender"),
     ],
 )
 def test_names_that_differ_in_a_numbered_word_stay_two_signatures(a: str, b: str):
-    """A name whose last parts are words, with or without a number, is a name: two of them are two faults.
-
-    Judged on the pair of parts: neither part of these reads as generated.
-    """
+    """A name whose last parts are words, with or without a number in or after them, is a name: two of them are
+    two faults. Judged on the pair: both parts read as names, and one is a word to say or a folded number."""
     ta = normalize_line(f"WARN lookup failed for {a}: upstream refused")
     tb = normalize_line(f"WARN lookup failed for {b}: upstream refused")
     assert ta != tb, f"{a!r} and {b!r} were merged into one signature: {ta!r}"
     assert "<id>" not in ta + tb, f"a name was read as a correlation id: {ta!r} / {tb!r}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "WARN [checkout-mwxqdbkz-kzx4vbn] payment declined",  # each passes for a name, neither is a word to say
+        "WARN [checkout-qwrtzpkl-lmnbvcxz] payment declined",  # letters only, nothing to say
+        "WARN [checkout-lqoptrsk-abc4de] payment declined",  # four consonants in a row: not a word to say
+    ],
+)
+def test_two_parts_that_pass_for_names_one_at_a_time_and_neither_a_word_are_an_id(line: str):
+    out = normalize_line(line)
+    assert "[checkout-<id>]" in out, f"a random pair that passes for names part by part was kept: {out!r}"
 
 
 def test_two_flows_with_ids_stay_two_signatures():
@@ -417,6 +436,83 @@ def test_a_cut_template_matches_by_its_head_when_the_rule_moved_the_cut():
     assert not same_signature(stored, normalize_line(_long("mb7r2x0q-k4j8h2ss", "").replace("rulea", "ruleq"))), (
         "a cut template matched a line whose head differs"
     )
+
+
+_SETTLEMENT = (
+    "payment provider rejected the settlement request because the merchant account configuration is incomplete "
+    "for this region and the request cannot be completed until the onboarding steps are finished"
+)
+
+
+def test_a_whole_stored_template_holds_its_own_line_and_not_one_that_goes_on_past_it():
+    """A stored template that was not cut is its whole line. A line that opens the same way and goes on past it is
+    another line, however today's template of it is cut."""
+    line = f"WARN [checkout-lq3k9z2a-x81fp0ce] c.e.p.SettlementClient : {_SETTLEMENT}"
+    while len(normalize_line(line)) < 296:
+        line += " again"
+    stored = _without_correlation_rule(line)
+    later = line.replace("lq3k9z2a-x81fp0ce", "mb7r2x0q-k4j8h2ss")
+    same = normalize_line(later)
+    longer = normalize_line(later + " SettlementGatewayTimeoutExceptionRaisedByWorker while retrying the capture")
+    assert not stored.endswith("…") and longer.endswith("…") and longer != same, "the fixture: whole, then cut"
+    assert same_signature(stored, same), "a whole stored template no longer held its own line"
+    assert not same_signature(stored, longer), "a whole stored template held a longer line that only opens with it"
+
+
+def _earlier(stored: str) -> object | None:
+    earlier = getattr(log_signatures, "EarlierTemplate", None)
+    assert earlier is not None, "log_signatures cannot read a template stored under earlier rules"
+    return earlier.read(stored)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "took 12ab more words follow here",
+        "id deadbeefcafez more words follow",
+        "ref ORD0000001x more words follow",
+        "at 1.2.3x more words follow",
+        "rid checkout-lq3k9z2a-x81fp0ce0123 more words follow",
+        "for sku-lq3k9z2a-hokwenuq more words follow",
+    ],
+)
+def test_today_s_cut_templates_are_never_read_as_made_by_earlier_rules(tail: str):
+    """The cut can split a token so that its head reads otherwise than it did whole (``deadbeefcafez`` is not hex,
+    ``deadbeef`` is). Read whole, today's own cut template would then look changed by today's rules: a case on it
+    would be re-keyed every tick, and pulled to any line that opens the same way."""
+    base = "WARN payment provider responded slowly while settling batch " + "abcdefgh " * 28
+    checked = 0
+    for shift in range(40):
+        today = normalize_line(base[: 320 - shift - 5] + " " + tail)
+        if today.endswith("…"):
+            checked += 1
+            assert _earlier(today) is None, f"today's template ...{today[-40:]!r} reads as made by earlier rules"
+    assert checked >= 20, f"only {checked} of the lines were cut: the fixture measures too little"
+
+
+def test_a_long_line_stored_before_the_rule_is_held_by_today_s_template_wherever_the_cut_fell():
+    """Before the id, after it, or inside its last part (the cut left a name and a whole first part). A cut inside
+    the name or the first part leaves too little to tell an id from a name, and is not claimed."""
+    words = "payment provider rejected the settlement request for the merchant account in this region "
+    covered = {"before": 0, "after": 0, "inside the last part": 0}
+    for length in range(220, 340):
+        line = (words * 6)[:length] + " [checkout-lq3k9z2a-x81fp0ce] retry later " + words
+        stored, today = _without_correlation_rule(line), normalize_line(line)
+        body = stored[:-1]
+        tail = body.rsplit(" ", 1)[-1]
+        if "[checkout-lq3k9z2a-x81fp0ce]" in body:
+            where = "after"
+        elif not tail.startswith("[checkout"):
+            where = "before"
+        elif tail.startswith("[checkout-lq3k9z2a-"):
+            where = "inside the last part"
+        else:
+            continue  # inside the name or the first part: not claimed
+        assert stored == today or same_signature(stored, today), (
+            f"cut {where} the id: stored ...{stored[-40:]!r} no longer holds today's ...{today[-40:]!r}"
+        )
+        covered[where] += 1
+    assert all(covered.values()), f"the fixture missed a place the cut can fall: {covered}"
 
 
 def test_blank_and_non_string_lines_are_safe():

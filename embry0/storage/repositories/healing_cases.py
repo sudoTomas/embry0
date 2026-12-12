@@ -145,6 +145,13 @@ _CAP_PREDICATE = """
 
 # How many times a case was sent back for another fix attempt (#451).
 _REOPENS = "(SELECT COUNT(*) FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'reopened')"
+# The signature ids a case was keyed on before a rule change moved it to its line's id now, oldest first: what
+# confirm-healed reads the line's history from (the new id's own history starts at the move).
+_REKEYED_FROM = (
+    "ARRAY(SELECT e.detail ->> 'from_signature_id' FROM healing_case_events e"
+    " WHERE e.case_id = c.id AND e.event = 'signature_rekeyed' AND e.detail ->> 'from_signature_id' IS NOT NULL"
+    " ORDER BY e.id)"
+)
 
 # A watcher finding a human has not answered yet: _CAP_PREDICATE without its
 # age window and repo, with the stages inlined so it composes with list_page's
@@ -1020,7 +1027,7 @@ class HealingCasesRepository:
             SELECT c.id, c.repo, c.title, c.signature_id, c.signature, c.signature_source, c.tracker, c.tracker_key,
                    c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at,
                    c.deploy_sha, c.deploy_marker_at, c.healed_verdict, c.occurrence_count,
-                   {_REOPENS} AS reopens
+                   {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from
               FROM healing_cases c
              WHERE c.healed_verdict = 'pending'
                AND {_FIX_DEPLOYED}

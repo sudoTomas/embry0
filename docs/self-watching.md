@@ -149,10 +149,14 @@ timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
 tokens, upper-case record numbers such as `ORD00000000001`, numbers, thread
 names, and, last, per-request correlation ids such as
 `checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
-parts of which at least one mixes letters and digits as no name does. A
-part that reads as a name keeps the token as it is (`redis-cache01-primary`,
-`acme-invoices-2026q4`, `jackson-datatype-jsr310`), and a token the earlier
-masks folded keeps the template it had (`sess-<hex>-<hex>`, `order-<n>-<n>`).
+parts that are not a name's. Two parts are a name's when both read as names
+(a word with a number after it or inside it, a year, a version) and one of
+them is a word to say or a number the earlier masks folded:
+`redis-cache01-primary`, `react-i18next-provider`, `node-c5xlarge-useast1`,
+`acme-invoices-2026q4` and `bcprov-jdk18on-1.78.jar` keep their words, quoted
+or not, and a token the earlier masks folded keeps the template it had
+(`sess-<hex>-<hex>`, `order-<n>-<n>`). About one id in twenty-five of the
+base-36 shape happens to read as a name and a word, and is not masked.
 Each takes time linear in the line and reads its first 16,384 characters;
 a template keeps 320, so a longer line reads as its first 16,384 would.
 A record id in a format of the stack's own passes through them, so one
@@ -243,8 +247,11 @@ failed for record <record>: upstream timeout`.
   template, so the watcher re-keys it (a `signature_rekeyed` event in its
   history, naming the id it had). From then on the dedupe, `skip_unchanged`
   and confirm-healed read the line's live id, and a proposal about it is a
-  recurrence on that case, not a new draft. Only a case whose template
-  today's masks change is re-keyed; a closed case keeps its id, and a
+  recurrence on that case, not a new draft; confirm-healed also counts the
+  earlier ids' history, so a rare line is not judged on the burst it was
+  re-keyed on. Only a case whose template today's masks change is re-keyed,
+  and only to a line it alone fits: a cut template whose head opens two of a
+  window's lines stays where it is. A closed case keeps its id, and a
   regression of its line is still linked to it by its template. The same
   holds when a built-in mask is added.
 

@@ -18,10 +18,12 @@ Design notes worth keeping:
 * **Normalization order matters.** UUIDs before bare hex before numbers, or a
   UUID's digits get eaten by the number rule first and two different UUIDs stop
   collapsing to the same template.
-* **Quoted identifiers are kept.** `duplicate key value violates unique
-  constraint "idx_email_message_external_id"` is one signature per constraint,
-  not one signature for all of them — the constraint name is the whole
-  diagnostic value. Only digits inside quotes are normalized.
+* **Quoted identifiers keep their words.** `duplicate key value violates
+  unique constraint "idx_email_message_external_id"` is one signature per
+  constraint, not one signature for all of them — the constraint name is the
+  whole diagnostic value. Inside quotes, as outside, digits are normalized and
+  a generated id is masked (a JSON log quotes its correlation ids); a name,
+  numbered or not, is kept.
 * **Templates are capped.** A Java stack frame chain can run to kilobytes; the
   head carries the identity.
 * **Each rule takes time linear in the line, and reads at most
@@ -146,16 +148,41 @@ _CORRELATION_ID = re.compile(
 #: (``primary``, ``worker1``, ``psycopg2``, ``jsr310``); a number with a word after it (``3dsecure``); a year
 #: with a period (``2026q4``); a version (``v2``, ``v1beta1``).
 _NAME_PART = re.compile(r"[a-z]+\d*|\d{1,2}[a-z]+|(?:19|20)\d\d[a-z]{1,2}\d{0,2}|v\d+(?:[a-z]+\d*)?")
+#: A name with a number inside it, and perhaps one after it: ``i18next``, ``jdk18on``, ``c5xlarge``,
+#: ``pg15primary``, ``pcm16le``, ``log4j2``. Read as a name only when each of its runs of letters is one a name
+#: holds (:func:`_name_letters`).
+_NUMBERED_NAME = re.compile(r"[a-z]+\d+[a-z]+\d*")
+_LETTERS = re.compile(r"[a-z]+")
+_VOWEL = re.compile(r"[aeiouy]")
+_FOUR_CONSONANTS = re.compile(r"[^aeiouy]{4}")
 
 
-def _generated(part: str) -> bool:
-    """Whether a part of a hyphenated token reads as generated: letters and digits mixed as no name mixes them.
+def _pronounceable(letters: str) -> bool:
+    """Whether a run of letters could be said: it has a vowel and never four consonants in a row."""
+    return _VOWEL.search(letters) is not None and _FOUR_CONSONANTS.search(letters) is None
 
-    A part a rule before already folded (``<hex>``, ``<n>``) is not: that
-    rule keeps doing what it did, so a line whose parts it folded keeps the
-    signature it had.
-    """
-    return not part.startswith("<") and _NAME_PART.fullmatch(part) is None
+
+def _name_letters(letters: str) -> bool:
+    """Whether a name could hold this run of letters: an abbreviation (three letters at most) or a word to say."""
+    return len(letters) <= 3 or _pronounceable(letters)
+
+
+def _folded(part: str) -> bool:
+    """A part a rule before already folded: ``<hex>``, ``<n>``, a number with its unit."""
+    return part.startswith("<")
+
+
+def _reads_as_name(part: str) -> bool:
+    """Whether one part of a hyphenated token reads as a name: folded already, or a word as names write them."""
+    if _folded(part) or _NAME_PART.fullmatch(part):
+        return True
+    return _NUMBERED_NAME.fullmatch(part) is not None and all(_name_letters(r) for r in _LETTERS.findall(part))
+
+
+def _a_word(part: str) -> bool:
+    """Whether a part is a word to say, with a number after it or not (``primary``, ``useast1``, ``psycopg2``)."""
+    letters = part.rstrip("0123456789")
+    return bool(letters) and letters.isalpha() and letters.isascii() and _pronounceable(letters)
 
 
 def _correlation_id(match: re.Match[str]) -> str:
@@ -167,22 +194,27 @@ def _correlation_id(match: re.Match[str]) -> str:
     line that carried a fresh id on every request was a new signature every
     time it was logged: never a recurrence, never deduplicated.
 
-    The pair is judged, not each part: one generated part makes it an id
-    (``lq3k9z2a-hokwenu4`` is one, though ``hokwenu4`` alone reads as a word
-    with a number). Two parts that read as names keep the token, so
-    ``redis-cache01-primary``, ``prod-checkout-worker1``,
-    ``acme-invoices-2026q4`` and ``jackson-datatype-jsr310`` keep their
-    words, quoted or not. An id whose two parts both happen to read as names
-    (no digit in one, the digits only at the end of the other) is not
-    recognised: about one in forty of the base-36 shape above.
+    The pair is judged, not each part. It is a name when both parts read as
+    names (:func:`_reads_as_name`) and one of them is a word to say or a part
+    an earlier rule folded: ``redis-cache01-primary``,
+    ``react-i18next-provider``, ``node-c5xlarge-useast1``,
+    ``acme-invoices-2026q4``, ``bcprov-jdk18on-<n>`` keep their words, quoted
+    or not. Anything else is an id: one part that mixes letters and digits as
+    no name does (``lq3k9z2a-hokwenu4``, though ``hokwenu4`` alone reads as a
+    word with a number), or two parts that pass for names one at a time and
+    neither of which is a word (``mwxqdbkz-tq7rhvlx``). An id whose parts
+    happen to read as a name and a word is not recognised: about one in
+    twenty-five of the base-36 shape above.
 
     The name before the id is kept: it says which flow the request belongs
     to. Standing alone keeps a longer hyphenated name whole
     (``spring-security-oauth2-client``).
     """
-    if _generated(match.group(2)) or _generated(match.group(3)):
-        return f"{match.group(1)}-<id>"
-    return match.group(0)
+    first, second = match.group(2), match.group(3)
+    if _reads_as_name(first) and _reads_as_name(second):
+        if _folded(first) or _folded(second) or _a_word(first) or _a_word(second):
+            return match.group(0)
+    return f"{match.group(1)}-<id>"
 
 
 def _mask_correlation_ids(text: str) -> str:
@@ -396,19 +428,47 @@ _CUT = "…"
 CUT_HEAD_MIN_CHARS = TEMPLATE_MAX_CHARS // 2
 
 
-def _without_cut_word(text: str) -> str:
-    """``text`` without the run of letters, digits and underscores it ends in: the word a cut may have split."""
+def _without_cut_token(text: str) -> str:
+    """``text`` without the run of letters, digits, underscores and hyphens it ends in: the token a cut may have
+    split (a hyphenated id is one token, so its parts go with it)."""
     end = len(text)
-    while end and text[end - 1].isascii() and (text[end - 1].isalnum() or text[end - 1] == "_"):
+    while end and text[end - 1].isascii() and (text[end - 1].isalnum() or text[end - 1] in "_-"):
         end -= 1
     return text[:end]
 
 
 def _cut_head(template: str) -> str | None:
-    """A cut template up to the word its cut may have split; None for a template that was not cut."""
+    """A cut template up to the token its cut may have split; None for a template that was not cut."""
     if not template.endswith(_CUT):
         return None
-    return _without_cut_word(template[: -len(_CUT)]).rstrip()
+    return _without_cut_token(template[: -len(_CUT)]).rstrip()
+
+
+#: A cut that fell inside a correlation id's last part: the name, a whole first part, and the start of the last.
+_CUT_INSIDE_AN_ID = re.compile(r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-([a-z0-9]{6,24})-[a-z0-9]*\Z")
+
+
+def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
+    """Whether today's rules change what ``stored`` holds whole.
+
+    A template that was not cut is compared whole. A cut one is compared
+    without the token its cut may have split: a split token can read
+    otherwise than it did whole (the head of ``deadbeefcafez`` is hex), so
+    today's own cut templates would read as changed, and a case on one would
+    be moved every tick to whatever line opens the same way. The split token
+    counts only when it is the start of a correlation id whose first part is
+    generated: a template stored before the rule, cut inside an id the rule
+    masks today. Today's templates never end so, since the rule masks the
+    whole id before the cut.
+    """
+    if not stored.endswith(_CUT):
+        return normalize_line(stored, masks) != stored
+    body = stored[: -len(_CUT)]
+    head = _without_cut_token(body).rstrip()
+    if normalize_line(head, masks) != head:
+        return True
+    cut_id = _CUT_INSIDE_AN_ID.search(body)
+    return cut_id is not None and not _reads_as_name(cut_id.group(1))
 
 
 @dataclass(frozen=True)
@@ -416,7 +476,7 @@ class EarlierTemplate:
     """A template stored under the rules of its day, read again under today's (:func:`same_signature`).
 
     ``again`` is the whole template normalized again. ``head`` is, for a
-    template that was cut, its head without the word the cut may have split,
+    template that was cut, its head without the token the cut may have split,
     normalized again; None for one that was not.
     """
 
@@ -425,45 +485,43 @@ class EarlierTemplate:
 
     @classmethod
     def read(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate | None:
-        """``stored`` under today's rules, or None when they leave it as it is.
+        """``stored`` under today's rules, or None when they leave what it holds as it is.
 
         A template today's rules leave as it is has the id its line has
-        today: nothing was taken from it, so nothing is matched on its behalf.
-        This is what keeps the comparison to the templates a rule change
-        re-keyed; a cut head compared with every new line would hold any
-        line that happens to open the same way.
+        today: nothing was taken from it, so nothing is matched on its behalf
+        (:func:`_rules_changed`). This is what keeps the comparison to the
+        templates a rule change re-keyed; a cut head compared with every new
+        line would hold any line that happens to open the same way.
         """
-        if not stored:
-            return None
-        again = normalize_line(stored, masks)
-        if again == stored:
+        if not stored or not _rules_changed(stored, masks):
             return None
         head = None
         if stored.endswith(_CUT):
-            head = normalize_line(_without_cut_word(stored[: -len(_CUT)]), masks)
-        return cls(again, head)
+            head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
+        return cls(normalize_line(stored, masks), head)
 
     def holds(self, template: str) -> bool:
         """Whether ``template``, one today's rules make, is this one's line.
 
-        Equal to it normalized again, or, where a cut is involved, the shorter
-        head opens the other and is at least :data:`CUT_HEAD_MIN_CHARS` long:
-        a rule that shortens a line moves where the cut falls, so a long line's
-        stored template and today's differ in their last words.
+        Equal to it normalized again; or, for a stored template that was cut,
+        its head opens ``template`` (or, both cut, the shorter head opens the
+        other) and is at least :data:`CUT_HEAD_MIN_CHARS` long: a rule that
+        shortens a line moves where the cut falls, so a long line's stored
+        template and today's differ in their last words. A stored template
+        that was not cut holds its whole line, so it holds only the template
+        equal to it: one that goes on past it is another line.
         """
         if not template:
             return False
         if self.again == template:
             return True
+        if self.head is None:
+            return False
         new_head = _cut_head(template)
-        if self.head is not None and new_head is not None:
-            shorter, longer = sorted((self.head, new_head), key=len)
-            return _opens(shorter, longer)
-        if self.head is not None:
+        if new_head is None:
             return _opens(self.head, template)
-        if new_head is not None:
-            return _opens(new_head, self.again)
-        return False
+        shorter, longer = sorted((self.head, new_head), key=len)
+        return _opens(shorter, longer)
 
 
 def _opens(head: str, text: str) -> bool:
