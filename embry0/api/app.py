@@ -2822,6 +2822,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from embry0.services.merge_approvals import MergeApprovalService
         from embry0.storage.repositories.job_verifications import JobVerificationsRepository
         from embry0.storage.repositories.merge_approvals import MergeApprovalsRepository
+        from embry0.workflows.verification_runs.merges import MergeRuns
 
         app.state.merge_approvals = MergeApprovalService(
             repo=MergeApprovalsRepository(db),
@@ -2834,6 +2835,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             verifications=JobVerificationsRepository(db),
             cases=app.state.healing_cases_repo,
             jobs=app.state.jobs_repo,
+            # Spec 2026-12-10, 9.5: the verification run of an ask's head, and a run for a head that has none.
+            verification_runs=MergeRuns(app.state.verification_runs, app.state.settings),
         )
         app.state.issue_executor._merge_approvals = app.state.merge_approvals
         # The sweep posts recorded asks once CI settles and retires the ones

@@ -1,0 +1,307 @@
+"""Merge approvals wait for the verification run of the ask's head (spec 2026-12-10, section 9.5).
+
+The run is one more entry of the CI picture, named the section's
+``status_context``, read from its row: an active run is pending, a passed one
+passes, anything else fails, and a commit status under the same context is
+not counted twice. A head with no run gets one from the sweep, attributed to
+the ask's job. The ask's CI wait extends to an active run's deadline, an
+approve is refused while the run has not passed, and the recommendation
+names the run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from embry0.services.merge_approvals import MergeApprovalService, classify_checks
+from embry0.storage.database import DatabasePool
+from embry0.storage.repositories.healing_cases import HealingCasesRepository
+from embry0.storage.repositories.merge_approvals import MergeApprovalsRepository
+from embry0.storage.repositories.verification_runs import NewRun, VerificationRunsRepository
+from embry0.workflows.verification_runs.backend import Exited, Running, new_run_id
+from embry0.workflows.verification_runs.engine import VerificationRunEngine
+from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
+from embry0.workflows.verification_runs.merges import MergeRuns, RunCheck
+from tests.unit.services.test_merge_approvals import (
+    CHAT,
+    GREEN_RUNS,
+    HEAD,
+    NO_STATUSES,
+    PR_URL,
+    REPO,
+    FakeGitHub,
+    FakeNotifier,
+    FakeVerifications,
+    _config,
+    _no_sleep,
+)
+
+pg = pytest.mark.requires_postgres
+SECTION = {"command": "bash scripts/gate.sh", "workflow_repository": "acme/verify", "status_context": "ci/gate"}
+
+
+class _Snapshot:
+    def __init__(self, section: dict[str, Any]) -> None:
+        self.section = section
+
+    def get(self, section: Any, *, repo: str | None = None) -> Any:
+        return section.validate(self.section)
+
+
+class _Store:
+    def __init__(self, section: dict[str, Any]) -> None:
+        self._snapshot = _Snapshot(section)
+
+    async def snapshot(self) -> _Snapshot:
+        return self._snapshot
+
+
+def _status(context: str, state: str) -> dict[str, Any]:
+    return {"state": state, "total_count": 1, "statuses": [{"context": context, "state": state}]}
+
+
+# --- the entry ------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("run_state", "status_state", "expected"),
+    [
+        ("pending", None, "pending"),
+        ("failed", None, "red"),
+        ("passed", None, "green"),
+        # The verification run's own status, posted by embry0, is not counted again: the row is the source.
+        ("failed", "success", "red"),
+        ("passed", "failure", "green"),
+    ],
+)
+def test_the_run_is_one_more_entry_and_its_own_status_is_not_counted_twice(
+    run_state: str, status_state: str | None, expected: str
+) -> None:
+    run = RunCheck("ci/gate", run_state, "run vr_x")  # type: ignore[arg-type]
+    statuses = _status("ci/gate", status_state) if status_state else NO_STATUSES
+    verdict = classify_checks(GREEN_RUNS, statuses, run)
+    assert verdict.state == expected, (verdict, run_state, status_state)
+
+
+def test_without_a_run_the_picture_is_as_before() -> None:
+    assert classify_checks(GREEN_RUNS, _status("ci/gate", "failure")).state == "red", "an ordinary status still counts"
+
+
+# --- the sweep and the decision, on the real tables ------------------------------------------------------------------
+
+
+async def _job(db: DatabasePool) -> None:
+    await db.execute(
+        "INSERT INTO jobs (job_id, repo, task, status) VALUES ('job-1', $1, 'fix', 'completed') ON CONFLICT DO NOTHING",
+        REPO,
+    )
+
+
+def _engine(db: DatabasePool, backend: FakeBackend) -> VerificationRunEngine:
+    from tests.unit.workflows.verification_runs.test_engine import Clock
+
+    clock = Clock(at=datetime.now(UTC))
+    return VerificationRunEngine(
+        VerificationRunsRepository(db), fake_backends(backend), now=clock.now, sleep=clock.sleep
+    )
+
+
+def _service(db: DatabasePool, github: FakeGitHub, runs: MergeRuns | None) -> MergeApprovalService:
+    return MergeApprovalService(
+        repo=MergeApprovalsRepository(db),
+        github=github,
+        notifier=FakeNotifier(),
+        config=_config(),
+        verifications=FakeVerifications(None),
+        cases=HealingCasesRepository(db),
+        sleep=_no_sleep,
+        verification_runs=runs,
+    )
+
+
+async def _row(db: DatabasePool, status: str, *, deadline: datetime, **extra: Any) -> str:
+    repo = VerificationRunsRepository(db)
+    run_id = new_run_id()
+    now = datetime.now(UTC)
+    await repo.insert(
+        NewRun(
+            id=run_id,
+            job_id="job-1",
+            repo=REPO,
+            branch="embry0/fix-rounding",
+            head_sha=HEAD,
+            base_branch="main",
+            pr_number=42,
+            backend="github_workflow",
+            command_digest="a" * 64,
+            round=0,
+            attempt=int(extra.pop("attempt", 1)),
+            queued_at=now,
+            deadline_at=deadline,
+        )
+    )
+    if status != "queued":
+        await repo.finish(run_id, status=status, finished_at=now, **extra)
+    return run_id
+
+
+@pg
+async def test_a_head_with_no_run_gets_one_and_the_ask_waits_for_it(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    runs = MergeRuns(_engine(db, backend), _Store(SECTION))
+    github = FakeGitHub()
+    svc = _service(db, github, runs)
+    await svc.ask(job_id="job-1", pr_url=PR_URL)
+    done = await svc.sweep_once()
+    assert done["posted"] == 0 and done["waiting"] == 1, f"the ask waits for the run it started: {done}"
+    await asyncio.gather(*runs._tasks)
+    assert len(backend.started) == 1 and backend.started[0].job_id == "job-1", "a run of the head, for the ask's job"
+    assert backend.started[0].head_sha == HEAD and backend.started[0].branch == "embry0/fix-rounding"
+    done = await svc.sweep_once()
+    assert done["posted"] == 1, done
+    (posted,) = await MergeApprovalsRepository(db).list_recent()
+    recommendation = posted["ask"]["recommendation"]
+    assert any("the verification run (ci/gate)" in reason for reason in recommendation["positives"]), recommendation
+    assert posted["ask"]["verification_run"]["state"] == "passed"
+
+
+@pg
+async def test_the_ci_wait_extends_to_an_active_run_s_deadline(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    await db.execute(
+        "UPDATE merge_approvals SET created_at = created_at - interval '50 minutes' WHERE id = $1", row["id"]
+    )
+    await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+    done = await svc.sweep_once()
+    assert done == {**done, "posted": 0, "waiting": 1}, f"past the 45-minute CI wait, the run's deadline is not: {done}"
+
+
+@pg
+async def test_a_run_being_stopped_is_pending_to_its_deadline(db_with_migrations: DatabasePool) -> None:
+    """A run asked to stop has no verdict yet, and a refused newer start may give it back: its entry is pending, to
+    the run's deadline, never failed while its stop goes on."""
+    db = db_with_migrations
+    await _job(db)
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store(SECTION))
+    deadline = datetime.now(UTC) + timedelta(hours=2)
+    run_id = await _row(db, "queued", deadline=deadline)
+    assert await VerificationRunsRepository(db).stopping(run_id, {"status": "superseded", "reason": None})
+    check = await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1")
+    assert check is not None and (check.state, check.deadline) == ("pending", deadline), check
+    assert check.detail == f"run {run_id} is stopping", check.detail
+
+
+@pg
+@pytest.mark.parametrize(
+    ("run_status", "outcome"), [("queued", "refused"), ("failed", "refused"), ("passed", "would_merge")]
+)
+async def test_an_approve_waits_for_the_run_to_pass(
+    db_with_migrations: DatabasePool, run_status: str, outcome: str
+) -> None:
+    db = db_with_migrations
+    await _job(db)
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    extra = {"exit_code": 1} if run_status == "failed" else {"exit_code": 0} if run_status == "passed" else {}
+    await _row(db, run_status, deadline=datetime.now(UTC) + timedelta(hours=1), **extra)
+    result = await svc.decide(row["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert result["outcome"] == outcome, result
+    if outcome == "refused":
+        assert "ci/gate" in str(result["detail"]) and result["status"] == "pending", (
+            "a refused approve names the run and leaves the ask pending"
+        )
+
+
+@pg
+async def test_a_repository_whose_runs_are_off_has_no_entry(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    for section in ({"command": ""}, {"command": "make gate"}):
+        runs = MergeRuns(_engine(db, backend), _Store(section))
+        assert await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1") is None, section
+        assert (
+            await runs.start_for_head(
+                repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
+            )
+            is None
+        )
+    assert backend.started == []
+
+
+@pg
+async def test_a_run_with_no_verdict_is_run_again_within_its_retries(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "error_retries": 1}))
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    started = await runs.start_for_head(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
+    )
+    assert started is not None
+    await asyncio.gather(*runs._tasks)
+    attempts = await db.fetch("SELECT attempt, status FROM verification_runs ORDER BY attempt")
+    assert [(r["attempt"], r["status"]) for r in attempts] == [(1, "error"), (2, "passed")], attempts
+    assert (
+        await runs.start_for_head(
+            repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
+        )
+        is None
+    ), "a passed head needs no run"
+
+
+@pg
+async def test_the_job_s_own_copy_of_the_section_is_read_first(db_with_migrations: DatabasePool) -> None:
+    """D13: the run a job started kept its section; the repository's may have changed since."""
+    db = db_with_migrations
+    await _job(db)
+    run_id = await _row(db, "passed", deadline=datetime.now(UTC), exit_code=0)
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    kept = VERIFICATION_RUNS.validate({**SECTION, "status_context": "ci/kept"}).model_dump(mode="json")
+    await VerificationRunsRepository(db).note(run_id, {"request": {"repo": REPO, "forge": "github", "settings": kept}})
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store(SECTION))
+    check = await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1")
+    assert check is not None and check.name == "ci/kept" and check.state == "passed", check
+
+
+@pg
+async def test_a_run_with_no_verdict_past_its_retries_is_not_run_again(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "error_retries": 0}))
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    started = await runs.start_for_head(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
+    )
+    assert started is None and backend.started == [], "error_retries 0: the head keeps its one run"
+
+
+@pg
+async def test_a_run_that_failed_is_not_run_again(db_with_migrations: DatabasePool) -> None:
+    """A red run is a verdict, not a run to retry: only a run with no verdict is run again within ``error_retries``."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "error_retries": 2}))
+    await _row(db, "failed", deadline=datetime.now(UTC), exit_code=1)
+    started = await runs.start_for_head(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
+    )
+    assert started is None and backend.started == [], "a failed run of the head is its verdict"

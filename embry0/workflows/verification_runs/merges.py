@@ -1,0 +1,171 @@
+"""What merge approvals read of a verification run, and the runs they start (spec 2026-12-10, section 9.5).
+
+For an ask on a repository whose section has a command (and says where it
+runs), the CI picture gains one entry, :class:`RunCheck`, named the section's
+``status_context`` (or "verification run"), from the newest run of the ask's
+head: an active run is pending, a passed one passes, anything else fails. A
+head with no run (a person pushed after the job ended) gets one, started by
+the merge approvals' sweep and attributed to the ask's job, with no fix round;
+a run that ended with no verdict is run again up to the section's
+``error_retries``. The section is the job's own copy (D13), the one its
+newest run kept, else the repository's as it reads now.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Final, Literal
+
+import structlog
+
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
+from embry0.storage.repo_renames import repo_slug_variants
+from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, RUN_ID, STOPPING
+from embry0.workflows.verification_runs.config import configuration_refusal
+from embry0.workflows.verification_runs.engine import VerificationRunEngine, new_request, request_of
+
+logger = structlog.get_logger(__name__)
+
+#: The entry's name when the section names no status context.
+DEFAULT_NAME: Final = "verification run"
+
+
+@dataclass(frozen=True)
+class RunCheck:
+    """The verification run's entry in an ask's CI picture."""
+
+    name: str
+    state: Literal["pending", "passed", "failed"]
+    detail: str
+    run_id: str = ""
+    #: The run's deadline while it is active: the ask's CI wait extends to it.
+    deadline: datetime | None = None
+    url: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "state": self.state,
+            "detail": self.detail,
+            "run_id": self.run_id,
+            "url": self.url,
+            "deadline": self.deadline.isoformat() if self.deadline else None,
+        }
+
+
+def _words(row: Mapping[str, Any]) -> str:
+    status = str(row.get("status") or "")
+    if status in ACTIVE_STATUSES or status == STOPPING:
+        return f"run {row['id']} is {status}"
+    if status == "passed":
+        return f"run {row['id']} passed"
+    if status == "failed":
+        return f"run {row['id']} failed with exit code {row.get('exit_code')}"
+    if status == "error":
+        return f"run {row['id']} gave no verdict ({row.get('reason')})"
+    return f"run {row['id']} {status.replace('_', ' ')}"
+
+
+@dataclass
+class MergeRuns:
+    """The verification runs as merge approvals see them, over the engine's table and the settings document."""
+
+    engine: VerificationRunEngine
+    #: The settings store (``embry0.settings.store.SettingsStore``); None reads the section's defaults.
+    settings_store: Any = None
+    _tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+    async def _section(self, repo: str, job_id: str | None) -> VerificationRunsSettings:
+        """The job's copy of the section, from its newest run's row, else the repository's as it reads now."""
+        if job_id:
+            for row in reversed(await self.engine.repo.for_job(job_id)):
+                full = await self.engine.repo.get(str(row["id"]))
+                kept = request_of(full or {})
+                if kept is not None:
+                    return kept.settings
+        if self.settings_store is None:
+            return VERIFICATION_RUNS.defaults()
+        snapshot = await self.settings_store.snapshot()
+        section: VerificationRunsSettings = snapshot.get(VERIFICATION_RUNS, repo=repo)
+        return section
+
+    async def check(self, *, repo: str, head_sha: str, job_id: str | None) -> RunCheck | None:
+        """The run's entry for ``head_sha``, or None when the repository's runs are off."""
+        settings = await self._section(repo, job_id)
+        if not settings.command:
+            return None
+        refusal = configuration_refusal(repo, "github", settings)
+        if refusal is not None and refusal.reason == "not_configured":
+            return None
+        name = settings.status_context or DEFAULT_NAME
+        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+        if row is None:
+            return RunCheck(name, "pending", "no verification run on this commit yet")
+        url = str(row.get("external_url") or "") or self.engine.job_page(str(row.get("job_id") or ""))
+        if row["status"] in ACTIVE_STATUSES or row["status"] == STOPPING:
+            # A run being stopped has no verdict yet, and a refused newer start may give it back: pending, to its
+            # deadline, never read as failed while its stop goes on.
+            return RunCheck(name, "pending", _words(row), str(row["id"]), row.get("deadline_at"), url)
+        if row["status"] == "passed":
+            return RunCheck(name, "passed", _words(row), str(row["id"]), None, url)
+        return RunCheck(name, "failed", _words(row), str(row["id"]), None, url)
+
+    async def start_for_head(
+        self,
+        *,
+        repo: str,
+        head_sha: str,
+        job_id: str | None,
+        branch: str,
+        base_branch: str,
+        pr_number: int | None,
+    ) -> str | None:
+        """Start a run of ``head_sha`` when it has none, or run an error again within ``error_retries``, in the
+        background; the run id, or None when nothing was started (the runs are off, the ask names no job, or the
+        head has a run that needs none)."""
+        if not job_id or not branch or len(head_sha) != 40:
+            return None
+        settings = await self._section(repo, job_id)
+        if not settings.command:
+            return None
+        refusal = configuration_refusal(repo, "github", settings)
+        if refusal is not None and refusal.reason == "not_configured":
+            return None
+        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+        attempt = 1
+        if row is not None:
+            if row["status"] != "error" or int(row.get("attempt") or 1) > settings.error_retries:
+                return None
+            attempt = int(row.get("attempt") or 1) + 1
+        request = new_request(
+            job_id=job_id,
+            repo=repo,
+            forge="github",
+            branch=branch,
+            base_branch=base_branch or "main",
+            head_sha=head_sha,
+            pr_number=pr_number,
+            settings=settings,
+        )
+        assert RUN_ID.fullmatch(request.run_id)  # noqa: S101 - new_request makes one
+        task = asyncio.create_task(self._run(request, attempt))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        logger.info("verification_run_started_for_merge", repo=repo, head_sha=head_sha, job_id=job_id, attempt=attempt)
+        return request.run_id
+
+    async def _run(self, request: Any, attempt: int) -> None:
+        try:
+            # Round 0 on a head no job pushed: no fix round follows it (9.5).
+            await self.engine.run(request, round=0, attempt=attempt)
+        except Exception:
+            logger.warning("verification_run_for_merge_failed", run_id=request.run_id, exc_info=True)
+
+    async def aclose(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)

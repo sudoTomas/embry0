@@ -352,6 +352,18 @@ class VerificationRunsRepository:
         """The commit status state embry0 last posted on the run's head (``status_posted``), whatever its status."""
         await self._db.execute("UPDATE verification_runs SET status_posted = $2 WHERE id = $1", run_id, state)
 
+    async def latest_for_head(self, repos: Collection[str], head_sha: str) -> dict[str, Any] | None:
+        """The newest run of ``head_sha`` under any of ``repos`` (a repository's slugs), with its ``report`` but not
+        its output: what merge approvals read for an ask's head (spec 9.5). Newest by id, which sorts by when the run
+        was made (``new_run_id``)."""
+        row = await self._db.fetchrow(
+            f"SELECT {_SUMMARY_COLUMNS}, report FROM verification_runs "
+            "WHERE repo = ANY($1::text[]) AND head_sha = $2 ORDER BY id DESC LIMIT 1",
+            sorted({r.lower() for r in repos}),
+            head_sha,
+        )
+        return dict(row) if row else None
+
     async def latest_status_post(self, repos: Collection[str]) -> dict[str, Any] | None:
         """The newest record of a commit status post on any run of ``repos`` (``report.status_post``), or None when
         embry0 posted none: what the readiness check says of the forge credential's right to post (section 11)."""

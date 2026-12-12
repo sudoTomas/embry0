@@ -10,7 +10,13 @@ embry0 — not the chat, not the relay — decides whether the merge may happen:
   chat, embry0 checks it against ``MERGE_APPROVAL_CHAT_ID``);
 - the PR's head is still the commit the ask named — otherwise the ask is
   ``stale`` and a fresh one goes out, so a push after the ask never rides along;
-- every check run and commit status on that commit finished green;
+- every check run and commit status on that commit finished green, and so
+  did the verification run of that commit, for a repository whose
+  ``verification_runs`` section has a command (spec 2026-12-10, 9.5): it is
+  one more entry of the CI picture, named the section's ``status_context``,
+  read from the run's row, and a commit status under the same context is not
+  counted again. A head with no run gets one, started by the sweep, and the
+  ask's CI wait extends to an active run's deadline;
 - the verification gate did not find new failures;
 - GitHub reports the PR mergeable.
 
@@ -39,6 +45,7 @@ from embry0.services.merge_recommendation import ReviewFacts, parse_review, reco
 from embry0.storage.repo_renames import same_repository
 from embry0.storage.repositories.jobs import job_repository
 from embry0.workflows.qa._glob_match import compile_glob, match_any
+from embry0.workflows.verification_runs.merges import RunCheck
 
 if TYPE_CHECKING:
     from embry0.storage.repositories.merge_approvals import MergeApprovalsRepository
@@ -152,12 +159,21 @@ class ChecksVerdict:
         return self.note or "the CI state could not be read"
 
 
-def classify_checks(check_runs: dict[str, Any] | None, combined_status: dict[str, Any] | None) -> ChecksVerdict:
+def classify_checks(
+    check_runs: dict[str, Any] | None,
+    combined_status: dict[str, Any] | None,
+    verification_run: RunCheck | None = None,
+) -> ChecksVerdict:
     """Fold check runs and legacy statuses on one commit into one verdict.
 
     Green needs at least one check and every one finished passing. No checks
     at all is ``pending``, not green: right after a push CI has not reported
     yet, and "nothing ran" must never read as "everything passed".
+
+    ``verification_run`` is the commit's verification run (spec 2026-12-10, 9.5): one more
+    entry, pending while it is active, passing only once it passed. A commit
+    status under its name is the one embry0 posted for it, so the row is
+    counted and the status is not.
     """
     if check_runs is None or combined_status is None:
         return ChecksVerdict("unknown", note="could not read the CI state from GitHub; try again")
@@ -183,6 +199,8 @@ def classify_checks(check_runs: dict[str, Any] | None, combined_status: dict[str
         if not isinstance(status, dict):
             continue
         name = str(status.get("context") or "status")
+        if verification_run is not None and name == verification_run.name:
+            continue  # the verification run's own status: its row is the source
         state = status.get("state")
         if state == "success":
             passed.append(name)
@@ -190,6 +208,15 @@ def classify_checks(check_runs: dict[str, Any] | None, combined_status: dict[str
             pending.append(name)
         else:
             failed.append(f"{name} ({state})")
+
+    if verification_run is not None:
+        entry = f"{verification_run.name} ({verification_run.detail})"
+        if verification_run.state == "passed":
+            passed.append(verification_run.name)
+        elif verification_run.state == "pending":
+            pending.append(entry)
+        else:
+            failed.append(entry)
 
     if failed:
         return ChecksVerdict("red", passed, pending, failed)
@@ -244,6 +271,7 @@ class MergeApprovalService:
         cases: Any = None,
         jobs: Any = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        verification_runs: Any = None,
     ) -> None:
         self._repo = repo
         self._github = github
@@ -256,6 +284,9 @@ class MergeApprovalService:
         self._jobs = jobs
         # #400: the wait between mergeability polls; tests pass a recorder.
         self._sleep = sleep
+        # Spec 2026-12-10, 9.5: the verification runs an ask's CI picture reads (MergeRuns). None in tests and
+        # legacy callers: no run is read or started. Production passes it (tests/unit/api/test_merge_approvals_wiring.py).
+        self._verification_runs = verification_runs
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # -- configuration --------------------------------------------------
@@ -452,16 +483,49 @@ class MergeApprovalService:
             return  # GitHub unreadable this pass; the next one retries
         if await self._pr_gone(row, pr, done) or await self._head_moved(row, pr, done):
             return
+        run = await self._run_check(row, pr=pr, start=True)
         checks = classify_checks(
             await self._github.get_check_runs(row["repo"], row["head_sha"]),
             await self._github.get_combined_status(row["repo"], row["head_sha"]),
+            run,
         )
         waited = (now - row["created_at"]).total_seconds()
-        if checks.state not in ("green", "red") and waited < self.ci_wait_seconds:
+        wait = self.ci_wait_seconds
+        if run is not None and run.state == "pending" and run.deadline is not None:
+            # An active verification run may take hours: the ask waits for its verdict, up to its deadline (9.5).
+            wait = max(wait, int((run.deadline - row["created_at"]).total_seconds()))
+        if checks.state not in ("green", "red") and waited < wait:
             done["waiting"] += 1
             return
-        await self._post(row, pr, checks, waited_out=checks.state not in ("green", "red"))
+        await self._post(row, pr, checks, waited_out=checks.state not in ("green", "red"), run=run)
         done["posted"] += 1
+
+    async def _run_check(self, row: dict[str, Any], *, pr: dict[str, Any] | None, start: bool) -> RunCheck | None:
+        """The ask's head's verification run entry, or None when the repository's runs are off. With ``start`` (the
+        sweep), a head with no run gets one, attributed to the ask's job (9.5). Never raises: a run that cannot be
+        read is a pending entry, so it never reads as passed."""
+        if self._verification_runs is None:
+            return None
+        try:
+            run: RunCheck | None = await self._verification_runs.check(
+                repo=row["repo"], head_sha=row["head_sha"], job_id=row.get("job_id")
+            )
+            if start and run is not None and (run.state == "pending" and not run.run_id or run.state == "failed"):
+                ask = row.get("ask") or {}
+                started = await self._verification_runs.start_for_head(
+                    repo=row["repo"],
+                    head_sha=row["head_sha"],
+                    job_id=row.get("job_id"),
+                    branch=str(ask.get("head_ref") or ((pr or {}).get("head") or {}).get("ref") or ""),
+                    base_branch=str(ask.get("base_ref") or ((pr or {}).get("base") or {}).get("ref") or ""),
+                    pr_number=int(row["pr_number"]),
+                )
+                if started:
+                    run = RunCheck(run.name, "pending", f"run {started} started for this commit", started)
+            return run
+        except Exception:
+            logger.warning("merge_approval_verification_run_unreadable", approval_id=row.get("id"), exc_info=True)
+            return RunCheck("verification run", "pending", "the verification run could not be read; ask again")
 
     async def _advance_posted(self, row: dict[str, Any], now: datetime, done: dict[str, int]) -> None:
         if (now - row["posted_at"]).total_seconds() >= self.expiry_seconds:
@@ -477,7 +541,15 @@ class MergeApprovalService:
             return
         await self._repo.touch(row["id"])
 
-    async def _post(self, row: dict[str, Any], pr: dict[str, Any], checks: ChecksVerdict, *, waited_out: bool) -> None:
+    async def _post(
+        self,
+        row: dict[str, Any],
+        pr: dict[str, Any],
+        checks: ChecksVerdict,
+        *,
+        waited_out: bool,
+        run: RunCheck | None = None,
+    ) -> None:
         ask = dict(row.get("ask") or {})
         review = ReviewFacts(**ask["review"]) if ask.get("review") else None
         checks_text = checks.describe()
@@ -496,8 +568,11 @@ class MergeApprovalService:
             changed_files=int(ask.get("changed_files") or 0),
             verification=ask.get("verification") or {},
             review=review,
+            verification_run=run.as_dict() if run is not None else None,
         )
         ask.update(checks=checks_text, checks_state=checks.state, recommendation=recommendation.to_dict())
+        if run is not None:
+            ask["verification_run"] = run.as_dict()
         posted = await self._repo.mark_posted(row["id"], ask=ask)
         if posted is None:
             return  # decided, retired or posted by someone else meanwhile
@@ -662,6 +737,8 @@ class MergeApprovalService:
             checks = classify_checks(
                 await self._github.get_check_runs(repo, head),
                 await self._github.get_combined_status(repo, head),
+                # 9.5: an approve is refused while the commit's verification run has not passed.
+                await self._run_check(row, pr=pr, start=False),
             )
         except Exception:
             logger.warning("merge_approval_checks_read_failed", approval_id=approval_id, exc_info=True)
@@ -842,6 +919,8 @@ class MergeApprovalService:
             logger.warning("merge_approval_emit_failed", webhook_event=event, exc_info=True)
 
     async def aclose(self) -> None:
+        if self._verification_runs is not None and hasattr(self._verification_runs, "aclose"):
+            await self._verification_runs.aclose()
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:

@@ -14,6 +14,7 @@ the same verdict, and every downgrade names its cause.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -182,13 +183,26 @@ def recommend(
     changed_files: int,
     verification: dict[str, Any],
     review: ReviewFacts | None,
+    verification_run: Mapping[str, Any] | None = None,
 ) -> Recommendation:
     """The fixed-rule verdict. Any ``dont_merge`` reason wins over any
-    ``review_first`` one; ``merge`` needs neither."""
+    ``review_first`` one; ``merge`` needs neither. ``verification_run`` is the
+    head's verification run entry (spec 2026-12-10, 9.5), named in the
+    reasons whatever it says."""
     stop: list[str] = []
     caution: list[str] = []
     positives: list[str] = []
     notes: list[str] = []
+
+    # -- the verification run (spec 2026-12-10) ---------------------------
+    if verification_run:
+        named = f"the verification run ({verification_run.get('name')}): {verification_run.get('detail')}"
+        if verification_run.get("state") == "passed":
+            positives.append(named)
+        elif verification_run.get("state") == "failed":
+            stop.append(named)
+        else:
+            caution.append(named)
 
     # -- CI -------------------------------------------------------------
     if checks_state == "red":
