@@ -4,7 +4,8 @@
 ``first_seen`` and comes back open if it had gone); ``mark_gone`` closes the
 leads of a repository and kind that a whole read no longer saw. ``expire``
 closes the scout's leads nobody answered in time (#798); an expired lead seen
-again stays expired, unless it is seen graded worse, which offers it again.
+again stays expired, as it was, unless it is seen graded worse, which offers
+it again.
 """
 
 from __future__ import annotations
@@ -20,6 +21,13 @@ from embry0.storage.database import DatabasePool, read_jsonb_text
 _RANKED = "ARRAY[" + ", ".join(f"'{severity}'" for severity in SEVERITIES) + "]"
 #: An upsert's lead is graded worse than the row it meets.
 _WORSE = f"array_position({_RANKED}, EXCLUDED.severity) > array_position({_RANKED}, leads.severity)"
+#: The row an upsert meets is expired, and stays so: the lead seen again is graded no worse.
+_STAYS_EXPIRED = f"(leads.state = 'expired' AND NOT ({_WORSE}))"
+#: What a lead seen again refreshes, unless it stays expired: then it keeps what it said when it expired.
+_REFRESHED = ", ".join(
+    f"{column} = CASE WHEN {_STAYS_EXPIRED} THEN leads.{column} ELSE EXCLUDED.{column} END"
+    for column in ("title", "summary", "details", "url", "severity", "effort", "action", "area", "data")
+)
 
 _COLUMNS = (
     "id, kind, repo, source_key, title, summary, details, url, severity, effort, action, area, data, state,"
@@ -49,15 +57,14 @@ class LeadsRepository:
                                    action, area, data, state, first_seen, last_seen)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'open', $14, $14)
                 ON CONFLICT (id) DO UPDATE SET
-                    title = EXCLUDED.title, summary = EXCLUDED.summary, details = EXCLUDED.details,
-                    url = EXCLUDED.url, severity = EXCLUDED.severity, effort = EXCLUDED.effort,
-                    action = EXCLUDED.action, area = EXCLUDED.area, data = EXCLUDED.data,
-                    last_seen = EXCLUDED.last_seen,
                     -- Seen again, a gone lead is open again. An expired one was offered long enough (#798), unless
                     -- it is found graded worse: then it is offered again, at its new severity, for that severity's
-                    -- days from now (offered_at).
-                    state = CASE WHEN leads.state <> 'expired' OR {_WORSE} THEN 'open' ELSE 'expired' END,
-                    gone_at = CASE WHEN leads.state = 'expired' AND NOT ({_WORSE}) THEN leads.gone_at END,
+                    -- days from now (offered_at). One that stays expired keeps what it said and its severity, so a
+                    -- milder sighting never lowers the bar the next one is measured against; only last_seen moves.
+                    {_REFRESHED},
+                    last_seen = EXCLUDED.last_seen,
+                    state = CASE WHEN {_STAYS_EXPIRED} THEN 'expired' ELSE 'open' END,
+                    gone_at = CASE WHEN {_STAYS_EXPIRED} THEN leads.gone_at END,
                     offered_at = CASE WHEN leads.state = 'expired' AND {_WORSE} THEN EXCLUDED.last_seen
                                       ELSE leads.offered_at END
                 """,
