@@ -33,6 +33,7 @@ case stays ``verified`` for a person to decide.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -208,6 +209,14 @@ class ConfirmHealedSweep:
                 logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
                 return "too_early"
 
+        earlier_ids = [str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id]
+        if earlier_ids:
+            try:
+                row = await self._with_earlier_history(row, earlier_ids, repo=case.get("repo"))
+            except Exception:
+                logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
+                return "too_early"
+
         prior_rate = getattr(row, "rate_per_hour", None) if row is not None else None
         plan = plan_verification(
             deployed_at=deployed_at,
@@ -239,6 +248,9 @@ class ConfirmHealedSweep:
         # was replaced is a genuinely new event.
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
+        if earlier_ids:
+            # The counts include the history of the ids the case had before a rule change moved it.
+            evidence["earlier_signature_ids"] = earlier_ids
         retries_spent = False
         if judgement.verdict is Verdict.NOT_HEALED:
             # Stated in the verdict itself, so the ledger says why a case that
@@ -274,6 +286,29 @@ class ConfirmHealedSweep:
             getattr(self._metrics, "case_verdict", lambda *_a, **_k: None)(judgement.verdict.value)
         await self._comment(case, judgement, retries_spent=retries_spent)
         return judgement.verdict.value
+
+    async def _with_earlier_history(self, row: Any, earlier_ids: list[str], *, repo: str | None) -> Any:
+        """``row`` with the history of the ids its case had before a rule change re-keyed it (``rekeyed_from``).
+
+        The new id's own history starts at the move: a burst of three lines a
+        second apart reads as thousands an hour, and a line that fires once a
+        week would be judged healed six hours after its fix. Its occurrences,
+        first and last sightings folded with the earlier ids' give the rate
+        the line has had all along. The last window's count stays the live
+        row's: it is the lower bound of what was seen since the deploy.
+        """
+        rows = [found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
+        if not rows:
+            return row
+        everything = [*rows, *([row] if row is not None else [])]
+        latest = max(everything, key=lambda each: each.last_seen_at)
+        return dataclasses.replace(
+            latest,
+            first_seen_at=min(each.first_seen_at for each in everything),
+            last_seen_at=latest.last_seen_at,
+            occurrence_count=sum(each.occurrence_count for each in everything),
+            last_window_count=row.last_window_count if row is not None else latest.last_window_count,
+        )
 
     async def _comment(self, case: dict[str, Any], judgement: Judgement, *, retries_spent: bool = False) -> None:
         """Say so on the ticket. The only thing this sweep writes outside the

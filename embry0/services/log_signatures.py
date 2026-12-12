@@ -18,10 +18,12 @@ Design notes worth keeping:
 * **Normalization order matters.** UUIDs before bare hex before numbers, or a
   UUID's digits get eaten by the number rule first and two different UUIDs stop
   collapsing to the same template.
-* **Quoted identifiers are kept.** `duplicate key value violates unique
-  constraint "idx_email_message_external_id"` is one signature per constraint,
-  not one signature for all of them — the constraint name is the whole
-  diagnostic value. Only digits inside quotes are normalized.
+* **Quoted identifiers keep their words.** `duplicate key value violates
+  unique constraint "idx_email_message_external_id"` is one signature per
+  constraint, not one signature for all of them — the constraint name is the
+  whole diagnostic value. Inside quotes, as outside, digits are normalized and
+  a generated id is masked (a JSON log quotes its correlation ids); a name,
+  numbered or not, is kept.
 * **Templates are capped.** A Java stack frame chain can run to kilobytes; the
   head carries the identity.
 * **Each rule takes time linear in the line, and reads at most
@@ -128,6 +130,96 @@ def _mask_emails(text: str) -> str:
         return text
     pieces.append(text[last:])
     return "".join(pieces)
+
+
+#: A part a built-in rule already folded: hex, a number, a number with its unit.
+_FOLDED_PART = r"<(?:hex|n)>(?:ms|s|m|h|ns|us|µs|KB|MB|GB|kB|B)?"
+#: A correlation id a service stamps on each request, job or instance: a name, then two hyphen-joined
+#: parts, standing alone (no word character and no hyphen on either side). A part is six to 24 lower-case
+#: letters and digits, or one the rules before folded (:data:`_FOLDED_PART`). ``checkout-lq3k9z2a-x81fp0ce``
+#: is a base-36 clock and a base-36 random part joined to the name of the flow, the shape
+#: ``Date.now().toString(36)`` and ``Math.random().toString(36)`` make. Tried only where a token starts, and
+#: every part is bounded, so it takes time linear in the line.
+_CORRELATION_ID = re.compile(
+    r"(?<![\w-])([A-Za-z][A-Za-z0-9_]{0,31})"
+    rf"-([a-z0-9]{{6,24}}|{_FOLDED_PART})-([a-z0-9]{{6,24}}|{_FOLDED_PART})(?![\w-])"
+)
+#: A part that reads as a name rather than a generated value: a word, with a number after it or not
+#: (``primary``, ``worker1``, ``psycopg2``, ``jsr310``); a number with a word after it (``3dsecure``); a year
+#: with a period (``2026q4``); a version (``v2``, ``v1beta1``).
+_NAME_PART = re.compile(r"[a-z]+\d*|\d{1,2}[a-z]+|(?:19|20)\d\d[a-z]{1,2}\d{0,2}|v\d+(?:[a-z]+\d*)?")
+#: A name with a number inside it, and perhaps one after it: ``i18next``, ``jdk18on``, ``c5xlarge``,
+#: ``pg15primary``, ``pcm16le``, ``log4j2``. Read as a name only when each of its runs of letters is one a name
+#: holds (:func:`_name_letters`).
+_NUMBERED_NAME = re.compile(r"[a-z]+\d+[a-z]+\d*")
+_LETTERS = re.compile(r"[a-z]+")
+_VOWEL = re.compile(r"[aeiouy]")
+_FOUR_CONSONANTS = re.compile(r"[^aeiouy]{4}")
+
+
+def _pronounceable(letters: str) -> bool:
+    """Whether a run of letters could be said: it has a vowel and never four consonants in a row."""
+    return _VOWEL.search(letters) is not None and _FOUR_CONSONANTS.search(letters) is None
+
+
+def _name_letters(letters: str) -> bool:
+    """Whether a name could hold this run of letters: an abbreviation (three letters at most) or a word to say."""
+    return len(letters) <= 3 or _pronounceable(letters)
+
+
+def _folded(part: str) -> bool:
+    """A part a rule before already folded: ``<hex>``, ``<n>``, a number with its unit."""
+    return part.startswith("<")
+
+
+def _reads_as_name(part: str) -> bool:
+    """Whether one part of a hyphenated token reads as a name: folded already, or a word as names write them."""
+    if _folded(part) or _NAME_PART.fullmatch(part):
+        return True
+    return _NUMBERED_NAME.fullmatch(part) is not None and all(_name_letters(r) for r in _LETTERS.findall(part))
+
+
+def _a_word(part: str) -> bool:
+    """Whether a part is a word to say, with a number after it or not (``primary``, ``useast1``, ``psycopg2``)."""
+    letters = part.rstrip("0123456789")
+    return bool(letters) and letters.isalpha() and letters.isascii() and _pronounceable(letters)
+
+
+def _correlation_id(match: re.Match[str]) -> str:
+    """``<name>-<id>`` for a correlation id, the token otherwise.
+
+    None of the other rules sees such an id whole or at all: the opaque-token
+    rule needs upper case, the hex rule stops at the first letter past ``f``,
+    and the number rule leaves digits that touch a letter. So a recurring
+    line that carried a fresh id on every request was a new signature every
+    time it was logged: never a recurrence, never deduplicated.
+
+    The pair is judged, not each part. It is a name when both parts read as
+    names (:func:`_reads_as_name`) and one of them is a word to say or a part
+    an earlier rule folded: ``redis-cache01-primary``,
+    ``react-i18next-provider``, ``node-c5xlarge-useast1``,
+    ``acme-invoices-2026q4``, ``bcprov-jdk18on-<n>`` keep their words, quoted
+    or not. Anything else is an id: one part that mixes letters and digits as
+    no name does (``lq3k9z2a-hokwenu4``, though ``hokwenu4`` alone reads as a
+    word with a number), or two parts that pass for names one at a time and
+    neither of which is a word (``mwxqdbkz-tq7rhvlx``). An id whose parts
+    happen to read as a name and a word is not recognised: about one in
+    twenty-five of the base-36 shape above.
+
+    The name before the id is kept: it says which flow the request belongs
+    to. Standing alone keeps a longer hyphenated name whole
+    (``spring-security-oauth2-client``).
+    """
+    first, second = match.group(2), match.group(3)
+    if _reads_as_name(first) and _reads_as_name(second):
+        if _folded(first) or _folded(second) or _a_word(first) or _a_word(second):
+            return match.group(0)
+    return f"{match.group(1)}-<id>"
+
+
+def _mask_correlation_ids(text: str) -> str:
+    """``text`` with each correlation id read as ``<name>-<id>`` (:func:`_correlation_id`)."""
+    return _CORRELATION_ID.sub(_correlation_id, text)
 
 
 def _is_ascii_letter(char: str) -> bool:
@@ -238,6 +330,12 @@ _RULES: tuple[Callable[[str], str], ...] = (
     # "[backend]" (an app name, no number) is deliberately preserved,
     # and "[<n>]" (a bare pid) is left to the rule above.
     _mask_thread_fields,
+    # Per-request correlation ids, e.g. "[checkout-lq3k9z2a-x81fp0ce]". After
+    # every rule that folds part of a line, so it reads what an earlier
+    # template holds: a token those rules folded whole (an opaque run, hex and
+    # number parts, a thread field) keeps the template it had, and a template
+    # stored before this rule, normalized again, is the line's template now.
+    _mask_correlation_ids,
     # Collapse whitespace last so earlier patterns see the original spacing.
     _sub(r"\s+", " "),
 )
@@ -320,6 +418,136 @@ def signature_id(template: str) -> str:
     compared across ticks, so it has to survive one.
     """
     return hashlib.sha256(template.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+#: What :func:`normalize_line` puts after a template it cut at :data:`TEMPLATE_MAX_CHARS`.
+_CUT = "…"
+
+#: The least of a cut template's head that may decide it is a line's: half a template. A head the rules
+#: shrank below this says too little about its line to match one on.
+CUT_HEAD_MIN_CHARS = TEMPLATE_MAX_CHARS // 2
+
+
+def _without_cut_token(text: str) -> str:
+    """``text`` without the run of letters, digits, underscores and hyphens it ends in: the token a cut may have
+    split (a hyphenated id is one token, so its parts go with it)."""
+    end = len(text)
+    while end and text[end - 1].isascii() and (text[end - 1].isalnum() or text[end - 1] in "_-"):
+        end -= 1
+    return text[:end]
+
+
+def _cut_head(template: str) -> str | None:
+    """A cut template up to the token its cut may have split; None for a template that was not cut."""
+    if not template.endswith(_CUT):
+        return None
+    return _without_cut_token(template[: -len(_CUT)]).rstrip()
+
+
+#: A cut that fell inside a correlation id's last part: the name, a whole first part, and the start of the last.
+_CUT_INSIDE_AN_ID = re.compile(r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-([a-z0-9]{6,24})-[a-z0-9]*\Z")
+
+
+def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
+    """Whether today's rules change what ``stored`` holds whole.
+
+    A template that was not cut is compared whole. A cut one is compared
+    without the token its cut may have split: a split token can read
+    otherwise than it did whole (the head of ``deadbeefcafez`` is hex), so
+    today's own cut templates would read as changed, and a case on one would
+    be moved every tick to whatever line opens the same way. The split token
+    counts only when it is the start of a correlation id whose first part is
+    generated: a template stored before the rule, cut inside an id the rule
+    masks today. Today's templates never end so, since the rule masks the
+    whole id before the cut.
+    """
+    if not stored.endswith(_CUT):
+        return normalize_line(stored, masks) != stored
+    body = stored[: -len(_CUT)]
+    head = _without_cut_token(body).rstrip()
+    if normalize_line(head, masks) != head:
+        return True
+    cut_id = _CUT_INSIDE_AN_ID.search(body)
+    return cut_id is not None and not _reads_as_name(cut_id.group(1))
+
+
+@dataclass(frozen=True)
+class EarlierTemplate:
+    """A template stored under the rules of its day, read again under today's (:func:`same_signature`).
+
+    ``again`` is the whole template normalized again. ``head`` is, for a
+    template that was cut, its head without the token the cut may have split,
+    normalized again; None for one that was not.
+    """
+
+    again: str
+    head: str | None
+
+    @classmethod
+    def read(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate | None:
+        """``stored`` under today's rules, or None when they leave what it holds as it is.
+
+        A template today's rules leave as it is has the id its line has
+        today: nothing was taken from it, so nothing is matched on its behalf
+        (:func:`_rules_changed`). This is what keeps the comparison to the
+        templates a rule change re-keyed; a cut head compared with every new
+        line would hold any line that happens to open the same way.
+        """
+        if not stored or not _rules_changed(stored, masks):
+            return None
+        head = None
+        if stored.endswith(_CUT):
+            head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
+        return cls(normalize_line(stored, masks), head)
+
+    def holds(self, template: str) -> bool:
+        """Whether ``template``, one today's rules make, is this one's line.
+
+        Equal to it normalized again; or, for a stored template that was cut,
+        its head opens ``template`` (or, both cut, the shorter head opens the
+        other) and is at least :data:`CUT_HEAD_MIN_CHARS` long: a rule that
+        shortens a line moves where the cut falls, so a long line's stored
+        template and today's differ in their last words. A stored template
+        that was not cut holds its whole line, so it holds only the template
+        equal to it: one that goes on past it is another line.
+        """
+        if not template:
+            return False
+        if self.again == template:
+            return True
+        if self.head is None:
+            return False
+        new_head = _cut_head(template)
+        if new_head is None:
+            return _opens(self.head, template)
+        shorter, longer = sorted((self.head, new_head), key=len)
+        return _opens(shorter, longer)
+
+
+def _opens(head: str, text: str) -> bool:
+    return len(head) >= CUT_HEAD_MIN_CHARS and text.startswith(head)
+
+
+def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bool:
+    """Whether ``stored``, a template written under the rules of its day, is ``template``'s line under these.
+
+    ``template`` is one :func:`normalize_line` makes now, with ``masks``. A
+    rule added since ``stored`` was written (a built-in one, or a mask the
+    stack added, #172) changes a line's template and so its
+    :func:`signature_id`, and whatever was keyed on the old id, an open case
+    above all, stops matching the line it is about. Every rule leaves a
+    placeholder as it is and :func:`_mask_correlation_ids` runs last, so
+    ``stored`` normalized again is what today's rules make of its line
+    (:class:`EarlierTemplate`). Only a template today's rules change can have
+    lost its line this way; one they leave as it is is that line's only if
+    it is equal.
+    """
+    if not stored or not template:
+        return False
+    if stored == template:
+        return True
+    earlier = EarlierTemplate.read(stored, masks)
+    return earlier is not None and earlier.holds(template)
 
 
 @dataclass(frozen=True)
