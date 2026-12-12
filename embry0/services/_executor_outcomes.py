@@ -613,6 +613,29 @@ def _unfinished_delivery(
     return parts, salvaged
 
 
+async def _verification_run_block(self: IssueExecutor, job_id: str) -> str:
+    """The pull request body's "Verification run" block from the job's newest run (spec 2026-12-10, section 11),
+    or "" for a job that ran none. Never raises: the block is information, never a reason not to open the PR."""
+    engine = getattr(self, "_verification_runs", None)
+    if engine is None:
+        return ""
+    try:
+        rows = await engine.repo.for_job(job_id)
+        if not rows:
+            return ""
+        row = await engine.repo.get(str(rows[-1]["id"])) or rows[-1]
+        from embry0.workflows.verification_runs.engine import request_of
+        from embry0.workflows.verification_runs.guidance import pull_request_block
+
+        kept = request_of(row)
+        context = kept.settings.status_context if kept is not None else ""
+        link = str(row.get("external_url") or "") or engine.job_page(job_id)
+        return pull_request_block(row, context=context, link=link)
+    except Exception:
+        logger.warning("pr_verification_block_failed", job_id=job_id, exc_info=True)
+        return ""
+
+
 def _existing_note(parts: list[str], error_code: str | None) -> list[str]:
     """``parts`` for a change request the job did not open now: a failed job's comment leads with why it stopped."""
     return [_not_finished_note(_stopped_because(error_code)), *parts] if error_code else parts
@@ -854,6 +877,10 @@ async def _open_fallback_pr(
             summary = _developer_summary(state)
             if summary:
                 body_parts.append(summary)
+            # Spec 2026-12-10, section 11: the job's verification run, as its newest run's row says.
+            verification = await _verification_run_block(self, job_id)
+            if verification:
+                body_parts.append(verification)
             body_parts.append(
                 str(state.get("pr_note") or "")
                 or "Opened by the embry0 orchestrator from the branch the developer pushed."

@@ -9,6 +9,8 @@
   :data:`FOLLOWUP_MAX_BYTES`.
 - :func:`triage_guide`: what triage's done-when guide adds, so it marks the
   items the run shows.
+- :func:`pull_request_block`: the "Verification run" block of the pull
+  request embry0 opens for the job (section 11).
 
 Every text a run kept is scrubbed already (:mod:`.engine`); these only frame it.
 """
@@ -17,7 +19,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Final
+from datetime import datetime
+from typing import Any, Final
 
 from embry0.settings.sections.verification_runs import VerificationRunsSettings
 from embry0.workflows.verification_runs.backend import trim_tail
@@ -157,3 +160,33 @@ def triage_guide(settings: VerificationRunsSettings) -> str:
     if covers:
         lines.append(f"  Items naming {covers} are marked so when you mark none.")
     return "\n".join(lines)
+
+
+def pull_request_block(row: Mapping[str, Any], *, context: str, link: str) -> str:
+    """The pull request body's "Verification run" block (section 11), from the job's newest run's row: its outcome,
+    the commit, the fix rounds, how long it ran and where to read it; a red run's failing tests too."""
+    status = str(row.get("status") or "")
+    sha = str(row.get("head_sha") or "")[:7]
+    rounds = int(row.get("round") or 0)
+    words = {
+        "passed": "passed",
+        "failed": f"failed with exit code {row.get('exit_code')}",
+        "timed_out": "timed out",
+        "error": f"gave no verdict ({row.get('reason') or 'error'})",
+        "superseded": "was superseded by a newer run",
+        "cancelled": "was cancelled",
+    }.get(status, f"is {status}")
+    started, finished = row.get("started_at"), row.get("finished_at")
+    minutes = (
+        f", {max(1, round((finished - started).total_seconds() / 60))} min"
+        if isinstance(started, datetime) and isinstance(finished, datetime)
+        else ""
+    )
+    after = "" if rounds == 0 else (" after 1 fix round" if rounds == 1 else f" after {rounds} fix rounds")
+    line = f"Verification run ({context or 'verification run'}): {words} on {sha}{after}{minutes}." + (
+        f" {link}" if link else ""
+    )
+    tests = row.get("failing_tests") if isinstance(row.get("failing_tests"), list) else []
+    if status != "passed" and tests:
+        line += "\nFailing tests: " + ", ".join(str(t) for t in tests[:20])
+    return line
