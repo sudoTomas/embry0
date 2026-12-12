@@ -1,12 +1,12 @@
 #!/bin/sh
 # Put tar 8 in place of the tar that npm vendors, in the sandbox images.
 #
-# npm 12.2.1, the npm the sandbox images pin, vendors tar 7.5.22: one copy,
+# npm 12.2.3, the npm the sandbox images pin, vendors tar 7.5.22: one copy,
 # which npm, pacote, libnpmdiff and node-gyp all load. tar 7 has HIGH
 # advisories that only tar 8 fixes, and no npm release vendors tar 8 yet
 # (npm/cli#10404). tar 8 is a new API: no Node.js streams or callbacks,
 # `extract()` and `list()` read an `input`, and `create()` returns a web
-# ReadableStream. So it does not drop in: npm 12.2.1 with tar 8 alone fails
+# ReadableStream. So it does not drop in: npm 12.2.3 with tar 8 alone fails
 # every install and pack. tar8.patch moves each of its tar calls to tar 8:
 #
 #   lib/utils/tar.js, lib/commands/stage/download.js   (npm pack, publish)
@@ -34,7 +34,7 @@
 # directory.
 set -eu
 
-NPM_VERSION=12.2.1
+NPM_VERSION=12.2.3
 TAR_VERSION=8.1.2
 # The registry's dist.integrity of tar 8.1.2, in hex.
 TAR_SHA512=cb37600ca3ea445944601b532553fdd614f6cf24f069d4730002e519c7261a1358b9c576889c928502d3752021fd863d79f2e68cd8e492db2f03085583a4a27f

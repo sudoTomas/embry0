@@ -1,4 +1,4 @@
-tar8.patch: npm 12.2.1's tar calls, moved to tar 8.
+tar8.patch: npm 12.2.3's tar calls, moved to tar 8.
 
 Applied by use-tar8, in npm's directory (`npm root -g`/npm), after tar 8
 replaced the tar npm vendors. See use-tar8 for why and until when.

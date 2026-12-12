@@ -22,33 +22,17 @@
 # honouring an entry on its `expired_at` date, so the step fails again then
 # and the acceptance is decided anew.
 vulnerabilities:
-  # npm's vendored undici 6.29.0 (all sandbox images). Fixed in undici
-  # 6.29.1, which no npm release vendors yet: 12.2.1 and 11.21.1, the newest
-  # of their lines, both carry 6.29.0. npm 10.9.9 vendors no undici but ten
-  # other HIGHs. Removed by pinning an npm that vendors undici >= 6.29.1.
-  - id: CVE-2026-109383
-    paths:
-      - usr/lib/node_modules/npm/node_modules/undici/package.json
-    statement: npm 12.2.1 vendors undici 6.29.0 and no npm release vendors the fixed 6.29.1 yet; bump npm when one does
-    expired_at: 2026-12-15
-  - id: CVE-2026-109869
-    paths:
-      - usr/lib/node_modules/npm/node_modules/undici/package.json
-    statement: npm 12.2.1 vendors undici 6.29.0 and no npm release vendors the fixed 6.29.1 yet; bump npm when one does
-    expired_at: 2026-12-15
-  - id: CVE-2026-87018
-    paths:
-      - usr/lib/node_modules/npm/node_modules/undici/package.json
-    statement: npm 12.2.1 vendors undici 6.29.0 and no npm release vendors the fixed 6.29.1 yet; bump npm when one does
-    expired_at: 2026-12-15
   # docker compose v5.8.1 (QA image) is built with Go 1.27.4 and links
   # containerd 2.4.2 and golang.org/x/net 0.60.0. CVE-2026-78661 (x/net/html)
   # is fixed in x/net 0.62.0, which no compose release links yet: v5.8.1, the
-  # newest, links 0.60.0. compose builds no x/net/html code into the binary
-  # (`go tool nm` lists none of its symbols); Trivy matches the module.
-  # Removed by a compose release that links x/net >= 0.62.0.
+  # newest, links 0.60.0, and so does compose's main branch (both re-checked
+  # 2026-12-12). The advisory is quadratic time in x/net/html's Parse
+  # functions. compose builds no x/net/html code into the binary (`go tool nm`
+  # lists none of its symbols, and 623 symbols of the eight x/net packages it
+  # does link); Trivy matches the module. Removed by a compose release that
+  # links x/net >= 0.62.0.
   - id: CVE-2026-78661
     paths:
       - usr/local/lib/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 links golang.org/x/net 0.60.0; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, links 0.60.0); removed by a compose release that links >= 0.62.0
-    expired_at: 2026-12-15
+    statement: compose v5.8.1 links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-12); removed by a compose release that links >= 0.62.0
+    expired_at: 2026-12-29
