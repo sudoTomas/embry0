@@ -160,18 +160,28 @@ def due(
 # ---- what a finished job found ----
 
 
-def table_cells(row: str) -> list[str]:
-    """The cells of one Markdown table row, read the way GitHub reads a table (GFM, "Tables"): a pipe right after
-    a backslash belongs to its cell, whatever comes before that backslash, and ``\\|`` reads as ``|`` (so
-    ``grep "a\\\\|b"`` is one cell holding ``grep "a\\|b"``); every other pipe ends a cell. The row's opening and
-    closing pipes hold no cell. Each cell's text is then read as GitHub renders it (:func:`unescape_inline`)."""
+def row_segments(row: str) -> list[str]:
+    """The raw text of each cell of one Markdown table row, split the way GitHub splits a table row (GFM,
+    "Tables"): a pipe right after a backslash belongs to its cell, whatever comes before that backslash; every
+    other pipe ends a cell. The row's opening and closing pipes hold no cell."""
     text = row.strip()
-    cells = _CELL_BOUNDARY.split(text)
+    segments = _CELL_BOUNDARY.split(text)
     if text.startswith("|"):
-        cells = cells[1:]
-    if len(cells) > 1 and text.endswith("|") and not text.endswith("\\|"):
-        cells = cells[:-1]
-    return [unescape_inline(cell.replace("\\|", "|")).strip() for cell in cells]
+        segments = segments[1:]
+    if len(segments) > 1 and text.endswith("|") and not text.endswith("\\|"):
+        segments = segments[:-1]
+    return segments
+
+
+def cell_text(segment: str) -> str:
+    """One cell's text as GitHub renders it: ``\\|`` reads as ``|`` (so ``grep "a\\\\|b"`` holds ``grep "a\\|b"``),
+    then its backslash escapes are read (:func:`unescape_inline`)."""
+    return unescape_inline(segment.replace("\\|", "|")).strip()
+
+
+def table_cells(row: str) -> list[str]:
+    """The cells of one Markdown table row, as GitHub reads and renders them."""
+    return [cell_text(segment) for segment in row_segments(row)]
 
 
 def unescape_inline(text: str) -> str:
@@ -238,7 +248,14 @@ def _key_text(text: str) -> str:
 
 
 def parse_ledger(report: str | None) -> list[dict[str, str]]:
-    """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger."""
+    """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger.
+
+    A model quotes commands and code in the evidence, pipes and all, often unescaped (``ps aux | grep x``,
+    ``if (!a || !b)``). GitHub's table splits such a cell; read as split, every column after it would slide right.
+    A row with more cells than the ledger has columns therefore keeps the columns before the evidence from the left
+    and those after it from the right, and joins what is between back into the evidence, as long as the grade's
+    cell still reads as a grade. A row that cannot be read so, or that has fewer cells than the columns, is dropped,
+    and the log says so."""
     rows: list[dict[str, str]] = []
     header: list[str] | None = None
     for line in (report or "").splitlines():
@@ -247,7 +264,8 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             if header is not None and rows:
                 break
             continue
-        cells = table_cells(stripped)
+        segments = row_segments(stripped)
+        cells = [cell_text(segment) for segment in segments]
         lowered = [c.lower() for c in cells]
         if header is None:
             if "crack" in lowered and "grade" in lowered:
@@ -255,9 +273,11 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             continue
         if all(set(c) <= set("-: ") for c in cells):
             continue
-        if len(cells) != len(header):
-            # An unescaped pipe inside a cell (a pipeline quoted as evidence) splits it, and every column after it
-            # would slide right: the grade read from the evidence, the seal from the grade. Such a row is no crack.
+        # Empty cells past the last column, as a row closed with || has: GitHub leaves them out, and so does this.
+        while len(cells) > len(header) and not cells[-1]:
+            segments, cells = segments[:-1], cells[:-1]
+        row = dict(zip(header, cells, strict=True)) if len(cells) == len(header) else _rejoined(header, segments)
+        if row is None:
             logger.warning(
                 "scout_ledger_row_skipped",
                 row=cells[0][:16] if cells else "",
@@ -266,10 +286,26 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
                 reason="its cells do not line up with the ledger's columns",
             )
             continue
-        row = dict(zip(header, cells, strict=False))
         if row.get("crack"):
             rows.append({k: row.get(k, "") for k in ("id", "crack", "evidence", "grade", "seal")})
     return rows
+
+
+def _rejoined(header: Sequence[str], segments: Sequence[str]) -> dict[str, str] | None:
+    """A row an unescaped pipe in its evidence split into more cells than ``header`` has columns, read with that
+    pipe back in the evidence; None for a row with too few cells, with no evidence column, or whose grade, so read,
+    is no grade."""
+    if len(segments) <= len(header) or "evidence" not in header:
+        return None
+    at = header.index("evidence")
+    after = len(header) - at - 1
+    row = {name: cell_text(segment) for name, segment in zip(header[:at], segments[:at], strict=True)}
+    row["evidence"] = cell_text("|".join(segments[at : len(segments) - after]))
+    tail = segments[len(segments) - after :] if after else []
+    row.update({name: cell_text(segment) for name, segment in zip(header[at + 1 :], tail, strict=True)})
+    if "grade" in header and _clean(row["grade"]).lower().split(" ")[0] not in _GRADES:
+        return None
+    return row
 
 
 _LABELS = ("weed kind", "weed", "proof", "pull", "check", "catch it next time", "assumptions")

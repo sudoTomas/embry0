@@ -161,25 +161,56 @@ def test_an_escaped_pipe_stays_in_its_cell_and_the_columns_after_it_keep_their_p
     )
 
 
-LEDGER_UNESCAPED_PIPE = """## Ledger
+LEDGER_UNESCAPED_PIPES = """## Ledger
 
 | ID | Crack | Evidence | Grade | Seal |
 |---|---|---|---|---|
 | K-01 | A worker leaks its child processes | `ps aux | grep worker` lists 40 after a day | hairline | Reap them (small) |
-| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error | fracture | Return the error (small) |
+| K-02 | Token check skipped | `if (!user || !token)` at api/auth.ts:41 | break | Check both (small) |
+| K-03 | Health answers ok with the database down | `curl -s localhost:8080/health | jq .db` prints null | fracture | Check the database (small) |
+| K-04 | A row past repair | a | b | nonsense | Seal (small) |
+| K-05 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error | fracture | Return the error (small) |
 """
 
 
-def test_a_row_whose_cells_do_not_line_up_with_the_columns_is_dropped_and_logged() -> None:
-    """An unescaped pipe inside a code span splits the cell, as GitHub's tables do: every column after it slides
-    right, so the grade would be read from the evidence (#796). Such a row is dropped, and the log says so."""
+def test_an_unescaped_pipe_in_the_evidence_is_read_back_into_it() -> None:
+    """A model quotes commands and code unescaped. GitHub's table splits such a cell, and read as split, the grade
+    came from the evidence (#796); dropping the row lost the finding instead. The pipe goes back into the evidence
+    as long as the grade's cell, read from the right, is a grade; a row that still makes no sense is dropped and
+    logged."""
     with capture_logs() as logs:
-        rows = parse_ledger(LEDGER_UNESCAPED_PIPE)
-    assert [row["id"] for row in rows] == ["K-02"], (
-        f"a row with more cells than the ledger has columns is no crack: {[(r['id'], r['grade']) for r in rows]}"
+        rows = {row["id"]: row for row in parse_ledger(LEDGER_UNESCAPED_PIPES)}
+    assert sorted(rows) == ["K-01", "K-02", "K-03", "K-05"], f"each row with a pipe in its evidence is a crack: {rows}"
+    assert (rows["K-02"]["evidence"], rows["K-02"]["grade"]) == ("`if (!user || !token)` at api/auth.ts:41", "break")
+    assert rows["K-03"]["evidence"] == "`curl -s localhost:8080/health | jq .db` prints null", rows["K-03"]
+    assert (rows["K-01"]["evidence"], rows["K-01"]["seal"]) == (
+        "`ps aux | grep worker` lists 40 after a day",
+        "Reap them (small)",
     )
+    token = next(lead for lead in crack_leads("acme/app", "", "job-1", LEDGER_UNESCAPED_PIPES) if "Token" in lead.title)
+    assert (token.severity, token.paths) == ("high", ("api/auth.ts",)), "a skipped token check graded break is high"
     skipped = [entry for entry in logs if entry["event"] == "scout_ledger_row_skipped"]
-    assert [(e["row"], e["cells"], e["columns"]) for e in skipped] == [("K-01", 6, 5)], skipped
+    assert [(e["row"], e["cells"], e["columns"]) for e in skipped] == [("K-04", 6, 5)], skipped
+
+
+def test_a_row_closed_with_two_pipes_is_read_as_github_reads_it() -> None:
+    """GitHub leaves out an empty cell past the last column: a row ending in || is an ordinary row."""
+    rows = parse_ledger(
+        "| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n"
+        "| K-01 | README names a missing flag | README.md:12 | hairline | Drop it (small) ||\n"
+    )
+    assert [(row["grade"], row["seal"]) for row in rows] == [("hairline", "Drop it (small)")], (
+        f"a row closed with || is read like any other: {rows}"
+    )
+
+
+def test_the_kintsugi_agent_is_told_to_escape_a_pipe_inside_a_cell() -> None:
+    from embry0.workflows.issue_to_pr.specialist_agents import KINTSUGI_SYSTEM_PROMPT
+
+    told = (
+        "write every pipe as `\\|`" in KINTSUGI_SYSTEM_PROMPT and "a bare pipe ends the cell" in KINTSUGI_SYSTEM_PROMPT
+    )
+    assert told, "the kintsugi prompt asks for every pipe inside a ledger cell to be written as a backslash-pipe"
 
 
 def test_markdown_escapes_read_as_github_renders_them_outside_code_spans_only() -> None:
