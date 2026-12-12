@@ -1,0 +1,443 @@
+"""The verification-run engine (spec 2026-12-10, sections 4, 7.6, 9.1, 10 and 17), on its real table and the fake.
+
+Every outcome of section 9.1 from the backend's answers; the row moving
+through its statuses once; a run found again instead of started twice; one
+active run per branch, a rename included; a stop that goes on whatever
+``cancel`` answers; the output scrubbed before it is trimmed; a job's cancel;
+and the runs nobody waits on any more.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
+from embry0.storage.database import DatabasePool
+from embry0.storage.repositories.verification_runs import VerificationRunsRepository
+from embry0.workflows.verification_runs.backend import (
+    Exited,
+    NoVerdict,
+    OutFile,
+    Queued,
+    Running,
+    TimedOut,
+)
+from embry0.workflows.verification_runs.engine import VerificationRunEngine, new_request
+from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
+
+pytestmark = [pytest.mark.requires_postgres]
+
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+OTHER_HEAD = "89abcdef0123456789abcdef0123456789abcdef"
+START = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+
+
+@dataclass
+class Clock:
+    """The engine's time: each sleep moves it on, so a wait of hours takes no time."""
+
+    at: datetime = START
+    slept: list[float] = field(default_factory=list)
+
+    def now(self) -> datetime:
+        return self.at
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.at += timedelta(seconds=seconds)
+
+
+@dataclass
+class Counted:
+    started: list[tuple[str, float]] = field(default_factory=list)
+    ended: list[tuple[str, str]] = field(default_factory=list)
+    errors: list[tuple[str, str]] = field(default_factory=list)
+
+    def verification_run_started(self, *, backend: str, queue_seconds: float) -> None:
+        self.started.append((backend, queue_seconds))
+
+    def verification_run_ended(self, *, backend: str, outcome: str, seconds: float | None) -> None:
+        self.ended.append((backend, outcome))
+
+    def verification_backend_error(self, *, backend: str, reason: str) -> None:
+        self.errors.append((backend, reason))
+
+
+def _settings(**over: Any) -> VerificationRunsSettings:
+    values: dict[str, Any] = {
+        "command": "bash scripts/gate.sh",
+        "workflow_repository": "acme/verify",
+        "poll_seconds_min": 15,
+        "poll_seconds_max": 60,
+        **over,
+    }
+    return VERIFICATION_RUNS.validate(values)
+
+
+async def _job(db: DatabasePool, job_id: str = "job-1", status: str = "running") -> None:
+    await db.execute(
+        "INSERT INTO jobs (job_id, repo, task, status) VALUES ($1, 'acme/backend', 'fix', $2) "
+        "ON CONFLICT (job_id) DO UPDATE SET status = EXCLUDED.status",
+        job_id,
+        status,
+    )
+
+
+def _request(job_id: str = "job-1", head: str = HEAD, repo: str = "acme/backend", **over: Any) -> Any:
+    return new_request(
+        job_id=job_id,
+        repo=repo,
+        forge="github",
+        branch="feature",
+        base_branch="main",
+        head_sha=head,
+        pr_number=None,
+        settings=_settings(**over),
+    )
+
+
+def _engine(db: DatabasePool, backend: FakeBackend, **over: Any) -> tuple[VerificationRunEngine, Clock, Counted]:
+    clock, counted = Clock(), Counted()
+    engine = VerificationRunEngine(
+        VerificationRunsRepository(db),
+        fake_backends(backend),
+        metrics=counted,
+        now=clock.now,
+        sleep=clock.sleep,
+        **over,
+    )
+    return engine, clock, counted
+
+
+async def _rows(db: DatabasePool) -> list[dict[str, Any]]:
+    return [dict(r) for r in await db.fetch("SELECT * FROM verification_runs ORDER BY queued_at, id")]
+
+
+# --- section 9.1: each outcome from the backend's answers -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("script", "status", "reason", "exit_code"),
+    [
+        ((Queued(), Running(), Exited(0)), "passed", None, 0),
+        ((Running(), Exited(1)), "failed", None, 1),
+        ((Running(), Exited(2)), "error", "error_exit_code", 2),
+        ((Running(), TimedOut()), "timed_out", None, None),
+        ((Running(), NoVerdict("result_mismatch", "another run's result")), "error", "result_mismatch", None),
+    ],
+)
+async def test_each_outcome_is_recorded_once_with_what_it_means(
+    db_with_migrations: DatabasePool, script: tuple[Any, ...], status: str, reason: str | None, exit_code: int | None
+) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(*script)
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(error_exit_codes=[2]), round=0, attempt=1)
+    assert (verdict.status, verdict.reason, verdict.exit_code) == (status, reason, exit_code), verdict
+    (row,) = await _rows(db_with_migrations)
+    assert (row["status"], row["reason"], row["exit_code"]) == (status, reason, exit_code), row
+    assert row["finished_at"] is not None and row["external_id"] == "fake-1", row
+    assert counted.ended == [("github_workflow", status)], "every ended run is counted once, by its outcome"
+    assert row["report"]["request"]["settings"]["command"] == "bash scripts/gate.sh", (
+        "the row keeps the request, so a run can be stopped from its row alone"
+    )
+
+
+async def test_a_run_started_is_marked_running_and_its_queue_time_counted(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Queued(), Queued(), Running(), Exited(0))
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    await engine.run(_request(), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    assert row["started_at"] is not None and row["started_at"] > row["queued_at"], row
+    assert counted.started and counted.started[0][1] > 0, "the queue time is counted once the command starts"
+
+
+async def test_no_backend_of_the_section_s_name_is_an_error_without_a_start(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend(name="local_runner")
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+    assert backend.started == [], "a backend of another name is never asked"
+
+
+async def test_a_start_the_backend_refuses_is_an_error_with_its_reason(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend(refuse=NoVerdict("no_verify_credential", "nothing resolves for role verify"))
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "no_verify_credential"), verdict
+    assert counted.errors == [("github_workflow", "no_verify_credential")], "an error is counted by its reason"
+
+
+# --- section 4: a node that runs again finds its run --------------------------------------------------------------
+
+
+async def test_a_finished_run_is_reused_and_never_run_again(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    first = await engine.run(_request(), round=0, attempt=1)
+    again = await engine.run(_request(), round=0, attempt=1)
+    assert again.run_id == first.run_id and again.status == "passed", again
+    assert len(backend.started) == 1, "a verdict the job has is never run again"
+    other = await engine.run(_request(), round=0, attempt=2)
+    assert other.run_id != first.run_id and len(backend.started) == 2, "another attempt is another run"
+
+
+async def test_an_active_run_is_reattached_and_never_started_twice(db_with_migrations: DatabasePool) -> None:
+    """A restart between the dispatch and the verdict: the row is dispatched, and the run goes on at its backend."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    request = _request()
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    backend.script(Running(), Running(), Exited(0), run_id=request.run_id)
+    await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(request.run_id, {"request": {"repo": request.repo, "forge": "github"}})
+    handle = await backend.start(request)
+    await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    assert verdict.run_id == request.run_id and verdict.status == "passed", verdict
+    assert len(backend.started) == 1, "the engine re-attached to the run it had, and started none"
+
+
+async def test_a_run_whose_id_was_never_answered_is_found_by_its_run_id(db_with_migrations: DatabasePool) -> None:
+    """A dispatch answered 204: the handle names no external id until find names it, and the row keeps it."""
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    assert verdict.status == "passed", verdict
+    (row,) = await _rows(db_with_migrations)
+    assert row["external_id"] == "fake-1", "the run found by its id is the row's"
+
+
+async def test_two_runs_carrying_the_id_are_an_error_and_neither_is_adopted(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    backend.plant(request)
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(request, round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "run_ambiguous"), verdict
+    (row,) = await _rows(db_with_migrations)
+    assert row["external_id"] is None, "neither run carrying the id is adopted"
+
+
+# --- 7.6: waiting has bounds ------------------------------------------------------------------------------------
+
+
+async def test_a_run_that_never_starts_is_stopped_at_its_queue_timeout(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(*([Queued()] * 500), Exited(0))
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(queue_timeout_minutes=5), round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "queue_timeout"), verdict
+    assert backend.cancelled, "a run that never started is cancelled at its backend"
+    assert clock.at - START < timedelta(minutes=7), "it waits its queue time, not its deadline"
+    assert set(clock.slept) == {15.0}, "a queued run is polled every poll_seconds_min"
+
+
+async def test_a_run_past_its_deadline_is_stopped_and_timed_out(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 2000), Exited(0))
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(timeout_minutes=5, queue_timeout_minutes=1), round=0, attempt=1)
+    assert verdict.status == "timed_out", verdict
+    assert backend.cancelled, "a run past its deadline is cancelled at its backend"
+    assert timedelta(minutes=16) <= clock.at - START < timedelta(minutes=20), "the deadline: queue + timeout + 10 min"
+    assert max(clock.slept) == 60.0 and 30.0 in clock.slept, "a running run's polls back off to poll_seconds_max"
+
+
+# --- D11 and section 17: one active run per branch, stopping, renames ----------------------------------------------
+
+
+async def test_a_newer_run_supersedes_the_active_one_of_its_branch(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    backend = FakeBackend()
+    older = _request("job-1")
+    backend.script(*([Running()] * 50), Exited(0), run_id=older.run_id)
+    engine, _clock, _counted = _engine(db, backend)
+    await engine._insert(older, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(
+        older.run_id,
+        {"request": {"repo": older.repo, "forge": "github", "settings": _settings().model_dump(mode="json")}},
+    )
+    handle = await backend.start(older)
+    await engine.repo.dispatched(older.run_id, external_id=handle.external_id, external_url=handle.external_url)
+
+    newer = await engine.run(_request("job-2", head=OTHER_HEAD), round=0, attempt=1)
+    assert newer.status == "passed", newer
+    rows = {r["id"]: r for r in await _rows(db)}
+    assert rows[older.run_id]["status"] == "superseded", rows[older.run_id]
+    assert rows[older.run_id]["report"]["superseded_by"] == newer.run_id
+    assert older.run_id in backend.cancelled, "the older run is cancelled at its backend"
+
+
+async def test_a_run_under_a_repository_s_old_name_is_superseded_too(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    backend = FakeBackend()
+    older = _request("job-1", repo="acme/old-backend")
+    engine, _clock, _counted = _engine(db, backend, renames={"acme/old-backend": "acme/backend"})
+    await engine.repo.insert(
+        __import__("embry0.storage.repositories.verification_runs", fromlist=["NewRun"]).NewRun(
+            id=older.run_id,
+            job_id="job-1",
+            repo="acme/old-backend",
+            branch="feature",
+            head_sha=HEAD,
+            base_branch="main",
+            pr_number=None,
+            backend="github_workflow",
+            command_digest=older.command_digest,
+            round=0,
+            attempt=1,
+            queued_at=START,
+            deadline_at=START + timedelta(minutes=1),
+        )
+    )
+    newer = await engine.run(_request("job-2", head=OTHER_HEAD, repo="acme/backend"), round=0, attempt=1)
+    rows = {r["id"]: r for r in await _rows(db)}
+    assert rows[older.run_id]["status"] == "superseded", "an active run under the old slug is the branch's too"
+    assert rows[newer.run_id]["repo"] == "acme/backend", "the engine writes the current slug"
+
+
+async def test_a_stop_goes_on_whatever_cancel_answers_until_the_run_is_seen_ended(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Section 17. A copy planted under the run's id makes cancel answer True and find ambiguous: True stopped only
+    copies the engine cannot tell from its run, so the stop goes on to the deadline."""
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    backend.plant(request)
+    backend.plant(request)
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    seen = await engine.stop(
+        request,
+        __import__("embry0.workflows.verification_runs.backend", fromlist=["RunHandle"]).RunHandle(request.run_id),
+        until=START + timedelta(minutes=5),
+    )
+    assert seen is False, "a stop that never saw the run end says so"
+    assert len(backend.cancelled) > 2, "cancel answered True, and the stop went on asking"
+    assert clock.at >= START + timedelta(minutes=5), "it went on to the deadline"
+
+
+async def test_a_stop_ends_once_find_sees_the_run_ended(db_with_migrations: DatabasePool) -> None:
+    """A run not found yet: cancel answers False, the stop goes on, and ends once find names the run and it ended."""
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    from embry0.workflows.verification_runs.backend import RunHandle
+
+    async def later() -> None:
+        await backend.start(request)
+
+    stop_task_handle = RunHandle(request.run_id)
+    original_sleep = clock.sleep
+    calls = {"n": 0}
+
+    async def sleep_then_start(seconds: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            await later()
+        await original_sleep(seconds)
+
+    engine.sleep = sleep_then_start
+    seen = await engine.stop(request, stop_task_handle, until=START + timedelta(hours=1))
+    assert seen is True, "the run found and stopped is seen ended"
+    assert clock.at < START + timedelta(minutes=5), "the stop ends as soon as it sees the run end"
+
+
+# --- section 17: scrub, then trim -------------------------------------------------------------------------------
+
+
+async def test_the_output_is_scrubbed_before_it_is_trimmed(db_with_migrations: DatabasePool) -> None:
+    """A redaction lengthens a short secret: trimmed first, the scrubbed tail would pass the cap."""
+    await _job(db_with_migrations)
+    secret = "s3" + "kr1t"
+    tail = ("x" * 50 + f" {secret}\n") * 200
+    backend = FakeBackend()
+    backend.script(Running(), Exited(1, output_tail=tail))
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(output_tail_kib=4), round=0, attempt=1, scrub_values=[secret])
+    stored = (await _rows(db_with_migrations))[0]["output_tail"]
+    assert secret not in stored, "the stored tail is scrubbed"
+    assert len(stored.encode("utf-8")) <= 4 * 1024, f"the stored tail is {len(stored.encode())} bytes, over the cap"
+    assert verdict.output_tail == stored
+
+
+async def test_failing_tests_and_out_files_are_read_with_the_gate_s_parsers(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    junit = "FAILED tests/test_api.py::test_login - AssertionError\n"
+    backend = FakeBackend()
+    backend.script(
+        Running(),
+        Exited(1, output_tail="--- FAIL: TestCheckout (0.01s)\n", out_files=(OutFile("pytest.log", junit),)),
+    )
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    assert set(verdict.failing_tests) == {"TestCheckout", "tests/test_api.py::test_login"}, verdict.failing_tests
+    assert verdict.out_files and verdict.out_files[0]["path"] == "pytest.log", verdict.out_files
+
+
+# --- a job's cancel, and runs nobody waits on --------------------------------------------------------------------
+
+
+async def test_a_job_s_cancel_stops_its_active_run_and_records_it_cancelled(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    request = _request()
+    backend.script(*([Running()] * 10), Exited(0), run_id=request.run_id)
+    engine, _clock, counted = _engine(db, backend)
+    await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(
+        request.run_id,
+        {"request": {"repo": request.repo, "forge": "github", "settings": _settings().model_dump(mode="json")}},
+    )
+    handle = await backend.start(request)
+    await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    await engine.cancel_job("job-1")
+    (row,) = await _rows(db)
+    assert row["status"] == "cancelled" and request.run_id in backend.cancelled, row
+    assert ("github_workflow", "cancelled") in counted.ended
+
+
+async def test_a_run_whose_job_ended_is_stopped_by_the_reconcile(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db, "job-1", status="failed")
+    await _job(db, "job-2", status="running")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    for job_id, branch_head in (("job-1", HEAD), ("job-2", OTHER_HEAD)):
+        request = _request(job_id, head=branch_head)
+        request = __import__("dataclasses").replace(request, branch=f"feature-{job_id}")
+        await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(minutes=1))
+    assert await engine.reconcile() == 1
+    statuses = {r["job_id"]: r["status"] for r in await _rows(db)}
+    assert statuses == {"job-1": "cancelled", "job-2": "queued"}, "only the ended job's run is stopped"
+
+
+async def test_a_run_ended_before_its_backend_was_asked_is_an_error_row(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.no_verdict(_request(), round=0, attempt=1, reason="head_moved", detail="the branch moved")
+    (row,) = await _rows(db_with_migrations)
+    assert (row["status"], row["reason"]) == ("error", "head_moved"), row
+    assert verdict.detail == "the branch moved" and backend.started == []
