@@ -89,7 +89,9 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ("command", "   \n\t"),
         ("command", "make gate\r\n"),
         ("command", "make\x00gate"),
-        ("command", "make ‮gate"),
+        ("command", "make \u202egate"),
+        ("command", "make\u00a0gate"),
+        ("command", "make\u2003gate"),
         ("command", 7),
         ("backend", "sysbox"),
         ("status_context", "-gate"),
@@ -102,10 +104,16 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ("covers", [f"phrase {n}" for n in range(6)]),
         ("timeout_minutes", 4),
         ("timeout_minutes", 361),
+        ("timeout_minutes", 121),
+        ("timeout_minutes_max", 361),
         ("queue_timeout_minutes", 0),
         ("fix_rounds", 6),
+        ("fix_rounds", 4),
+        ("fix_rounds_max", 6),
         ("fix_rounds", "2"),
         ("error_retries", 4),
+        ("error_retries", 3),
+        ("error_retries_max", 4),
         ("error_exit_codes", [0]),
         ("error_exit_codes", [256]),
         ("error_exit_codes", [2, 2]),
@@ -126,6 +134,8 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ("runner_memory_gib", 17),
         ("runner_pids", 63),
         ("runner_pids", 32769),
+        ("runner_pids", 8193),
+        ("runner_pids_max", 63),
         ("local_max_concurrent", 9),
         ("output_tail_kib", 3),
         ("poll_seconds_min", 61),
@@ -153,6 +163,16 @@ def test_a_value_out_of_bounds_is_refused_naming_the_key(key: str, value: Any) -
         {"covers": ["gate", "integration tests"], "status_context": "ci/gate:it"},
         {"workflow_ref": "release/1.x", "workflow_file": "verify.yaml", "workflow_repository": "acme-co/verify.ci"},
         {"runner_image": "sha256:" + "0" * 64, "runner_cpus": 8, "runner_memory_gib": 16},
+        {
+            "timeout_minutes_max": 360,
+            "timeout_minutes": 360,
+            "fix_rounds_max": 5,
+            "fix_rounds": 5,
+            "error_retries_max": 3,
+            "error_retries": 3,
+            "runner_pids_max": 32768,
+            "runner_pids": 32768,
+        },
         {"local_egress_blocked_probes": ["192.0.2.10:22", "[2001:db8::1]:443", "host.lan:5432"]},
     ],
 )
@@ -167,13 +187,62 @@ def test_a_refusal_never_repeats_the_command_or_a_phrase() -> None:
     assert all("SECRET_" not in msg for _, msg in found), found
 
 
-def test_a_command_that_holds_a_credential_is_refused_without_repeating_it() -> None:
-    token = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
-    found = _problems({"command": f"GH_TOKEN={token} bash scripts/gate.sh"})
+#: A token shape with a random part, as an issued token has.
+TOKEN = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
+#: An Authorization header's name and two values, put together at run time: written whole, a curl command carrying
+#: them is what a secret scanner reads in the repository's history as a leaked header.
+AUTHORIZATION = "Author" + "ization"
+BEARER_VALUE = "Bearer " + ".".join(("abc", "def", "ghi"))
+BASIC_VALUE = "Basic " + "dXNlcj" + "pwYXNz"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"GH_TOKEN={TOKEN} bash scripts/gate.sh",
+        f"gh api --header x-token:{TOKEN} /user",
+        "aws s3 ls --profile AKIAIOSFODNN7EXAMPLE",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\nssh-add -",
+        "psql postgres://app:hunter2@db.internal/app -c 'select 1'",
+        f"curl -H '{AUTHORIZATION}: {BEARER_VALUE}' https://api.example.com",
+        f"curl -H '{AUTHORIZATION}:{BASIC_VALUE}' https://api.example.com",
+        "curl -H 'X-Api: Bearer abcdefghijklmnop12' https://api.example.com",
+        "PGPASSWORD=hunter2 psql -h localhost",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls",
+        "mysql --password=hunter2 -e 'select 1'",
+        "export NPM_TOKEN='abc123'",
+        "export API_KEY=abc && make",
+    ],
+)
+def test_a_command_that_carries_a_credential_is_refused_without_repeating_it(command: str) -> None:
+    found = _problems({"command": command})
     assert [loc[:2] for loc, _ in found] == [("verification_runs", "command")], (
-        f"a command holding a token shape must be refused: it is a workflow input others read: {found}"
+        f"a command carrying a credential must be refused: it is a workflow input others read: {command!r} {found}"
     )
-    assert all(token not in msg for _, msg in found), found
+    assert all(part not in msg for _, msg in found for part in (TOKEN, "hunter2", "wJalrXUtnFEMI", "abc123")), found
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "docker compose run sk-worker-integration-tests",
+        "make rk-backend-network-01",
+        "pytest -k xai-provider-routing-tests",
+        "npm run lint && npx vitest run --reporter=verbose",
+        "MAX_TOKENS=1000 TOKEN_LIMIT=5 make test",
+        "GH_TOKEN=$GH_TOKEN gh run list",
+        'export TOKEN="" && make',
+        "psql postgres://app:${PGPASSWORD}@localhost/app",
+        "git clone ssh://git@git.example.com/acme/backend.git",
+        "curl -H 'Authorization: Bearer ${API_TOKEN}' https://api.example.com",
+        'curl -H "Authorization: $AUTH_HEADER" https://api.example.com',
+        "git log 0123456789abcdef0123456789abcdef01234567 -1",
+        "go test ./... -run TestCheckoutFlow",
+    ],
+)
+def test_a_command_that_only_names_a_credential_or_looks_like_one_is_kept(command: str) -> None:
+    document = {"verification_runs": {"command": command}}
+    assert _stored(document) == document, f"{command!r} carries no credential: {_problems({'command': command})}"
 
 
 def test_a_ceiling_below_the_default_refuses_the_default_too() -> None:
@@ -183,12 +252,25 @@ def test_a_ceiling_below_the_default_refuses_the_default_too() -> None:
     )
     document = {"verification_runs": {"runner_cpus_max": 2, "runner_cpus": 2}}
     assert _stored(document) == document
-    assert _problems({"poll_seconds_max": 10}) and _problems({"runner_memory_gib_max": 4})
+    for ceiling, value, key in (
+        ("poll_seconds_max", 10, "poll_seconds_min"),
+        ("runner_memory_gib_max", 4, "runner_memory_gib"),
+        ("timeout_minutes_max", 30, "timeout_minutes"),
+        ("fix_rounds_max", 1, "fix_rounds"),
+        ("error_retries_max", 0, "error_retries"),
+        ("runner_pids_max", 1024, "runner_pids"),
+    ):
+        found = _problems({ceiling: value})
+        assert [loc[:2] for loc, _ in found] == [("verification_runs", key)], (ceiling, found)
 
 
 def test_an_organization_may_set_all_but_the_command_and_the_deployment_s_own() -> None:
     section = _section()
     deployment_only = {
+        "timeout_minutes_max",
+        "fix_rounds_max",
+        "error_retries_max",
+        "runner_pids_max",
         "runner_cpus_max",
         "runner_memory_gib_max",
         "local_max_concurrent",
@@ -209,14 +291,33 @@ def test_an_organization_may_set_all_but_the_command_and_the_deployment_s_own() 
     assert _stored(document, "repository") == document
 
 
-def test_a_repository_s_value_over_the_deployment_s_ceiling_is_dropped_and_logged() -> None:
+@pytest.mark.parametrize(
+    ("ceiling", "limit", "key", "over", "default"),
+    [
+        ("runner_cpus_max", 6, "runner_cpus", 8, 4),
+        ("runner_memory_gib_max", 12, "runner_memory_gib", 14, 8),
+        ("timeout_minutes_max", 120, "timeout_minutes", 360, 60),
+        ("fix_rounds_max", 3, "fix_rounds", 5, 2),
+        ("error_retries_max", 2, "error_retries", 3, 1),
+        ("runner_pids_max", 8192, "runner_pids", 32768, 4096),
+    ],
+)
+@pytest.mark.parametrize("layer", ["organization:acme", "repository:acme/backend"])
+def test_a_layer_s_value_over_the_deployment_s_ceiling_is_dropped_and_logged(
+    ceiling: str, limit: int, key: str, over: int, default: int, layer: str
+) -> None:
+    """A repository may set its runs' wall clock, fix rounds, retries and processes, never past the deployment's
+    ceiling for each: a value over it is dropped, the inherited one is read, and the refusal is logged."""
     rows = [
-        {"scope": "deployment", "data": {"verification_runs": {"runner_cpus_max": 6}}},
-        {"scope": "repository:acme/backend", "data": {"verification_runs": {"runner_cpus": 8}}},
+        {"scope": "deployment", "data": {"verification_runs": {ceiling: limit}}},
+        {"scope": layer, "data": {"verification_runs": {key: over}}},
     ]
     with structlog.testing.capture_logs() as logs:
         snapshot = build_snapshot(CATALOG, [{**row, "generation": 1, "updated_at": None} for row in rows], token=())
-        values = snapshot.get(_section(), repo="acme/backend")
-    assert values.runner_cpus == 4, f"the repository's 8 is over the ceiling of 6, so the default reads: {values}"
+        values = snapshot.get(_section(), repo="acme/backend").model_dump()
+    assert values[key] == default, f"{layer}'s {key} of {over} is over the ceiling of {limit}: {values[key]}"
     refused = [entry for entry in logs if entry.get("event") == "settings_layer_value_refused"]
-    assert [(entry["section"], entry["key"]) for entry in refused] == [("verification_runs", "runner_cpus")], logs
+    assert [(entry["section"], entry["key"]) for entry in refused] == [("verification_runs", key)], logs
+    within = [rows[0], {"scope": layer, "data": {"verification_runs": {key: limit}}}]
+    kept = build_snapshot(CATALOG, [{**row, "generation": 1, "updated_at": None} for row in within], token=())
+    assert kept.get(_section(), repo="acme/backend").model_dump()[key] == limit, "a value at the ceiling is kept"

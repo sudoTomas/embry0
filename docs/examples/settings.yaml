@@ -1118,11 +1118,18 @@ ui:
 verification_runs:
   # The command a verification run runs on the head a job pushed, with bash -c
   # from the root of the work tree; its exit status is the verdict. Empty, the
-  # default, turns verification runs off. At most 2000 characters, refused
-  # rather than cut, with no control, format or separator character but line
-  # breaks and tabs, and never a credential: it is a workflow input that
-  # anyone who reads the verify repository's runs reads. The deployment's
-  # document or a repository's layer may set it, not an organization's.
+  # default, turns verification runs off. Refused, never cut: more than 2000
+  # characters; only whitespace; a control character but line break and tab, a
+  # format character, or a space but the plain one (a no-break space is
+  # refused); and a credential written in: a known token (a GitHub, GitLab,
+  # Slack, Linear or AWS key id, a JWT, an sk-, rk- or xai- key) standing as a
+  # word of its own, a private key block, a URL with a password, an
+  # Authorization header or a bearer token, or a value assigned to a name
+  # ending PASSWORD, PASSWD, SECRET, TOKEN, API_KEY, SECRET_KEY,
+  # SECRET_ACCESS_KEY or PRIVATE_KEY. A reference ($NAME) is never one. It is
+  # a workflow input that anyone who reads the verify repository's runs reads.
+  # The deployment's document or a repository's layer may set it, not an
+  # organization's.
   # command: ''
 
   # Where a run runs. github_workflow: a workflow_dispatch run of a workflow
@@ -1141,9 +1148,14 @@ verification_runs:
   # and in any case, is shown by the run: its passing meets the item.
   # covers: []
 
-  # The command's wall clock, from its start, in minutes: 5 to 360. Past it
-  # the run is timed_out. GitHub's hosted job limit is 6 hours, and its
-  # standard runner can take 1.5 to 3 times as long as a large host.
+  # The longest timeout_minutes a layer may set, in minutes: 5 to 360. The
+  # deployment's alone: every repository's runs spend its runner minutes.
+  # timeout_minutes_max: 120
+
+  # The command's wall clock, from its start, in minutes: 5 to 360, and at
+  # most timeout_minutes_max. Past it the run is timed_out. GitHub's hosted
+  # job limit is 6 hours, and its standard runner can take 1.5 to 3 times as
+  # long as a large host.
   # timeout_minutes: 60
 
   # The longest a run waits to start, in a GitHub queue or the local runner's,
@@ -1151,13 +1163,22 @@ verification_runs:
   # error (queue_timeout).
   # queue_timeout_minutes: 30
 
+  # The most fix_rounds a layer may set: 0 to 5. The deployment's alone: each
+  # round is another coding run.
+  # fix_rounds_max: 3
+
   # How many coding runs a failed or timed-out verdict may start, each with
-  # the failing output, before done_when.on_unmet applies: 0 to 5.
+  # the failing output, before done_when.on_unmet applies: 0 to 5, and at most
+  # fix_rounds_max.
   # fix_rounds: 2
+
+  # The most error_retries a layer may set: 0 to 3. The deployment's alone:
+  # each retry is a run.
+  # error_retries_max: 2
 
   # How many times a run that ended with no verdict (error) runs again before
   # done_when.on_unmet applies, with no fix round: the code was never judged.
-  # 0 to 3.
+  # 0 to 3, and at most error_retries_max.
   # error_retries: 1
 
   # Up to 10 exit codes, 1 to 255, each named once, that mean the command
@@ -1199,7 +1220,12 @@ verification_runs:
   # runner_memory_gib_max.
   # runner_memory_gib: 8
 
-  # local_runner: the runner container's process limit: 64 to 32768.
+  # local_runner: the most runner_pids a layer may set: 64 to 32768. The
+  # deployment's alone.
+  # runner_pids_max: 8192
+
+  # local_runner: the runner container's process limit: 64 to 32768, and at
+  # most runner_pids_max.
   # runner_pids: 4096
 
   # local_runner: how many runs run at once, 0 to 8; the rest wait first in,

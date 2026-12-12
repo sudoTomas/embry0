@@ -17,18 +17,20 @@ An empty ``command``, the default, turns the feature off, so nothing runs
 until the deployment or a repository writes one; an organization's layer
 cannot, since the command is what a repository's own checks are. The other
 keys of the first two kinds are each repository's to say, its organization's
-too; the last kind (the ceilings of what a run may ask for, how many local
+too; the ceilings of what a run may ask for (each ``*_max``), how many local
 runs go at once, how much output is kept, how GitHub is polled, the cache's
-age and the egress self-test's targets) is the deployment's alone, since one
-deployment's runner and its GitHub budget serve every repository.
+age and the egress self-test's targets are the deployment's alone, since one
+deployment's runners, its runner minutes and its GitHub budget serve every
+repository.
 
+``timeout_minutes``, ``fix_rounds``, ``error_retries``, ``runner_pids``,
 ``runner_cpus`` and ``runner_memory_gib`` may not exceed the deployment's
-``runner_cpus_max`` and ``runner_memory_gib_max``, nor ``poll_seconds_min``
-its ``poll_seconds_max``. Each is checked on the combined values, so a
-layer's value over the ceiling it inherits is dropped and logged
-(``settings_layer_value_refused``), and the key the check fails is the one
-named. Each ceiling is declared before the key it bounds: a field validator
-reads only the fields declared before it.
+ceiling of the same name with ``_max``, nor ``poll_seconds_min`` its
+``poll_seconds_max``. Each is checked on the combined values, its default
+included, so a layer's value over the ceiling it inherits is dropped and
+logged (``settings_layer_value_refused``), and the key the check fails is the
+one named. Each ceiling is declared before the key it bounds: a field
+validator reads only the fields declared before it.
 
 Two rules need the repository a run is for, and live with the runs, not
 here (:mod:`embry0.workflows.verification_runs.config`): a
@@ -37,8 +39,13 @@ repository itself, and a backend without what it needs refuses to run.
 
 The command is dispatched as a workflow input, which anyone who can read the
 verify repository's runs reads, and shown on the job page and the pull
-request: one that holds a credential-shaped value is refused, and its
-message never repeats it. A job reads this section once, when it starts, and
+request: one that carries a credential written into it is refused, and the
+refusal never repeats it. What counts is listed in ``command``'s description:
+a known token standing as a word of its own (one whose random part, sixteen
+letters and digits in a row, a name joined by hyphens never has), a private
+key block, a URL with a password, an Authorization header or a bearer token,
+and a value assigned to a name a secret is kept under. A reference to one
+(``$NAME``) is never refused. A job reads this section once, when it starts, and
 keeps what it read (decision D13 of the spec,
 ``docs/superpowers/specs/2026-12-10-verification-runs-design.md``).
 """
@@ -52,7 +59,7 @@ from typing import Annotated, Final, Literal
 from pydantic import Field, StringConstraints, ValidationInfo, field_validator
 
 from embry0.git_refs import REF_RULE, valid_ref
-from embry0.safety.redaction import redact_token_shapes
+from embry0.safety.redaction import PRIVATE_KEY_BLOCK, REDACTED, redact_token_shapes
 from embry0.settings.registry import Section, SectionModel, refuse_unprintable
 
 #: The backends that run a verification run.
@@ -83,8 +90,30 @@ _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _SHA = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 #: ``host:port`` of an egress probe: a host name or an IPv4 address, or an IPv6 address in brackets.
 _PROBE = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})")
-#: The characters a command may hold beyond printable text: it is a script, so its lines and indents.
-_COMMAND_WHITESPACE: Final = frozenset("\n\t")
+#: The characters a command may hold beyond printable text: it is a script, so its lines, indents and spaces.
+_COMMAND_WHITESPACE: Final = frozenset("\n\t ")
+#: The Unicode categories a command may not hold but for those: controls, format characters (bidirectional overrides,
+#: zero-width marks) and separators, a no-break space among them, which a shell does not read as a space.
+_COMMAND_REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zs", "Zl", "Zp"})
+
+# What a command may not carry, since it is a workflow input that readers of the verify repository read and is shown
+# on the job page. Each rule reads a credential written into the command, never a reference to one ($NAME, ${NAME}).
+#: A word of a command, as a token rule reads it: split at what no token holds.
+_WORD = re.compile(r"[A-Za-z0-9_.\-]+")
+#: A token's random part: 16 letters and digits in a row, at least one of each. A word made of words joined by "-"
+#: ("sk-worker-integration-tests", "rk-backend-network-01") has none, so a name that starts like a token is no token.
+_RANDOM_RUN = re.compile(r"(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{16,}")
+#: A URL whose user information holds a password: scheme://user:password@.
+_URL_PASSWORD = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^/\s:@]{1,256}:(?!\$)[^/\s@]{1,256}@")
+#: An Authorization header, or a bearer token, with a value written in.
+_AUTH_HEADER = re.compile(r"(?i)\b(?:proxy-)?authorization\s*:\s*['\"]?(?:(?:bearer|basic|token)\s+)?+(?![$'\"])\S")
+_BEARER = re.compile(r"(?i)\bbearer\s+(?!\$)[A-Za-z0-9._~+/=\-]{8,}")
+#: A literal assigned to a name a secret is kept under: an environment variable or a flag (--password=).
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])[A-Za-z_]*?"
+    r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|SECRET_KEY|SECRET_ACCESS_KEY|PRIVATE_KEY)"
+    r"\s*=\s*(?![\s$]|\"\"|''|\"\$|'\$|$)"
+)
 
 #: A ``covers`` phrase as the section takes it; :func:`_check_cover` trims and checks the rest.
 Cover = Annotated[str, StringConstraints(max_length=COVER_MAX)]
@@ -104,17 +133,36 @@ def _check_command(text: str) -> str:
             "the command is only spaces: it would pass on every head; write a command, or leave it empty to turn "
             "verification runs off"
         )
-    if any(char not in _COMMAND_WHITESPACE and unicodedata.category(char) in {"Cc", "Cf", "Zl", "Zp"} for char in text):
+    if any(
+        char not in _COMMAND_WHITESPACE and unicodedata.category(char) in _COMMAND_REFUSED_CATEGORIES for char in text
+    ):
         raise ValueError(
-            "the command holds a control, format or separator character; it may hold line breaks and tabs, "
-            "written as \\n, not \\r\\n"
+            "the command holds a control, format or separator character; it may hold line breaks (\\n, not "
+            "\\r\\n), tabs and plain spaces, and no other space, such as a no-break space"
         )
-    if redact_token_shapes(text) != text:
+    why = _credential_in(text)
+    if why is not None:
         raise ValueError(
-            "the command holds what looks like a credential; the command is shown on the job page and sent as a "
-            "workflow input, so it never carries one"
+            f"the command holds {why}; it is sent as a workflow input and shown on the job page, so it never carries "
+            "a credential: read one from the environment ($NAME) instead"
         )
     return text
+
+
+def _credential_in(text: str) -> str | None:
+    """What credential ``text`` carries, in words that never repeat it; None when it carries none."""
+    if PRIVATE_KEY_BLOCK.search(text):
+        return "a private key block"
+    if _URL_PASSWORD.search(text):
+        return "a URL with a password"
+    if _AUTH_HEADER.search(text) or _BEARER.search(text):
+        return "an Authorization header or a bearer token"
+    if _SECRET_ASSIGNMENT.search(text):
+        return "a value assigned to a password, secret, token or key name"
+    for word in _WORD.findall(text):
+        if redact_token_shapes(word) == REDACTED and _RANDOM_RUN.search(word):
+            return "a token"
+    return None
 
 
 def _check_cover(text: str) -> str:
@@ -138,11 +186,15 @@ class VerificationRunsSettings(SectionModel):
         default="",
         description=(
             "The command a verification run runs on the head a job pushed, with bash -c from the root of the "
-            "work tree; its exit status is the verdict. Empty, the default, turns verification runs off. At most "
-            f"{COMMAND_MAX} characters, refused rather than cut, with no control, format or separator character "
-            "but line breaks and tabs, and never a credential: it is a workflow input that anyone who reads the "
-            "verify repository's runs reads. The deployment's document or a repository's layer may set it, not an "
-            "organization's."
+            "work tree; its exit status is the verdict. Empty, the default, turns verification runs off. Refused, "
+            f"never cut: more than {COMMAND_MAX} characters; only whitespace; a control character but line break "
+            "and tab, a format character, or a space but the plain one (a no-break space is refused); and a "
+            "credential written in: a known token (a GitHub, GitLab, Slack, Linear or AWS key id, a JWT, an sk-, "
+            "rk- or xai- key) standing as a word of its own, a private key block, a URL with a password, an "
+            "Authorization header or a bearer token, or a value assigned to a name ending PASSWORD, PASSWD, SECRET, "
+            "TOKEN, API_KEY, SECRET_KEY, SECRET_ACCESS_KEY or PRIVATE_KEY. A reference ($NAME) is never one. It is a "
+            "workflow input that anyone who reads the verify repository's runs reads. The deployment's document or a "
+            "repository's layer may set it, not an organization's."
         ),
     )
     backend: Backend = Field(
@@ -169,14 +221,25 @@ class VerificationRunsSettings(SectionModel):
             "shown by the run: its passing meets the item."
         ),
     )
+    timeout_minutes_max: int = Field(
+        default=120,
+        ge=5,
+        le=360,
+        description=(
+            "The longest timeout_minutes a layer may set, in minutes: 5 to 360. The deployment's alone: every "
+            "repository's runs spend its runner minutes."
+        ),
+    )
     timeout_minutes: int = Field(
         default=60,
         ge=5,
         le=360,
+        # Checked when left at its default too: a ceiling written below the default refuses it.
+        validate_default=True,
         description=(
-            "The command's wall clock, from its start, in minutes: 5 to 360. Past it the run is timed_out. "
-            "GitHub's hosted job limit is 6 hours, and its standard runner can take 1.5 to 3 times as long as a "
-            "large host."
+            "The command's wall clock, from its start, in minutes: 5 to 360, and at most timeout_minutes_max. Past "
+            "it the run is timed_out. GitHub's hosted job limit is 6 hours, and its standard runner can take 1.5 to "
+            "3 times as long as a large host."
         ),
     )
     queue_timeout_minutes: int = Field(
@@ -188,22 +251,38 @@ class VerificationRunsSettings(SectionModel):
             "A run still waiting then is cancelled and ends in error (queue_timeout)."
         ),
     )
+    fix_rounds_max: int = Field(
+        default=3,
+        ge=0,
+        le=5,
+        description=(
+            "The most fix_rounds a layer may set: 0 to 5. The deployment's alone: each round is another coding run."
+        ),
+    )
     fix_rounds: int = Field(
         default=2,
         ge=0,
         le=5,
+        validate_default=True,
         description=(
             "How many coding runs a failed or timed-out verdict may start, each with the failing output, before "
-            "done_when.on_unmet applies: 0 to 5."
+            "done_when.on_unmet applies: 0 to 5, and at most fix_rounds_max."
         ),
+    )
+    error_retries_max: int = Field(
+        default=2,
+        ge=0,
+        le=3,
+        description="The most error_retries a layer may set: 0 to 3. The deployment's alone: each retry is a run.",
     )
     error_retries: int = Field(
         default=1,
         ge=0,
         le=3,
+        validate_default=True,
         description=(
             "How many times a run that ended with no verdict (error) runs again before done_when.on_unmet "
-            "applies, with no fix round: the code was never judged. 0 to 3."
+            "applies, with no fix round: the code was never judged. 0 to 3, and at most error_retries_max."
         ),
     )
     error_exit_codes: tuple[int, ...] = Field(
@@ -272,11 +351,18 @@ class VerificationRunsSettings(SectionModel):
         validate_default=True,
         description="local_runner: the runner container's memory limit, in GiB. At most runner_memory_gib_max.",
     )
+    runner_pids_max: int = Field(
+        default=8192,
+        ge=64,
+        le=32768,
+        description="local_runner: the most runner_pids a layer may set: 64 to 32768. The deployment's alone.",
+    )
     runner_pids: int = Field(
         default=4096,
         ge=64,
         le=32768,
-        description="local_runner: the runner container's process limit: 64 to 32768.",
+        validate_default=True,
+        description="local_runner: the runner container's process limit: 64 to 32768, and at most runner_pids_max.",
     )
     # --- The deployment's own -----------------------------------------------------------------------------------
     local_max_concurrent: int = Field(
@@ -392,6 +478,15 @@ class VerificationRunsSettings(SectionModel):
     def _runner_image(cls, value: str) -> str:
         if value and _IMAGE_ID.fullmatch(value) is None:
             raise ValueError("the runner image is an image id, sha256: and 64 lowercase hex digits, or empty")
+        return value
+
+    @field_validator("timeout_minutes", "fix_rounds", "error_retries", "runner_pids")
+    @classmethod
+    def _within_ceiling(cls, value: int, info: ValidationInfo) -> int:
+        key = str(info.field_name)
+        ceiling = info.data.get(f"{key}_max")
+        if ceiling is not None and value > ceiling:
+            raise ValueError(f"{key} is more than {key}_max allows")
         return value
 
     @field_validator("runner_cpus")
