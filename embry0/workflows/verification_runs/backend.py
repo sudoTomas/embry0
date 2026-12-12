@@ -74,6 +74,8 @@ from embry0.settings.sections.verification_runs import BACKENDS, Backend, Verifi
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "LIVE_STATUSES",
+    "STOPPING",
     "BACKENDS",
     "ENDED_STATUSES",
     "Backend",
@@ -108,10 +110,23 @@ OUTPUT_TAIL_MAX_BYTES: Final = 512 * 1024
 
 #: A run's status on its row (``verification_runs.status``).
 RunStatus = Literal[
-    "queued", "dispatched", "running", "passed", "failed", "error", "timed_out", "superseded", "cancelled"
+    "queued",
+    "dispatched",
+    "running",
+    "stopping",
+    "passed",
+    "failed",
+    "error",
+    "timed_out",
+    "superseded",
+    "cancelled",
 ]
-#: The statuses of a run that has not ended: at most one per repository and branch (D11).
+#: The statuses of a run that is the branch's live run: at most one per repository and branch (D11).
 ACTIVE_STATUSES: Final[tuple[RunStatus, ...]] = ("queued", "dispatched", "running")
+#: A run asked to stop that its backend has not shown ended (migration 169): no longer the branch's run, not ended.
+STOPPING: Final = "stopping"
+#: The statuses of a run that has not ended.
+LIVE_STATUSES: Final[tuple[RunStatus, ...]] = (*ACTIVE_STATUSES, "stopping")
 #: The statuses of a run that has ended.
 ENDED_STATUSES: Final[tuple[RunStatus, ...]] = ("passed", "failed", "error", "timed_out", "superseded", "cancelled")
 
@@ -134,6 +149,9 @@ ErrorReason = Literal[
     "sweep_failed",  # the local runner's daemon kept something a run left
     "runner_lost",  # the run's container or workflow run is gone with no exit recorded
     "run_ambiguous",  # more than one run carries the run's id, so none is adopted
+    # embry0's own side.
+    "head_unreadable",  # the branch's tip could not be read from the forge (three tries), so no head was verified
+    "engine_error",  # embry0 could not record or read the run (its database); logged and counted
 ]
 
 #: The id of a run: ``vr_`` and a ULID, 26 characters of lowercase Crockford base32 (no i, l, o or u).

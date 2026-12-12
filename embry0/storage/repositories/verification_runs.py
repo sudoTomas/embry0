@@ -9,10 +9,15 @@ an active status is conditional on the row still being active, so two
 writers (a job's waiter and the engine superseding or cancelling its run)
 end a row once: the first wins, the second learns it lost.
 
+A run asked to stop is ``stopping`` (migration 169) until its backend shows
+it ended or its deadline passes: its end waits in ``report.stopping`` and is
+recorded then (:meth:`VerificationRunsRepository.finish` from ``stopping``).
+It is no longer the branch's active run, so a newer one can start.
+
 The table holds what the engine needs to stay honest without trusting its
-own code (migration 165): at most one active run per repository and branch,
-one row per external run, ``reason`` exactly on ``error``, ``finished_at``
-exactly on an ended run.
+own code (migrations 165 and 169): at most one active run per repository and
+branch, one row per external run, ``reason`` exactly on ``error``,
+``finished_at`` exactly on an ended run.
 """
 
 from __future__ import annotations
@@ -23,10 +28,12 @@ from datetime import datetime
 from typing import Any
 
 from embry0.storage.database import DatabasePool
-from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES
+from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, LIVE_STATUSES
 
-#: The statuses of a run that has not ended, as the table's own SQL names them (migration 165, pinned by its test).
+#: The statuses of the branch's live run, as the table's own SQL names them (migration 165, pinned by its test).
 ACTIVE: tuple[str, ...] = ACTIVE_STATUSES
+#: The statuses of a run that has not ended: the active ones and ``stopping`` (migration 169).
+LIVE: tuple[str, ...] = LIVE_STATUSES
 
 _COLUMNS = (
     "id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest, round, attempt, "
@@ -90,6 +97,37 @@ class VerificationRunsRepository:
             run.deadline_at,
         )
 
+    async def insert_ended(
+        self, run: NewRun, *, status: str, reason: str | None, report: Mapping[str, Any] | None = None
+    ) -> None:
+        """Write ``run`` as already ended, at its queue time: a run that ended before any backend was asked (the
+        head moved, the section refused it). It never was the branch's active run, so it supersedes nothing."""
+        await self._db.execute(
+            """
+            INSERT INTO verification_runs (
+                id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest,
+                round, attempt, status, reason, queued_at, finished_at, deadline_at, report
+            )
+            VALUES ($1, $2, lower($3), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14, $15, $16::jsonb)
+            """,
+            run.id,
+            run.job_id,
+            run.repo,
+            run.branch,
+            run.head_sha,
+            run.base_branch,
+            run.pr_number,
+            run.backend,
+            run.command_digest,
+            run.round,
+            run.attempt,
+            status,
+            reason,
+            run.queued_at,
+            run.deadline_at,
+            dict(report or {}),
+        )
+
     async def get(self, run_id: str) -> dict[str, Any] | None:
         row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM verification_runs WHERE id = $1", run_id)
         return dict(row) if row else None
@@ -133,6 +171,26 @@ class VerificationRunsRepository:
             "ORDER BY queued_at, id",
             job_id,
             list(ACTIVE),
+        )
+        return [dict(r) for r in rows]
+
+    async def stopping(self, run_id: str, end: Mapping[str, Any]) -> bool:
+        """An active run asked to stop: ``stopping``, with the end it records once stopped in ``report.stopping``.
+        False when it is no longer active: another writer ended it, or asked it to stop, first."""
+        result = await self._db.execute(
+            "UPDATE verification_runs SET status = 'stopping', report = report || jsonb_build_object('stopping', "
+            "$2::jsonb) WHERE id = $1 AND status = ANY($3::text[])",
+            run_id,
+            dict(end),
+            list(ACTIVE),
+        )
+        return result.endswith(" 1")
+
+    async def stopping_rows(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Runs asked to stop whose stop has not ended, oldest first: what a restart left for the reconcile."""
+        rows = await self._db.fetch(
+            f"SELECT {_COLUMNS} FROM verification_runs WHERE status = 'stopping' ORDER BY queued_at, id LIMIT $1",
+            limit,
         )
         return [dict(r) for r in rows]
 
@@ -210,8 +268,11 @@ class VerificationRunsRepository:
         output_tail: str = "",
         failing_tests: Sequence[str] = (),
         report: Mapping[str, Any] | None = None,
+        from_statuses: Collection[str] = ACTIVE,
     ) -> bool:
-        """End an active run once. False when it had ended already: another writer ended it first."""
+        """End a run once, from one of ``from_statuses``: the active ones for the run's waiter, ``stopping`` for the
+        stop that ends a run asked to stop. False when it is in none of them: another writer ended it, or asked it to
+        stop, first."""
         result = await self._db.execute(
             """
             UPDATE verification_runs SET
@@ -227,7 +288,7 @@ class VerificationRunsRepository:
             list(failing_tests),
             dict(report or {}),
             finished_at,
-            list(ACTIVE),
+            list(from_statuses),
         )
         return result.endswith(" 1")
 
@@ -244,14 +305,15 @@ class VerificationRunsRepository:
         return {(str(r["backend"]), str(r["state"])): int(r["n"]) for r in rows}
 
     async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
-        """Active runs past their ``deadline_at`` plus ``grace_seconds``, by backend: runs nobody ended in time."""
+        """Runs not ended (``stopping`` too) past their ``deadline_at`` plus ``grace_seconds``, by backend: runs nobody
+        ended in time."""
         rows = await self._db.fetch(
             """
             SELECT backend, count(*) AS n FROM verification_runs
             WHERE status = ANY($1::text[]) AND deadline_at + make_interval(secs => $2) < now()
             GROUP BY 1
             """,
-            list(ACTIVE),
+            list(LIVE),
             grace_seconds,
         )
         return {str(r["backend"]): int(r["n"]) for r in rows}
