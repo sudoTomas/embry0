@@ -16,8 +16,9 @@ is first created, so a prompt change would not reach the agents already
 running, and the report is what a person reviews anyway.
 
 Nothing here fails the job: a report with no patch, an audit that found
-nothing, an earlier audit's pull request still open, or a patch that no
-longer applies each leaves the findings in the report and opens nothing.
+nothing, an earlier audit's pull request still open, a patch whose hunks
+have no file headers, or a patch that no longer applies each leaves the
+findings in the report and opens nothing.
 """
 
 from __future__ import annotations
@@ -48,6 +49,14 @@ WORKSPACE = "/workspace"
 _DIFF_BLOCK = re.compile(r"^(?P<fence>`{3,})diff[^\n]*\n(?P<body>.*?)\n(?P=fence)[ \t]*$", re.MULTILINE | re.DOTALL)
 _PULL_HEADING = re.compile(r"^#{2,3}[ \t]+Pull\b.*$", re.MULTILINE)
 _STALE_LINE = re.compile(r"^Stale:[ \t]*\d+[ \t]*$", re.MULTILINE)
+# A hunk's header line, with its old and new line counts (1 when left out), as git reads it.
+_HUNK = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+\d+(?:,(?P<new>\d+))? @@")
+#: The lines git reads after a ``diff --git`` line as that file's header; one of them makes it a header.
+_GIT_HEADER_LINES = (
+    *("--- ", "+++ ", "index ", "old mode ", "new mode ", "deleted file mode ", "new file mode "),
+    *("similarity index ", "dissimilarity index ", "rename from ", "rename to ", "rename old ", "rename new "),
+    *("copy from ", "copy to "),
+)
 
 _NOTE = (
     "Opened by the embry0 orchestrator from the patch the context audit checked with `git apply --check`. "
@@ -70,6 +79,73 @@ def report_patch(report: str | None) -> str | None:
         return None
     body = match.group("body").strip("\n")
     return body + "\n" if body.strip() else None
+
+
+def headerless_hunk(patch: str) -> str | None:
+    """The first hunk of ``patch`` without a file header of its own, as ``line N: @@ ...``; None when every hunk has one.
+
+    git reads a hunk only right under its file's header or right after an
+    earlier hunk of that file. The header is a ``---`` line followed by a
+    ``+++`` line, or a ``diff --git`` line followed by at least one line git
+    reads as part of it (``---``, ``+++``, ``index``, a mode, a rename or a
+    copy); a ``diff --git`` line alone is not one. Any other line between a
+    file's last hunk and the next hunk ends that file. A hunk anywhere in the
+    patch without one makes git refuse the whole patch ("patch fragment
+    without header"), with or without ``--unidiff-zero``; a report cut to fit
+    can lose a file's header lines and keep its hunks.
+
+    Each hunk's body is read by its line counts, so a removed line that reads
+    ``--- ...`` is not taken for a header. A patch whose counts do not add up
+    is left for git to refuse. Lines end at ``\\n`` alone, as git's do:
+    :meth:`str.splitlines` also breaks at ``\\r``, ``\\v``, ``\\f``, ``\\x1c`` to
+    ``\\x1e``, ``\\x85`` and U+2028/U+2029, which would split one line of a hunk
+    in two and throw its count off.
+    """
+    lines = patch.split("\n")
+    if lines[-1] == "":
+        lines.pop()  # the newline that ends the last line starts no line of its own
+    headed = False  # a header or a hunk ends right above this line, so a hunk may start here
+    in_git_header = False  # since the last ``diff --git`` line, only lines git reads as its header
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        hunk = _HUNK.match(line)
+        if hunk is None:
+            if line.startswith("diff --git "):
+                headed, in_git_header = False, True
+            elif in_git_header and line.startswith(_GIT_HEADER_LINES):
+                headed = True
+            elif line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+                headed, in_git_header = True, False
+                index += 1
+            else:
+                headed = in_git_header = False
+            index += 1
+            continue
+        if not headed:
+            return f"line {index + 1}: {line[:120]}"
+        old = int(hunk["old"] if hunk["old"] is not None else 1)
+        new = int(hunk["new"] if hunk["new"] is not None else 1)
+        index += 1
+        while old > 0 or new > 0:
+            if index >= len(lines):
+                return None
+            body = lines[index]
+            if body[:1] in ("", " "):  # git reads an empty line as an empty context line
+                old, new = old - 1, new - 1
+            elif body[0] == "-":
+                old -= 1
+            elif body[0] == "+":
+                new -= 1
+            elif body[0] != "\\":
+                return None
+            if old < 0 or new < 0:
+                return None
+            index += 1
+        while index < len(lines) and lines[index].startswith("\\"):
+            index += 1
+        headed, in_git_header = True, False
+    return None
 
 
 def report_findings(report: str) -> str:
@@ -119,6 +195,16 @@ async def deliver_audit_patch(state: dict[str, Any], config: RunnableConfig, rep
     if not stale or patch is None:
         logger.info("context_audit_pr_skipped", job_id=job_id, reason="no patch" if stale else "nothing stale")
         return {}
+    headerless = headerless_hunk(patch)
+    if headerless is not None:
+        logger.warning(
+            "context_audit_pr_skipped",
+            job_id=job_id,
+            reason="hunk without file headers",
+            hunk=headerless,
+            first_lines="\n".join(patch.splitlines()[:3])[:300],
+        )
+        return {}
     earlier = open_audit_pr(state.get("open_prs"), state.get("task"))
     if earlier is not None:
         logger.info(
@@ -139,19 +225,28 @@ async def deliver_audit_patch(state: dict[str, Any], config: RunnableConfig, rep
     # files go back to that commit before the patch (the audit works on a copy,
     # so this only undoes what an agent should not have left); the untracked
     # deliverables directory stays. A zero-context hunk, which the auditor
-    # emits for a one-line change, needs --unidiff-zero.
+    # emits for a one-line change, needs --unidiff-zero. When neither attempt
+    # applies the patch, the retry's error, the one that decided, is written
+    # first and the first attempt's after it, each labelled: a zero-context
+    # patch fails the first attempt in every file, and the log keeps 300
+    # characters.
     try:
         patch_path = await sandbox_files.put_bytes_for_reader(docker, container, patch.encode(), name=PATCH_NAME)
     except Exception as exc:  # noqa: BLE001 - the findings stay in the report
         logger.warning("context_audit_pr_not_pushed", job_id=job_id, branch=branch, error=str(exc)[:300])
         return {}
     g = sandbox_git.git
+    apply = (
+        f"(first=$({g('apply', '--index', patch_path)} 2>&1)"
+        f" || retry=$({g('apply', '--index', '--unidiff-zero', patch_path)} 2>&1)"
+        """ || { printf 'git apply --unidiff-zero: %s\\ngit apply: %s\\n' "$retry" "$first" >&2; exit 1; })"""
+    )
     script = " && ".join(
         [
             "set -e",
             g("reset", "-q", "--hard", "HEAD"),
             g("checkout", "-q", "-B", branch),
-            f"({g('apply', '--index', patch_path)} 2>/dev/null || {g('apply', '--index', '--unidiff-zero', patch_path)})",
+            apply,
             g("commit", "-q", "-m", message),
             g("push", "-q", "origin", "HEAD:refs/heads/" + branch),
         ]

@@ -176,7 +176,7 @@ It was `context_audit_open_prs` on the organization row until #170, copied into 
 
 With it on, a job that finds outdated claims takes the patch from its report, the one it checked with `git apply --check`, commits it on its own branch and pushes it through the git proxy. At completion embry0 opens the pull request: titled with the number of claims it corrects, its body the report's findings table, labelled `embry0`, and asked about in the merge-approval chat when the repository has merge approvals on. The pull request changes only instruction files, and a person merges it.
 
-One is open per repository at a time: while an earlier audit's pull request is open, a later audit only reports. An audit that finds nothing, a report with no patch, and a patch that no longer applies open nothing; the findings stay in the report. The Context audit tab links each audit's pull request.
+One is open per repository at a time: while an earlier audit's pull request is open, a later audit only reports. An audit that finds nothing, a report with no patch, a patch with a hunk that has no file header of its own (logged as `context_audit_pr_skipped` with that hunk and the patch's first lines), and a patch that no longer applies open nothing; the findings stay in the report. The Context audit tab links each audit's pull request.
 
 ## Findings offered to owners
 

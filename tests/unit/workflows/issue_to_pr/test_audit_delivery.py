@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
+from embry0.execution import sandbox_git
 from embry0.orchestration.branch_names import job_push_branch
 from embry0.services.context_audit import audit_task
 from embry0.workflows.issue_to_pr import audit_delivery
@@ -16,7 +21,7 @@ from embry0.workflows.issue_to_pr.audit_delivery import (
     report_findings,
     report_patch,
 )
-from tests.fixtures.sandbox_git_local import readable
+from tests.fixtures.sandbox_git_local import local_config, localize, readable
 
 #: What the staging fake returns as the staged (drop) path.
 DROP_PATH = "/run/embry0/drop/deadbeef/context-audit.diff"
@@ -135,6 +140,7 @@ async def test_the_patch_is_committed_on_the_jobs_own_branch_and_pushed() -> Non
     assert "embry0_git_repo /workspace" in git_cmd[-1], "the workspace is checked before embry0 runs git in it"
     assert f"git checkout -q -B {branch}" in script
     assert f"git apply --index {DROP_PATH}" in script and "--unidiff-zero" in script
+    assert "2>/dev/null" not in script, "the first apply's error is thrown away, so the log shows only the second's"
     assert f"git push --no-recurse-submodules -q origin HEAD:refs/heads/{branch}" in script
     assert out["pr_title"] == "docs: correct 2 outdated claims in agent instruction files"
     assert "found 2 outdated claims" in out["developer_summary"]
@@ -166,6 +172,207 @@ async def test_nothing_is_pushed_without_a_patch_or_while_an_earlier_pr_is_open(
     assert docker.commands == [] and docker.staged == []
     logged = [c.kwargs.get("reason") for c in log.info.call_args_list + log.warning.call_args_list]
     assert reason in logged, logged
+
+
+#: The report's first hunk with its file's ``---``/``+++`` lines cut, as a report cut to fit can leave it.
+HEADERLESS = "@@ -12,3 +12,3 @@\n ```bash\n-old line\n+new line\n ```\n"
+#: A second file's hunk under its ``diff --git`` line alone: its ``---``/``+++`` lines were cut.
+SECOND_FILE_CUT = PATCH + "diff --git a/AGENTS.md b/AGENTS.md\n@@ -5 +5 @@\n-old rule\n+new rule\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("patch_text", "hunk"),
+    [(HEADERLESS, "line 1: @@ -12,3 +12,3 @@"), (SECOND_FILE_CUT, "line 12: @@ -5 +5 @@")],
+    ids=["first file", "second file"],
+)
+async def test_a_patch_whose_hunk_has_no_file_header_is_not_staged(patch_text: str, hunk: str) -> None:
+    """git refuses a hunk with no file header of its own, with or without --unidiff-zero, so
+    delivering one only fails at the apply step. It is skipped, and the log names the hunk."""
+    report = REPORT.replace(PATCH, patch_text)
+    assert report_patch(report) == patch_text, "the report must carry the headerless hunk as its patch"
+    docker = FakeDocker()
+    with patch.object(audit_delivery, "logger") as log:
+        out = await deliver_audit_patch(_state(), _config(docker), report)
+    assert docker.staged == [], "a patch git refuses whole is staged"
+    assert docker.commands == [], "a patch git refuses whole is handed to git apply"
+    assert out == {}, f"a patch git refuses whole is reported as pushed: {out}"
+    skipped = [
+        c.kwargs
+        for c in log.info.call_args_list + log.warning.call_args_list
+        if c.args == ("context_audit_pr_skipped",)
+    ]
+    assert [s.get("reason") for s in skipped] == ["hunk without file headers"], f"the skip is not logged: {skipped}"
+    assert skipped[0].get("hunk") == hunk, f"the log does not name the hunk: {skipped[0]}"
+    assert skipped[0]["first_lines"] == "\n".join(patch_text.splitlines()[:3]), (
+        "the log does not show the patch's start"
+    )
+
+
+@pytest.mark.parametrize(
+    "patch_text",
+    [
+        PATCH,
+        HEADERLESS,
+        "diff --git a/CLAUDE.md b/CLAUDE.md\nindex 1111111..2222222 100644\n" + PATCH,
+        HEADERLESS + PATCH,
+        "--- a/CLAUDE.md\n@@ -40 +40 @@\n-two backends\n+every backend\n",
+        "diff --git a/CLAUDE.md b/CLAUDE.md\n" + HEADERLESS,
+        "diff --git a/CLAUDE.md b/CLAUDE.md\nindex 1111111..2222222 100644\n" + HEADERLESS,
+        SECOND_FILE_CUT,
+        PATCH + "\n@@ -5 +5 @@\n-old rule\n+new rule\n",
+        PATCH
+        + "diff --git a/AGENTS.md b/AGENTS.md\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -5 +5 @@\n-old rule\n+new rule\n",
+        "--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -3,2 +3,2 @@\n--- old note\n+++ new note\n x\n\n@@ -9 +9 @@\n-a\n+b\n",
+    ],
+    ids=[
+        "headers",
+        "no headers",
+        "git headers",
+        "hunk before headers",
+        "no +++ line",
+        "git line alone",
+        "git and index lines",
+        "second file: git line alone",
+        "second file: after a blank line",
+        "second file: headers",
+        "removed lines that read as headers",
+    ],
+)
+def test_a_headerless_hunk_is_what_git_refuses_as_one(tmp_path: Any, patch_text: str) -> None:
+    """The check is git's own rule, read off git: each patch is one git calls headerless exactly
+    when the check does, in both apply modes the delivery tries."""
+    import subprocess
+
+    check = getattr(audit_delivery, "headerless_hunk", None)
+    assert check is not None, "the delivery has no check for a hunk without a file header"
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "p.diff").write_text(patch_text)
+    for mode in ([], ["--unidiff-zero"]):
+        checked = subprocess.run(
+            ["git", "-C", str(tmp_path), "apply", "--check", *mode, "p.diff"], capture_output=True, text=True
+        )
+        refused = "without header" in checked.stderr
+        assert bool(check(patch_text)) == refused, (
+            f"git {'refuses' if refused else 'accepts'} the headers of {patch_text!r} {mode}: {checked.stderr}"
+        )
+
+
+#: The characters :meth:`str.splitlines` ends a line at and git does not.
+NOT_LINE_BREAKS = ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r"]
+
+
+@pytest.mark.parametrize("char", NOT_LINE_BREAKS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_line_break_only_python_reads_keeps_the_hunk_whole(tmp_path: Path, char: str) -> None:
+    """git ends a line at \\n alone. A context line holding a character splitlines() also breaks at
+    is one line of the hunk, or its count runs out early, the file's next hunk reads as headerless
+    and a patch git applies is skipped."""
+    patch_text = (
+        f"--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -1,3 +1,3 @@\n x1\n-x2\n+X2\n x3{char}  tail\n@@ -9 +9 @@\n-a\n+b\n"
+    )
+    found = audit_delivery.headerless_hunk(patch_text)
+    assert found is None, f"a context line holding {char!r} was split in two, and {found} reads as headerless"
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "p.diff").write_bytes(patch_text.encode())
+    checked = subprocess.run(["git", "-C", str(tmp_path), "apply", "--check", "p.diff"], capture_output=True, text=True)
+    assert "without header" not in checked.stderr, f"git ends a line at {char!r} too: {checked.stderr}"
+
+
+# ---- applying for real: embry0's git script, run here behind its prelude ----
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+
+#: Three files' one-line fixes as zero-context hunks, as the auditor writes them; the last one's removed line is stale.
+THREE_FILES = (
+    "--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -4 +4 @@\n-line 4\n+LINE 4\n"
+    "--- a/.claude/skills/release-notes/SKILL.md\n+++ b/.claude/skills/release-notes/SKILL.md\n"
+    "@@ -9 +9 @@\n-step 9\n+STEP 9\n"
+    "--- a/services/api/AGENTS.md\n+++ b/services/api/AGENTS.md\n@@ -12 +12 @@\n-rule twelve\n+RULE 12\n"
+)
+
+
+class LocalDocker:
+    """The delivery's commands, run on this machine: the staged patch is a file, and the git script runs
+    behind embry0's prelude pointed at a test config. A failed script raises as ``run_cmd`` does."""
+
+    def __init__(self, workspace: Path, config: Path) -> None:
+        self.workspace = workspace
+        self.config = config
+
+    def build_exec_cmd(self, container: str, command: list[str], **kw: Any) -> list[str]:
+        return ["docker", "exec", container, *command]
+
+    async def run_cmd(self, cmd: list[str], timeout: int = 0, stdin_data: bytes | None = None, **kw: Any) -> str:
+        argv = cmd[3:]
+        if argv[:1] == ["python3"]:  # the staging write
+            staged = self.workspace.parent / "context-audit.diff"
+            staged.write_bytes(stdin_data or b"")
+            return str(staged)
+        if argv[:2] == ["bash", "-c"] and sandbox_git.REFUSED_MARK in argv[2]:
+            done = subprocess.run(localize(argv, self.config), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if done.returncode != 0:
+                raise RuntimeError(f"Docker command failed: {done.stderr.strip() or f'exit code {done.returncode}'}")
+            return done.stdout
+        return ""  # discarding the drop
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The job's clone: the three files at twenty lines each, committed."""
+    ws = tmp_path / "ws"
+    for path, word in (("CLAUDE.md", "line"), (".claude/skills/release-notes/SKILL.md", "step")):
+        (ws / path).parent.mkdir(parents=True, exist_ok=True)
+        (ws / path).write_text("".join(f"{word} {n}\n" for n in range(1, 21)))
+    (ws / "services/api").mkdir(parents=True)
+    (ws / "services/api/AGENTS.md").write_text("".join(f"rule {n}\n" for n in range(1, 21)))
+    _git(ws, "init", "-q")
+    _git(ws, "add", "-A")
+    _git(ws, "commit", "-q", "-m", "base")
+    monkeypatch.setattr(audit_delivery, "WORKSPACE", str(ws))
+    return ws
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_a_patch_that_applies_neither_way_logs_the_deciding_error_first(workspace: Path, tmp_path: Path) -> None:
+    """Without --unidiff-zero a zero-context patch fails in every file, which says nothing; the retry names
+    the one stale file. The log keeps 300 characters, so the retry's error comes first."""
+    docker = LocalDocker(workspace, local_config(tmp_path / "cfg"))
+    with capture_logs() as logs:
+        assert await deliver_audit_patch(_state(), _config(docker), REPORT.replace(PATCH, THREE_FILES)) == {}
+    (failed,) = [e for e in logs if e["event"] == "context_audit_pr_not_pushed"]
+    error = failed["error"]
+    assert error.find("patch failed") == error.find("patch failed: services/api/AGENTS.md:12"), (
+        f"the logged error does not open with the --unidiff-zero attempt's, which names the stale file: {error!r}"
+    )
+    assert "--unidiff-zero" in error[: error.find("patch failed")], f"the deciding error is not labelled: {error!r}"
+    assert _git(workspace, "status", "--porcelain") == "", "a patch that does not apply left changes behind"
+
+
+@needs_git
+@pytest.mark.asyncio
+async def test_a_zero_context_patch_is_applied_by_the_retry_and_committed(workspace: Path, tmp_path: Path) -> None:
+    docker = LocalDocker(workspace, local_config(tmp_path / "cfg"))
+    report = REPORT.replace(PATCH, THREE_FILES.replace("-rule twelve", "-rule 12"))
+    with capture_logs() as logs:
+        await deliver_audit_patch(_state(), _config(docker), report)
+    committed = [line for line in _git(workspace, "show", "--name-only", "--format=%s", "HEAD").split("\n") if line]
+    assert committed == [
+        "docs: correct 2 outdated claims in agent instruction files",
+        ".claude/skills/release-notes/SKILL.md",
+        "CLAUDE.md",
+        "services/api/AGENTS.md",
+    ], f"the retry did not apply and commit the patch: {committed} {logs}"
 
 
 @pytest.mark.asyncio
