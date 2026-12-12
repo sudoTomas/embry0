@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import typing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -81,13 +82,16 @@ class _Cards:
         row.update(attempt_id=attempt_id, attempts=row["attempts"] + 1)
         return True
 
-    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> None:
+    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> bool:
         if self.sent_failures:
             self.sent_failures -= 1
             raise ConnectionError("the database went away")
+        if self.rows[card_id]["state"] != "sending":
+            return False
         self.rows[card_id].update(
             state="sent", conversation_ref=conversation_ref, activity_id=activity_id, sent_at=now, attempt_id=None
         )
+        return True
 
     async def dry_run(self, card_id: str, *, conversation_ref: str | None, now: datetime) -> None:
         self.rows[card_id].update(state="dry_run", conversation_ref=conversation_ref, attempt_id=None)
@@ -138,8 +142,15 @@ class _Channel:
     sent: list[tuple[Any, Any, str, str]] = field(default_factory=list)
     #: Whether a send never returns.
     hangs: bool = False
+    #: The cards' rows, to read each one as it stands when the channel is called.
+    cards: Any = None
+    #: Each send: the card's attempt id and attempt count as its row held them when the channel was called.
+    seen: list[tuple[Any, Any]] = field(default_factory=list)
 
     async def send(self, card: Any, to: Any, *, card_id: str, attempt_id: str) -> Any:
+        if self.cards is not None:
+            row = self.cards.rows[card_id]
+            self.seen.append((row.get("attempt_id"), row.get("attempts")))
         self.sent.append((card, to, card_id, attempt_id))
         if self.hangs:
             await asyncio.Event().wait()
@@ -161,8 +172,11 @@ def _card(**kw: Any) -> dict[str, Any]:
 
 
 def _row(card_id: str = "qcard-000000000001", **kw: Any) -> dict[str, Any]:
+    chat = kw.get("conversation_ref")
+    person = kw.get("recipient_person_id", "per-ada")
     return {
         "id": card_id,
+        "recipient_key": f"chat:{chat}" if chat else f"person:{person}",
         "subject_kind": "pause",
         "subject_id": "job-1",
         "recipient_person_id": "per-ada",
@@ -229,6 +243,8 @@ def _rig(
         pauses.append(seconds)
 
     extra = {"send_timeout": send_timeout} if send_timeout is not None else {}
+    if channel is not None and hasattr(channel, "cards"):
+        channel.cards = cards
     sender = core("sender").CardSender(
         settings=read,
         cards=cards,
@@ -314,6 +330,18 @@ async def test_a_card_goes_to_its_person_s_conversation_named_by_its_card_and_at
     ), "the attempt was recorded before the send, and its outcome after"
 
 
+async def test_an_attempt_is_recorded_before_the_channel_is_called() -> None:
+    """A sender that stops between the send and its write must leave the attempt recorded, so the stale recovery
+    fails the card rather than sending it again: the channel is called only once the attempt is on the card's row."""
+    channel = _Channel()
+    rig = _rig(_row(), conversations=[_personal()], channel=channel, enabled=True)
+    assert await rig.sender.tick() == {"sent": 1}
+    ((_, _, _, attempt_id),) = channel.sent
+    assert channel.seen == [(attempt_id, 1)], (
+        "when the channel was called, the card's row held this attempt's id, counted: the attempt was recorded first"
+    )
+
+
 async def test_a_group_card_shows_its_reachable_approvers_their_own_view() -> None:
     channel = _Channel()
     row = _row(
@@ -366,18 +394,21 @@ async def test_a_card_with_nowhere_to_go_yet_waits_ten_minutes(conversations: li
 
 
 @pytest.mark.parametrize(
-    ("row_kw", "conversations"),
+    ("row_kw", "conversations", "why"),
     [
-        ({}, [_personal(state="uninstalled_by_user")]),
-        ({"recipient_person_id": None, "conversation_ref": "chat-gone00000000"}, []),
-        ({"recipient_person_id": None}, []),
+        ({}, [_personal(state="uninstalled_by_user")], "the conversation is uninstalled by user"),
+        ({"recipient_person_id": None, "conversation_ref": "chat-gone00000000"}, [], "its chat is gone"),
+        ({"recipient_person_id": None, "recipient_key": "chat:chat-00000000000g"}, [], "its chat is gone"),
+        ({"recipient_person_id": None, "recipient_key": "person:per-ada"}, [], "its person is gone"),
     ],
-    ids=["app-removed", "chat-gone", "person-gone"],
+    ids=["app-removed", "chat-gone-while-claimed", "chat-deleted", "person-deleted"],
 )
-async def test_a_card_that_can_never_go_is_undeliverable(row_kw: dict[str, Any], conversations: list) -> None:
+async def test_a_card_that_can_never_go_is_undeliverable(row_kw: dict[str, Any], conversations: list, why: str) -> None:
+    """A deleted chat or person empties the card's column; the key it was queued under says which was deleted."""
     rig = _rig(_row(**row_kw), conversations=conversations, channel=_Channel(), enabled=True)
     assert await rig.sender.tick() == {"undeliverable": 1}
-    assert rig.cards.rows["qcard-000000000001"]["state"] == "undeliverable"
+    row = rig.cards.rows["qcard-000000000001"]
+    assert (row["state"], row["last_error"]) == ("undeliverable", why)
 
 
 async def test_a_card_past_its_expiry_is_never_sent() -> None:
@@ -506,7 +537,28 @@ async def test_the_outcome_of_a_send_that_worked_is_written_up_to_three_times_an
         assert (row["state"], row["attempt_id"]) == ("sending", channel.sent[0][3]), (
             "left with its attempt recorded, which the stale recovery fails rather than sending it again"
         )
-        assert await rig.sender.tick() == {}, "and it is not claimed again"
+
+
+async def test_an_outcome_that_never_wrote_is_logged_then_written_at_the_next_tick() -> None:
+    """The delivered message's id and conversation are logged, and kept: the next tick writes them before the stale
+    recovery looks, so the card keeps the message it is edited by, and is never sent again."""
+    channel = _Channel()
+    rig = _rig(_row(), conversations=[_personal()], channel=channel, enabled=True)
+    rig.cards.sent_failures = 3
+    with structlog.testing.capture_logs() as logs:
+        assert await rig.sender.tick() == {"unrecorded": 1}
+    (lost,) = [e for e in logs if e["event"] == "question_card_outcome_unrecorded"]
+    assert (lost["activity_id"], lost["conversation_ref"]) == ("msg-1", "chat-000000000001"), (
+        "the delivered message is named in the log"
+    )
+    with structlog.testing.capture_logs() as logs:
+        assert await rig.sender.tick() == {}, "nothing is claimed again"
+    row = rig.cards.rows["qcard-000000000001"]
+    assert (row["state"], row["activity_id"], row["conversation_ref"]) == ("sent", "msg-1", "chat-000000000001"), (
+        "the next tick wrote the outcome it kept"
+    )
+    assert any(e["event"] == "question_card_outcome_recorded_late" for e in logs)
+    assert len(channel.sent) == 1, "sent once"
 
 
 async def test_a_card_whose_handling_fails_is_a_failed_attempt_that_ends_after_an_hour() -> None:
@@ -570,3 +622,26 @@ def test_a_channel_is_told_each_card_s_id_and_answers_a_view_request() -> None:
     assert view.card_id == "qcard-000000000001"
     assert "ViewRequest" in str(inspect.signature(channel_mod.InteractiveChannel.parse_action).return_annotation)
     assert isinstance(_Channel(), channel_mod.InteractiveChannel), "the fake channel implements it"
+
+
+def test_the_interface_holds_what_steps_two_and_three_need() -> None:
+    """An inbound request that is none of the three; both of the platform's names for a presser; whether the platform
+    waits for a press's answer; and that answer, a view or a refusal."""
+    channel_mod, actions = core("channel"), core("actions")
+    annotation = str(inspect.signature(channel_mod.InteractiveChannel.parse_action).return_annotation)
+    assert "Ignored" in annotation, "a typed message or another member joining is neither a press nor an event"
+    assert channel_mod.Ignored(why="a typed message").why == "a typed message"
+    who = channel_mod.PlatformIdentity(kind="teams", value="aad-object-id", user_id="29:abc")
+    assert (who.value, who.user_id) == ("aad-object-id", "29:abc"), "the identity and the user id in the chat"
+    press = channel_mod.Action(
+        card_id="qcard-000000000001",
+        choice_id="merge",
+        actor=who,
+        delivery=channel_mod.Delivery(card_id="qcard-000000000001", address=None, message_id="m"),
+    )
+    assert press.synchronous is True, "a press is answered at once unless it came as the Submit fallback"
+    card = core("card").Card(title="Merged")
+    replies = (actions.ViewReply(card=card, view="answered"), actions.Refusal(text="you aren't one of the approvers"))
+    assert [type(r).__name__ for r in replies] == ["ViewReply", "Refusal"]
+    assert set(typing.get_args(actions.PressReply)) == {actions.ViewReply, actions.Refusal}
+    assert {"handle", "view_for"} <= set(dir(actions.CardActions))

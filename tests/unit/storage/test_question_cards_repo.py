@@ -204,30 +204,50 @@ async def test_a_card_a_stopped_sender_held_is_never_sent_twice(db_with_migratio
 
 
 async def test_the_live_set_is_as_the_repository_says(db_with_migrations: DatabasePool) -> None:
-    """Each state of a question card and of an information card: a second card of its subject to its recipient is
-    refused exactly while the repository's is_live says the first is live."""
+    """Each state a card can be in: a second card of its subject to its recipient is refused exactly while the
+    repository's is_live says the first is live."""
     repo_module = _module("embry0.storage.repositories.question_cards")
     db = db_with_migrations
     await _people(db)
     cards = _cards(db)
-    info = _module("embry0.interactive.builders.info")
-    builders = _module("embry0.interactive.builders")
     wrong: list[str] = []
-    for kind in ("pause", "info"):
-        for state in repo_module.STATES:
-            built = (
-                builders.build(
-                    info.AccountWaitNotice(job_id=f"j-{state}", repo="a/b", title="t", provider="p", reason="r")
-                )
-                if kind == "info"
-                else _built(f"j-{state}")
-            )
-            first = await cards.queue(built, channel="teams", recipient_person_id="per-ada")
-            await db.execute("UPDATE question_cards SET state = $2 WHERE id = $1", first, state)
-            second = await cards.queue(built, channel="teams", recipient_person_id="per-ada")
-            if (second is None) != repo_module.is_live(kind, state):
-                wrong.append(f"{kind}/{state}")
+    for state in repo_module.STATES:
+        first = await cards.queue(_built(f"j-{state}"), channel="teams", recipient_person_id="per-ada")
+        await db.execute("UPDATE question_cards SET state = $2 WHERE id = $1", first, state)
+        second = await cards.queue(_built(f"j-{state}"), channel="teams", recipient_person_id="per-ada")
+        if (second is None) != repo_module.is_live(state):
+            wrong.append(state)
     assert wrong == [], f"the index and is_live disagree on: {wrong}"
+
+
+async def test_a_dry_run_card_is_live_as_a_sent_one(db_with_migrations: DatabasePool) -> None:
+    """A dry run stores the card in place of sending it; queued again, its subject is not a second card, so a dry
+    run counts what a live run would send."""
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    first = await cards.queue(_built(), channel="teams", recipient_person_id="per-ada")
+    await cards.claim(now=datetime.now(UTC) + timedelta(seconds=1), limit=1)
+    await cards.dry_run(first, conversation_ref="chat-000000000001", now=NOW)
+    assert (await _state(db, first))["state"] == "dry_run"
+    assert await cards.queue(_built(), channel="teams", recipient_person_id="per-ada") is None, (
+        "a subject a dry run stored for ada is not queued for her a second time"
+    )
+
+
+async def test_a_personal_chat_is_reached_through_its_person(db_with_migrations: DatabasePool) -> None:
+    """A card for ada is keyed person:per-ada; one queued for her personal chat would be keyed chat:<ref>, a second
+    key for the same person, so it is refused."""
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    with pytest.raises(ValueError, match="reached through its person"):
+        await cards.queue(_built(), channel="teams", conversation_ref="chat-000000000001")
+    await db.execute(
+        "INSERT INTO chat_conversations (id, channel, kind, name, conversation_id, state) "
+        "VALUES ('chat-00000000000a', 'teams', 'group', 'room-a', '19:a@thread', 'active')"
+    )
+    assert await cards.queue(_built(), channel="teams", conversation_ref="chat-00000000000a"), "a group chat is"
 
 
 async def test_the_conversations_a_sender_reads_and_marks(db_with_migrations: DatabasePool) -> None:
@@ -337,31 +357,32 @@ async def test_deleting_people_or_chats_never_fails_on_their_cards(db_with_migra
     assert await db.fetchval("SELECT count(*) FROM question_cards WHERE state = 'queued'") == 4, "the cards stay"
 
 
-async def test_an_information_card_leaves_the_live_set_once_sent(db_with_migrations: DatabasePool) -> None:
-    """An information card has no button, so nothing ever answers it: once sent, the next notice about the same
-    subject to the same chat is a card of its own. A question card sent there is not."""
+async def test_one_notice_per_wait_episode(db_with_migrations: DatabasePool) -> None:
+    """An account wait's notice is about one park of its job: queued again for the same park it is not a second card,
+    even once sent; the job parked again is told again."""
     db = db_with_migrations
     await _people(db)
-    await db.execute(
-        "INSERT INTO chat_conversations (id, channel, kind, name, conversation_id, state) "
-        "VALUES ('chat-00000000000a', 'teams', 'group', 'room-a', '19:a@thread', 'active')"
-    )
     cards = _cards(db)
     builders = _module("embry0.interactive.builders")
     info = _module("embry0.interactive.builders.info")
-    notice = builders.build(
-        info.AccountWaitNotice(job_id="job-1", repo="acme/widgets", title="Fix", provider="Claude", reason="rate")
+
+    def notice(parked: datetime) -> Any:
+        return builders.build(
+            info.AccountWaitNotice(
+                job_id="job-1", repo="acme/widgets", title="Fix", provider="Claude", reason="local_busy", since=parked
+            )
+        )
+
+    first_park, second_park = NOW, NOW + timedelta(minutes=7)
+    first = await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada")
+    assert await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada") is None, (
+        "one park, one card, while it waits to be sent"
     )
-    first = await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a")
-    assert await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a") is None, (
-        "while the first notice waits to be sent it is the live one"
+    await _delivered(cards, first, "chat-000000000001")
+    assert await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada") is None, (
+        "one park, one card, once it was sent too"
     )
-    await _delivered(cards, first, "chat-00000000000a")
-    assert await cards.queue(notice, channel="teams", conversation_ref="chat-00000000000a"), (
-        "a sent information card is not live: the next notice about the same job is sent"
+    assert await cards.queue(notice(second_park), channel="teams", recipient_person_id="per-ada"), (
+        "the job parked again is told again"
     )
-    question = await cards.queue(_built(), channel="teams", conversation_ref="chat-00000000000a")
-    await _delivered(cards, question, "chat-00000000000a")
-    assert await cards.queue(_built(), channel="teams", conversation_ref="chat-00000000000a") is None, (
-        "a sent question card stays live until it is answered or ends"
-    )
+    assert await db.fetchval("SELECT count(*) FROM question_cards WHERE subject_kind = 'info'") == 2

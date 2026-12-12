@@ -5404,8 +5404,11 @@ deliverable under an "Assumptions" heading.$seed$
         # records its conversation; a deleted person or chat sets them NULL),
         # so a key built on them would let a sent card's subject be queued
         # again, and make a person's delete collide two cards into one key.
-        # An information card has no button, so once sent it leaves the live
-        # set: the next notice about its subject is a card of its own.
+        # A dry run's card is live as a sent one is, so a dry run counts what
+        # would be sent. An information card's subject names its episode
+        # (an account wait's job and when it was parked), so one is sent per
+        # episode. Each column that references another row is indexed, so a
+        # delete of a person, a chat or a card reads only its own cards.
         """
         CREATE TABLE IF NOT EXISTS question_cards (
             id                    TEXT PRIMARY KEY CHECK (id ~ '^qcard-[0-9a-f]{12}$'),
@@ -5446,7 +5449,15 @@ deliverable under an "Assumptions" heading.$seed$
         );
         CREATE UNIQUE INDEX IF NOT EXISTS uq_question_cards_live
             ON question_cards (subject_kind, subject_id, recipient_key)
-            WHERE state IN ('queued', 'sending') OR (state IN ('sent', 'answered') AND subject_kind <> 'info');
+            WHERE state IN ('queued', 'sending', 'sent', 'answered', 'dry_run');
+        CREATE INDEX IF NOT EXISTS idx_question_cards_recipient_person ON question_cards (recipient_person_id)
+            WHERE recipient_person_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_conversation ON question_cards (conversation_ref)
+            WHERE conversation_ref IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_answered_by ON question_cards (answered_by_person_id)
+            WHERE answered_by_person_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_question_cards_reminder_of ON question_cards (reminder_of)
+            WHERE reminder_of IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_question_cards_due ON question_cards (next_attempt_at, created_at)
             WHERE state = 'queued';
         CREATE INDEX IF NOT EXISTS idx_question_cards_subject ON question_cards (subject_kind, subject_id);

@@ -9,7 +9,9 @@ records what became of it.
 One card per subject and recipient is live at a time (:func:`is_live`). The
 recipient is ``recipient_key``, written once at enqueue: ``person:<id>`` or
 ``chat:<ref>``. The columns a send or a delete changes later
-(``conversation_ref``, ``recipient_person_id``) are not part of the key.
+(``conversation_ref``, ``recipient_person_id``) are not part of the key. A
+person is reached through their personal chat, so a card for one is queued
+for the person, never for that chat: one person has one key.
 """
 
 from __future__ import annotations
@@ -24,14 +26,12 @@ import asyncpg
 from embry0.interactive.builders import BuiltCard
 from embry0.storage.database import DatabasePool
 
-#: The states a question card is live in: waiting to be sent, being sent, sent and waiting for a press, or pressed
-#: and being applied.
-LIVE_STATES: Final = ("queued", "sending", "sent", "answered")
-#: The states an information card is live in: it has no button, so once sent nothing is left to do with it.
-INFO_LIVE_STATES: Final = ("queued", "sending")
+#: The states a card is live in: waiting to be sent, being sent, sent and waiting for a press, pressed and being
+#: applied, or stored by a dry run in place of a send, so a dry run counts what a live run would send.
+LIVE_STATES: Final = ("queued", "sending", "sent", "answered", "dry_run")
 #: ``uq_question_cards_live``'s predicate, as migration 168 writes it: an INSERT ... ON CONFLICT names it to use the
 #: index, so the two must say the same.
-LIVE_SQL: Final = "state IN ('queued', 'sending') OR (state IN ('sent', 'answered') AND subject_kind <> 'info')"
+LIVE_SQL: Final = "state IN ('queued', 'sending', 'sent', 'answered', 'dry_run')"
 #: Every state a card can be in (``question_cards.state``).
 STATES: Final = (
     *LIVE_STATES,
@@ -44,7 +44,6 @@ STATES: Final = (
     "refused",
     "undeliverable",
     "failed",
-    "dry_run",
 )
 #: The states the sender ends a card it could not send in.
 UNSENT_ENDS: Final = ("expired", "undeliverable", "failed")
@@ -56,9 +55,9 @@ OUTCOME_UNKNOWN: Final = (
 SENDER_STOPPED: Final = "its sender stopped while handling it"
 
 
-def is_live(subject_kind: str, state: str) -> bool:
-    """Whether a card of ``subject_kind`` in ``state`` is its subject's live card for its recipient."""
-    return state in (INFO_LIVE_STATES if subject_kind == "info" else LIVE_STATES)
+def is_live(state: str) -> bool:
+    """Whether a card in ``state`` is its subject's live card for its recipient."""
+    return state in LIVE_STATES
 
 
 def recipient_key(*, person_id: str | None, conversation_ref: str | None) -> str:
@@ -90,9 +89,15 @@ class QuestionCardsRepository:
         """Write ``built`` as a queued card, due now; its id, or None when its subject's live card goes to the same
         recipient already.
 
-        ``conn`` writes it in the caller's transaction, so it commits, or not, with the subject's change.
+        ``conn`` writes it in the caller's transaction, so it commits, or not, with the subject's change. A
+        personal chat is refused: its card is queued for its person, so one person has one key.
         """
         key = recipient_key(person_id=recipient_person_id, conversation_ref=conversation_ref)
+        if conversation_ref is not None:
+            reader: Any = conn if conn is not None else self._db
+            kind = await reader.fetchval("SELECT kind FROM chat_conversations WHERE id = $1", conversation_ref)
+            if kind == "personal":
+                raise ValueError("a personal chat is reached through its person: queue the card for the person")
         card_id = new_card_id()
         sql = f"""
             INSERT INTO question_cards (
@@ -207,8 +212,9 @@ class QuestionCardsRepository:
             "requeued": _count(requeued),
         }
 
-    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> None:
-        await self._db.execute(
+    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> bool:
+        """Record a send that worked; False when the card was not being sent any more (another sender ended it)."""
+        status = await self._db.execute(
             """
             UPDATE question_cards
                SET state = 'sent', conversation_ref = $2, activity_id = $3, sent_at = $4, attempt_id = NULL,
@@ -220,6 +226,7 @@ class QuestionCardsRepository:
             activity_id,
             now,
         )
+        return status.endswith(" 1")
 
     async def dry_run(self, card_id: str, *, conversation_ref: str | None, now: datetime) -> None:
         """Stored as built and never sent: ``conversation_ref`` is where it would have gone, when that was known."""

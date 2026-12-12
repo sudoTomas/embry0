@@ -26,10 +26,13 @@ jitter, from 10 seconds up to 10 minutes, or after the wait the platform
 named; an hour of failures fails the card. A card the platform finds too
 large is sent once more without its images and with a shorter body. A card
 whose handling fails before any send counts as a failed attempt, so it ends
-too. After a send that worked, the write of its outcome is tried 3 times. A
-card a sender claimed and left for 10 minutes (it stopped) is failed if its
-send was under way, since the send may have reached the chat, and otherwise
-goes back in the queue as a failed attempt.
+too. After a send that worked, the write of its outcome is tried 3 times; if
+none lands, the sender keeps the message's id and its conversation, logs
+them, and writes them at the start of each tick until one does, before the
+stale recovery looks at the card. A card a sender claimed and left for 10
+minutes (it stopped, and with it what it kept) is failed if its send was
+under way, since the send may have reached the chat, and otherwise goes back
+in the queue as a failed attempt.
 
 While ``enabled`` is false a tick sends nothing, and queued cards wait.
 """
@@ -93,7 +96,7 @@ class _Cards(Protocol):
     async def claim(self, *, now: datetime, limit: int) -> list[dict[str, Any]]: ...
     async def recover_stale(self, *, before: datetime, now: datetime, fail_before: datetime) -> dict[str, int]: ...
     async def begin_attempt(self, card_id: str, *, attempt_id: str, now: datetime) -> bool: ...
-    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> None: ...
+    async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> bool: ...
     async def dry_run(self, card_id: str, *, conversation_ref: str | None, now: datetime) -> None: ...
     async def failed_attempt(self, card_id: str, *, error: str, retry_at: datetime, now: datetime) -> None: ...
     async def wait(self, card_id: str, *, why: str, until: datetime, now: datetime) -> None: ...
@@ -138,6 +141,8 @@ class CardSender:
     send_timeout: timedelta = SEND_TIMEOUT
     _enabled: bool | None = field(default=None, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    #: By card: a send that worked whose outcome no write has recorded yet, as (conversation_ref, message id).
+    _unrecorded: dict[str, tuple[str, str]] = field(default_factory=dict, init=False, repr=False)
 
     async def enqueue(
         self,
@@ -195,6 +200,7 @@ class CardSender:
         done: dict[str, int] = {}
         if not section.enabled:
             return done
+        await self._record_late()
         now = self.clock()
         stale = await self.cards.recover_stale(before=now - SENDING_LEASE, now=now, fail_before=now - FAIL_AFTER)
         if any(stale.values()):
@@ -302,8 +308,10 @@ class CardSender:
         return await self._record_sent(card_id, address, delivery)
 
     async def _record_sent(self, card_id: str, address: Address, delivery: Delivery) -> str:
-        """Write a send that worked. A write that fails is tried again; one that never lands leaves the attempt
-        recorded with no outcome, which the stale recovery fails rather than sending the card again."""
+        """Write a send that worked. A write that fails is tried again; when none lands, the sender keeps the
+        message's id and conversation and writes them at its next tick (:meth:`_record_late`), so the card keeps the
+        message it is edited by. Only a sender that stops before then leaves the attempt with no outcome, which the
+        stale recovery fails rather than sending the card again."""
         for attempt in range(1, OUTCOME_WRITE_TRIES + 1):
             try:
                 await self.cards.sent(
@@ -312,15 +320,35 @@ class CardSender:
                     activity_id=delivery.message_id,
                     now=self.clock(),
                 )
-            except Exception:  # noqa: BLE001 - tried again, then left to the stale recovery
+            except Exception:  # noqa: BLE001 - tried again, then kept for the next tick
                 logger.warning("question_card_outcome_write_failed", card_id=card_id, attempt=attempt, exc_info=True)
                 if attempt < OUTCOME_WRITE_TRIES:
                     await self.sleep(OUTCOME_WRITE_PAUSE.total_seconds())
                 continue
             logger.info("question_card_sent", card_id=card_id, channel=address.channel)
             return "sent"
-        logger.error("question_card_outcome_unrecorded", card_id=card_id, reason="sent, but its outcome never wrote")
+        self._unrecorded[card_id] = (address.conversation_ref, delivery.message_id)
+        logger.error(
+            "question_card_outcome_unrecorded",
+            card_id=card_id,
+            conversation_ref=address.conversation_ref,
+            activity_id=delivery.message_id,
+            reason="sent, but its outcome never wrote; written again at the next tick",
+        )
         return "unrecorded"
+
+    async def _record_late(self) -> None:
+        """Write each kept outcome of a send that worked, before the stale recovery could fail its card."""
+        for card_id, (conversation_ref, activity_id) in list(self._unrecorded.items()):
+            try:
+                recorded = await self.cards.sent(
+                    card_id, conversation_ref=conversation_ref, activity_id=activity_id, now=self.clock()
+                )
+            except Exception:  # noqa: BLE001 - kept for the next tick
+                logger.warning("question_card_outcome_write_failed", card_id=card_id, exc_info=True)
+                continue
+            del self._unrecorded[card_id]
+            logger.info("question_card_outcome_recorded_late", card_id=card_id, recorded=recorded)
 
     async def _retry(self, row: Mapping[str, Any], exc: Exception) -> str:
         card_id = str(row["id"])
@@ -358,7 +386,9 @@ class CardSender:
             if found is None:
                 return _Where(None, f"the person has no {channel} conversation with the bot yet")
         else:
-            return _Where(None, "its person is gone", final=True)
+            # Its person or its chat was deleted: the key it was queued under says which.
+            gone = "chat" if str(row.get("recipient_key") or "").startswith("chat:") else "person"
+            return _Where(None, f"its {gone} is gone", final=True)
         state = str(found["state"])
         if state in ("removed", "uninstalled_by_user"):
             return _Where(None, f"the conversation is {state.replace('_', ' ')}", final=True)

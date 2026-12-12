@@ -165,19 +165,28 @@ Non-goals:
       capabilities: Capabilities                  # max_options, note, images, group_views, edit, max_view_users
       async def send(self, card: Card, to: Address, *, card_id: str, attempt_id: str) -> Delivery
       async def update(self, delivery: Delivery, card: Card, view: str) -> None   # edit in place
-      def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent   # inbound, after auth
+      def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent | Ignored
   ```
 
   - **Ids.** `send` is told the card's id, which each button's data carries back (7.5) and which the card's image
-    tokens are minted for (section 11), and the attempt's id, which a platform that takes a client key for a
-    message can be given. A `Delivery` is the card's id, its `Address` and the platform's message id, so `update`
-    knows the card too.
-  - An `Action` is a card id, an optional item id, a choice id, a note, the actor's platform identity (kind and
-    value), and the delivery it came from.
+    tokens are minted for (section 11), and the attempt's id. Each attempt has an id of its own, and a retry is a new
+    attempt: a platform that takes a client key for a message can be given it, so a request the adapter repeats
+    within one attempt is one message. A `Delivery` is the card's id, its `Address` and the platform's message id,
+    so `update` knows the card too.
+  - An `Action` is a card id, an optional item id, a choice id, a note, the actor's platform identity, the delivery
+    it came from, and whether the platform waits for the answer (`synchronous`): Teams' `adaptiveCard/action`
+    invoke does, the `Action.Submit` fallback, a plain message, does not (7.5).
+  - A `PlatformIdentity` carries both of the platform's names for a person: the identity a person holds (`kind`,
+    `value`: `teams` and `from.aadObjectId`, section 9) and the platform's own user id in the conversation
+    (`user_id`: Teams' `29:` id, `from.id`), which group views name and `chat_conversations.platform_user_id`
+    keeps.
   - A `ViewRequest` is a group chat asking for one person's own view of a card (the `embry0.view` refresh, 7.5): the
     card id, the person's platform identity and the delivery. It is answered with that person's view; nothing is
     applied.
   - A `ChannelEvent` covers installs, removals, and the bot being added to or removed from a chat.
+  - Anything else (a typed message, another member joining, an invoke of another name) is `Ignored`, with why.
+  - `CardActions` answers a press with a `PressReply`: the card as the presser now sees it (`ViewReply`) or a
+    `Refusal` in words, and a `ViewRequest` with a `ViewReply` (`embry0/interactive/actions.py`).
   - An `Address` whose `view_users` is empty names no approvers, so everyone in a group sees the buttons. A card
     that names approvers none of whom can be reached is never sent: it waits (section 12).
 - **Teams** (`embry0/interactive/teams/`) consists of five parts:
@@ -260,6 +269,12 @@ These have no buttons and use the `info`, `success`, `warning` or `attention` le
 - an account-wait pause;
 - "your answer could not be applied", when it cannot be shown in the card itself.
 
+A notice's subject names its episode, so each recipient gets one card per episode:
+- An account wait's subject is `<job>:<since>`, the job and when it was parked (`account_wait.since`). A job parked
+  again is a new episode, so it is told again; one park is never told twice. A park with no `since` (a re-park for
+  the proxies, `REENROLL_RETRY`) is no account wait and gets no notice.
+- An answer not applied is about the card whose answer it was (`not-applied:<card>`).
+
 ### 5.6 Not carded
 
 - **Watcher drafts** reach people as offers, because a case is an offered decision.
@@ -297,7 +312,7 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
 | `enabled` | false | deployment | Master switch. While false nothing is sent; live cards are still kept true (edited on expiry or supersession). |
-| `dry_run` | false | deployment | Build, render and store each card, and log its id, kind, subject and counts (never its text or its recipient). Send nothing. |
+| `dry_run` | false | deployment | Build, render and store each card, and log its id, kind, subject and counts (never its text or its recipient). Send nothing. A card stored so is live as a sent one is, so a dry run counts what a live run would send; turning it off cards new subjects, not those already stored. |
 | `channels` | `[teams]` | deployment | The interactive channels to use, in order of preference per person. |
 | `agent_questions` | false | all | Card each blocking `ask_user` question. |
 | `pauses` | false | all | Card each pause. |
@@ -507,8 +522,11 @@ permission allows, on the person's next card.
 1. verifies the request (7.2);
 2. parses the `Action`;
 3. calls `CardActions` (section 8), which applies the answer;
-4. responds 200 with `{statusCode: 200, type: "application/vnd.microsoft.card.adaptive", value: <view>}`. The card
-   changes in place for the presser.
+4. responds 200 with `{statusCode: 200, type: "application/vnd.microsoft.card.adaptive", value: <view>}`, the
+   `ViewReply` rendered. The card changes in place for the presser.
+
+The `Action.Submit` fallback arrives as a plain message, which takes no answer (`Action.synchronous` is false):
+what it changed is shown by editing the card (`update`), and a refusal is sent as a message.
 
 A refusal, such as "you aren't one of the approvers", answers with `type: "application/vnd.microsoft.activity.message"`.
 The presser sees the text and the card keeps its buttons.
@@ -579,6 +597,8 @@ of its cards.
 - A Teams presser is identified by `from.aadObjectId` (their Entra object id). embry0 stores it as a
   `person_identities` row of kind `teams` (a kind the people spec already defines), value = the object id, with the
   UPN kept beside it for installs.
+- The press also names the user's `29:` id (`from.id`). The channel hands both on (`PlatformIdentity.value` and
+  `user_id`): the object id maps the presser to a person, the `29:` id is what a group card's per-person views name.
 - **When an install event, or a press, names an object id no person holds:**
   1. embry0 reads the user's `email` and `userPrincipalName` with the Connector's member lookup (7.3). No Graph
      permission is needed.
@@ -623,7 +643,11 @@ the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the t
 | `created_at`, `updated_at` | |
 
 A partial unique index on `(subject_kind, subject_id, recipient_key)` covers the live states: `queued`, `sending`,
-`sent` and `answered`, and for an information card only `queued` and `sending`, since nothing answers it once sent.
+`sent`, `answered` and `dry_run` (a dry run's card stands for a sent one). An information card's subject names its
+episode (5.5), so it needs no exception: one card per episode. A personal chat is never a card's recipient: its card
+is queued for its person (`person:<id>`), so one person has one key. Each column that references another row
+(`recipient_person_id`, `conversation_ref`, `answered_by_person_id`, `reminder_of`) is indexed, so deleting a
+person, a chat or a card reads only its own cards.
 The key is never built from `recipient_person_id` or `conversation_ref`: a send records its conversation, and
 deleting a person or a chat sets them NULL, so a key built on them would let a sent card's subject be queued again
 and make such a delete fail on two cards with one key.
@@ -698,9 +722,12 @@ person holds.
   jitter that takes up to half of each wait off; a wait the platform names (`Retry-After`) is honoured, up to an
   hour. After an hour of failed attempts the card goes `failed` and is counted. The delivery state, attempts and last
   error are on the card row and shown on the dashboard.
-- **Never twice:** after a send that worked, its outcome is written up to 3 times, a second apart. A card a sender
-  claimed and left for 10 minutes (it stopped) is `failed` when its send was under way, since it may have reached the
-  chat, and otherwise goes back in the queue as a failed attempt.
+- **Never twice:** after a send that worked, its outcome is written up to 3 times, a second apart. When none
+  lands, the sender keeps the message's id and its conversation, logs both, and writes them at the start of each
+  tick until one does, before the stale recovery looks at the card, so the card keeps the message it is edited by.
+  A card a sender claimed and left for 10 minutes (it stopped, and with it what it kept) is `failed` when its send
+  was under way, since it may have reached the chat, and otherwise goes back in the queue as a failed attempt. A
+  card failed so may have been delivered: its subject queued again gives its recipient a second card.
 - **Waiting:** a card with no conversation yet, no channel set up, or named approvers none of whom can be reached is
   looked at again every 10 minutes, without a failed attempt. A group card's approvers who can be reached see their
   own view; the others see the base view.
@@ -828,7 +855,9 @@ These are seeded at zero per tier and channel at start-up, so each series exists
 - `embry0_asks_due_unsent` (gauge): asks due and not sent
 
 **Alerts** live in `infra/prometheus/question-cards.rules.yml`. Each is shown firing with its threshold relaxed:
-- **Sends failing:** more than 15 minutes of `outcome="failed"`.
+- **Sends failing:** more than 15 minutes of `outcome="failed"`. `failed` counts every card the sender fails,
+  those the stale recovery fails included (a send whose outcome is unknown, an hour of a stopped sender's
+  attempts), not only the recovery's aggregate `question_cards_recovered` warning.
 - **Token acquisition failing:** any `embry0_teams_token_failures_total` increase over 10 minutes.
 - **Install configuration fault:** any `config_fault`.
 - **A blocking card waiting:** pending for more than 24 hours.

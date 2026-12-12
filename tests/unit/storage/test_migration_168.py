@@ -1,7 +1,7 @@
 """Migration 168: ``question_cards``, the outbox and record of every question card (spec 2026-12-10, section 10).
 
-One card is live per subject and recipient: queued, sending, sent or
-answered, and an information card only until it is sent. The recipient is
+One card is live per subject and recipient: queued, sending, sent, answered,
+or stored by a dry run in place of a send. The recipient is
 ``recipient_key``, written once at enqueue, so a send that records its
 conversation, or a delete that empties a card's person or chat, never makes
 a second live card or two cards with one key. Once a card ends, another may
@@ -87,14 +87,43 @@ async def test_one_live_card_per_subject_and_recipient(db_with_migrations: Datab
     await _card(db, "qcard-000000000006", reminder_of="qcard-000000000001")
 
 
-async def test_an_information_card_is_live_only_until_it_is_sent(db_with_migrations: DatabasePool) -> None:
+async def test_a_dry_run_or_a_sent_notice_stays_live(db_with_migrations: DatabasePool) -> None:
+    """A dry run's card stands for a sent one, and an information card's subject is its episode: both stay live."""
     db = db_with_migrations
     await _setup(db)
-    await _card(db, "qcard-000000000011", subject_kind="info")
-    with pytest.raises(asyncpg.UniqueViolationError):
-        await _card(db, "qcard-000000000012", subject_kind="info")
+    await _card(db, "qcard-000000000011", subject_kind="info", subject_id="job-1:2026-12-10T09:00:00+00:00")
     await db.execute("UPDATE question_cards SET state = 'sent' WHERE id = 'qcard-000000000011'")
-    await _card(db, "qcard-000000000012", subject_kind="info")
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _card(db, "qcard-000000000012", subject_kind="info", subject_id="job-1:2026-12-10T09:00:00+00:00")
+    await _card(db, "qcard-000000000013", subject_id="job-dry")
+    await db.execute("UPDATE question_cards SET state = 'dry_run' WHERE id = 'qcard-000000000013'")
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await _card(db, "qcard-000000000014", subject_id="job-dry")
+
+
+async def test_every_reference_to_another_row_is_indexed(db_with_migrations: DatabasePool) -> None:
+    """Deleting a person, a chat or a card looks up the cards that reference it: each referencing column leads an
+    index, so the delete reads only those cards, never the whole history."""
+    db = db_with_migrations
+    await _setup(db)
+    rows = await db.fetch(
+        """
+        SELECT a.attname AS column_name,
+               EXISTS (
+                   SELECT 1 FROM pg_index i
+                    WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1]
+               ) AS indexed
+          FROM pg_constraint c
+          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+         WHERE c.conrelid = 'question_cards'::regclass AND c.contype = 'f'
+         ORDER BY 1
+        """
+    )
+    found = {r["column_name"]: r["indexed"] for r in rows}
+    assert set(found) == {"answered_by_person_id", "conversation_ref", "recipient_person_id", "reminder_of"}, found
+    assert [column for column, indexed in found.items() if not indexed] == [], (
+        f"columns referencing another row with no index leading with them: {found}"
+    )
 
 
 async def test_a_card_s_values_are_checked(db_with_migrations: DatabasePool) -> None:

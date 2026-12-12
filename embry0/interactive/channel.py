@@ -6,14 +6,18 @@ is an :class:`Action`; a group chat asking for one person's own view of a
 card (the approvers' buttons, Teams' ``embry0.view`` refresh) is a
 :class:`ViewRequest`; and anything else the platform tells the bot (an
 install, a removal, the bot added to or removed from a chat) is a
-:class:`ChannelEvent`. The platform's adapter turns its own requests into
-these, after its own authentication (:class:`VerifiedRequest`).
+:class:`ChannelEvent`. Anything else (a typed message, another member
+joining, an invoke of another name) is :class:`Ignored`. The platform's
+adapter turns its own requests into these, after its own authentication
+(:class:`VerifiedRequest`). What answering a press gives back is
+:mod:`embry0.interactive.actions`.
 
 Every send names the card's id, which the platform's card data carries back
 on a press (``{card: <id>, choice: <id>}``) and which a card's image tokens
-are minted for, and the attempt's id, the same for nothing else: a platform
-that takes a client key for a message can be given it, so a send repeated
-under one attempt is one message.
+are minted for, and the attempt's id. Each attempt has an id of its own, and
+a retry is a new attempt: a platform that takes a client key for a message
+can be given it, so a request the adapter repeats within one attempt is one
+message.
 
 A send that fails raises one of the :class:`ChannelError` kinds, so the
 outbox (:mod:`embry0.interactive.sender`) decides what happens next without
@@ -84,10 +88,17 @@ class Delivery:
 
 @dataclass(frozen=True)
 class PlatformIdentity:
-    """Who did something, as the platform names them: its identity kind (``teams``) and the value."""
+    """Who did something, as the platform names them.
+
+    ``kind`` and ``value`` are the identity a person holds (``person_identities``): for Teams, ``teams`` and the
+    Entra object id (``from.aadObjectId``), which maps the presser to a person (spec section 9). ``user_id`` is the
+    platform's own id of the user in this conversation (Teams' ``29:`` id, ``from.id``), which a group card's
+    per-person views name and ``chat_conversations.platform_user_id`` keeps.
+    """
 
     kind: str
     value: str
+    user_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,10 @@ class Action:
     delivery: Delivery
     item_id: str | None = None
     note: str = ""
+    #: Whether the platform waits for the answer to this press, to show it in the card at once (Teams'
+    #: ``adaptiveCard/action`` invoke). A press that came as a plain message (the ``Action.Submit`` fallback) gets no
+    #: reply: what it changed is shown by editing the card (``update``).
+    synchronous: bool = True
 
 
 @dataclass(frozen=True)
@@ -124,6 +139,14 @@ class ChannelEvent:
     actor: PlatformIdentity | None = None
     #: An install the platform made without the person opening the app (no welcome is sent for it).
     background: bool = False
+
+
+@dataclass(frozen=True)
+class Ignored:
+    """A request that is no press, no view request and no event the core acts on: a typed message, another member
+    joining a chat, an invoke of another name. ``why`` says which, for the log."""
+
+    why: str
 
 
 @dataclass(frozen=True)
@@ -182,6 +205,7 @@ class InteractiveChannel(Protocol):
         """Edit the card ``delivery`` names (its ``card_id``, its message) in place, to show ``card`` as ``view``."""
         ...
 
-    def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent:
-        """What a person did, from a request the adapter verified."""
+    def parse_action(self, request: VerifiedRequest) -> Action | ViewRequest | ChannelEvent | Ignored:
+        """What a person did, from a request the adapter verified; :class:`Ignored` for anything the core does not
+        act on."""
         ...
