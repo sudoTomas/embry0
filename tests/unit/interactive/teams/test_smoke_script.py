@@ -1,0 +1,109 @@
+"""The smoke script docs/teams.md gives operators runs, against fakes, as the doc says it does.
+
+An operator runs it on a development tenant, where no test can; this runs
+the very block the doc holds, so a rename in the code it calls fails here
+rather than on the operator's tenant.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from tests.unit.interactive.teams import teams
+
+DOC = Path(__file__).resolve().parents[4] / "docs" / "teams.md"
+MARKER = "<!-- teams-smoke-script:"
+ROW = {
+    "id": "chat-0123456789ab",
+    "kind": "personal",
+    "conversation_id": "a:1PersonalChat",
+    "service_url": "https://smba.trafficmanager.net/emea/",
+    "tenant_id": "11111111-2222-3333-4444-555555555555",
+}
+
+
+def _script() -> dict[str, Any]:
+    text = DOC.read_text() if DOC.exists() else ""
+    assert MARKER in text, "docs/teams.md holds the smoke script after its marker"
+    block = re.search(r"```python\n(.*?)```", text[text.index(MARKER) :], re.S)
+    assert block is not None, "the marker is followed by a python block"
+    namespace: dict[str, Any] = {"__name__": "teams_smoke"}
+    exec(compile(block.group(1), str(DOC), "exec"), namespace)
+    return namespace
+
+
+class _Connector:
+    def __init__(self) -> None:
+        self.sent: list[tuple[Any, ...]] = []
+        self.updated: list[tuple[Any, ...]] = []
+
+    async def send(self, *args: Any) -> str:
+        self.sent.append(args)
+        return "1:smoke"
+
+    async def update(self, *args: Any) -> None:
+        self.updated.append(args)
+
+
+def _opened(connector: _Connector, *, installed: str = "requested") -> Any:
+    async def get(ref: str) -> dict[str, Any]:
+        assert ref == ROW["id"]
+        return dict(ROW)
+
+    async def fetch(query: str) -> list[dict[str, Any]]:
+        assert "FROM chat_conversations" in query
+        return [dict(ROW, state="active", name=None, platform_user_id="29:1Pat", updated_at=None)]
+
+    async def install(user: str) -> str:
+        return installed
+
+    closed: list[bool] = []
+
+    async def aclose() -> None:
+        closed.append(True)
+
+    return SimpleNamespace(
+        teams=SimpleNamespace(channel=teams("channel").TeamsChannel(connector), graph=SimpleNamespace(install=install)),
+        conversations=SimpleNamespace(get=get),
+        db=SimpleNamespace(fetch=fetch),
+        aclose=aclose,
+        closed=closed,
+    )
+
+
+async def test_send_and_answered_send_the_card_and_edit_it(capsys: pytest.CaptureFixture[str]) -> None:
+    script = _script()
+    connector = _Connector()
+    opened = _opened(connector)
+    await script["main"]("send", ROW["id"], opened=opened)
+    ((service_url, conversation, activity),) = connector.sent
+    assert (service_url, conversation) == (ROW["service_url"], ROW["conversation_id"])
+    content = activity["attachments"][0]["content"]
+    assert content == teams("renderer").render_open(script["CARD"], card_id="smoke-test")
+    assert "1:smoke" in capsys.readouterr().out
+    await script["main"]("answered", ROW["id"], "1:smoke", opened=opened)
+    ((_, _, message_id, edited),) = connector.updated
+    assert message_id == "1:smoke"
+    assert edited["attachments"][0]["content"] == teams("renderer").render_view(
+        script["CARD"], "answered", card_id="smoke-test"
+    )
+    assert opened.closed == [True, True], "each run closes what it opened"
+
+
+async def test_status_and_install_print_what_they_found(capsys: pytest.CaptureFixture[str]) -> None:
+    script = _script()
+    await script["main"]("status", opened=_opened(_Connector()))
+    assert "chat-0123456789ab personal active - 29:1Pat" in capsys.readouterr().out
+    await script["main"]("install", "pat@example.com", opened=_opened(_Connector(), installed="installed"))
+    assert capsys.readouterr().out.strip() == "installed"
+
+
+async def test_an_unknown_verb_prints_the_usage() -> None:
+    with pytest.raises(SystemExit) as stopped:
+        await _script()["main"]("nonsense", opened=_opened(_Connector()))
+    assert "status | send CHAT" in str(stopped.value.code)

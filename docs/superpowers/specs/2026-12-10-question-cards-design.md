@@ -369,13 +369,14 @@ retired keys.
    permission is needed.
 
 **`embry0 teams manifest --out embry0-teams.zip`** (CLI) generates the app package from the configuration:
-- `manifest.json` at the schema version the generator was tested against (1.2x, pinned in code);
+- `manifest.json` at the schema version the generator was checked against (1.30, pinned in code), with the app id as
+  its `id`;
 - `bots[0].botId` = the app id, with scopes `personal` and `groupChat`, `supportsFiles: false`;
 - `validDomains` = the bot hostname;
 - `webApplicationInfo` = `{id: app id, resource: api://<bot hostname>/<app id>}`, which the self-installation
   permission requires;
 - the name and descriptions from configuration;
-- the two icons.
+- the two icons, drawn by the generator with no image library.
 
 The operator uploads the package to the organization's app catalog, then records the catalog id embry0 needs for
 installs (section 7.4).
