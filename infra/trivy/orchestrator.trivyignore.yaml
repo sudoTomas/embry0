@@ -34,4 +34,4 @@ vulnerabilities:
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
     statement: compose v5.8.1, the QA image's release, links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-12); removed by a compose release that links >= 0.62.0
-    expired_at: 2026-12-26
+    expired_at: 2026-12-29
