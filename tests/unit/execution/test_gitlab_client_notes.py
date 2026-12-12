@@ -296,6 +296,7 @@ RAW_SENDS = {
     ("embry0/notifications/telegram.py", "send_message"): "Telegram's bot API",
     ("embry0/interactive/teams/connector.py", "token"): "the Microsoft identity platform's token endpoint (Teams bot)",
     ("embry0/interactive/teams/connector.py", "_call"): "the Bot Connector service (Teams bot)",
+    ("embry0/interactive/teams/installer.py", "_call"): "Microsoft Graph, the Teams app's own installation",
     ("embry0/notifications/telegram.py", "edit_message_answered"): "Telegram's bot API",
     ("embry0/notifications/telegram.py", "register_webhook"): "Telegram's bot API",
     ("embry0/api/v1/telegram.py", "telegram_callback"): "Telegram's bot API",

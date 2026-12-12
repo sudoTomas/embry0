@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final
 
 from embry0.storage.database import DatabasePool
@@ -172,3 +172,30 @@ class ChatConversationsRepository:
             now,
         )
         return str(status).endswith(" 1")
+
+    async def claim_install(
+        self, person_id: str, *, channel: str, now: datetime, every: timedelta
+    ) -> dict[str, Any] | None:
+        """``person_id``'s personal conversation, ``installing`` and stamped ``now``, when embry0 may ask for its app
+        to be installed for them: they have none yet, or theirs is still ``installing`` and was last asked for at
+        least ``every`` ago. None otherwise: it is active, they removed the app, or it was asked for too lately."""
+        row = await self._db.fetchrow(
+            """
+            INSERT INTO chat_conversations
+                   (id, channel, kind, person_id, state, install_attempted_at, created_at, updated_at)
+            VALUES ($1, $2, 'personal', $3, 'installing', $4, $4, $4)
+            ON CONFLICT (channel, person_id) WHERE kind = 'personal' AND person_id IS NOT NULL DO UPDATE
+               SET install_attempted_at = EXCLUDED.install_attempted_at,
+                   updated_at = EXCLUDED.updated_at
+             WHERE chat_conversations.state = 'installing'
+               AND (chat_conversations.install_attempted_at IS NULL
+                    OR chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $5::interval)
+            RETURNING *
+            """,
+            new_conversation_ref(),
+            channel,
+            person_id,
+            now,
+            every,
+        )
+        return dict(row) if row else None
