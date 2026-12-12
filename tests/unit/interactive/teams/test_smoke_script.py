@@ -21,6 +21,7 @@ MARKER = "<!-- teams-smoke-script:"
 ROW = {
     "id": "chat-0123456789ab",
     "kind": "personal",
+    "state": "active",
     "conversation_id": "a:1PersonalChat",
     "service_url": "https://smba.trafficmanager.net/emea/",
     "tenant_id": "11111111-2222-3333-4444-555555555555",
@@ -50,17 +51,22 @@ class _Connector:
         self.updated.append(args)
 
 
-def _opened(connector: _Connector, *, installed: str = "requested") -> Any:
-    async def get(ref: str) -> dict[str, Any]:
-        assert ref == ROW["id"]
-        return dict(ROW)
+def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: Any = ROW) -> Any:
+    async def get(ref: str) -> dict[str, Any] | None:
+        return dict(row) if row is not None and ref == row["id"] else None
 
     async def fetch(query: str) -> list[dict[str, Any]]:
         assert "FROM chat_conversations" in query
         return [dict(ROW, state="active", name=None, platform_user_id="29:1Pat", updated_at=None)]
 
-    async def install(user: str) -> str:
-        return installed
+    async def installation_id(user: str) -> str | None:
+        return installation
+
+    scopes: list[str] = []
+
+    async def token(scope: str) -> str:
+        scopes.append(scope)
+        return "at-never-printed"
 
     closed: list[bool] = []
 
@@ -68,7 +74,12 @@ def _opened(connector: _Connector, *, installed: str = "requested") -> Any:
         closed.append(True)
 
     return SimpleNamespace(
-        teams=SimpleNamespace(channel=teams("channel").TeamsChannel(connector), graph=SimpleNamespace(install=install)),
+        teams=SimpleNamespace(
+            channel=teams("channel").TeamsChannel(connector),
+            graph=SimpleNamespace(installation_id=installation_id),
+            tokens=SimpleNamespace(token=token),
+        ),
+        scopes=scopes,
         conversations=SimpleNamespace(get=get),
         db=SimpleNamespace(fetch=fetch),
         aclose=aclose,
@@ -95,15 +106,38 @@ async def test_send_and_answered_send_the_card_and_edit_it(capsys: pytest.Captur
     assert opened.closed == [True, True], "each run closes what it opened"
 
 
-async def test_status_and_install_print_what_they_found(capsys: pytest.CaptureFixture[str]) -> None:
+async def test_status_signin_and_check_print_what_they_found(capsys: pytest.CaptureFixture[str]) -> None:
     script = _script()
     await script["main"]("status", opened=_opened(_Connector()))
     assert "chat-0123456789ab personal active - 29:1Pat" in capsys.readouterr().out
-    await script["main"]("install", "pat@example.com", opened=_opened(_Connector(), installed="installed"))
-    assert capsys.readouterr().out.strip() == "installed"
+    opened = _opened(_Connector())
+    await script["main"]("signin", opened=opened)
+    said = capsys.readouterr().out
+    assert said.split() == ["connector:", "ok", "graph:", "ok"] and "at-never-printed" not in said
+    assert opened.scopes == [teams("connector").CONNECTOR_SCOPE, teams("connector").GRAPH_SCOPE]
+    await script["main"]("check", "pat@example.com", opened=_opened(_Connector()))
+    assert capsys.readouterr().out.strip() == "installed inst-1"
+    await script["main"]("check", "pat@example.com", opened=_opened(_Connector(), installation=None))
+    assert capsys.readouterr().out.strip() == "not installed"
+
+
+async def test_the_script_installs_nothing() -> None:
+    assert "install(" not in DOC.read_text().split(MARKER, 1)[1].split("```", 2)[1], "the smoke test only reads Graph"
+
+
+@pytest.mark.parametrize(
+    "row", [None, dict(ROW, state="uninstalled_by_user"), dict(ROW, state="installing", conversation_id=None)]
+)
+async def test_send_refuses_a_chat_it_cannot_reach(row: Any) -> None:
+    connector = _Connector()
+    opened = _opened(connector, row=row)
+    with pytest.raises(SystemExit) as stopped:
+        await _script()["main"]("send", ROW["id"], opened=opened)
+    assert "no active conversation" in str(stopped.value.code)
+    assert connector.sent == [] and opened.closed == [True]
 
 
 async def test_an_unknown_verb_prints_the_usage() -> None:
     with pytest.raises(SystemExit) as stopped:
         await _script()["main"]("nonsense", opened=_opened(_Connector()))
-    assert "status | send CHAT" in str(stopped.value.code)
+    assert "status | signin | send CHAT" in str(stopped.value.code)
