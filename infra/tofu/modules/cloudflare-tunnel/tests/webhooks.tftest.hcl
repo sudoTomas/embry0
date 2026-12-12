@@ -244,6 +244,29 @@ run "refuses_the_bot_on_the_webhooks_hostname" {
   expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
 }
 
+run "refuses_the_bot_on_the_webhooks_hostname_in_other_case" {
+  command = plan
+
+  variables {
+    bot_hostname = "WEBHOOKS.Example.com"
+    expose_bot   = true
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
+}
+
+run "refuses_a_broader_path_on_the_bot_hostname_in_other_case" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    expose_bot          = true
+    extra_ingress_rules = [{ hostname = "BOT.example.com", path = "^/api/", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
+
 run "refuses_a_broader_path_on_the_bot_hostname" {
   command = plan
 
