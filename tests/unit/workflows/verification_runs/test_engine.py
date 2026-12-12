@@ -9,6 +9,7 @@ and the runs nobody waits on any more.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -279,6 +280,7 @@ async def test_a_newer_run_supersedes_the_active_one_of_its_branch(db_with_migra
 
     newer = await engine.run(_request("job-2", head=OTHER_HEAD), round=0, attempt=1)
     assert newer.status == "passed", newer
+    await engine.settle()
     rows = {r["id"]: r for r in await _rows(db)}
     assert rows[older.run_id]["status"] == "superseded", rows[older.run_id]
     assert rows[older.run_id]["report"]["superseded_by"] == newer.run_id
@@ -413,6 +415,7 @@ async def test_a_job_s_cancel_stops_its_active_run_and_records_it_cancelled(db_w
     handle = await backend.start(request)
     await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
     await engine.cancel_job("job-1")
+    await engine.settle()
     (row,) = await _rows(db)
     assert row["status"] == "cancelled" and request.run_id in backend.cancelled, row
     assert ("github_workflow", "cancelled") in counted.ended
@@ -429,6 +432,7 @@ async def test_a_run_whose_job_ended_is_stopped_by_the_reconcile(db_with_migrati
         request = __import__("dataclasses").replace(request, branch=f"feature-{job_id}")
         await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(minutes=1))
     assert await engine.reconcile() == 1
+    await engine.settle()
     statuses = {r["job_id"]: r["status"] for r in await _rows(db)}
     assert statuses == {"job-1": "cancelled", "job-2": "queued"}, "only the ended job's run is stopped"
 
@@ -441,3 +445,144 @@ async def test_a_run_ended_before_its_backend_was_asked_is_an_error_row(db_with_
     (row,) = await _rows(db_with_migrations)
     assert (row["status"], row["reason"]) == ("error", "head_moved"), row
     assert verdict.detail == "the branch moved" and backend.started == []
+
+
+# --- review of #827: stops, supersedes, failures ---------------------------------------------------------------------
+
+
+async def test_a_queue_timeout_stops_the_run_until_it_is_seen_ended(db_with_migrations: DatabasePool) -> None:
+    """Section 17: a run its backend cannot name yet (GitHub's 204, then a while before it lists the run) cannot be
+    cancelled. The waiter's stop goes on until find names it, cancels it and sees it end; the row is stopping
+    meanwhile, so no second run of the branch is started over a live one."""
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    backend.script(*([Queued()] * 5000), Exited(0))
+    request = _request(queue_timeout_minutes=5)
+    backend.undiscoverable.add(request.run_id)
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    seen: list[str] = []
+    real_sleep = clock.sleep
+
+    async def sleep(seconds: float) -> None:
+        await real_sleep(seconds)
+        if clock.at - START >= timedelta(minutes=40):
+            backend.undiscoverable.discard(request.run_id)  # GitHub lists the run at last
+        row = await engine.repo.get(request.run_id)
+        if row is not None and row["status"] not in seen:
+            seen.append(row["status"])
+
+    engine.sleep = sleep
+    verdict = await engine.run(request, round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "queue_timeout"), verdict
+    assert all(run.ended is not None for run in backend._runs.values()), "the run is stopped at its backend"  # noqa: SLF001
+    assert clock.at - START >= timedelta(minutes=40), "the stop went on until the run could be found"
+    assert "stopping" in seen, f"the row was stopping while its run was stopped: {seen}"
+    (row,) = await _rows(db_with_migrations)
+    assert (row["status"], row["reason"]) == ("error", "queue_timeout"), row
+
+
+async def test_a_newer_run_starts_before_the_old_one_s_stop_ends(db_with_migrations: DatabasePool) -> None:
+    """A backend that cannot confirm the old run stopped must not hold the new run (and its job's sandbox) until the
+    old run's deadline: the old run is stopping, and its stop goes on in the background."""
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    backend = FakeBackend()
+    older = _request("job-1")
+    engine, clock, _counted = _engine(db, backend)
+    backend.script(*([Running()] * 5000), Exited(0), run_id=older.run_id)
+    await engine._insert(older, round=0, attempt=1, queued_at=START, deadline=START + timedelta(minutes=5))
+    await engine.repo.note(
+        older.run_id,
+        {"request": {"repo": older.repo, "forge": "github", "settings": _settings().model_dump(mode="json")}},
+    )
+    handle = await backend.start(older)
+    await engine.repo.dispatched(older.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    real_cancel = backend.cancel
+
+    async def cancel_unconfirmed(request: Any, handle: Any) -> bool:  # a cancel the backend never acts on
+        return False if request.run_id == older.run_id else await real_cancel(request, handle)
+
+    backend.cancel = cancel_unconfirmed  # type: ignore[method-assign]
+    started_at: list[datetime] = []
+    real_start = backend.start
+
+    async def start(request: Any) -> Any:
+        started_at.append(clock.at)
+        return await real_start(request)
+
+    backend.start = start  # type: ignore[method-assign]
+    newer = await engine.run(_request("job-2", head=OTHER_HEAD), round=0, attempt=1)
+    assert started_at and started_at[0] - START < timedelta(minutes=1), f"the new run waited: {started_at}"
+    assert newer.status == "passed", newer
+    await engine.settle()
+    old = await engine.repo.get(older.run_id)
+    assert old is not None and old["status"] == "superseded", "the old run ends superseded once its stop ends"
+
+
+async def test_a_run_that_asked_no_backend_supersedes_nothing(db_with_migrations: DatabasePool) -> None:
+    """A head_moved row ran nothing: another job's live run of the branch goes on."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    live = _request("job-A")
+    await engine._insert(live, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=1))
+    await engine.repo.dispatched(live.run_id, external_id="ext-a", external_url="")
+    await engine.no_verdict(_request("job-B", head=OTHER_HEAD), round=0, attempt=1, reason="head_moved", detail="x")
+    await engine.settle()
+    row = await engine.repo.get(live.run_id)
+    assert row is not None and row["status"] == "dispatched", f"job-A's live run is {row and row['status']}"
+    assert backend.cancelled == []
+
+
+async def test_a_backend_that_never_answers_a_poll_is_down_not_queued(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+
+    async def poll_raises(request: Any, handle: Any) -> Any:
+        raise ConnectionError("the backend is unreachable")
+
+    backend.poll = poll_raises  # type: ignore[method-assign]
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(queue_timeout_minutes=5), round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+
+
+async def test_the_reconcile_never_stops_a_run_twice_and_bounds_its_stops(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend, reconcile_concurrency=2)
+    rows = []
+    for n in range(5):
+        await _job(db, f"job-{n}", status="failed")
+        request = _request(f"job-{n}")
+        request = __import__("dataclasses").replace(request, branch=f"b-{n}")
+        await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=1))
+        await engine.repo.note(
+            request.run_id,
+            {"request": {"repo": request.repo, "forge": "github", "settings": _settings().model_dump(mode="json")}},
+        )
+        rows.append(request.run_id)
+    inflight = {"now": 0, "most": 0, "calls": 0}
+    release = asyncio.Event()
+
+    async def stop(request: Any, handle: Any, *, until: datetime) -> bool:
+        inflight["now"] += 1
+        inflight["calls"] += 1
+        inflight["most"] = max(inflight["most"], inflight["now"])
+        await release.wait()  # each stop lasts until its run's deadline, as a run nobody can confirm does
+        inflight["now"] -= 1
+        return True
+
+    engine.stop = stop  # type: ignore[method-assign]
+    assert await engine.reconcile() == 5
+    assert await engine.reconcile() == 0, "a run this process is stopping already is left to that stop"
+    for _ in range(50):
+        await asyncio.sleep(0.01)  # every stop that may start, starts
+    assert inflight["now"] == 2, f"the reconcile runs at most reconcile_concurrency stops at once: {inflight}"
+    release.set()
+    await engine.settle()
+    assert inflight["calls"] == 5 and inflight["most"] == 2, inflight
+    assert {r["status"] for r in await _rows(db)} == {"cancelled"}

@@ -8,14 +8,20 @@ graph's ``verification_run`` node asks for one run of a job's head:
   that is still active is re-attached; one that has ended is reused. A node
   that runs again after a restart, a deploy or a resume therefore never
   starts a second run, and never re-runs a verdict it has.
-- **One active run per branch (D11).** An active run of the same repository
-  and branch, under its current slug or an old one (``REPO_RENAMES``), is
-  superseded before the new one is written: it is marked, stopped, and
-  recorded ``superseded``.
-- **Stopping a run** (:meth:`VerificationRunEngine.stop`) repeats
-  find-then-cancel until ``find`` sees the run itself ended or the run's
-  deadline passes, whatever ``cancel`` answers (section 17), and records the
-  row only then.
+- **One active run per branch (D11).** A run its backend is asked to start
+  supersedes the active run of the same repository and branch, under its
+  current slug or an old one (``REPO_RENAMES``): that one is asked to stop
+  and ends ``superseded``. A run recorded without asking any backend (the
+  head moved) supersedes nothing.
+- **Stopping a run** (a queue timeout, the deadline, a supersede, a job's
+  cancel) makes its row ``stopping`` (migration 169), with its end kept in
+  ``report.stopping``, and returns that end as the verdict at once. In the
+  background, :meth:`VerificationRunEngine.stop` repeats find-then-cancel
+  until ``find`` sees the run itself ended or the run's deadline passes,
+  whatever ``cancel`` answers (section 17), and records the end only then.
+  A stopping row is no longer the branch's active run, so a newer run starts
+  without waiting; it has not ended, so the reconcile resumes its stop after
+  a restart, and the overdue gauge counts it.
 - **Waiting** polls with backoff from ``poll_seconds_min`` to
   ``poll_seconds_max``. A run not started after ``queue_timeout_minutes`` is
   stopped and recorded ``error`` (``queue_timeout``); one past its deadline
@@ -42,21 +48,23 @@ from typing import Any, Final, Protocol
 import structlog
 
 from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
+from embry0.storage.database import StoredValueTooDeep
 from embry0.storage.repo_renames import normalize_repo_slug, repo_slug_variants
 from embry0.storage.repositories.jobs import TERMINAL_JOB_STATUSES
 from embry0.storage.repositories.verification_runs import NewRun, VerificationRunsRepository
 from embry0.workflows.verification.gate import parse_test_output
 from embry0.workflows.verification.scrub import scrub_output
 from embry0.workflows.verification_runs.backend import (
+    ACTIVE_STATUSES,
     ENDED,
+    ENDED_STATUSES,
+    STOPPING,
     Backends,
-    Cancelled,
     ErrorReason,
     Exited,
     NoVerdict,
     Observation,
     OutFile,
-    Queued,
     RunHandle,
     Running,
     RunRequest,
@@ -224,6 +232,31 @@ def kept_output(tail: str, out_files: Sequence[OutFile], *, output_tail_kib: int
     )
 
 
+@dataclass(frozen=True)
+class Ending:
+    """How a run asked to stop is recorded once it is stopped: kept in ``report.stopping`` meanwhile."""
+
+    status: RunStatus
+    reason: ErrorReason | None = None
+    detail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"status": self.status, "reason": self.reason, "detail": self.detail[:500]}
+
+    @staticmethod
+    def of(row: Mapping[str, Any]) -> Ending:
+        report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+        kept = (report or {}).get("stopping")
+        if not isinstance(kept, Mapping) or kept.get("status") not in ENDED_STATUSES:
+            return Ending("cancelled", None, "")
+        reason = kept.get("reason") if kept.get("status") == "error" else None
+        return Ending(
+            kept["status"],
+            reason or ("backend_down" if kept.get("status") == "error" else None),
+            str(kept.get("detail") or ""),
+        )
+
+
 @dataclass
 class VerificationRunEngine:
     """Runs a job's verification runs on the backends this process runs, and keeps their rows."""
@@ -235,7 +268,12 @@ class VerificationRunEngine:
     sleep: Callable[[float], Any] = asyncio.sleep
     #: ``REPO_RENAMES``; None reads the one this process installed.
     renames: Mapping[str, str] | None = None
-    _stopping: set[asyncio.Task[None]] = field(default_factory=set)
+    #: The most stops the reconcile resumes at once: each may last until its run's deadline.
+    reconcile_concurrency: int = 4
+    _tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    #: The stops this process runs now, by run id: a stop is never started twice for one run.
+    _stops: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    _reconcile_slots: asyncio.Semaphore | None = None
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -251,23 +289,25 @@ class VerificationRunEngine:
         """The verdict of ``request``'s run for this round and attempt: an ended run's, an active run's once it
         ends, or a new run's. ``request.run_id`` names a new run; a run found again keeps its own id."""
         known = list(scrub_values)
-        found = await self.repo.for_attempt(
-            job_id=request.job_id,
-            head_sha=request.head_sha,
-            command_digest=request.command_digest,
-            round=round,
-            attempt=attempt,
-        )
-        if found is not None and found["status"] not in ("queued", "dispatched", "running"):
-            return self._from_row(found)
+        found = await self._found(request, round=round, attempt=attempt)
         if found is not None:
-            request = _with_id(request, str(found["id"]))
-            say("Verification run: waiting on run " + request.run_id + " again.")
-            return await self._wait(request, found, known, say)
+            if found["status"] in ACTIVE_STATUSES:
+                request = _with_id(request, str(found["id"]))
+                say("Verification run: waiting on run " + request.run_id + " again.")
+                return await self._wait(request, found, known, say)
+            return self._verdict_of(found)
         request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
-        await self._supersede(request)
-        queued_at = self.now()
         settings = request.settings
+        backend = self.backends.get(settings.backend)
+        if backend is None:
+            return await self._ended_unasked(
+                request, round, attempt, "backend_down", f"this embry0 runs no {settings.backend} backend"
+            )
+        # A run its backend is asked to start supersedes the branch's active run (D11): that one is asked to stop
+        # (it is stopping), and the new run starts at once; the old one's stop goes on in the background after the
+        # start, whatever it takes.
+        superseded = await self._supersede(request)
+        queued_at = self.now()
         deadline = (
             queued_at + timedelta(minutes=settings.queue_timeout_minutes + settings.timeout_minutes) + DEADLINE_SLACK
         )
@@ -275,19 +315,14 @@ class VerificationRunEngine:
         await self.repo.note(request.run_id, {"request": _kept_request(request)})
         row = await self.repo.get(request.run_id)
         assert row is not None  # noqa: S101 - written just above
-        backend = self.backends.get(settings.backend)
-        if backend is None:
-            return await self._end(
-                request,
-                row,
-                NoVerdict("backend_down", f"this embry0 runs no {settings.backend} backend"),
-                known,
-            )
         try:
             started = await backend.start(request)
         except Exception:  # noqa: BLE001 - a backend that raises is down, never a crash of the job
             logger.warning("verification_run_start_raised", run_id=request.run_id, exc_info=True)
             started = NoVerdict("backend_down", "the backend could not be asked to start the run")
+        finally:
+            for old_request, old_row in superseded:
+                self._spawn_stop(old_request, old_row)
         if isinstance(started, NoVerdict):
             return await self._end(request, row, started, known)
         await self.repo.dispatched(request.run_id, external_id=started.external_id, external_url=started.external_url)
@@ -304,8 +339,19 @@ class VerificationRunEngine:
         reason: ErrorReason,
         detail: str,
     ) -> RunVerdict:
-        """Record a run that ended before its backend was asked (the head moved, the section refused it), as an
-        ``error`` row of its own, superseding an active run of the branch as any run does."""
+        """Record a run that ended before any backend was asked (the head moved, the section refused it): an
+        ``error`` row written ended. It ran nothing, so it supersedes nothing: the branch's active run, another
+        job's perhaps, goes on (only a run that dispatches supersedes)."""
+        found = await self._found(request, round=round, attempt=attempt)
+        if found is not None and found["status"] not in ACTIVE_STATUSES:
+            return self._verdict_of(found)
+        if found is not None:
+            # This attempt's run was dispatched before a restart: it is still the one that judges this head.
+            return await self._wait(_with_id(request, str(found["id"])), found, [], lambda _m: None)
+        request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
+        return await self._ended_unasked(request, round, attempt, reason, detail)
+
+    async def _found(self, request: RunRequest, *, round: int, attempt: int) -> dict[str, Any] | None:  # noqa: A002
         found = await self.repo.for_attempt(
             job_id=request.job_id,
             head_sha=request.head_sha,
@@ -313,19 +359,32 @@ class VerificationRunEngine:
             round=round,
             attempt=attempt,
         )
-        if found is not None and found["status"] not in ("queued", "dispatched", "running"):
-            return self._from_row(found)
-        if found is not None:
-            request = _with_id(request, str(found["id"]))
-            row = found
-        else:
-            request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
-            await self._supersede(request)
-            now = self.now()
-            await self._insert(request, round=round, attempt=attempt, queued_at=now, deadline=now)
-            await self.repo.note(request.run_id, {"request": _kept_request(request)})
-            row = await self.repo.get(request.run_id) or {}
-        return await self._end(request, row, NoVerdict(reason, detail), [])
+        if found is not None and found["status"] == STOPPING:
+            # Asked to stop before a restart: its stop goes on, here, and its end is the verdict.
+            kept = request_of(found)
+            if kept is not None:
+                self._spawn_stop(kept, found)
+        return found
+
+    async def _ended_unasked(
+        self,
+        request: RunRequest,
+        round: int,
+        attempt: int,
+        reason: ErrorReason,
+        detail: str,  # noqa: A002
+    ) -> RunVerdict:
+        now = self.now()
+        run = self._new_run(request, round=round, attempt=attempt, queued_at=now, deadline=now)
+        await self.repo.insert_ended(
+            run, status="error", reason=reason, report={"request": _kept_request(request), "detail": detail[:500]}
+        )
+        row = await self.repo.get(request.run_id) or {}
+        self._count(request.settings.backend, "error", reason, row)
+        logger.info(
+            "verification_run_ended", run_id=request.run_id, job_id=request.job_id, status="error", reason=reason
+        )
+        return self._verdict_of(row)
 
     # ---- waiting ---------------------------------------------------------------------------------------------
 
@@ -335,8 +394,8 @@ class VerificationRunEngine:
         settings = request.settings
         backend = self.backends.get(settings.backend)
         if backend is None:
-            return await self._end(
-                request, row, NoVerdict("backend_down", f"this embry0 runs no {settings.backend} backend"), known
+            return await self._stop_with(
+                request, row, Ending("error", "backend_down", f"this embry0 runs no {settings.backend} backend")
             )
         handle = handle_of(row)
         queued_at: datetime = row["queued_at"]
@@ -345,11 +404,12 @@ class VerificationRunEngine:
         started = row["status"] == "running"
         delay = float(settings.poll_seconds_min)
         last_error: str | None = None
+        answered = False
         while True:
-            current_row = await self.repo.get(request.run_id)
-            if current_row is not None and current_row["status"] not in ("queued", "dispatched", "running"):
-                # Another writer ended it (a newer run superseded it, its job's cancel): its record is the run's.
-                return self._from_row(current_row)
+            current = await self.repo.get(request.run_id)
+            if current is not None and current["status"] not in ACTIVE_STATUSES:
+                # Another writer ended it, or asked it to stop (a newer run superseded it, its job's cancel).
+                return self._verdict_of(current)
             observation: Observation | None = None
             try:
                 if handle.external_id is None:
@@ -364,6 +424,7 @@ class VerificationRunEngine:
                 if handle.external_id is not None and observation is None:
                     observation = await backend.poll(request, handle)
                 last_error = None
+                answered = True
             except Exception as exc:  # noqa: BLE001 - read again at the next poll; the deadline bounds it
                 last_error = type(exc).__name__
                 logger.warning("verification_run_poll_raised", run_id=request.run_id, exc_info=True)
@@ -377,27 +438,23 @@ class VerificationRunEngine:
                     )
                 say(f"Verification run {request.run_id}: the command started.")
             if isinstance(observation, ENDED):
-                current = await self.repo.get(request.run_id) or row
-                return await self._end(request, current, observation, known)
-            if now >= deadline:
-                await self.stop(request, handle, until=now)
-                current = await self.repo.get(request.run_id) or row
-                if last_error is not None:
-                    ending: Observation = NoVerdict("backend_down", "the backend did not answer before the deadline")
+                return await self._end(request, await self.repo.get(request.run_id) or row, observation, known)
+            if now >= deadline or (not started and now >= queue_deadline and not isinstance(observation, Running)):
+                latest: Mapping[str, Any] = await self.repo.get(request.run_id) or row
+                if last_error is not None and not answered:
+                    # Every poll raised: the backend never answered, whatever the clock says (not the run's queue).
+                    ending = Ending("error", "backend_down", "the backend did not answer a single poll")
+                elif last_error is not None and now >= deadline:
+                    ending = Ending("error", "backend_down", "the backend did not answer before the deadline")
                 elif not started:
-                    ending = NoVerdict("queue_timeout", "the run never started before its deadline")
+                    ending = Ending(
+                        "error", "queue_timeout", f"not started after {settings.queue_timeout_minutes} minutes"
+                    )
                 else:
-                    ending = TimedOut()
-                return await self._end(request, current, ending, known)
-            if not started and now >= queue_deadline and (observation is None or isinstance(observation, Queued)):
-                await self.stop(request, handle, until=now)
-                current = await self.repo.get(request.run_id) or row
-                return await self._end(
-                    request,
-                    current,
-                    NoVerdict("queue_timeout", f"not started after {settings.queue_timeout_minutes} minutes"),
-                    known,
-                )
+                    ending = Ending("timed_out")
+                # The waiter's own stop runs here, not in the background: the job's next attempt must not start a second
+                # run while this one may still live at its backend (section 17).
+                return await self._stop_with(request, latest, ending, wait=True)
             await self.sleep(delay)
             if started:
                 delay = min(delay * 2, float(settings.poll_seconds_max))
@@ -430,17 +487,78 @@ class VerificationRunEngine:
                 return False
             await self.sleep(float(request.settings.poll_seconds_min))
 
-    async def _stop_and_end(self, row: Mapping[str, Any], status: RunStatus, report: Mapping[str, Any]) -> None:
-        """Stop the run ``row`` names until its deadline, then record it ``status`` unless its waiter ended it."""
-        request = request_of(row)
-        if request is not None:
-            await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
-        ended = await self.repo.finish(str(row["id"]), status=status, finished_at=self.now(), report=report)
-        if ended:
-            self._count(str(row["backend"]), status, None, row)
+    async def _stop_with(
+        self, request: RunRequest, row: Mapping[str, Any], ending: Ending, *, wait: bool = False
+    ) -> RunVerdict:
+        """Ask the run ``row`` names to stop: it is ``stopping`` with ``ending`` as its end, and a stop repeats
+        find-then-cancel until it is seen ended or its deadline passes, which records the end (section 17). With
+        ``wait`` (the run's own waiter) the stop runs to its end before the verdict; otherwise it goes on in the
+        background, and the verdict is ``ending`` at once."""
+        run_id = str(row["id"])
+        if await self.repo.stopping(run_id, ending.as_dict()):
+            current = await self.repo.get(run_id) or row
+            task = self._spawn_stop(request, current)
+            if wait and task is not None:
+                await asyncio.shield(task)
+            return self._verdict_of(await self.repo.get(run_id) or current)
+        # Ended, or asked to stop, by another writer first: its record is the run's.
+        current = await self.repo.get(run_id) or row
+        if wait and current.get("status") == STOPPING and run_id in self._stops:
+            await asyncio.shield(self._stops[run_id])
+            current = await self.repo.get(run_id) or current
+        return self._verdict_of(current)
 
-    async def _supersede(self, request: RunRequest) -> None:
-        """Stop and record ``superseded`` every active run of the branch, under any of the repository's slugs."""
+    def _spawn_stop(
+        self, request: RunRequest, row: Mapping[str, Any], *, bounded: bool = False
+    ) -> asyncio.Task[None] | None:
+        """The stop of the run ``row`` names, started unless this process runs it already."""
+        run_id = str(row["id"])
+        if run_id in self._stops:
+            return self._stops[run_id]
+        task = asyncio.create_task(self._stop_then_end(request, row, bounded=bounded))
+        self._stops[run_id] = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _stop_then_end(self, request: RunRequest, row: Mapping[str, Any], *, bounded: bool) -> None:
+        run_id = str(row["id"])
+        try:
+            current = await self.repo.get(run_id)
+            if current is None or current["status"] != STOPPING:
+                return  # its stop ended meanwhile (another stop of it, before a restart or in this process)
+            row = current
+            if bounded:
+                if self._reconcile_slots is None:
+                    self._reconcile_slots = asyncio.Semaphore(max(1, self.reconcile_concurrency))
+                async with self._reconcile_slots:
+                    seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
+            else:
+                seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
+            ending = Ending.of(row)
+            ended = await self.repo.finish(
+                run_id,
+                status=ending.status,
+                reason=ending.reason if ending.status == "error" else None,
+                finished_at=self.now(),
+                report={"stopped": {"seen_ended": seen}, **({"detail": ending.detail} if ending.detail else {})},
+                from_statuses=(STOPPING,),
+            )
+            if ended:
+                self._count(str(row["backend"]), ending.status, ending.reason, row)
+                logger.info("verification_run_stopped", run_id=run_id, status=ending.status, seen_ended=seen)
+        except StoredValueTooDeep:
+            raise  # a row embry0 cannot read is never stopped on a guess (#527)
+        except Exception:  # noqa: BLE001 - the reconcile resumes what is left
+            logger.warning("verification_run_stop_failed", run_id=run_id, exc_info=True)
+        finally:
+            self._stops.pop(run_id, None)
+
+    async def _supersede(self, request: RunRequest) -> list[tuple[RunRequest, Mapping[str, Any]]]:
+        """Ask every active run of the branch, under any of the repository's slugs, to stop and end ``superseded``:
+        each is ``stopping``, so the new run's row can be written at once. The stops to start, once the new run is
+        started: the new run never waits for them."""
+        to_stop: list[tuple[RunRequest, Mapping[str, Any]]] = []
         variants = repo_slug_variants(request.repo, self.renames)
         for row in await self.repo.active_on_branch(variants, request.branch):
             if str(row["id"]) == request.run_id:
@@ -448,9 +566,17 @@ class VerificationRunEngine:
             note = {"superseded_by": request.run_id, "superseded_on": request.head_sha}
             await self.repo.note(str(row["id"]), note)
             logger.info("verification_run_superseding", run_id=row["id"], by=request.run_id)
-            await self._stop_and_end(row, "superseded", note)
+            kept = request_of(row)
+            ending = Ending("superseded", None, f"superseded by {request.run_id} on {request.head_sha[:12]}")
+            if kept is None:
+                # A row that kept no request cannot be found at its backend again: it is recorded at once.
+                await self.repo.finish(str(row["id"]), status="superseded", finished_at=self.now(), report=note)
+                continue
+            if await self.repo.stopping(str(row["id"]), ending.as_dict()):
+                to_stop.append((kept, await self.repo.get(str(row["id"])) or row))
+        return to_stop
 
-    async def _insert(
+    def _new_run(
         self,
         request: RunRequest,
         *,
@@ -458,10 +584,8 @@ class VerificationRunEngine:
         attempt: int,
         queued_at: datetime,
         deadline: datetime,  # noqa: A002
-    ) -> None:
-        import asyncpg
-
-        run = NewRun(
+    ) -> NewRun:
+        return NewRun(
             id=request.run_id,
             job_id=request.job_id,
             repo=request.repo,
@@ -476,39 +600,78 @@ class VerificationRunEngine:
             queued_at=queued_at,
             deadline_at=deadline,
         )
+
+    async def _insert(
+        self,
+        request: RunRequest,
+        *,
+        round: int,  # noqa: A002
+        attempt: int,
+        queued_at: datetime,
+        deadline: datetime,
+    ) -> None:
+        import asyncpg
+
+        run = self._new_run(request, round=round, attempt=attempt, queued_at=queued_at, deadline=deadline)
         for _ in range(3):
             try:
                 await self.repo.insert(run)
                 return
             except asyncpg.UniqueViolationError:
-                # Another writer started a run of the branch meanwhile: it is superseded too.
-                await self._supersede(request)
+                # Another writer started a run of the branch meanwhile: it is superseded too, its stop at once.
+                for old_request, old_row in await self._supersede(request):
+                    self._spawn_stop(old_request, old_row)
         await self.repo.insert(run)
 
     def cancel_job(self, job_id: str) -> asyncio.Task[None]:
-        """Stop every active run of a cancelled job and record it ``cancelled``, in the background: a stop may take
-        until the run's deadline, and a job's cancel never waits for that (spec 7.6)."""
+        """Ask every active run of a cancelled job to stop and end ``cancelled``; the stops go on in the background
+        (spec 7.6), so a job's cancel never waits for them."""
         task = asyncio.create_task(self._cancel_job(job_id))
-        self._stopping.add(task)
-        task.add_done_callback(self._stopping.discard)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
         return task
 
     async def _cancel_job(self, job_id: str) -> None:
         try:
             for row in await self.repo.active_of_job(job_id):
-                await self._stop_and_end(row, "cancelled", {"cancelled_by": "job_cancelled"})
+                await self._ask_to_stop(row, Ending("cancelled", None, "its job was cancelled"))
         except Exception:  # noqa: BLE001 - the reconcile finds what is left
             logger.warning("verification_run_cancel_failed", job_id=job_id, exc_info=True)
 
+    async def _ask_to_stop(self, row: Mapping[str, Any], ending: Ending, *, bounded: bool = False) -> None:
+        kept = request_of(row)
+        if kept is None:
+            await self.repo.finish(str(row["id"]), status=ending.status, reason=ending.reason, finished_at=self.now())
+            return
+        if await self.repo.stopping(str(row["id"]), ending.as_dict()):
+            self._spawn_stop(kept, await self.repo.get(str(row["id"])) or row, bounded=bounded)
+
     async def reconcile(self) -> int:
-        """Stop and record ``cancelled`` the active runs whose job has ended: runs a restart left with nobody
-        waiting on them. The runs of a running job are its node's, which re-attaches to them. The count found."""
-        rows = await self.repo.active_of_ended_jobs(ENDED_JOB_STATUSES)
-        for row in rows:
-            await self._stop_and_end(row, "cancelled", {"cancelled_by": "job_ended"})
-        if rows:
-            logger.info("verification_runs_reconciled", runs=len(rows))
-        return len(rows)
+        """Stop the runs nobody waits on any more: the active runs of jobs that ended (recorded ``cancelled``), and the
+        runs asked to stop whose stop a restart ended. The stops go on in the background, at most
+        ``reconcile_concurrency`` at once, and a run this process is stopping already is left to that stop. The
+        count of runs taken up."""
+        taken = 0
+        for row in await self.repo.active_of_ended_jobs(ENDED_JOB_STATUSES):
+            await self._ask_to_stop(row, Ending("cancelled", None, "its job ended"), bounded=True)
+            taken += 1
+        for row in await self.repo.stopping_rows():
+            current = await self.repo.get(str(row["id"]))
+            if current is None or current["status"] != STOPPING or str(row["id"]) in self._stops:
+                continue  # ended meanwhile, or this process is stopping it already
+            row = current
+            kept = request_of(row)
+            if kept is not None:
+                self._spawn_stop(kept, row, bounded=True)
+                taken += 1
+        if taken:
+            logger.info("verification_runs_reconciled", runs=taken)
+        return taken
+
+    async def settle(self) -> None:
+        """Wait for every background stop to end: for a test, and for a clean shutdown."""
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     # ---- recording -------------------------------------------------------------------------------------------
 
@@ -516,9 +679,6 @@ class VerificationRunEngine:
         self, request: RunRequest, row: Mapping[str, Any], observation: Observation, known: list[str]
     ) -> RunVerdict:
         status, reason = outcome_of(observation, request.settings)
-        report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
-        if isinstance(observation, Cancelled) and (report or {}).get("superseded_by"):
-            status = "superseded"
         tail = getattr(observation, "output_tail", "") or ""
         out_files: Sequence[OutFile] = observation.out_files if isinstance(observation, Exited) else ()
         kept = kept_output(tail, out_files, output_tail_kib=request.settings.output_tail_kib, scrub_values=known)
@@ -526,14 +686,13 @@ class VerificationRunEngine:
         exit_code = observation.exit_code if isinstance(observation, Exited) else None
         if status not in ("passed", "failed"):
             exit_code = exit_code if status == "error" and reason == "error_exit_code" else None
-        finished_at = self.now()
         extra: dict[str, Any] = {"out_files": list(kept.out_files)}
         if detail:
             extra["detail"] = detail
         ended = await self.repo.finish(
             request.run_id,
             status=status,
-            finished_at=finished_at,
+            finished_at=self.now(),
             reason=reason if status == "error" else None,
             exit_code=exit_code,
             output_tail=kept.output_tail,
@@ -541,9 +700,9 @@ class VerificationRunEngine:
             report=extra,
         )
         current = await self.repo.get(request.run_id)
-        if not ended and current is not None:
-            # Another writer ended it first (a supersede, a cancel): its record is the run's.
-            return self._from_row(current)
+        if not ended:
+            # Another writer ended it, or asked it to stop, first (a supersede, a cancel): its record is the run's.
+            return self._verdict_of(current or row)
         self._count(request.settings.backend, status, reason, current or row)
         logger.info(
             "verification_run_ended",
@@ -554,22 +713,7 @@ class VerificationRunEngine:
             reason=reason,
             exit_code=exit_code,
         )
-        return (
-            self._from_row(current)
-            if current is not None
-            else RunVerdict(
-                run_id=request.run_id,
-                status=status,
-                head_sha=request.head_sha,
-                round=int(row.get("round") or 0),
-                attempt=int(row.get("attempt") or 1),
-                reason=reason if status == "error" else None,
-                detail=detail,
-                exit_code=exit_code,
-                output_tail=kept.output_tail,
-                failing_tests=kept.failing_tests,
-            )
-        )
+        return self._verdict_of(current or row)
 
     def _count(self, backend: str, status: str, reason: str | None, row: Mapping[str, Any]) -> None:
         if self.metrics is None:
@@ -581,7 +725,8 @@ class VerificationRunEngine:
             self.metrics.verification_backend_error(backend=backend, reason=reason)
 
     @staticmethod
-    def _from_row(row: Mapping[str, Any]) -> RunVerdict:
+    def _verdict_of(row: Mapping[str, Any]) -> RunVerdict:
+        """The verdict a row gives: an ended run's own, or the end a run asked to stop will record."""
         report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
         tests = row.get("failing_tests")
         started, finished = row.get("started_at"), row.get("finished_at")
@@ -590,14 +735,18 @@ class VerificationRunEngine:
             if isinstance(started, datetime) and isinstance(finished, datetime)
             else None
         )
+        status, reason, detail = row["status"], row.get("reason"), str((report or {}).get("detail") or "")
+        if status == STOPPING:
+            ending = Ending.of(row)
+            status, reason, detail = ending.status, ending.reason, ending.detail
         return RunVerdict(
             run_id=str(row["id"]),
-            status=row["status"],
+            status=status,
             head_sha=str(row["head_sha"]),
             round=int(row["round"]),
             attempt=int(row["attempt"]),
-            reason=row.get("reason"),
-            detail=str((report or {}).get("detail") or ""),
+            reason=reason,
+            detail=detail,
             exit_code=row.get("exit_code"),
             output_tail=str(row.get("output_tail") or ""),
             failing_tests=tuple(str(t) for t in tests) if isinstance(tests, list) else (),
@@ -605,6 +754,9 @@ class VerificationRunEngine:
             external_url=str(row.get("external_url") or ""),
             seconds=seconds,
         )
+
+    # The verdict an ended row gives; the old name, kept for callers that read a row they know ended.
+    _from_row = _verdict_of
 
 
 def _with_id(request: RunRequest, run_id: str) -> RunRequest:
