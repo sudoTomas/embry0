@@ -158,7 +158,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
-| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control character but newline and tab, no format character and no space but the plain one (so no NUL, no `\r`, no bidirectional override, no no-break space). Not only whitespace, which would pass every head. No credential written in, since it is a workflow input that readers of the verify repository read: a known token shape (`embry0.safety.redaction`'s) standing as a word of its own with a random part of 16 letters and digits in a row, which a hyphenated name such as `sk-worker-integration-tests` lacks; a private key block; a URL with a password; an `Authorization:` header or a bearer token; a value assigned to a name ending `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `SECRET_KEY`, `SECRET_ACCESS_KEY` or `PRIVATE_KEY`. A reference (`$NAME`, `${NAME}`) is never refused. A refusal never repeats the command. |
+| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control character but newline and tab, no format character and no space but the plain one (so no NUL, no `\r`, no bidirectional override, no no-break space). Not only whitespace, which would pass every head. No credential written in, since it is a workflow input that readers of the verify repository read: a best effort that reads text, not a shell's parse (`embry0/command_credentials.py`), so a secret belongs in the credential registry or the job's environment. It refuses a known token shape anywhere (`embry0.safety.redaction`'s, Telegram bot tokens and Slack webhook URLs included), glued to a word or not, unless what matched is a name of lowercase words and numbers of at most four digits joined by `-` or `_` (`sk-worker-integration-tests`); a private key block; a URL with a password; an `Authorization:` header or a bearer token with a value; a value assigned to a name ending `PASSWORD`, `PASSWD`, `_PASS`, `SECRET`, `TOKEN`, `API_KEY`, `SECRET_KEY`, `SECRET_ACCESS_KEY` or `PRIVATE_KEY`; a password given to `--password`, `curl -u`/`--user`, `mysql -p`, `sshpass -p` or `docker login -p`. A reference (`$NAME`, `${NAME}`) unquoted or in double quotes is never refused; in single quotes `$` is literal. Known refusals of commands that carry none (`POSTGRES_PASSWORD=postgres`, `LLM_MAX_TOKEN=4096`, `grep 'Authorization: Bearer'`) go in a repository script the command runs. A refusal never repeats the command. |
 | `backend` | `github_workflow` | D, O, R | `github_workflow` or `local_runner`. |
 | `status_context` | `""` | D, O, R | The commit status context embry0 posts on the head; empty posts none. Pattern `[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}`. |
 | `covers` | `[]` | D, O, R | Up to 5 phrases of 2–60 characters once trimmed, one line each, each named once in any case. A done-when item whose text contains one, at a word boundary and in any case, is shown by the run (9.3). |
@@ -200,7 +200,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
   - `workflow_repository` must have the same owner as the repository and must not be the repository itself; both are compared after `REPO_RENAMES` is applied, in any case. A violation makes the run `error` (`verify_repository_refused`), and the readiness check says why.
   - `github_workflow` verifies GitHub repositories only; any other is `error` (`forge_unsupported`).
   - Without `workflow_repository` (github_workflow) or `runner_image` (local_runner), runs are `error` (`not_configured`).
-- **Module rules.** The section module imports only the registry, pydantic, the standard library and leaf modules, like every section: here `embry0.git_refs` (the branch rule) and `embry0.safety.redaction` (the token shapes the command is checked against). The registry's refusal of a secret-shaped key name applies to it; no key is named like one.
+- **Module rules.** The section module imports only the registry, pydantic, the standard library and leaf modules, like every section: here `embry0.git_refs` (the branch rule) and `embry0.command_credentials` (the command's credential rules, built on `embry0.safety.redaction`'s token shapes). The registry's refusal of a secret-shaped key name applies to it; no key is named like one.
 
 ## 6. Credentials
 
@@ -290,7 +290,7 @@ That is eight of the 25 inputs GitHub allows. The whole input payload may hold 6
   - embry0 lists the workflow's runs (`event=workflow_dispatch`, `created>=` the dispatch time less one minute);
   - it adopts the one whose `display_title` contains the run id, trying for `queue_timeout_minutes`;
   - a run with another id is never adopted, and two with the same id make the run `error` (`run_ambiguous`).
-  - This is the backend's `find`, by embry0's run id alone (14.1). It also re-attaches a run dispatched before a crash that came before its id was stored: the row is `dispatched` with no `external_id`.
+  - This is the backend's `find`, on at least embry0's run id (14.1). It also re-attaches a run dispatched before a crash that came before its id was stored: the row is `dispatched` with no `external_id`.
 
 **Waiting for it.**
 
@@ -882,7 +882,8 @@ Indexes:
 - `(repo, head_sha)`;
 - `(job_id)`;
 - a partial index on `(backend, deadline_at)` for the active statuses, which the overdue gauge and the waiter's re-attach read;
-- a partial unique index on `(repo, branch)` for the active statuses, which enforces D11.
+- a partial unique index on `(repo, branch)` for the active statuses, which enforces D11;
+- a partial unique index on `(backend, external_id)` where `external_id` is set, so one external run is adopted by one row at most.
 
 **Job state:** `verification_run` (the latest run's summary), `verification_fix_rounds`, `verification_followup` and `verification_run_next`.
 
@@ -1023,8 +1024,9 @@ The spec ships on this branch with its implementation; it gets no pull request o
    - One migration, 165: the role in the bindings' check, and the `verification_runs` table.
    - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, find, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
      - A request names the repository's `forge`, which the local runner fetches from.
-     - A handle's external id is None until the run is found: `start` may answer one without it (a 204), and `find` finds a run by embry0's run id alone, answering `run_ambiguous` for two. `poll` takes a found handle; `cancel` finds an unfound one first.
-     - An output tail is answered as its end, at most the request's `output_tail_kib`, cut by bytes on a character boundary (`trim_tail`); an observation refuses one over 512 KiB, the column's cap.
+     - A handle's external id is None until the run is found: `start` may answer one without it (a 204), and `find` finds a run on at least embry0's run id, answering `run_ambiguous` for two. `poll` takes a found handle.
+     - `cancel` answers whether it stopped any run. Given an unfound handle it finds the run first, and stops every run carrying the id when more than one does: run ids are embry0's own. False promises nothing, since a dispatched run may not be found yet, so the engine repeats find-then-cancel until the run's deadline, and records the row only then.
+     - An output tail is answered as its end, at most the request's `output_tail_kib`, cut by bytes on a character boundary (`trim_tail`); an observation refuses one over 512 KiB, the column's cap. A backend decodes a run's output with `errors="replace"`: `trim_tail` raises on a lone surrogate, which `surrogateescape` would leave.
    - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
    - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
 2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), the paragraph in `docs/architecture.md`, and section 17's engine items.
@@ -1068,7 +1070,12 @@ Found in review of 14.1, and left to the pull request that owns each.
 - **Cancel before the cascade.** A job's runs go with it (`ON DELETE CASCADE`), so the job delete cancels each active run at its backend first, else a workflow run or a container outlives the row that would have found it.
 - **A rename and the one-active-run index.** The unique index keys on the slug stored, so during a rename (`REPO_RENAMES`) a run under the old slug and one under the new are both active. The engine writes the current slug (`normalize_repo_slug`) and supersedes an active run under any of `repo_slug_variants`.
 
+- **Scrub, then trim.** Redaction can lengthen a text (a short token becomes `***REDACTED***`), so the engine scrubs a backend's tail and only then trims it to `output_tail_kib`; trimmed first, a scrubbed tail can pass the column's cap.
+- **Cancel until the deadline.** `cancel` answering False is no proof that nothing runs; the engine repeats find-then-cancel for a superseded or cancelled run until its deadline (14.1).
+
 **`github_workflow` (14.3).**
+
+- **`find` checks more than the run id**: the run's workflow path and `head_branch` (the `workflow_ref`), its event (`workflow_dispatch`) and its actor (the verify credential's login), so a run someone else dispatched with a copied run name is never adopted. `result.json` carries the command's digest too, and a result whose digest is not the run's is `result_mismatch`.
 
 - **Readiness refuses a verify repository that embry0 itself maintains**: one registered in `repos`, whose jobs would run and push there.
 - **Repositories are compared by GitHub id, not slug**, for the same owner and not-the-target rules: a slug can be renamed or transferred to the same name; the id cannot.
