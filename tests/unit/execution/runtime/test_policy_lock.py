@@ -17,6 +17,8 @@ helper's next process start would.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
 from collections.abc import Awaitable, Callable
 from unittest.mock import MagicMock
 
@@ -282,3 +284,119 @@ def _refresh_aware(inspect: Callable[[str], Awaitable[dict[str, object]]]):
         return {**network, "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}}
 
     return with_subnet
+
+
+class _Daemon:
+    """A docker client whose helper containers outlive it, as the CLI's do.
+
+    ``run`` starts a helper and waits for it; a cancel or a timeout ends that wait and leaves the helper running,
+    as killing the ``docker run`` client leaves its container. ``wait`` and ``rm -f`` act on a helper by its
+    ``--name``. A helper writes once its address's gate opens; ``log`` records when each starts, writes and is
+    killed.
+    """
+
+    def __init__(self, addresses: dict[str, str]) -> None:
+        self.addresses = addresses
+        self.client_times_out: set[str] = set()
+        self.helpers_stuck = False
+        self.log: list[str] = []
+        self._gates: dict[str, asyncio.Event] = {}
+        self._started: dict[str, asyncio.Event] = {}
+        self._helpers: dict[str, asyncio.Future] = {}
+
+    def gate(self, address: str) -> asyncio.Event:
+        return self._gates.setdefault(address, asyncio.Event())
+
+    def started(self, address: str) -> asyncio.Event:
+        return self._started.setdefault(address, asyncio.Event())
+
+    def kill_all(self) -> None:
+        for helper in self._helpers.values():
+            helper.cancel()
+
+    def _build_base_cmd(self) -> list[str]:
+        return ["docker"]
+
+    async def _helper(self, address: str) -> str:
+        self.log.append(f"start {address}")
+        self.started(address).set()
+        try:
+            await self.gate(address).wait()
+        except asyncio.CancelledError:
+            self.log.append(f"killed {address}")
+            raise
+        self.log.append(f"wrote {address}")
+        return ""
+
+    async def run_cmd(self, cmd: list[str], timeout: int = 60, **_kwargs: object) -> str:
+        verb, target = cmd[1], cmd[-1]
+        if verb == "inspect":
+            return self.addresses.get(target, "") + "\n"
+        if verb == "image":
+            return ""
+        if verb == "run":
+            jump = re.search(r"-s (\S+) -j", target)
+            assert jump, f"not an egress write: {target}"
+            address = jump.group(1)
+            name = cmd[cmd.index("--name") + 1] if "--name" in cmd else f"unnamed-{len(self._helpers)}"
+            helper = self._helpers[name] = asyncio.ensure_future(self._helper(address))
+            if address in self.client_times_out:
+                await self.started(address).wait()
+                raise TimeoutError(f"docker command timed out after {timeout}s")
+            return await asyncio.shield(helper)
+        helper = self._helpers.get(target)
+        if verb == "wait":
+            if helper is None or helper.done():
+                raise RuntimeError(f"Docker command failed: No such container: {target}")
+            if self.helpers_stuck:
+                raise TimeoutError(f"docker command timed out after {timeout}s")
+            await asyncio.shield(helper)
+            return "0"
+        if verb == "rm":
+            if helper is not None and not helper.done():
+                helper.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await helper
+            return ""
+        raise AssertionError(f"unexpected docker command: {cmd}")
+
+
+@pytest.mark.parametrize("how", ["cancel", "cancel-twice", "timeout", "timeout-then-cancel", "stuck"])
+@pytest.mark.asyncio
+async def test_a_write_holds_the_lock_until_its_helper_has_stopped(how) -> None:
+    """A cancel or a timeout kills the docker client, not the helper container, which goes on writing. The next
+    write starts only once that helper has finished, or, when it does not finish in time, has been removed."""
+    daemon = _Daemon({"sbx-a": "172.20.0.2", "sbx-b": "172.20.0.3"})
+    daemon.gate("172.20.0.3").set()
+    if how in ("timeout", "timeout-then-cancel", "stuck"):
+        daemon.client_times_out.add("172.20.0.2")
+    daemon.helpers_stuck = how == "stuck"
+    runtime = DockerRuntime(daemon)
+    try:
+        first = asyncio.ensure_future(runtime.attach_policy("sbx-a", allowed_destinations=[], reachable_containers=[]))
+        await asyncio.wait_for(daemon.started("172.20.0.2").wait(), timeout=5)
+        if how.startswith("cancel"):
+            first.cancel()
+        second = asyncio.ensure_future(runtime.attach_policy("sbx-b", allowed_destinations=[], reachable_containers=[]))
+        for _ in range(_GAP * 4):
+            await asyncio.sleep(0)
+        if how in ("cancel-twice", "timeout-then-cancel"):  # while the first helper is still running
+            first.cancel()
+            for _ in range(_GAP * 4):
+                await asyncio.sleep(0)
+        if how != "stuck":
+            assert "start 172.20.0.3" not in daemon.log, (
+                f"a write began while the helper of a write whose client ended still ran: {daemon.log}"
+            )
+            daemon.gate("172.20.0.2").set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+    finally:
+        daemon.kill_all()
+
+    ended = "killed 172.20.0.2" if how == "stuck" else "wrote 172.20.0.2"
+    assert daemon.log == ["start 172.20.0.2", ended, "start 172.20.0.3", "wrote 172.20.0.3"], (
+        f"the next write did not wait for the first helper to stop: {daemon.log}"
+    )
+    raised = asyncio.CancelledError if "cancel" in how else TimeoutError
+    assert isinstance(results[0], raised), f"the first write ended with {results[0]!r}, not {raised.__name__}"
+    assert results[1] == "172.20.0.3", f"the second write failed: {results[1]!r}"

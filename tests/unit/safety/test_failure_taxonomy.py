@@ -91,6 +91,7 @@ _NEVER_ESCAPES = {
 _GONE_OK_CALLERS = {
     "embry0/execution/proxy/manager.py",
     "embry0/execution/runtime/docker.py",
+    "embry0/execution/runtime/egress.py",
     "embry0/execution/sandbox_manager.py",
 }
 
