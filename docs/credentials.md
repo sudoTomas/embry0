@@ -60,6 +60,8 @@ There is no host, global or environment step, so the deployment's forge token ne
 
 Least privilege is a fine-grained personal access token whose resource owner is the organization, with access to the verify repository only and **Actions: read and write**, **Contents: read** and **Metadata: read**: nothing on any repository it verifies. The verify repository's own workflow reads the repositories it verifies through a GitHub App of its own, never through this token ([the design](superpowers/specs/2026-12-10-verification-runs-design.md), section 6). `GET /repos/{repo}/-/credentials` shows the repository's verify credential under `effective.verify`, when one resolves.
 
+**Before rolling back** to a release older than this role, delete every `verify` binding ([deploy.md](ops/deploy.md#deploy-a-change) has the query). The older release refuses to save a scope that holds one (`unknown role 'verify'`), so the drawer, `PUT /credentials/bindings` and `PUT /repos/{repo}/-/credentials` could no longer change any binding of that scope until it is gone.
+
 ## LLM accounts
 
 An LLM account is `llm_oauth` or `llm_api_key` on `anthropic` or `xai`, or `llm_api_key` on an OpenAI-compatible provider the deployment enables (`docs/providers.md`). The provider catalogue names the LLM providers: `POST /credentials` checks an `llm_*` credential's provider against the catalogue in force, and the table holds only the other kinds' providers (`github`, `gitlab`, `ssh`, `tailscale`) and the catalogue's rule for a provider's name (migration 158), so a provider a release adds takes a key with no other change. The resolver picks one per provider before the sandbox exists, records it on `credential_uses`, and reuses that row for the rest of the job. Precedence, for one provider:

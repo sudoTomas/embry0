@@ -36,6 +36,16 @@ rotation are [backup-restore.md](backup-restore.md).
     ORDER BY name;
     SQL
     ```
+- **Rolling back past the release that adds verification runs** (migration 165): delete every `verify` credential binding first. The older release refuses to save a scope that holds one (`unknown role 'verify'`), so no binding of that scope could change, whatever its role. The table and the widened check the migration added stay, and the older release reads neither. List them, then delete them, before the older images start:
+
+  ```bash
+  docker exec -i embry0-postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+  SELECT scope_kind, scope_value, credential_id FROM credential_bindings WHERE role = 'verify';
+  DELETE FROM credential_bindings WHERE role = 'verify';
+  SQL
+  ```
+
+  Bind them again after moving forward to this release or a later one.
 - The frontend is served via nginx on port 8200 and proxies `/api` to the orchestrator container.
 - Always verify health after restart: `curl -s http://localhost:8200/health`
 

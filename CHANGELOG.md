@@ -89,6 +89,11 @@ describes what embry0 does rather than listing changes.
 
 ### Upgrade notes
 
+- **Rolling back past verification runs.** A release before them refuses to
+  save a credential scope that holds a `verify` binding, so delete those
+  bindings before rolling back
+  ([docs/ops/deploy.md](docs/ops/deploy.md#deploy-a-change)).
+
 - **The sandbox runner keeps a finished agent's result when its event loop
   cannot close.** A run whose loop failed to close (`can't start new thread`
   under the sandbox's pids limit) was recorded as `ERR_AGENT_NO_RESULT`
