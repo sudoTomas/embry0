@@ -25,11 +25,13 @@ from typing import Any
 import asyncpg
 import pytest
 
+from embry0.settings.sections.verification_runs import VerificationRunsSettings
 from embry0.storage.database import DatabasePool
 from embry0.storage.migrations.runner import MIGRATIONS, run_migrations
 from embry0.workflows.verification_runs.backend import (
     ACTIVE_STATUSES,
     ENDED_STATUSES,
+    OUTPUT_TAIL_MAX_BYTES,
     new_run_id,
 )
 
@@ -266,3 +268,22 @@ async def test_one_external_run_is_adopted_by_one_row(db_with_migrations: Databa
     for branch in ("four", "five"):
         await _run(db, branch=branch)  # dispatched and not found yet: no id, any number of them
     assert await db.fetchval("SELECT count(*) FROM verification_runs WHERE external_id IS NULL") == 2
+
+
+async def test_the_tail_cap_is_the_column_s_and_the_section_s(db_with_migrations: DatabasePool) -> None:
+    """The largest tail a backend may answer, the column's cap and the section's largest output_tail_kib are one
+    number, 512 KiB, each read against it written out rather than against one another."""
+    assert OUTPUT_TAIL_MAX_BYTES == 512 * 1024, f"the code's tail cap: {OUTPUT_TAIL_MAX_BYTES}"
+    checks = await db_with_migrations.fetch(
+        "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint "
+        "WHERE conrelid = 'verification_runs'::regclass AND contype = 'c'"
+    )
+    caps = [
+        int(found.group(1))
+        for row in checks
+        if (found := re.search(r"octet_length\(output_tail\) <= (\d+)", row["def"])) is not None
+    ]
+    assert caps == [512 * 1024], f"the column's cap on output_tail: {caps}"
+    field = VerificationRunsSettings.model_fields["output_tail_kib"]
+    largest = next(getattr(meta, "le") for meta in field.metadata if getattr(meta, "le", None) is not None)
+    assert largest * 1024 == 512 * 1024, f"the section's largest output_tail_kib: {largest}"
