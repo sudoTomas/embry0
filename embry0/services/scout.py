@@ -35,10 +35,11 @@ A finder closes the leads it no longer sees; the scout cannot, since a model
 leaving a finding out of one run is no proof it is gone. So each tick expires
 the scout's leads that nobody answered within ``scout.lead_expiry_days`` of
 being put on offer, days set per severity (#798): they leave the feed and are
-asked no more. A run that finds one again does not reopen it, unless it grades
-it worse: then it is offered again at that severity, for that severity's days.
-An expiry is no decision: what people declined stays apart from what nobody
-answered.
+asked no more. A run that finds an expired lead again, the same claim at the
+same place graded the same (its own id), leaves it expired; anything else it
+finds beside it, graded otherwise or cited at another line, is a new lead,
+offered for its own severity's days (#797). An expiry is no decision: what
+people declined stays apart from what nobody answered.
 
 Which repositories it reads is ``background.scout`` of the settings document,
 read from the same snapshot (#165): a registered, active repository whose
@@ -50,11 +51,12 @@ it that finishes after that adds no leads.
 A unit (repository, area, template) is scouted again after
 ``scout.revisit_hours``: a model's reading differs run to run, and what it
 found before keeps a plain repeat from becoming a second lead
-(:mod:`embry0.services.scout_identity`): a crack at the same primary place,
-claiming much the same and graded no worse, and a weed making the same
-changes. A repeat moves only its lead's ``last_seen``; the lead keeps the
-words its owners read and whatever answer they gave it. Anything else is a
-new lead, which never overwrites a stored one.
+(:mod:`embry0.services.scout_identity`): a crack making the same claim word
+for word at the same primary place, graded no worse, and a weed making the
+same changes. A repeat moves its lead's ``last_seen``, adds the places it
+cites to the lead's and is recorded on it; the lead keeps the words its owners
+read and whatever answer they gave it. Anything else is a new lead, which
+never overwrites a stored one.
 """
 
 from __future__ import annotations
@@ -324,6 +326,7 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
                     "evidence": evidence,
                     "seal": seal,
                     "places": [place.to_list() for place in cited],
+                    "crack": row["crack"],
                     "anchor": file_anchor(cited),
                 },
             )
@@ -522,14 +525,15 @@ class ScoutLoop:
                 area_name = str(run.get("area") or "")
                 cap = read.section.repo(str(run["repo"])).max_leads_per_job
                 new, again = sort_out(found, known, cap, area_name)
+                if new:
+                    added = await self.leads.add(new, now=now, areas={lead.id: area_name or None for lead in new})
                 if again:
-                    # A repeat is no new lead, and what it found is kept on the lead it repeats.
-                    kept: dict[str, list[dict[str, str]]] = {}
+                    # A repeat is no new lead, and what it found is kept on the lead it repeats, one this job just
+                    # added included: its places join the lead's, its job and claim are recorded.
+                    kept: dict[str, list[dict[str, Any]]] = {}
                     for repeat in again:
                         kept.setdefault(repeat.lead_id, []).append(repeat.to_dict())
                     await self.leads.seen_again(kept, now=now)
-                if new:
-                    added = await self.leads.add(new, now=now, areas={lead.id: area_name or None for lead in new})
             await self.runs.harvested(str(run["job_id"]), leads=added, now=now)
             stored += added
             logger.info("scout_harvested", job_id=run["job_id"], status=status or "gone", leads=added, again=len(again))
