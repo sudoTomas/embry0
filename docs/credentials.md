@@ -18,7 +18,12 @@ A credential has a `kind`, a `provider`, a `host`, a `label` unique per provider
 
 **This release stores forge tokens and LLM accounts.** `POST /api/v1/credentials` accepts `forge_token`, `llm_oauth` and `llm_api_key`. xAI `llm_oauth` is the exception: that route answers 422, and the row is created by device-code login or by `embry0 credentials import-env`. `ssh_key` is still a later release. Env values remain the last step when no binding matches.
 
-The registry stores `bot_app` and `signing_key` credentials from this release, and neither is bound to a role: there is one Teams app per deployment, and one signing key. `POST /api/v1/credentials` does not take either yet. The Teams adapter adds the `bot_app` one, and embry0 writes the `signing_key` itself.
+Neither `bot_app` nor `signing_key` is bound to a role: there is one Teams app per deployment, and one signing key. embry0 writes the `signing_key` itself, so `POST /api/v1/credentials` refuses that kind. It takes a `bot_app` with provider `teams`, at host `login.microsoftonline.com` (the default), and no `metadata`:
+
+- the secret is the Teams app's client secret, one line; or, as Microsoft prefers, a PEM bundle of the app's unencrypted RSA private key and the certificate uploaded to the app registration, in either order. Only the key and the certificate are stored; anything else in the bundle (an `openssl pkcs12` export's bag attributes) is dropped;
+- the key must be the certificate's; an encrypted key, an EC key or a bundle missing either part is refused, with a message that never repeats the secret;
+- `POST /api/v1/credentials/{id}/rotate` takes the same forms, and every other kind still takes one line;
+- the bot reads it again for each token it asks for, so a rotation needs no restart. Only one `bot_app` may be usable (status `ok`) at a time: with two, the bot refuses to sign in until one is disabled.
 
 A `tailnet_api_key` is created with `POST /api/v1/credentials` at host `api.tailscale.com`, with `metadata` `{"tailnet": "<name>"}` (`-`, the key's own tailnet, when omitted). A `custom` LLM key carries `{"base_url": "<API root>"}` and its host is that URL's; `metadata` is refused on every other credential. It binds only at global scope, with role `tailnet`, and has no env fallback. [hosts.md](hosts.md) has the scope the key needs.
 

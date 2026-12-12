@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from embry0.api.schemas.repo_preferences import validate_git_author_email
 
@@ -19,7 +19,7 @@ PROVIDER_NAME = r"^[a-z][a-z0-9_-]{0,39}$"
 _TAILNET = re.compile(r"^(-|[A-Za-z0-9][A-Za-z0-9._@+-]{0,252})$")
 
 
-def _stripped_secret(v: str) -> str:
+def one_line_secret(v: str) -> str:
     v = v.strip()
     if not v:
         raise ValueError("secret must not be blank")
@@ -28,6 +28,25 @@ def _stripped_secret(v: str) -> str:
     if any(c.isspace() or not c.isprintable() for c in v):
         raise ValueError("secret must not contain whitespace or control characters")
     return v
+
+
+def _pem_or_stripped_secret(v: str) -> str:
+    """A secret, or a PEM text: a Teams app's certificate bundle runs over several lines. Which kind takes a PEM text
+    is the route's to check, as only it knows the credential's kind."""
+    if "-----BEGIN " in v:
+        return v.strip()
+    return one_line_secret(v)
+
+
+def app_secret(v: str) -> str:
+    """A ``bot_app`` secret as it is stored: a client secret, or the private key and certificate of a PEM bundle and
+    nothing else of it. :class:`ValueError` saying what is wrong, never repeating the secret."""
+    from embry0.interactive.teams.credential import parse_app_secret
+
+    parsed = parse_app_secret(v)
+    if parsed.client_secret is not None:
+        return parsed.client_secret
+    return f"{parsed.private_key_pem}\n{parsed.certificate_pem}\n"
 
 
 def _custom_base_url(metadata: dict[str, Any]) -> str:
@@ -59,7 +78,8 @@ def _custom_base_url(metadata: dict[str, Any]) -> str:
 class CredentialCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["forge_token", "llm_oauth", "llm_api_key", "tailnet_api_key"]  # ssh_key opens in a later slice
+    # ssh_key opens in a later slice; signing_key is embry0's own, never created by hand.
+    kind: Literal["forge_token", "llm_oauth", "llm_api_key", "tailnet_api_key", "bot_app"]
     # github, gitlab or tailscale; or, for an llm_* credential, a provider of the provider catalogue (#173), which
     # names the LLM providers: a provider a release or the deployment adds needs no change here.
     provider: str = Field(pattern=PROVIDER_NAME)
@@ -68,6 +88,8 @@ class CredentialCreate(BaseModel):
     secret: str = Field(min_length=1)
     git_author_name: str | None = None
     git_author_email: str | None = None
+    # A bot_app secret (provider teams) is the Teams app's client secret, or a PEM bundle of its unencrypted RSA private
+    # key and certificate, which runs over several lines.
     # Non-secret settings stored with the secret. tailnet_api_key takes
     # {"tailnet": "<name>"}, "-" (the key's own tailnet) when omitted; a custom
     # LLM provider's key takes {"base_url": "<OpenAI-compatible API root>"}.
@@ -75,8 +97,10 @@ class CredentialCreate(BaseModel):
 
     @field_validator("secret")
     @classmethod
-    def _secret(cls, v: str) -> str:
-        return _stripped_secret(v)
+    def _secret(cls, v: str, info: ValidationInfo) -> str:
+        if info.data.get("kind") == "bot_app":
+            return app_secret(v)
+        return one_line_secret(v)
 
     @field_validator("git_author_email")
     @classmethod
@@ -111,6 +135,8 @@ class CredentialCreate(BaseModel):
                 )
         if (self.kind == "tailnet_api_key") != (self.provider == "tailscale"):
             raise ValueError("tailnet_api_key credentials use provider tailscale, and tailscale takes no other kind")
+        if (self.kind == "bot_app") != (self.provider == "teams"):
+            raise ValueError("bot_app credentials use provider teams, and teams takes no other kind")
         if self.kind == "tailnet_api_key":
             unknown = sorted(set(self.metadata) - {"tailnet"})
             if unknown:
@@ -156,12 +182,13 @@ class CredentialUpdate(BaseModel):
 class CredentialRotate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # One line, or a PEM text for a bot_app credential: the route checks it against the credential's kind.
     secret: str = Field(min_length=1)
 
     @field_validator("secret")
     @classmethod
     def _secret(cls, v: str) -> str:
-        return _stripped_secret(v)
+        return _pem_or_stripped_secret(v)
 
 
 class BindingInput(BaseModel):

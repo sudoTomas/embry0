@@ -200,6 +200,14 @@ class CredentialsRepository:
         row = await self._db.fetchrow(f"SELECT {_ALL_COLUMNS} FROM credentials WHERE id = $1", credential_id)
         return dict(row) if row else None
 
+    async def usable_of_kind(self, kind: str) -> list[dict[str, Any]]:
+        """Every credential of ``kind`` whose status is ``ok``, oldest first, with ``secret_ciphertext``: what a kind
+        that is no role's, one per deployment (the Teams bot's ``bot_app``), is read by."""
+        rows = await self._db.fetch(
+            f"SELECT {_ALL_COLUMNS} FROM credentials WHERE kind = $1 AND status = 'ok' ORDER BY created_at, id", kind
+        )
+        return [dict(r) for r in rows]
+
     async def find_by_label(self, provider: str, label: str) -> dict[str, Any] | None:
         """Includes ``secret_ciphertext``: the importer compares secrets to detect a rotation."""
         row = await self._db.fetchrow(
