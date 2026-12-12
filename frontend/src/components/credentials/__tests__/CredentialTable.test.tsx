@@ -77,6 +77,20 @@ describe("CredentialTable", () => {
     expect(screen.getByTestId("credential-row")).not.toHaveTextContent("branding default");
   });
 
+  it("offers no bindings for a Teams app or a signing key, which no role takes", async () => {
+    const h = handlers();
+    render(<CredentialTable credentials={[
+      cred({ id: "cred-00000000000c", kind: "bot_app", provider: "teams", host: "login.microsoftonline.com", label: "bot", binding_count: 0 }),
+      cred({ id: "cred-00000000000d", kind: "signing_key", provider: "card_images", host: "", label: "images", binding_count: 0 }),
+    ]} isAdmin {...h} />);
+    expect(screen.queryAllByTestId("credential-bindings")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /Show 0 bindings/ })).toBeNull();
+    for (const row of screen.getAllByTestId("credential-row")) {
+      expect(row).toHaveTextContent("none");
+    }
+    expect(h.onBindings).not.toHaveBeenCalled();
+  });
+
   it("renders the empty state", () => {
     render(<CredentialTable credentials={[]} isAdmin {...handlers()} />);
     expect(screen.getByText("No credentials yet")).toBeInTheDocument();
