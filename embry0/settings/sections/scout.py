@@ -9,6 +9,8 @@ An operator writes it the way they would say it::
       max_leads_per_job: 3
       job_budget_usd: 0.5
       max_jobs_per_day: 20  # null, the default, sets no daily cap
+      lead_expiry_days:     # days an unanswered crack or weed stays offered, by severity; null never
+        high: 120           # named entry by entry: low, medium and critical keep 21, 21 and 90
 
 Which model the scout runs on is ``background_models.scout`` (#164), off
 until a model is named for it, and which repositories it reads is
@@ -21,7 +23,7 @@ stops it starting jobs, as does ``scout: false`` in ``background_models``.
 
 from __future__ import annotations
 
-from typing import Final, Literal, get_args
+from typing import Annotated, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
@@ -31,6 +33,12 @@ from embry0.settings.registry import Section, SectionModel
 Template = Literal["garden", "kintsugi-trace"]
 #: Every template a scout may run, in the order it runs them.
 TEMPLATES: Final[tuple[Template, ...]] = get_args(Template)
+#: A lead's severity, as ``scout.lead_expiry_days`` names it.
+Severity = Literal["low", "medium", "high", "critical"]
+#: How many days one severity of the scout's leads stays offered unanswered.
+ExpiryDays = Annotated[int, Field(ge=1, le=3650)]
+#: The default: a low or medium lead nobody answers is offered three weeks, a high or critical one 90 days.
+DEFAULT_LEAD_EXPIRY_DAYS: Final[dict[Severity, int | None]] = {"low": 21, "medium": 21, "high": 90, "critical": 90}
 
 
 class ScoutSettings(SectionModel):
@@ -74,6 +82,24 @@ class ScoutSettings(SectionModel):
         le=10000,
         description="Most scouting jobs started in any 24 hours; null sets no cap, and 0 starts none.",
     )
+    lead_expiry_days: dict[Severity, ExpiryDays | None] | None = Field(
+        default_factory=lambda: dict(DEFAULT_LEAD_EXPIRY_DAYS),
+        description=(
+            "Days a crack or weed the scout found stays offered while nobody answers it (no accept, decline or "
+            "snooze), by its severity. Then it expires: it leaves the page and the chat, is never asked again, and "
+            "the scout finding it again does not reopen it, unless graded worse, which offers it again for its new "
+            "severity's days. An expiry is no decision, so it never reads as a "
+            "decline. A severity the key does not name keeps its default (21 days for low and medium, 90 for high "
+            "and critical), so a document that names only high changes only high. A severity set to null never "
+            "expires; the whole key null keeps every scout lead open until someone answers it."
+        ),
+    )
+
+    @field_validator("lead_expiry_days")
+    @classmethod
+    def _lead_expiry_days(cls, value: dict[Severity, int | None] | None) -> dict[Severity, int | None] | None:
+        # A severity the document does not name keeps its default, so {high: 120} changes only high.
+        return None if value is None else {**DEFAULT_LEAD_EXPIRY_DAYS, **value}
 
     @field_validator("templates")
     @classmethod
@@ -94,7 +120,8 @@ SCOUT = Section(
     # they are scouted again, and how many leads one job may add. How many
     # run at once, how many start a day and the hard cap of each bound what
     # the scout starts and spends across every organization, so they stay
-    # the deployment's.
+    # the deployment's. So does how long an unanswered lead stays offered:
+    # one statement expires every repository's leads at each tick (#798).
     org_keys=frozenset({"templates", "revisit_hours", "max_leads_per_job"}),
     repo_keys=frozenset(),
 )

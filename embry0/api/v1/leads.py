@@ -61,7 +61,7 @@ async def list_leads(
     request: Request,
     repo: str | None = Query(default=None),
     kind: str | None = Query(default=None, description=", ".join(LEAD_KINDS)),
-    state: str = Query(default="open", pattern="^(open|gone|all)$"),
+    state: str = Query(default="open", pattern="^(open|gone|expired|all)$"),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> dict[str, Any]:
     """The leads the finders stored, most recently seen first, in the repositories the caller's key covers."""

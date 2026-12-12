@@ -31,6 +31,15 @@ and one ``crack`` per ledger row, the worst first and at most
 other lead; a crack below ``break`` and every weed stay on the page instead of
 being asked in chat (``embry0.services.proposal_briefs.held``).
 
+A finder closes the leads it no longer sees; the scout cannot, since a model
+leaving a finding out of one run is no proof it is gone. So each tick expires
+the scout's leads that nobody answered within ``scout.lead_expiry_days`` of
+being put on offer, days set per severity (#798): they leave the feed and are
+asked no more. A run that finds one again does not reopen it, unless it grades
+it worse: then it is offered again at that severity, for that severity's days.
+An expiry is no decision: what people declined stays apart from what nobody
+answered.
+
 Which repositories it reads is ``background.scout`` of the settings document,
 read from the same snapshot (#165): a registered, active repository whose
 organization's layer or own layer enrolls it, or every one when the
@@ -48,7 +57,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -61,7 +70,7 @@ from embry0.services.background_models import ModelLookup, model_lookup
 from embry0.services.background_scope import Enrollment, enrollment
 from embry0.services.leads import Lead, by_severity
 from embry0.settings.layers import PerRepository
-from embry0.settings.sections.scout import SCOUT, ScoutSettings
+from embry0.settings.sections.scout import SCOUT, TEMPLATES, ScoutSettings
 from embry0.storage.repositories.jobs import OrganizationRemoved
 
 logger = structlog.get_logger(__name__)
@@ -355,6 +364,12 @@ def tick_settings(store: Any) -> Callable[[], Awaitable[TickSettings]]:
     return read
 
 
+class _ScoutLeads(_Leads, Protocol):
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]: ...
+
+
 @dataclass
 class ScoutLoop:
     #: What a tick reads, from one snapshot of the settings documents, at the top of every tick:
@@ -362,7 +377,7 @@ class ScoutLoop:
     settings: Callable[[], Awaitable[TickSettings]]
     runs: _Runs
     jobs: _Jobs
-    leads: _Leads
+    leads: _ScoutLeads
     #: The registered, active repositories; the tick reads those enrolled in the scout.
     repos: Callable[[], Awaitable[list[str]]]
     #: A repository's areas; [] when it declares none or cannot be read.
@@ -528,9 +543,32 @@ class ScoutLoop:
                 logger.info("scout_starting" if starting else "scout_paused", reason="scout.max_in_flight")
             self._starting = starting
         scope = await self.scope(read)
+        await self.expire(read)
         harvested = await self.harvest(read, scope)
         started = await self.dispatch(read, scope) if starting else []
         return {"harvested_leads": harvested, "started": started}
+
+    async def expire(self, read: TickSettings | None = None) -> int:
+        """Expire the scout's open leads nobody answered within the deployment's ``scout.lead_expiry_days`` for
+        their severity, whichever repository they are of and whether or not it is still scouted; how many. None
+        expire while the key is null, and no lead of a severity it sets to null."""
+        if read is None:
+            read = await self.settings()
+        days = read.section.deployment().lead_expiry_days
+        if not days:
+            return 0
+        now = self.clock()
+        before: dict[str, datetime] = {s: now - timedelta(days=n) for s, n in days.items() if n is not None}
+        expired = await self.leads.expire(before=before, now=now, templates=TEMPLATES) if before else []
+        if expired:
+            logger.info(
+                "scout_leads_expired",
+                leads=len(expired),
+                by_severity={s: sum(1 for r in expired if r["severity"] == s) for s in sorted(before)},
+                repos=sorted({str(r["repo"]) for r in expired}),
+                reason="nobody answered them",
+            )
+        return len(expired)
 
     async def start(self) -> None:  # pragma: no cover - exercised by the app
         """Tick for ever; the sections are read every tick, so a change to either needs no restart."""

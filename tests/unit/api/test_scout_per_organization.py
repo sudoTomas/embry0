@@ -129,6 +129,9 @@ class FakeJobs:
 
 
 class FakeLeads:
+    async def expire(self, *, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
+        return []
+
     def __init__(self) -> None:
         self.stored: list[Lead] = []
 

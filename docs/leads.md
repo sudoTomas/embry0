@@ -67,6 +67,7 @@ scout:
   max_leads_per_job: 5
   job_budget_usd: 1.0
   max_jobs_per_day: null
+  lead_expiry_days: {low: 21, medium: 21, high: 90, critical: 90}
 ```
 
 Those are the defaults. Which repositories it reads is `background.scout`, off until enrolled ([which repositories](configuration.md#which-repositories-background-features-read)): set it in an organization's layer to scout every repository of it, in a repository's to scout that one or keep it out, or in the deployment's document for every repository no layer decides for. A deployment that ran the scout before keeps the repositories it read then, and what `SCOUT_REPOS` and `SCOUT_EXCLUDE` named, each written into its repository's layer at the first start of that release.
@@ -77,6 +78,7 @@ Those are the defaults. Which repositories it reads is `background.scout`, off u
 - **What reaches chat.** By default only a crack graded `break` (high) is asked in chat; every other crack and every weed stays on the page, so a scout running all day does not fill the chat. `leads.ask_severities` says so, and can say otherwise (below).
 - **Brakes.** `scout.max_in_flight` is the one that counts: never more jobs out at once. `0` starts none, while the jobs already out are still read into leads. `scout.max_jobs_per_day`, off by default, caps the jobs started in any 24 hours. Its jobs are dispatched by `embry0:scout`, which is exempt from `RATE_LIMIT_PER_AUTHOR_PER_HOUR` (that limit would hold it to a few jobs an hour), and each has a hard budget, `scout.job_budget_usd`, in case its pin is ever lost. The fleet's daily and monthly budget gates still apply.
 - **Per organization.** An organization's [layer](configuration.md#settings-document) may set `scout.templates`, `scout.revisit_hours` and `scout.max_leads_per_job` for its own repositories (`PUT /api/v1/config/settings?owner=acme`). Each tick reads one snapshot of the section and each repository through its organization's layer, the deployment's document supplying the rest, so a layer's change applies on the next tick. `scout.max_in_flight`, `scout.max_jobs_per_day` and `scout.job_budget_usd` are the deployment's alone: they bound what the scout starts and spends across every organization. Which model an organization's repositories are scouted on is `background_models.scout`, read per repository from the same snapshot of the settings documents as the section, so a write that lands during a tick never mixes two versions of them.
+- **Expiry.** A finder closes a lead it no longer sees; the scout cannot, since a model leaving a finding out of one run is no proof that it is fixed. So a crack or weed of the scout that nobody answered (no accept, decline or snooze) within `scout.lead_expiry_days` of being found expires at the next tick. The days are set per severity: 21 for a low or medium lead and 90 for a high or critical one by default, and a document that names only some severities keeps the default for the rest. An expired lead leaves the page and the feed, its asks are withdrawn, it is asked no more, and the scout finding it again does not reopen it, unless it finds it graded worse: then the lead is offered again at its new severity, for that severity's days from the day it was found again. `GET /api/v1/leads?state=expired` lists them. An expiry writes no decision, so what people declined stays apart from what nobody answered. A lead someone answered never expires. The key is the deployment's alone. A severity set to `null` never expires, and the whole key `null` keeps every scout lead open until someone answers it. The first tick with a key set expires at once every unanswered lead already older than its severity's days.
 
 ## Backlog tickets
 
@@ -166,7 +168,7 @@ Owners answer leads like every proposal: accept, decline with a reason, or snooz
 
 ## API
 
-- `GET /api/v1/leads?repo=&kind=&state=open|gone|all&limit=` (read): the stored leads, most recently seen first, with what a person or a game-like view needs (kind, area, severity, effort, first and last seen).
+- `GET /api/v1/leads?repo=&kind=&state=open|gone|expired|all&limit=` (read): the stored leads, most recently seen first, with what a person or a game-like view needs (kind, area, severity, effort, first and last seen).
 - `POST /api/v1/leads/run` (`{"repo": "...", "backlog": true}`, both optional): one pass now, and what each finder found, stored, capped and closed per repository.
 - `GET /api/v1/leads/status` (read): when the last pass ran, and what it did on each repository the caller's key covers: its forge, and by kind what was found, stored, capped and closed, or why the finder was skipped (`skipped`, for one: `review reads github repositories; this one is on gitlab`), and for `ticket` which trackers did not read the backlog whole (`unread`).
 - Answers go through `POST /api/v1/proposals/{id}/accept|decline|snooze`.

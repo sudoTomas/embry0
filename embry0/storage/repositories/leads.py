@@ -2,17 +2,32 @@
 
 ``upsert`` writes what a finder sees on a pass (a lead seen again keeps its
 ``first_seen`` and comes back open if it had gone); ``mark_gone`` closes the
-leads of a repository and kind that a whole read no longer saw.
+leads of a repository and kind that a whole read no longer saw. ``expire``
+closes the scout's leads nobody answered in time (#798); an expired lead seen
+again stays expired, as it was, unless it is seen graded worse, which offers
+it again.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from embry0.services.leads import Lead
+from embry0.services.leads import SEVERITIES, Lead
 from embry0.storage.database import DatabasePool, read_jsonb_text
+
+#: The stored severities by rank, least first, as ``embry0.services.leads.SEVERITIES`` orders them.
+_RANKED = "ARRAY[" + ", ".join(f"'{severity}'" for severity in SEVERITIES) + "]"
+#: An upsert's lead is graded worse than the row it meets.
+_WORSE = f"array_position({_RANKED}, EXCLUDED.severity) > array_position({_RANKED}, leads.severity)"
+#: The row an upsert meets is expired, and stays so: the lead seen again is graded no worse.
+_STAYS_EXPIRED = f"(leads.state = 'expired' AND NOT ({_WORSE}))"
+#: What a lead seen again refreshes, unless it stays expired: then it keeps what it said when it expired.
+_REFRESHED = ", ".join(
+    f"{column} = CASE WHEN {_STAYS_EXPIRED} THEN leads.{column} ELSE EXCLUDED.{column} END"
+    for column in ("title", "summary", "details", "url", "severity", "effort", "action", "area", "data")
+)
 
 _COLUMNS = (
     "id, kind, repo, source_key, title, summary, details, url, severity, effort, action, area, data, state,"
@@ -37,15 +52,21 @@ class LeadsRepository:
         for lead in leads:
             data = {**dict(lead.data), "paths": list(lead.paths), "labels": list(lead.labels)}
             await self._db.execute(
-                """
+                f"""
                 INSERT INTO leads (id, kind, repo, source_key, title, summary, details, url, severity, effort,
                                    action, area, data, state, first_seen, last_seen)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'open', $14, $14)
                 ON CONFLICT (id) DO UPDATE SET
-                    title = EXCLUDED.title, summary = EXCLUDED.summary, details = EXCLUDED.details,
-                    url = EXCLUDED.url, severity = EXCLUDED.severity, effort = EXCLUDED.effort,
-                    action = EXCLUDED.action, area = EXCLUDED.area, data = EXCLUDED.data,
-                    state = 'open', last_seen = EXCLUDED.last_seen, gone_at = NULL
+                    -- Seen again, a gone lead is open again. An expired one was offered long enough (#798), unless
+                    -- it is found graded worse: then it is offered again, at its new severity, for that severity's
+                    -- days from now (offered_at). One that stays expired keeps what it said and its severity, so a
+                    -- milder sighting never lowers the bar the next one is measured against; only last_seen moves.
+                    {_REFRESHED},
+                    last_seen = EXCLUDED.last_seen,
+                    state = CASE WHEN {_STAYS_EXPIRED} THEN 'expired' ELSE 'open' END,
+                    gone_at = CASE WHEN {_STAYS_EXPIRED} THEN leads.gone_at END,
+                    offered_at = CASE WHEN leads.state = 'expired' AND {_WORSE} THEN EXCLUDED.last_seen
+                                      ELSE leads.offered_at END
                 """,
                 lead.id,
                 lead.kind,
@@ -107,6 +128,34 @@ class LeadsRepository:
             "UPDATE leads SET state = 'gone', gone_at = $2 WHERE id = $1 AND state = 'open'", lead_id, now
         )
         return str(result).endswith(" 1")
+
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
+        """Expire, at ``now``, every open lead a scouting job of one of ``templates`` stored that was put on offer
+        (first seen, or reopened graded worse: ``offered_at``) before its severity's cutoff in ``before`` (a
+        severity it does not name never expires) and that no person answered: no accept, decline or snooze in
+        ``proposal_decisions``. An expiry writes no decision there, so what people decided stays apart from what
+        nobody answered. The leads expired, ``{id, repo, kind, severity}`` each."""
+        severities = sorted(before)
+        if not severities:
+            return []
+        rows = await self._db.fetch(
+            """
+            UPDATE leads SET state = 'expired', gone_at = $1
+            FROM unnest($2::text[], $3::timestamptz[]) AS cutoff(severity, before)
+            WHERE leads.state = 'open' AND leads.severity = cutoff.severity
+              AND COALESCE(leads.offered_at, leads.first_seen) < cutoff.before
+              AND leads.data->>'template' = ANY($4::text[])
+              AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
+            RETURNING leads.id, leads.repo, leads.kind, leads.severity
+            """,
+            now,
+            severities,
+            [before[severity] for severity in severities],
+            sorted(templates),
+        )
+        return [dict(r) for r in rows]
 
     async def open_by_source_prefix(self, kind: str, prefix: str) -> list[dict[str, Any]]:
         """The open leads of ``kind`` whose ``source_key`` starts with ``prefix`` (one knowledge map's weeds)."""
