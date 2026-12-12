@@ -84,3 +84,42 @@ def test_the_backend_down_join_reads_the_backend_label_on_both_sides() -> None:
 def test_ci_runs_the_rules_tests() -> None:
     ci = (Path(__file__).resolve().parents[3] / ".github" / "workflows" / "ci.yml").read_text()
     assert "verification-runs.rules.test.yml" in ci, "the promtool step must run the verification runs' rule tests"
+
+
+def test_a_command_with_no_place_to_run_puts_no_backend_in_use() -> None:
+    """Section 17: such a command is verification off. Counted in use, the backend this process does not run would
+    read as down, and Embry0VerificationBackendDown would fire for a repository that runs nothing."""
+    import asyncio
+    from typing import Any
+
+    from embry0.metrics.wiring import verification_runs_state
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    sections = {
+        "o/off": VERIFICATION_RUNS.validate({"command": "make gate"}),
+        "o/on": VERIFICATION_RUNS.validate(
+            {"command": "make gate", "backend": "local_runner", "runner_image": "sha256:" + "0" * 64}
+        ),
+    }
+
+    class Snapshot:
+        def get(self, _section: Any, *, repo: str) -> Any:
+            return sections[repo]
+
+    class Store:
+        async def snapshot(self) -> Snapshot:
+            return Snapshot()
+
+    class Repos:
+        async def list_all(self) -> list[dict[str, str]]:
+            return [{"repo": "o/off", "forge": "github"}, {"repo": "o/on", "forge": "gitlab"}]
+
+    class Runs:
+        async def active_counts(self) -> dict[Any, int]:
+            return {}
+
+        async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
+            return {}
+
+    state = asyncio.run(verification_runs_state(Runs(), {}, Store(), Repos())())
+    assert state["in_use"] == ["local_runner"], state
