@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import string
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -86,6 +87,10 @@ _DONE = frozenset({"completed", "failed", "partial", "cancelled", "expired", "sk
 #: Kintsugi grades to lead severities (embry0/workflows/issue_to_pr/specialist_agents.py, Grades).
 _GRADES = {"break": "high", "fracture": "medium", "hairline": "low"}
 _SIZES = ("small", "medium", "large")
+#: What a backslash escapes in Markdown: any ASCII punctuation (CommonMark, "Backslash escapes").
+_ESCAPABLE = frozenset(string.punctuation)
+#: A pipe that ends a table cell: any pipe not right after a backslash.
+_CELL_BOUNDARY = re.compile(r"(?<!\\)\|")
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][\w]{0,7})(?::(\d+))?")
 #: Extensions that make a bare name a file, not ``userInfo.name`` or ``console.log`` in a quoted line.
 _FILE_EXTENSIONS = frozenset(
@@ -155,6 +160,112 @@ def due(
 # ---- what a finished job found ----
 
 
+def row_segments(row: str) -> list[str]:
+    """The raw text of each cell of one Markdown table row, split the way GitHub splits a table row (GFM,
+    "Tables"): a pipe right after a backslash belongs to its cell, whatever comes before that backslash; every
+    other pipe ends a cell. The row's opening and closing pipes hold no cell."""
+    text = row.strip()
+    segments = _CELL_BOUNDARY.split(text)
+    if text.startswith("|"):
+        segments = segments[1:]
+    if len(segments) > 1 and text.endswith("|") and not text.endswith("\\|"):
+        segments = segments[:-1]
+    return segments
+
+
+def cell_text(segment: str) -> str:
+    """One cell's text as GitHub renders it: ``\\|`` reads as ``|`` (so ``grep "a\\\\|b"`` holds ``grep "a\\|b"``),
+    then its backslash escapes are read (:func:`unescape_inline`)."""
+    return unescape_inline(segment.replace("\\|", "|")).strip()
+
+
+def unescape_inline(text: str) -> str:
+    """``text`` with its Markdown backslash escapes read as GitHub renders them (CommonMark, "Backslash escapes"):
+    outside a code span ``\\_`` is ``_`` and ``\\\\`` is ``\\``; inside one a backslash is itself. Code spans keep
+    their backticks."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\" and i + 1 < n and text[i + 1] in _ESCAPABLE:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if char == "`":
+            run_end = i
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            closer = _closing_backticks(text, run_end, run_end - i)
+            if closer < 0:
+                # No closing run of the same length: the backticks are text.
+                out.append(text[i:run_end])
+                i = run_end
+                continue
+            out.append(text[i : closer + run_end - i])
+            i = closer + run_end - i
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _closing_backticks(text: str, start: int, length: int) -> int:
+    """Where the first run of exactly ``length`` backticks at or after ``start`` begins; -1 when there is none."""
+    i, n = start, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        end = i
+        while end < n and text[end] == "`":
+            end += 1
+        if end - i == length:
+            return i
+        i = end
+    return -1
+
+
+def _open_run(text: str) -> int:
+    """The length of a backtick run in ``text`` that no run of the same length closes after it (an inline code span
+    a pipe cut short), 0 when every code span in it closes."""
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n and text[i + 1] in _ESCAPABLE:
+            i += 2
+            continue
+        if text[i] != "`":
+            i += 1
+            continue
+        end = i
+        while end < n and text[end] == "`":
+            end += 1
+        closer = _closing_backticks(text, end, end - i)
+        if closer < 0:
+            return end - i
+        i = closer + end - i
+    return 0
+
+
+def _rejoin_code_spans(segments: Sequence[str]) -> list[str]:
+    """``segments`` with each inline code span a pipe split put back together: a segment that opens a code span
+    is joined, pipe and all, to the segments after it up to the one that closes it (``ps aux | grep x``,
+    ``if (a || b)``), never across a cell that holds a grade. A span nothing closes leaves its segment as it is."""
+    out: list[str] = []
+    i = 0
+    while i < len(segments):
+        joined, j = segments[i], i
+        while _open_run(joined) and j + 1 < len(segments) and not _GRADE_CELL.fullmatch(cell_text(segments[j + 1])):
+            j += 1
+            joined = f"{joined}|{segments[j]}"
+            if not _open_run(joined):
+                break
+        if _open_run(joined) and j > i:
+            joined, j = segments[i], i
+        out.append(joined)
+        i = j + 1
+    return out
+
+
 def _clean(text: str) -> str:
     return " ".join(re.sub(r"\*\*|`", "", text).split())
 
@@ -173,7 +284,12 @@ def _key_text(text: str) -> str:
 
 
 def parse_ledger(report: str | None) -> list[dict[str, str]]:
-    """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger."""
+    """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger.
+
+    A model quotes commands and code in its cells, pipes and all, often unescaped (``ps aux | grep x``,
+    ``if (!a || !b)``), and GitHub's table splits such a cell, so each row is read for what its cells say rather
+    than where they stand (:func:`_columns`). A row is never dropped: one whose grade cannot be told is kept with
+    no grade, for the grade rule of :func:`crack_leads` to place."""
     rows: list[dict[str, str]] = []
     header: list[str] | None = None
     for line in (report or "").splitlines():
@@ -182,20 +298,66 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             if header is not None and rows:
                 break
             continue
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
-        lowered = [c.lower() for c in cells]
+        segments = row_segments(stripped)
         if header is None:
+            lowered = [cell_text(segment).lower() for segment in segments]
             if "crack" in lowered and "grade" in lowered:
                 header = lowered
             continue
-        if all(set(c) <= set("-: ") for c in cells):
+        if all(set(cell_text(segment)) <= set("-: ") for segment in segments):
             continue
-        if len(cells) < len(header):
-            continue
-        row = dict(zip(header, cells, strict=False))
+        row = _columns(header, _rejoin_code_spans(segments))
+        if row.get("crack") and not row.get("grade"):
+            logger.info("scout_ledger_row_ungraded", row=row.get("id", "")[:16], cells=len(segments))
         if row.get("crack"):
             rows.append({k: row.get(k, "") for k in ("id", "crack", "evidence", "grade", "seal")})
     return rows
+
+
+#: A cell that is a grade and nothing else: one grade word, perhaps bold, perhaps with a note in brackets.
+_GRADE_CELL = re.compile(
+    r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(\([^()]*\))?\s*\.?\s*", re.IGNORECASE
+)
+
+
+def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
+    """One row's cells under ``header``'s columns.
+
+    The grade is found by what its cell says: the one cell that holds a grade and nothing else. The columns
+    before it are read from the left, a pipe the code-span repair left over joining the last of them (the
+    evidence) to what follows; the columns after it from the right of the grade, an extra cell past them ignored,
+    as GitHub ignores it. With no such cell, or more than one, the row is read as GitHub reads it (extra cells
+    ignored, missing ones empty) and keeps a grade only if its grade cell holds one; a row short of cells keeps its
+    last cells for the columns after the grade, so a missing grade costs no seal."""
+    cells = [cell_text(segment) for segment in segments]
+    if "grade" not in header:
+        return dict(zip(header, [*cells, *[""] * len(header)], strict=False))
+    at = header.index("grade")
+    before, after = header[:at], header[at + 1 :]
+    graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
+    if len(graded) == 1:
+        g = graded[0]
+        left = list(segments[:g])
+        if len(left) > len(before) and before:
+            left = [*left[: len(before) - 1], "|".join(left[len(before) - 1 :])]
+        row = dict(zip(before, [*(cell_text(segment) for segment in left), *[""] * len(before)], strict=False))
+        row["grade"] = cells[g]
+        row.update(zip(after, [*cells[g + 1 :], *[""] * len(after)], strict=False))
+        return row
+    if len(cells) < len(header):
+        # No grade cell and too few cells: the grade is what is missing, so the cells keep their sides.
+        tail = len(after) if len(cells) > len(before) else 0
+        row = dict(zip(before, [*cells[: len(cells) - tail], *[""] * len(before)], strict=False))
+        row.update(zip(after, [*[""] * (len(after) - tail), *cells[len(cells) - tail :]], strict=False))
+        row["grade"] = ""
+        return row
+    row = dict(zip(header, cells, strict=False))
+    if not _GRADE_CELL.fullmatch(row["grade"]):
+        # What stood where the grade belongs is kept with the evidence, never read as a grade.
+        if row["grade"] and "evidence" in row:
+            row["evidence"] = f"{row['evidence']} | {row['grade']}".strip(" |")
+        row["grade"] = ""
+    return row
 
 
 _LABELS = ("weed kind", "weed", "proof", "pull", "check", "catch it next time", "assumptions")
