@@ -40,12 +40,10 @@ repository itself, and a backend without what it needs refuses to run.
 The command is dispatched as a workflow input, which anyone who can read the
 verify repository's runs reads, and shown on the job page and the pull
 request: one that carries a credential written into it is refused, and the
-refusal never repeats it. What counts is listed in ``command``'s description:
-a known token standing as a word of its own (one whose random part, sixteen
-letters and digits in a row, a name joined by hyphens never has), a private
-key block, a URL with a password, an Authorization header or a bearer token,
-and a value assigned to a name a secret is kept under. A reference to one
-(``$NAME``) is never refused. A job reads this section once, when it starts, and
+refusal never repeats it. What counts, and what is known to be refused
+though it carries none, is :mod:`embry0.command_credentials`'s, and
+``command``'s description lists it: a best effort, since a secret belongs in
+the credential registry, never in a command. A job reads this section once, when it starts, and
 keeps what it read (decision D13 of the spec,
 ``docs/superpowers/specs/2026-12-10-verification-runs-design.md``).
 """
@@ -58,8 +56,8 @@ from typing import Annotated, Final, Literal
 
 from pydantic import Field, StringConstraints, ValidationInfo, field_validator
 
+from embry0.command_credentials import credential_in
 from embry0.git_refs import REF_RULE, valid_ref
-from embry0.safety.redaction import PRIVATE_KEY_BLOCK, REDACTED, redact_token_shapes
 from embry0.settings.registry import Section, SectionModel, refuse_unprintable
 
 #: The backends that run a verification run.
@@ -96,25 +94,6 @@ _COMMAND_WHITESPACE: Final = frozenset("\n\t ")
 #: zero-width marks) and separators, a no-break space among them, which a shell does not read as a space.
 _COMMAND_REFUSED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Zs", "Zl", "Zp"})
 
-# What a command may not carry, since it is a workflow input that readers of the verify repository read and is shown
-# on the job page. Each rule reads a credential written into the command, never a reference to one ($NAME, ${NAME}).
-#: A word of a command, as a token rule reads it: split at what no token holds.
-_WORD = re.compile(r"[A-Za-z0-9_.\-]+")
-#: A token's random part: 16 letters and digits in a row, at least one of each. A word made of words joined by "-"
-#: ("sk-worker-integration-tests", "rk-backend-network-01") has none, so a name that starts like a token is no token.
-_RANDOM_RUN = re.compile(r"(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{16,}")
-#: A URL whose user information holds a password: scheme://user:password@.
-_URL_PASSWORD = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^/\s:@]{1,256}:(?!\$)[^/\s@]{1,256}@")
-#: An Authorization header, or a bearer token, with a value written in.
-_AUTH_HEADER = re.compile(r"(?i)\b(?:proxy-)?authorization\s*:\s*['\"]?(?:(?:bearer|basic|token)\s+)?+(?![$'\"])\S")
-_BEARER = re.compile(r"(?i)\bbearer\s+(?!\$)[A-Za-z0-9._~+/=\-]{8,}")
-#: A literal assigned to a name a secret is kept under: an environment variable or a flag (--password=).
-_SECRET_ASSIGNMENT = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])[A-Za-z_]*?"
-    r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|SECRET_KEY|SECRET_ACCESS_KEY|PRIVATE_KEY)"
-    r"\s*=\s*(?![\s$]|\"\"|''|\"\$|'\$|$)"
-)
-
 #: A ``covers`` phrase as the section takes it; :func:`_check_cover` trims and checks the rest.
 Cover = Annotated[str, StringConstraints(max_length=COVER_MAX)]
 #: An egress probe target as the section takes it, bounded before :func:`_check_probe` checks it.
@@ -140,29 +119,14 @@ def _check_command(text: str) -> str:
             "the command holds a control, format or separator character; it may hold line breaks (\\n, not "
             "\\r\\n), tabs and plain spaces, and no other space, such as a no-break space"
         )
-    why = _credential_in(text)
+    why = credential_in(text)
     if why is not None:
         raise ValueError(
             f"the command holds {why}; it is sent as a workflow input and shown on the job page, so it never carries "
-            "a credential: read one from the environment ($NAME) instead"
+            "a credential: read one from the environment ($NAME), or move what was read as one into a script in the "
+            "repository that the command runs"
         )
     return text
-
-
-def _credential_in(text: str) -> str | None:
-    """What credential ``text`` carries, in words that never repeat it; None when it carries none."""
-    if PRIVATE_KEY_BLOCK.search(text):
-        return "a private key block"
-    if _URL_PASSWORD.search(text):
-        return "a URL with a password"
-    if _AUTH_HEADER.search(text) or _BEARER.search(text):
-        return "an Authorization header or a bearer token"
-    if _SECRET_ASSIGNMENT.search(text):
-        return "a value assigned to a password, secret, token or key name"
-    for word in _WORD.findall(text):
-        if redact_token_shapes(word) == REDACTED and _RANDOM_RUN.search(word):
-            return "a token"
-    return None
 
 
 def _check_cover(text: str) -> str:
@@ -186,15 +150,22 @@ class VerificationRunsSettings(SectionModel):
         default="",
         description=(
             "The command a verification run runs on the head a job pushed, with bash -c from the root of the "
-            "work tree; its exit status is the verdict. Empty, the default, turns verification runs off. Refused, "
-            f"never cut: more than {COMMAND_MAX} characters; only whitespace; a control character but line break "
-            "and tab, a format character, or a space but the plain one (a no-break space is refused); and a "
-            "credential written in: a known token (a GitHub, GitLab, Slack, Linear or AWS key id, a JWT, an sk-, "
-            "rk- or xai- key) standing as a word of its own, a private key block, a URL with a password, an "
-            "Authorization header or a bearer token, or a value assigned to a name ending PASSWORD, PASSWD, SECRET, "
-            "TOKEN, API_KEY, SECRET_KEY, SECRET_ACCESS_KEY or PRIVATE_KEY. A reference ($NAME) is never one. It is a "
-            "workflow input that anyone who reads the verify repository's runs reads. The deployment's document or a "
-            "repository's layer may set it, not an organization's."
+            "work tree; its exit status is the verdict. Empty, the default, turns verification runs off. It is a "
+            "workflow input that anyone who reads the verify repository's runs reads, and it is shown on the job "
+            "page: a secret belongs in the credential registry or the job's environment, never here. Refused, never "
+            f"cut: more than {COMMAND_MAX} characters; only whitespace; a control character but line break and tab, "
+            "a format character, or a space but the plain one. Refused, as a best effort that reads text, not a "
+            "shell's parse of it: a known token shape (GitHub, GitLab, Slack and its webhook URLs, Telegram bot, "
+            "Linear, an AWS key id, a JWT, sk-, rk- and xai- keys) anywhere, unless what matched is a name of "
+            "lowercase words and short numbers joined by - or _; a private key block; a URL with a password; an "
+            "Authorization header or a bearer token with a value; a value assigned to a name ending PASSWORD, "
+            "PASSWD, _PASS, SECRET, TOKEN, API_KEY, SECRET_KEY, SECRET_ACCESS_KEY or PRIVATE_KEY; and a password "
+            "given to --password, curl's user option (-u, --user), mysql's -p, sshpass's -p or docker login's -p. "
+            "A reference ($NAME, ${NAME}) unquoted or in double quotes is never refused; in single quotes $ is a "
+            "literal character. "
+            "Some commands that carry none are refused too (POSTGRES_PASSWORD=postgres, LLM_MAX_TOKEN=4096, grep "
+            "'Authorization: Bearer'): put such a command in a script in the repository, and run the script. The "
+            "deployment's document or a repository's layer may set it, not an organization's."
         ),
     )
     backend: Backend = Field(

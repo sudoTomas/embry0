@@ -187,62 +187,19 @@ def test_a_refusal_never_repeats_the_command_or_a_phrase() -> None:
     assert all("SECRET_" not in msg for _, msg in found), found
 
 
-#: A token shape with a random part, as an issued token has.
-TOKEN = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
-#: An Authorization header's name and two values, put together at run time: written whole, a curl command carrying
-#: them is what a secret scanner reads in the repository's history as a leaked header.
-AUTHORIZATION = "Author" + "ization"
-BEARER_VALUE = "Bearer " + ".".join(("abc", "def", "ghi"))
-BASIC_VALUE = "Basic " + "dXNlcj" + "pwYXNz"
+#: A token, put together at run time so a secret scanner reading the history does not read it as one.
+TOKEN = "ghp" + "_" + "A1b2C3d4E5" * 3 + "F6g7H8"
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        f"GH_TOKEN={TOKEN} bash scripts/gate.sh",
-        f"gh api --header x-token:{TOKEN} /user",
-        "aws s3 ls --profile AKIAIOSFODNN7EXAMPLE",
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----\nssh-add -",
-        "psql postgres://app:hunter2@db.internal/app -c 'select 1'",
-        f"curl -H '{AUTHORIZATION}: {BEARER_VALUE}' https://api.example.com",
-        f"curl -H '{AUTHORIZATION}:{BASIC_VALUE}' https://api.example.com",
-        "curl -H 'X-Api: Bearer abcdefghijklmnop12' https://api.example.com",
-        "PGPASSWORD=hunter2 psql -h localhost",
-        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls",
-        "mysql --password=hunter2 -e 'select 1'",
-        "export NPM_TOKEN='abc123'",
-        "export API_KEY=abc && make",
-    ],
-)
-def test_a_command_that_carries_a_credential_is_refused_without_repeating_it(command: str) -> None:
-    found = _problems({"command": command})
+def test_a_command_that_carries_a_credential_is_refused_without_repeating_it() -> None:
+    """The rules themselves are tests/unit/test_command_credentials.py's; the section applies them to the command."""
+    found = _problems({"command": f"GH_TOKEN={TOKEN} bash scripts/gate.sh"})
     assert [loc[:2] for loc, _ in found] == [("verification_runs", "command")], (
-        f"a command carrying a credential must be refused: it is a workflow input others read: {command!r} {found}"
+        f"a command carrying a credential must be refused: it is a workflow input others read: {found}"
     )
-    assert all(part not in msg for _, msg in found for part in (TOKEN, "hunter2", "wJalrXUtnFEMI", "abc123")), found
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "docker compose run sk-worker-integration-tests",
-        "make rk-backend-network-01",
-        "pytest -k xai-provider-routing-tests",
-        "npm run lint && npx vitest run --reporter=verbose",
-        "MAX_TOKENS=1000 TOKEN_LIMIT=5 make test",
-        "GH_TOKEN=$GH_TOKEN gh run list",
-        'export TOKEN="" && make',
-        "psql postgres://app:${PGPASSWORD}@localhost/app",
-        "git clone ssh://git@git.example.com/acme/backend.git",
-        "curl -H 'Authorization: Bearer ${API_TOKEN}' https://api.example.com",
-        'curl -H "Authorization: $AUTH_HEADER" https://api.example.com',
-        "git log 0123456789abcdef0123456789abcdef01234567 -1",
-        "go test ./... -run TestCheckoutFlow",
-    ],
-)
-def test_a_command_that_only_names_a_credential_or_looks_like_one_is_kept(command: str) -> None:
-    document = {"verification_runs": {"command": command}}
-    assert _stored(document) == document, f"{command!r} carries no credential: {_problems({'command': command})}"
+    assert all(TOKEN not in msg for _, msg in found), found
+    kept = {"verification_runs": {"command": "docker compose run sk-worker-integration-tests"}}
+    assert _stored(kept) == kept, "a name that starts like a token is kept"
 
 
 def test_a_ceiling_below_the_default_refuses_the_default_too() -> None:
