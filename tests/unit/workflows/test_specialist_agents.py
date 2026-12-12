@@ -363,6 +363,53 @@ def test_the_specialists_that_run_checks_get_more_wall_clock():
     assert not set(GENERIC_AGENT_TIMEOUT_SECONDS) - set(SPECIALISTS)
 
 
+class _Resolved(Exception):
+    """Stops the run once the invocation is resolved: nothing reaches a sandbox."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_stream_writers")
+async def test_a_claude_served_context_audit_resolves_to_60_turns_and_30_minutes():
+    """A generic agent that reaches its turn cap fails with nothing reported, and audits
+    of repositories with one instruction file used all of 40. The budget the run resolves
+    to is read from the resolver itself, after the provider's factors, not from the tables."""
+    from embry0.agents import resolver
+
+    resolved = []
+
+    def resolve(**kwargs):
+        resolved.append(resolver.resolve_agent_invocation(**kwargs))
+        raise _Resolved
+
+    state = {
+        "job_id": "job-1",
+        "task": "Audit acme/widgets",
+        "repo": "acme/widgets",
+        "route_plan": [
+            {"agent_type": "context-auditor", "node_id": "context-auditor", "config": {}},
+            {"agent_type": "output"},
+        ],
+        "route_cursor": 0,
+        "qa": {},
+        "sandbox_container_id": "c",
+    }
+    config = {"configurable": {"agent_runner": object(), "credentials": {"oauth_token": "tok"}}}
+    with (
+        patch("embry0.orchestration.nodes.agent.resolve_agent_invocation", side_effect=resolve),
+        pytest.raises(_Resolved),
+    ):
+        await generic_agent_node(state, config)
+
+    (invocation,) = resolved
+    assert invocation.model.startswith("claude-") and invocation.provider is None, (
+        f"the audit must run on a Claude model for this budget to be Claude's: {invocation.model}"
+    )
+    assert invocation.max_turns == 60, f"a Claude-served context audit resolves to {invocation.max_turns} turns, not 60"
+    assert invocation.timeout_seconds == 1800, (
+        f"a Claude-served context audit resolves to {invocation.timeout_seconds} s, not 1800"
+    )
+
+
 class _TemplatesRepo:
     def __init__(self, names):
         self._rows = {

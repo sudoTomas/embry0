@@ -24,11 +24,15 @@ definitions at startup. Edit one on the Agents page; **Reset** there, `POST
 | `blast-radius` | `blast-radius` | claude-sonnet-5 | 40 | 20 min |
 | `comment-sicko` | `comment-pass` | claude-sonnet-5 | 25 | 10 min |
 | `design-auditor` | `design-audit` | claude-sonnet-5 | 40 | 15 min |
-| `context-auditor` | `context-audit` | claude-sonnet-5 | 40 | 20 min (80 turns, 40 min on a `custom/` model) |
+| `context-auditor` | `context-audit` | claude-sonnet-5 | 60 | 30 min |
 | `area-mapper` | `map-areas` | claude-sonnet-5 | 40 | 15 min |
 
 The turn caps are defaults (`pipeline_config.agent_max_turns` overrides them
-per job). The model follows the usual resolution order in
+per job). Turns and wall clock are those at a provider factor of 1.0, which
+Claude and a `custom/` model have by default; the provider's factors multiply
+both ([turn and time budgets](providers.md#turn-and-time-budgets)). Where they
+are 2.0, as for xAI or a custom server configured at 2.0, the context auditor
+gets 120 turns and 60 minutes. The model follows the usual resolution order in
 [providers.md](providers.md#default-model): a default model, a template step's
 model or a job's `agent_models` outranks the one above.
 
