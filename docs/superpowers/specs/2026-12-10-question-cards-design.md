@@ -887,7 +887,11 @@ who holds a captured token can send activities of their own making for its lifet
 **The public surface:**
 - One dedicated hostname with two routes: the messaging endpoint (authenticated by JWT) and card images (capability
   URLs with a MAC, an expiry and revocation).
-- Both are off unless configured, and rate-limited per source.
+- Both are off unless configured.
+- The messaging endpoint's rate limit counts only the requests it refuses. Behind a tunnel every request seems to
+  come from one address, so the limit cannot tell Microsoft from anyone else. Once a minute's bucket of refused
+  requests is full, a request without a bearer token is refused before it is read. A request with a token is
+  always verified, and a verified delivery is never counted, so refused requests cannot crowd out Microsoft's.
 
 **Volume:** the per-person ceiling and the breaker bound what a misbehaving loop can send.
 
@@ -992,8 +996,12 @@ Each step is one pull request, shippable with its tier off:
      credential (create and rotate, a client secret or a certificate bundle), the renderer, and the `teams`
      channel that reads each verified activity. Nothing calls them yet.
    - **2b**, what the world reaches: the route, the install and conversation events stored in `chat_conversations`,
-     the Graph installer, the manifest generator, the ingress rows and `docs/teams.md` with the smoke steps.
+     the Graph installer's three calls (not yet called), the manifest generator, the ingress rows and
+     `docs/teams.md` with the smoke steps.
 3. Card actions and the shared service functions (D6), identity mapping, editing in place, and the sweep.
+   - Installing the app for a person comes here, with identity mapping: asking at most once a day for each person,
+     and never again for one who removed the app, needs the conversation an install event stores linked to the
+     person it was asked for. Its test goes through the stored install event (`record_event`), not around it.
 4. Pauses and merge approvals for one repository, then all repositories, with the pacing and the breaker of
    section 12, and the metrics and alerts.
 5. Agent questions: the `issue_inputs` columns, the question anchors, and the unanswered-question pause (D12). The
