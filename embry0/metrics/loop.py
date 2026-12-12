@@ -462,6 +462,73 @@ class LoopMetrics:
             self._run_meter_disagreements.labels(direction=direction.value)
             self._run_meter_last_disagreement.labels(direction=direction.value).set(0)
 
+        # ---- verification runs (spec 2026-12-10, section 12) ---------------
+        # Every label an enum. The counters are seeded for every pair, so an alert on their increase reads a series
+        # from the first scrape (the first-increment trap); the state gauges come from Postgres through the snapshot.
+        self._verification_runs = Counter(
+            "embry0_verification_runs_total",
+            "Verification runs that ended, by backend and outcome (passed, failed, error, timed_out, superseded, "
+            "cancelled).",
+            ["backend", "outcome"],
+            registry=r,
+        )
+        self._verification_run_seconds = Histogram(
+            "embry0_verification_run_seconds",
+            "How long an ended verification run's command ran, from its start, by backend and outcome.",
+            ["backend", "outcome"],
+            buckets=(60, 300, 600, 900, 1800, 2700, 3600, 5400, 7200, 10800, 14400, 21600),
+            registry=r,
+        )
+        self._verification_queue_seconds = Histogram(
+            "embry0_verification_queue_seconds",
+            "How long a verification run waited to start, from its row to its command's start, by backend.",
+            ["backend"],
+            buckets=(5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400),
+            registry=r,
+        )
+        self._verification_backend_errors = Counter(
+            "embry0_verification_backend_errors_total",
+            "Verification runs that ended without a verdict, by backend and reason.",
+            ["backend", "reason"],
+            registry=r,
+        )
+        self.verification_runs_active = Gauge(
+            "embry0_verification_runs_active",
+            "Verification runs not ended, by backend and state (queued: not started yet; running).",
+            ["backend", "state"],
+            registry=r,
+        )
+        self.verification_runs_overdue = Gauge(
+            "embry0_verification_runs_overdue",
+            "Active verification runs past their deadline plus 15 minutes, by backend: runs nobody ended in time.",
+            ["backend"],
+            registry=r,
+        )
+        self.verification_backend_in_use = Gauge(
+            "embry0_verification_backend_in_use",
+            "1 when a registered repository's effective verification_runs section has a command on this backend.",
+            ["backend"],
+            registry=r,
+        )
+        self.verification_backend_up = Gauge(
+            "embry0_verification_backend_up",
+            "1 when this process runs the backend and its last health probe passed; 0 when it runs none of that name.",
+            ["backend"],
+            registry=r,
+        )
+        from embry0.workflows.verification_runs.backend import BACKENDS, ENDED_STATUSES, ErrorReason
+
+        for backend in BACKENDS:
+            for outcome in ENDED_STATUSES:
+                self._verification_runs.labels(backend=backend, outcome=outcome)
+            for reason in ErrorReason.__args__:  # type: ignore[attr-defined]
+                self._verification_backend_errors.labels(backend=backend, reason=reason)
+            self.verification_runs_overdue.labels(backend=backend).set(0)
+            self.verification_backend_in_use.labels(backend=backend).set(0)
+            self.verification_backend_up.labels(backend=backend).set(0)
+            for state in ("queued", "running"):
+                self.verification_runs_active.labels(backend=backend, state=state).set(0)
+
         # ---- the DB snapshot itself ---------------------------------------
         self.snapshot_last_success = Gauge(
             "embry0_loop_snapshot_last_success_timestamp_seconds",
@@ -477,6 +544,51 @@ class LoopMetrics:
 
         # No stack is known at construction; each watcher seeds its own series
         # when it first reports (watcher_health).
+
+    # ---- verification runs -----------------------------------------------------
+
+    @_never_raises
+    def verification_run_started(self, *, backend: str, queue_seconds: float) -> None:
+        self._verification_queue_seconds.labels(backend=_verification_backend(backend)).observe(max(0.0, queue_seconds))
+
+    @_never_raises
+    def verification_run_ended(self, *, backend: str, outcome: str, seconds: float | None) -> None:
+        from embry0.workflows.verification_runs.backend import ENDED_STATUSES
+
+        name = _verification_backend(backend)
+        label = _one_of(outcome, ENDED_STATUSES, other="error")
+        self._verification_runs.labels(backend=name, outcome=label).inc()
+        if seconds is not None:
+            self._verification_run_seconds.labels(backend=name, outcome=label).observe(max(0.0, seconds))
+
+    @_never_raises
+    def verification_backend_error(self, *, backend: str, reason: str) -> None:
+        from embry0.workflows.verification_runs.backend import ErrorReason
+
+        known: tuple[str, ...] = ErrorReason.__args__  # type: ignore[attr-defined]
+        self._verification_backend_errors.labels(
+            backend=_verification_backend(backend), reason=_one_of(reason, known, other="backend_down")
+        ).inc()
+
+    @_never_raises
+    def verification_state(
+        self,
+        *,
+        active: Mapping[tuple[str, str], int],
+        overdue: Mapping[str, int],
+        in_use: Iterable[str],
+        up: Iterable[str],
+    ) -> None:
+        """The state gauges from one snapshot read: every backend's series written, 0 where nothing counts."""
+        from embry0.workflows.verification_runs.backend import BACKENDS
+
+        used, running = set(in_use), set(up)
+        for backend in BACKENDS:
+            for state in ("queued", "running"):
+                self.verification_runs_active.labels(backend=backend, state=state).set(active.get((backend, state), 0))
+            self.verification_runs_overdue.labels(backend=backend).set(overdue.get(backend, 0))
+            self.verification_backend_in_use.labels(backend=backend).set(1 if backend in used else 0)
+            self.verification_backend_up.labels(backend=backend).set(1 if backend in running else 0)
 
     # ---- watcher ------------------------------------------------------------
 
@@ -752,6 +864,17 @@ class LoopMetrics:
     def sandbox_git_refused(self, step: str) -> None:
         """embry0 refused one of its own git steps in a sandbox (``embry0.execution.sandbox_git``)."""
         self._sandbox_git_refusals.labels(step=enum_label(GitStep, step)).inc()
+
+
+def _one_of(value: str, allowed: Iterable[str], *, other: str) -> str:
+    """``value`` when it is one of ``allowed``, else ``other``: a label stays in its closed set."""
+    return value if value in set(allowed) else other
+
+
+def _verification_backend(name: str) -> str:
+    from embry0.workflows.verification_runs.backend import BACKENDS
+
+    return _one_of(name, BACKENDS, other=BACKENDS[0])
 
 
 def _value(gauge: Gauge) -> float:

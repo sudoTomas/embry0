@@ -83,8 +83,15 @@ describes what embry0 does rather than listing changes.
   `verification_runs` section, off until a repository has a `command`; the
   `verify` credential role, a forge token bound to a repository or its owner
   and never guessed ([docs/credentials.md](docs/credentials.md#the-verify-role));
-  and `GET /repos/{repo}/-/verification-runs/readiness`. Nothing runs yet: the
-  engine and the backends follow
+  and `GET /repos/{repo}/-/verification-runs/readiness`. The engine: a coding
+  run that pushed goes to a `verification_run` step that runs the check on the
+  pushed head; a failure is a fix round for the developer, and once the
+  section's `fix_rounds` are spent the job's `done_when.on_unmet` decides; the
+  done-when items the run shows (`checked_by`, triage's guide, `covers`) need
+  no report from the developer; metrics and alerts, a run that never answers
+  included. No backend runs one yet: until `github_workflow` lands, a
+  repository given a command and a `workflow_repository` has every run end
+  without a verdict (`backend_down`), so leave the command empty
   ([the design](docs/superpowers/specs/2026-12-10-verification-runs-design.md)).
 
 ### Upgrade notes

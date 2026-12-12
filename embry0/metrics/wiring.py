@@ -16,7 +16,7 @@ keeps that endpoint and that library and adds to them:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,7 +29,14 @@ from embry0.api.route_table import served_routes
 from embry0.metrics.labels import resolve_error_categoriser
 from embry0.metrics.loop import LoopMetrics
 from embry0.metrics.offhost_backup import OffhostBackupCollector
-from embry0.metrics.snapshot import LoopSnapshot, cases_source, gauge_source, queue_source, stack_gauge_source
+from embry0.metrics.snapshot import (
+    LoopSnapshot,
+    SnapshotSource,
+    cases_source,
+    gauge_source,
+    queue_source,
+    stack_gauge_source,
+)
 
 if TYPE_CHECKING:
     from embry0.config import Embry0Config
@@ -118,6 +125,7 @@ def build_snapshot(
     jobs_repo: Any,
     stacks: Mapping[str, Any],
     reconciler_actor: str,
+    verification_runs: Callable[[], Awaitable[Mapping[str, Any]]] | None = None,
 ) -> LoopSnapshot:
     """The production sources. Order is scrape priority: if the shared
     deadline runs out, the later ones are the ones left stale.
@@ -151,8 +159,51 @@ def build_snapshot(
             "cases": cases_source(metrics, healing_cases.metrics_snapshot),
             "watcher_open_proposals": stack_gauge_source(metrics.watcher_open_proposals, open_proposals),
             "reconciler_daily_dispatches": gauge_source(metrics.reconciler_daily_dispatches, reconciler_daily),
+            **(
+                {
+                    "verification_runs": SnapshotSource(
+                        verification_runs, lambda data: metrics.verification_state(**data)
+                    )
+                }
+                if verification_runs is not None
+                else {}
+            ),
         },
     )
+
+
+def verification_runs_state(
+    repo: Any, backends: Mapping[str, Any], settings_store: Any, repos_repo: Any
+) -> Callable[[], Awaitable[dict[str, Any]]]:
+    """The verification runs' state gauges' source (spec 2026-12-10, section 12): active runs by backend and state,
+    runs past their deadline plus 15 minutes, the backends a registered repository's effective section uses (a section
+    whose command says where it runs: one that does not is verification off), and the backends this process runs."""
+
+    async def fetch() -> dict[str, Any]:
+        from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+        from embry0.workflows.verification_runs.config import configuration_refusal
+
+        in_use: set[str] = set()
+        if settings_store is not None and repos_repo is not None:
+            snapshot = await settings_store.snapshot()
+            for row in await repos_repo.list_all():
+                repo_name = str(row["repo"])
+                section = snapshot.get(VERIFICATION_RUNS, repo=repo_name)
+                if not section.command:
+                    continue
+                # A command with no place to run is verification off for the repository (section 17): no backend
+                # is in use for it, so a backend this process does not run is not down for it either.
+                refusal = configuration_refusal(repo_name, str(row.get("forge") or "github"), section)
+                if refusal is None or refusal.reason != "not_configured":
+                    in_use.add(section.backend)
+        return {
+            "active": await repo.active_counts(),
+            "overdue": await repo.overdue_counts(grace_seconds=900),
+            "in_use": sorted(in_use),
+            "up": sorted(backends),
+        }
+
+    return fetch
 
 
 async def seed_watcher_ticks(metrics: LoopMetrics, watcher_runs_repo: Any, repo: str | None = None) -> None:

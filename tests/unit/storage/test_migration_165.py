@@ -45,6 +45,8 @@ HEAD = "0123456789abcdef0123456789abcdef01234567"
 #: table's index and checks must each say, read against these rather than against one another.
 ACTIVE = ("queued", "dispatched", "running")
 ENDED = ("passed", "failed", "error", "timed_out", "superseded", "cancelled")
+#: Not ended: the active statuses and, since migration 169, a run stopping.
+LIVE = (*ACTIVE, "stopping")
 DIGEST = "a" * 64
 
 
@@ -234,15 +236,18 @@ def _quoted(definition: str) -> set[str]:
 
 
 async def test_the_table_s_index_and_checks_name_the_same_statuses(db_with_migrations: DatabasePool) -> None:
-    """The partial indexes and the finished-time check hold a run active exactly while it is queued, dispatched or
-    running, and the status check takes exactly those and the six ends."""
+    """The one-active-run index holds a run active exactly while it is queued, dispatched or running; the active
+    index and the finished-time check hold it until it ends, a run stopping (migration 169) included; and the status
+    check takes exactly those and the six ends."""
     db = db_with_migrations
     indexes = {
         row["indexname"]: row["indexdef"]
         for row in await db.fetch("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'verification_runs'")
     }
-    for name in ("verification_runs_active", "verification_runs_one_active_per_branch"):
-        assert _quoted(indexes[name]) == set(ACTIVE), f"{name} holds a run active for {_quoted(indexes[name])}"
+    one = indexes["verification_runs_one_active_per_branch"]
+    assert _quoted(one) == set(ACTIVE), f"the branch's one active run is one of {_quoted(one)}"
+    live = indexes["verification_runs_active"]
+    assert _quoted(live) == set(LIVE), f"verification_runs_active holds a run not ended for {_quoted(live)}"
     checks = {
         row["conname"]: row["def"]
         for row in await db.fetch(
@@ -250,8 +255,8 @@ async def test_the_table_s_index_and_checks_name_the_same_statuses(db_with_migra
             "WHERE conrelid = 'verification_runs'::regclass AND contype = 'c'"
         )
     }
-    assert _quoted(checks["verification_runs_finished"]) == set(ACTIVE), checks["verification_runs_finished"]
-    assert _quoted(checks["verification_runs_status_check"]) == set(ACTIVE) | set(ENDED), checks[
+    assert _quoted(checks["verification_runs_finished"]) == set(LIVE), checks["verification_runs_finished"]
+    assert _quoted(checks["verification_runs_status_check"]) == set(LIVE) | set(ENDED), checks[
         "verification_runs_status_check"
     ]
 

@@ -151,6 +151,9 @@ class ErrorCode(StrEnum):
     # #182 — done_when.on_unmet: fail
     DONE_WHEN_UNMET = "ERR_DONE_WHEN_UNMET"  # the coding runs left items of the job's done-when list unmet, or unreported, after its done_when.retries, and the repository's done_when.on_unmet is fail: the job fails instead of pausing. Its branch is on origin; the pull request opened for it, or the one it already had, says it did not finish and carries human-merge-only. A run that ended in an error keeps its own code.
 
+    # Spec 2026-12-10 — verification runs, done_when.on_unmet: fail
+    VERIFICATION_RUN_FAILED = "ERR_VERIFICATION_RUN_FAILED"  # the job's verification run did not pass: it failed or timed out after the section's fix_rounds, or gave no verdict after its error_retries, and the repository's done_when.on_unmet is fail. Its branch is on origin; the pull request opened for it says it did not finish and carries human-merge-only.
+
     # #356 — the review verdict fails closed
     REVIEW_VERDICT_UNPARSEABLE = "ERR_REVIEW_VERDICT_UNPARSEABLE"  # the review agent ran WITHOUT erroring but emitted no verdict the router acts on (empty output, prose, a fenced block with no `decision` key, an unknown decision string, `null`, truncated JSON). Distinct from MAX_RETRIES (a real `changes_requested` out of retry budget) and from an errored review, which has no output at all.
     REVIEW_TOOLCHAIN_MISSING = "ERR_REVIEW_TOOLCHAIN_MISSING"  # the reviewer could not run tests because the sandbox has no compiler or test runner. Distinct from MAX_RETRIES: another developer round in the same sandbox cannot install it. The repository's sandbox profile has to change.
@@ -284,6 +287,8 @@ ERROR_CATEGORIES: dict[ErrorCode, FailureCategory] = {
     # #182: the change was checked against its finish line and fell short,
     # as a review or QA failure does.
     ErrorCode.DONE_WHEN_UNMET: _C.VERIFICATION,
+    # Spec 2026-12-10: the change's own check, run outside its sandbox, did not pass.
+    ErrorCode.VERIFICATION_RUN_FAILED: _C.VERIFICATION,
 }
 
 

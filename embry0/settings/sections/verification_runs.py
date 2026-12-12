@@ -7,7 +7,7 @@ An operator writes it the way they would say it::
       command: |
         bash scripts/gate.sh
       status_context: ci/gate           # the commit status embry0 posts on the head; empty posts none
-      covers: [gate]                    # done-when items naming these are shown by the run
+      covers: [the gate passes]         # done-when items that say this are shown by the run
       timeout_minutes: 90
       fix_rounds: 2
       error_exit_codes: [2]             # "could not judge", such as a gate's INCONCLUSIVE
@@ -185,9 +185,12 @@ class VerificationRunsSettings(SectionModel):
         default=(),
         max_length=COVERS_MAX,
         description=(
-            f"Up to {COVERS_MAX} phrases of {COVER_MIN} to {COVER_MAX} characters, each named once. A done-when "
-            "item that carries no checked_by and whose text contains one, at a word boundary and in any case, is "
-            "shown by the run: its passing meets the item."
+            f"Up to {COVERS_MAX} phrases of {COVER_MIN} to {COVER_MAX} characters, each named once. In a list "
+            "where no item carries checked_by, an item whose condition or whose 'shown by', whole or one of its "
+            "clauses (split at commas, semicolons, colons, brackets, 'and', 'or' or a dash), is one of these "
+            "phrases, compared without case, a leading article or closing punctuation, is shown by the run: its "
+            "passing meets the item. A phrase that is only a word inside an item does not mark it: covers: [tests] "
+            "leaves 'Add tests for the parser' alone."
         ),
     )
     timeout_minutes_max: int = Field(

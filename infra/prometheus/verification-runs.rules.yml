@@ -1,0 +1,75 @@
+# Verification runs (spec 2026-12-10, section 12). Load this into the
+# Prometheus that scrapes the orchestrator's /metrics (docs/ops/metrics.md).
+#
+# Every series these rules read exists from the first scrape: the counters are
+# seeded at 0 for every backend and outcome, and the state gauges for every
+# backend, so a rule that is quiet is quiet because nothing happened, not
+# because its series does not exist yet (the first-increment trap). Each side
+# of the one join is aggregated by backend, so `and on(backend)` matches
+# series that carry that label and nothing else (#371).
+# Tested by verification-runs.rules.test.yml (promtool test rules).
+groups:
+  - name: embry0-verification-runs
+    rules:
+      # The dead-man: a run still active 15 minutes past its own deadline means
+      # its waiter or its backend never answered, and nothing else will end it.
+      - alert: Embry0VerificationRunOverdue
+        expr: |
+          max by (backend) (embry0_verification_runs_overdue) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A verification run is past its deadline and still active"
+          description: >-
+            {{ $value | humanize }} verification run(s) on the {{ $labels.backend }}
+            backend are still active 15 minutes past their deadline: the job's
+            waiter or the backend never answered. The run's row is in
+            verification_runs (status queued, dispatched or running); the
+            orchestrator stops runs whose job ended every 10 minutes
+            (verification_runs_reconciled), so a run left here belongs to a
+            job that is still running or to a backend that cannot be reached.
+
+      - alert: Embry0VerificationBackendDown
+        expr: |
+          (max by (backend) (embry0_verification_backend_up) == 0)
+            and on(backend)
+          (max by (backend) (embry0_verification_backend_in_use) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A verification-run backend in use is down"
+          description: >-
+            A repository's verification_runs section uses the
+            {{ $labels.backend }} backend, and this orchestrator does not run
+            it, or its last health probe failed. Its runs end without a
+            verdict (backend_down) and the jobs' done_when.on_unmet decides.
+            GET /repos/{owner}/{repo}/-/verification-runs/readiness says why.
+
+      - alert: Embry0VerificationRunsErroring
+        expr: |
+          sum by (backend) (increase(embry0_verification_runs_total{outcome="error"}[6h])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Verification runs keep ending without a verdict"
+          description: >-
+            {{ $value | humanize }} verification runs on the {{ $labels.backend }}
+            backend ended without a verdict in the last 6 hours.
+            embry0_verification_backend_errors_total says why, by reason.
+
+      - alert: Embry0VerificationRunsTimingOut
+        expr: |
+          sum by (backend) (increase(embry0_verification_runs_total{outcome="timed_out"}[6h])) >= 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Verification runs keep timing out"
+          description: >-
+            {{ $value | humanize }} verification runs on the {{ $labels.backend }}
+            backend timed out in the last 6 hours. A command that needs longer
+            needs a larger timeout_minutes (up to timeout_minutes_max); a hung
+            test is the change's until shown otherwise.

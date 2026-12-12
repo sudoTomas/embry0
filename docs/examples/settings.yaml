@@ -1210,9 +1210,14 @@ verification_runs:
   # digit, then up to 99 of letters, digits and . _ / : -.
   # status_context: ''
 
-  # Up to 5 phrases of 2 to 60 characters, each named once. A done-when item
-  # that carries no checked_by and whose text contains one, at a word boundary
-  # and in any case, is shown by the run: its passing meets the item.
+  # Up to 5 phrases of 2 to 60 characters, each named once. In a list where no
+  # item carries checked_by, an item whose condition or whose 'shown by',
+  # whole or one of its clauses (split at commas, semicolons, colons,
+  # brackets, 'and', 'or' or a dash), is one of these phrases, compared
+  # without case, a leading article or closing punctuation, is shown by the
+  # run: its passing meets the item. A phrase that is only a word inside an
+  # item does not mark it: covers: [tests] leaves 'Add tests for the parser'
+  # alone.
   # covers: []
 
   # The longest timeout_minutes a layer may set, in minutes: 5 to 360. The

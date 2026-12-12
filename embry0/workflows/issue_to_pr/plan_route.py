@@ -603,6 +603,14 @@ async def plan_route_node(state: dict[str, Any], config: RunnableConfig) -> dict
             str(state.get("task") or ""),
             ticket_sections=job_section(state, DONE_WHEN).ticket_sections,
         )
+        # Spec 2026-12-10, 9.3: a list nobody marked is marked by the repository's covers phrases when it is
+        # stored, while its verification runs are on.
+        from embry0.services.done_when import mark_covered
+        from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+        from embry0.workflows.issue_to_pr.nodes._verification_run import runs_on
+
+        if done_when and await runs_on(state, config["configurable"]):
+            done_when = mark_covered(done_when, job_section(state, VERIFICATION_RUNS).covers)
     # #167: who codes the job and who leads its template, as they are now:
     # progression and the world credit the job from these, so a later edit
     # of the template row changes no credit it earned.

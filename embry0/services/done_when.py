@@ -21,6 +21,14 @@ The list is one JSON object, on ``jobs.done_when`` (migration 120) and on
     {"items": [{"id": "d1", "done": "...", "shown_by": "..."}],
      "out_of_scope": ["..."], "source": "triage"|"ticket"|"person",
      "edited_by": None, "edited_at": None, "report": None}
+
+Verification runs (spec 2026-12-10, section 9.3): an item may carry
+``"checked_by": "verification_run"``, set by triage, by a person, or by the
+repository's ``verification_runs.covers`` phrases (:func:`mark_covered`).
+While the job's verification runs are on, the developer does not report
+such an item: :func:`check_report` leaves it out of ``unmet`` and records it
+in ``pending_verification``, and the run's verdict decides it
+(:func:`apply_verdict`). With them off, it is an item like any other.
 """
 
 from __future__ import annotations
@@ -40,6 +48,8 @@ EVIDENCE_CHARS = 500
 #: The key of the developer's report in its final JSON.
 REPORT_KEY = "done_when"
 SOURCES = ("triage", "ticket", "person")
+#: The one value of an item's ``checked_by``: the job's verification run shows it (spec 2026-12-10, section 9.3).
+CHECKED_BY_RUN = "verification_run"
 
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)]|\[[ xX]\])\s+(?:\[[ xX]\]\s+)?(?P<text>.+?)\s*$")
 _SHOWN_SPLIT = re.compile(r"\s+(?:—|–|--|\|)\s+")
@@ -103,7 +113,10 @@ def _items(raw: Iterable[Any]) -> list[dict[str, str]]:
         else:
             continue
         if done:
-            items.append({"id": f"d{len(items) + 1}", "done": done, "shown_by": shown})
+            item = {"id": f"d{len(items) + 1}", "done": done, "shown_by": shown}
+            if isinstance(entry, Mapping) and entry.get("checked_by") == CHECKED_BY_RUN:
+                item["checked_by"] = CHECKED_BY_RUN
+            items.append(item)
         if len(items) == MAX_ITEMS:
             break
     return items
@@ -233,6 +246,51 @@ async def person_list(jobs_repo: Any, job_id: str, fallback: Any) -> dict[str, A
     return found if found is not None and found.get("source") == "person" else None
 
 
+_ARTICLE = re.compile(r"^(?:the|a|an)\s+")
+_CLAUSES = re.compile(r"[,;:()\[\]]|\s+(?:and|or|—|–|-)\s+")
+
+
+def _normal(text: str) -> str:
+    """``text`` as a covers phrase is compared with it: lower case, one space between words, no leading article,
+    no closing punctuation or quotes."""
+    text = " ".join(str(text or "").lower().split()).strip(" .!?'\"`")
+    return _ARTICLE.sub("", text)
+
+
+def _clauses(text: str) -> set[str]:
+    """``text`` whole, and each clause of it (split at commas, semicolons, colons, brackets, and, or, a dash),
+    normalized."""
+    parts = {_normal(text), *(_normal(part) for part in _CLAUSES.split(str(text or "")))}
+    return {part for part in parts if part}
+
+
+def covered_by(item: Mapping[str, Any], covers: Sequence[str]) -> bool:
+    """Whether ``item`` names one of ``covers`` (spec 2026-12-10, 9.3): its ``done`` or its ``shown_by``, whole or
+    one of its clauses, is the phrase, compared normalized. A phrase that is only a word inside the text is not:
+    ``covers: [tests]`` does not mark "Add tests for the parser", which a run of the check does not show."""
+    phrases = {_normal(phrase) for phrase in covers} - {""}
+    return bool(phrases & (_clauses(item.get("done") or "") | _clauses(item.get("shown_by") or "")))
+
+
+def mark_covered(done_when: Any, covers: Sequence[str]) -> dict[str, Any] | None:
+    """``done_when`` with each item that names one of ``covers`` (:func:`covered_by`) marked as checked by the
+    verification run; unchanged when no phrase is given or any item is marked already (triage or a person
+    chose).
+
+    The repository's ``verification_runs.covers``, as the job read it when it started (spec 2026-12-10, 9.3).
+    """
+    listed = as_list(done_when) if not isinstance(done_when, Mapping) else dict(done_when)
+    items = items_of(listed)
+    if not listed or not items or not covers or any(i.get("checked_by") for i in items):
+        return listed
+    marked = [{**item, "checked_by": CHECKED_BY_RUN} if covered_by(item, covers) else item for item in items]
+    return {**listed, "items": marked}
+
+
+def checked_by_run(item: Mapping[str, Any]) -> bool:
+    return item.get("checked_by") == CHECKED_BY_RUN
+
+
 def items_of(done_when: Any) -> list[dict[str, Any]]:
     """The list's items, or [] for a job without one."""
     if not isinstance(done_when, Mapping):
@@ -276,18 +334,25 @@ def after_retries(retries: int) -> str:
     return " after a retry" if retries == 1 else f" after {retries} retries"
 
 
-def contract(done_when: Any, *, retries: int, on_unmet: str, followup: str | None = None) -> str:
+def contract(
+    done_when: Any, *, retries: int, on_unmet: str, followup: str | None = None, verified: bool = False
+) -> str:
     """The developer's prompt section: the list as its contract, how it finishes, and the report it ends with.
 
     ``retries`` is the job's ``done_when.retries``: how many times an unmet
     report sends the work back; ``on_unmet`` what the job then does, as it
-    will do it (``nodes._done_when.unmet_action``).
+    will do it (``nodes._done_when.unmet_action``). ``verified``: the job's
+    verification runs are on, so an item they check needs no report.
     """
     items = items_of(done_when)
     if not items:
         return ""
     lines = ["## Done when (your finish line)", "This job is done when every item below holds:"]
-    lines += [_item_line(i) for i in items]
+    lines += [
+        _item_line(i)
+        + (" [checked by embry0's verification run: do not report it]" if verified and checked_by_run(i) else "")
+        for i in items
+    ]
     scope = (done_when or {}).get("out_of_scope") or []
     if scope:
         lines.append("Out of scope (do not take these on):")
@@ -315,12 +380,15 @@ def pacing_line(max_turns: int) -> str:
     )
 
 
-def check_report(done_when: Any, output: str, *, now: datetime | None = None) -> dict[str, Any]:
+def check_report(done_when: Any, output: str, *, now: datetime | None = None, verified: bool = False) -> dict[str, Any]:
     """The developer's report on ``done_when``, read strictly from its final JSON.
 
     An item counts as met only when the report names its id with ``met`` true
     and evidence; anything else, unreported included, is unmet. No report at
-    all leaves every item unmet (``reported`` false).
+    all leaves every item unmet (``reported`` false). With ``verified`` (the
+    job's verification runs are on), an item they check is neither: it is
+    left out of ``unmet`` and listed in ``pending_verification``, whatever the
+    developer said of it, for the run to decide (spec 2026-12-10, 9.3).
     """
     from embry0.orchestration.agent_json import last_object_with
 
@@ -333,7 +401,12 @@ def check_report(done_when: Any, output: str, *, now: datetime | None = None) ->
         if isinstance(entry, Mapping) and isinstance(entry.get("id"), str) and entry["id"] not in by_id:
             by_id[entry["id"]] = entry
     checked: list[dict[str, Any]] = []
+    pending: list[str] = []
     for item in items:
+        if verified and checked_by_run(item):
+            pending.append(str(item["id"]))
+            checked.append({"id": item["id"], "met": False, "evidence": PENDING_EVIDENCE})
+            continue
         entry = by_id.get(str(item["id"]))
         evidence = _text((entry or {}).get("evidence"), EVIDENCE_CHARS)
         met = entry is not None and entry.get("met") is True and bool(evidence)
@@ -342,12 +415,49 @@ def check_report(done_when: Any, output: str, *, now: datetime | None = None) ->
         elif entry.get("met") is True and not evidence:
             evidence = "reported met with no evidence"
         checked.append({"id": item["id"], "met": met, "evidence": evidence})
-    return {
+    report: dict[str, Any] = {
         "items": checked,
-        "unmet": [c["id"] for c in checked if not c["met"]],
+        "unmet": [c["id"] for c in checked if not c["met"] and c["id"] not in pending],
         "reported": isinstance(raw, list),
         "checked_at": (now or datetime.now(UTC)).isoformat(),
     }
+    if pending:
+        report["pending_verification"] = pending
+    return report
+
+
+#: What a pending item's entry says until the run decides it.
+PENDING_EVIDENCE = "waits for the verification run"
+
+
+def apply_verdict(done_when: Any, *, passed: bool, evidence: str, keep_pending: bool = False) -> dict[str, Any] | None:
+    """``done_when`` with the items its report left pending for the verification run decided: met on a passed
+    run, with ``evidence``; else unmet, with the outcome as ``evidence`` (spec 2026-12-10, 9.3).
+
+    ``keep_pending``: the items stay pending as well as unmet, for a later run to decide: a pause the job's
+    ``done_when.on_unmet`` made, whose continue runs the check again (9.4). A list with nothing pending is returned
+    as it is.
+    """
+    listed = dict(done_when) if isinstance(done_when, Mapping) else as_list(done_when)
+    report = (listed or {}).get("report")
+    if not listed or not isinstance(report, Mapping):
+        return listed
+    pending = {str(p) for p in report.get("pending_verification") or ()}
+    if not pending:
+        return listed
+    raw_entries = report.get("items")
+    entries: list[Any] = raw_entries if isinstance(raw_entries, list) else []
+    decided = [
+        {**e, "met": passed, "evidence": _text(evidence, EVIDENCE_CHARS)} if str(e.get("id")) in pending else e
+        for e in entries
+        if isinstance(e, Mapping)
+    ]
+    # An item the run decides is unmet exactly when the run did not pass: a pass after an earlier failure clears it.
+    unmet = [str(u) for u in report.get("unmet") or () if str(u) not in pending]
+    if not passed:
+        unmet += [str(i["id"]) for i in items_of(listed) if str(i["id"]) in pending]
+    updated = {k: v for k, v in report.items() if k != "pending_verification" or keep_pending}
+    return {**listed, "report": {**updated, "items": decided, "unmet": unmet, "verified_by_run": sorted(pending)}}
 
 
 def unmet_items(done_when: Any, report: Any) -> list[dict[str, Any]]:

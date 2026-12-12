@@ -32,3 +32,83 @@ def test_production_puts_the_backends_it_runs_on_the_app() -> None:
     assert isinstance(backends, Mapping), "app.state.verification_backends must be the backends this process runs"
     for name, backend in backends.items():
         assert name in BACKENDS and isinstance(backend, VerificationBackend) and backend.name == name, (name, backend)
+
+
+def test_production_hands_the_engine_to_the_graph_and_to_a_job_s_cancel() -> None:
+    """The #369 class: the executor and the graph construct fine without the engine, and then every verification
+    run ends without a verdict. Production passes it, over the app's own backends, and the graph reads it."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.workflows.verification_runs.engine import VerificationRunEngine
+
+    app = create_app()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    engine = getattr(app.state, "verification_runs", None)
+    assert isinstance(engine, VerificationRunEngine), "app.state.verification_runs must be the engine"
+    assert engine.backends is app.state.verification_backends, "the engine runs the app's own backends"
+    executor = app.state.issue_executor
+    assert executor._verification_runs is engine, "the executor must be handed the engine"  # noqa: SLF001
+    config = executor._build_graph_config("job-1")  # noqa: SLF001
+    assert config["configurable"]["verification_runs"] is engine, "the graph's nodes must reach the engine"
+
+
+def test_production_s_log_retention_blanks_the_runs_output_too() -> None:
+    """The sweep is built in the lifespan, which a unit test does not run: its construction is read instead."""
+    import inspect
+
+    from embry0.api import app as app_module
+
+    source = inspect.getsource(app_module.lifespan)
+    sweep = source[source.index("JobLogRetentionSweep(") :][:400]
+    assert "verification_runs=VerificationRunsRepository(db)" in sweep, (
+        "production's job log retention must be handed the verification runs' repository (spec section 10)"
+    )
+
+
+def test_a_job_s_cancel_cancels_its_verification_runs() -> None:
+    from embry0.services.issue_executor import IssueExecutor
+
+    executor = IssueExecutor.__new__(IssueExecutor)
+    engine = MagicMock()
+    executor._verification_runs = engine  # noqa: SLF001
+    executor._tasks_by_job = {}  # noqa: SLF001
+    executor._sandbox = None  # noqa: SLF001
+
+    async def go() -> None:
+        from unittest.mock import AsyncMock
+
+        executor._cleanup_job_volumes = AsyncMock()  # type: ignore[method-assign]  # noqa: SLF001
+        executor._jobs = MagicMock(get=AsyncMock(return_value=None), update=AsyncMock())  # noqa: SLF001
+        try:
+            await executor.cancel_job("job-1")
+        except Exception:  # noqa: BLE001 - the steps after the runs' cancel are not this test's
+            pass
+
+    asyncio.run(go())
+    engine.cancel_job.assert_called_once_with("job-1")
+
+
+def test_production_hands_the_engine_its_metrics() -> None:
+    """The #369 class again: the engine counts nothing without its metrics, and then the alerts on errors and
+    timeouts read counters that never move."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.metrics.loop import LoopMetrics
+
+    app = create_app()
+    if getattr(app.state, "loop_metrics", None) is None:
+        app.state.loop_metrics = LoopMetrics()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    assert app.state.verification_runs.metrics is app.state.loop_metrics, "the engine must count on the app's metrics"

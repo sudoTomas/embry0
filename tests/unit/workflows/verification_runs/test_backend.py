@@ -292,3 +292,18 @@ def test_a_tail_with_a_lone_surrogate_is_refused_by_trim_tail() -> None:
     with pytest.raises(UnicodeEncodeError):
         trim_tail(raw.decode("utf-8", errors="surrogateescape"), 4)
     assert trim_tail(raw.decode("utf-8", errors="replace"), 4) == " end"
+
+
+async def test_the_fake_cannot_stop_a_run_it_cannot_find_yet() -> None:
+    """A backend stops only a run it can name: one its listing does not show yet is neither found nor cancelled."""
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    await backend.start(request)
+    backend.undiscoverable.add(request.run_id)
+    assert await backend.find(request) is None
+    assert await backend.cancel(request, RunHandle(request.run_id)) is False, "an unfound run is not stopped"
+    backend.undiscoverable.discard(request.run_id)
+    found = await backend.find(request)
+    assert isinstance(found, RunHandle) and found.external_id
+    assert await backend.cancel(request, RunHandle(request.run_id)) is True
+    assert await backend.poll(request, found) == Cancelled()

@@ -138,7 +138,15 @@ def test_an_admin_gets_every_dry_run() -> None:
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["job_logs"] == {"configured_days": None, "retention_days": 30, "jobs": 2, "events": 5, "bytes": 900}
+    assert body["job_logs"] == {
+        "configured_days": None,
+        "retention_days": 30,
+        "jobs": 2,
+        "events": 5,
+        "bytes": 900,
+        # Spec 2026-12-10, section 10: the verification runs whose output the sweep blanks with the events.
+        "verification_runs": 0,
+    }
     assert body["agent_sessions"] == {"configured_days": 90, "retention_days": 90, "sessions": 1, "bytes": 50}
     assert body["qa_images"]["configured_days"] == 14 and body["qa_images"]["images"] == 0
     for sweep in ("job_log_retention", "agent_session_retention", "qa_image_retention"):
