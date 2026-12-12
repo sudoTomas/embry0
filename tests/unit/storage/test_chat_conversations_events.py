@@ -18,7 +18,7 @@ TENANT = "11111111-2222-3333-4444-555555555555"
 
 def _repo(db: DatabasePool) -> ChatConversationsRepository:
     repo = ChatConversationsRepository(db)
-    for name in ("record_personal", "record_group", "by_conversation", "note_service_url", "claim_install"):
+    for name in ("record_personal", "record_group", "by_conversation", "note_service_url"):
         assert hasattr(repo, name), f"ChatConversationsRepository.{name} is how the Teams events are stored (step 2)"
     return repo
 
@@ -113,26 +113,3 @@ async def test_the_service_url_is_kept_current(db_with_migrations: DatabasePool)
     assert await repo.note_service_url("a:1Unknown", channel="teams", service_url=moved, now=NOW) is False
     stored = await repo.by_conversation("a:1Pat", channel="teams")
     assert stored is not None and stored["service_url"] == moved
-
-
-async def test_an_install_is_asked_for_once_a_day_and_never_again_once_removed(
-    db_with_migrations: DatabasePool,
-) -> None:
-    repo = _repo(db_with_migrations)
-    await db_with_migrations.execute("INSERT INTO people (id, name) VALUES ('per-0123456789ab', 'Pat')")
-    day = timedelta(days=1)
-    first = await repo.claim_install("per-0123456789ab", channel="teams", now=NOW, every=day)
-    assert first is not None and (first["state"], first["install_attempted_at"]) == ("installing", NOW)
-    assert first["conversation_id"] is None and first["person_id"] == "per-0123456789ab"
-    soon = NOW + day - timedelta(seconds=1)
-    assert await repo.claim_install("per-0123456789ab", channel="teams", now=soon, every=day) is None
-    again = await repo.claim_install("per-0123456789ab", channel="teams", now=NOW + day, every=day)
-    assert again is not None and again["id"] == first["id"] and again["install_attempted_at"] == NOW + day
-    await db_with_migrations.execute(
-        "UPDATE chat_conversations SET state = 'uninstalled_by_user', conversation_id = 'a:1Pat' WHERE id = $1",
-        first["id"],
-    )
-    later = NOW + 30 * day
-    assert await repo.claim_install("per-0123456789ab", channel="teams", now=later, every=day) is None
-    await db_with_migrations.execute("UPDATE chat_conversations SET state = 'active' WHERE id = $1", first["id"])
-    assert await repo.claim_install("per-0123456789ab", channel="teams", now=later, every=day) is None

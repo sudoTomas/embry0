@@ -42,14 +42,6 @@ class _Secrets:
         return ciphertext.removeprefix("enc:")
 
 
-class _Conversations:
-    async def personal(self, person_id: str, *, channel: str) -> None:
-        return None
-
-    async def claim_install(self, person_id: str, **kwargs: Any) -> dict[str, Any]:
-        return {"state": "installing"}
-
-
 class _Microsoft:
     """The Bot Framework's metadata and keys, the token endpoint and Graph, recording each request."""
 
@@ -81,7 +73,6 @@ def _runtime(secret: str) -> tuple[Any, _Microsoft]:
         integration=_Integration(),
         credentials=_Credentials(secret),
         secrets=_Secrets(),
-        conversations=_Conversations(),
         http=http,
     )
     return runtime, microsoft
@@ -105,15 +96,14 @@ async def test_tokens_sign_in_as_the_configured_app_with_the_registry_s_credenti
     assert form["client_id"] == [botframework.APP_ID] and form["client_secret"] == [secret]
 
 
-async def test_the_installer_installs_the_configured_catalog_app() -> None:
+async def test_graph_installs_the_configured_catalog_app() -> None:
     runtime, microsoft = _runtime(keys.client_secret())
-    outcome = await runtime.installer.ensure("per-0123456789ab", "pat@example.com")
-    assert outcome.status == "requested"
+    assert await runtime.graph.install("pat@example.com") == "requested"
     post = microsoft.requests[-1]
     assert post.method == "POST" and json.loads(post.content) == {
         "teamsApp@odata.bind": f"https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/{CATALOG}"
     }
-    assert runtime.channel.name == "teams"
+    assert runtime.channel.name == "teams" and not hasattr(runtime, "installer")
     await runtime.aclose()
     assert runtime.http.is_closed
 
