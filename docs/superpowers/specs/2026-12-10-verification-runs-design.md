@@ -852,10 +852,12 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
   - anything else fails.
 
   A commit status with the same context is skipped: the row is the source.
-- **A head with no run** (a person pushed after the job ended): the sweep starts a run for it, attributed to the job, with no fix rounds.
+- **A head with no run** (a person pushed after the job ended): the sweep starts a run for it, attributed to the job, with no fix rounds. A run of it that ended with no verdict is started again by the sweep up to `error_retries`. The section is the job's own copy (D13), the one its newest run kept on its row, else the repository's as it reads now; an ask with no job has no run to start, and its entry stays pending.
 - **The CI wait** for an ask whose run is active extends to the run's deadline, instead of `MERGE_APPROVAL_CI_WAIT_MINUTES` alone.
+- **A run being stopped** (`stopping`) is pending, to its deadline: it has no verdict yet, and a refused newer start may give it back.
 - **Approving.** `decide` refuses an approve while the entry has not passed, as for a red check. The ask stays `pending`.
 - **The recommendation** names the run.
+- **Its name** is the section's `status_context`, or "verification run" without one; the entry carries the run's id and its page, kept on the ask (`ask.verification_run`).
 
 ### 9.6 Question cards
 
@@ -918,7 +920,11 @@ For a red run, the block also gives the failing test names.
 **Commit status.** When `status_context` is set:
 
 - `pending` at dispatch or start;
-- `success`, `failure` or `error` at the end, with `target_url` set to the GitHub run or the job page.
+- `success`, `failure` or `error` at the end, with `target_url` set to the GitHub run or the job page. `failed` and `timed_out` post `failure`; `error`, `superseded` and `cancelled` post `error`. On GitLab, whose commit statuses have no `error` or `failure`, both post `failed`.
+- Every end embry0 records posts, a run's that ran nothing included: a start its backend refused, one that never reached its backend (embry0's own failure, a cancel), and a run recorded with no verdict. A run given back to its branch keeps its `pending`.
+- A post reads the run's row under a lock of the run's own and posts the state the row records then. Posts made at once (a dispatch's `pending` and a stop's end) land in order, so the last one the forge holds is the row's latest, never a `pending` landed after an end.
+- Each state is posted once: `status_posted` holds the last one the forge took, so a waiter that re-attaches posts only what it still owes, an end a restart came before included. The latest attempt, taken or refused, is `report.status_post`, which the readiness check reads. A post that cannot be recorded never fails the run.
+- Only the pull request embry0 opens carries the "Verification run" block. A pull request the job had before (a follow-up's) keeps its body, and shows the run through the commit status on its head.
 
 **API:**
 
@@ -957,6 +963,7 @@ How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "e
 | `embry0_verification_run_seconds` | histogram | `backend`, `outcome`. Buckets from 1 minute to 6 hours |
 | `embry0_verification_queue_seconds` | histogram | `backend` |
 | `embry0_verification_backend_errors_total` | counter | `backend`, `reason`. Seeded |
+| `embry0_verification_status_posts_total` | counter | `forge`, `result` (`posted`, `refused`, `failed`): the commit statuses posted (6, 11). Seeded |
 | `embry0_verification_runs_active` | state gauge | `backend`, `state` (`queued`, `running`) |
 | `embry0_verification_runs_overdue` | state gauge | `backend`. Active runs past `deadline_at` plus 15 minutes |
 | `embry0_verification_backend_in_use` | state gauge | `backend`. 1 when any repository's effective section uses it |
