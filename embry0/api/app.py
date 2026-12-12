@@ -917,6 +917,17 @@ async def _init_app_state(
     # not run reads as not ready (embry0.workflows.verification_runs.readiness).
     if not hasattr(app.state, "verification_backends"):
         app.state.verification_backends = {}
+    # Spec 2026-12-10, 14.2: the engine the graph's verification_run node and a job's cancel reach a run through,
+    # over the same backends (a later backend added to the mapping is the engine's too).
+    if not hasattr(app.state, "verification_runs"):
+        from embry0.storage.repositories.verification_runs import VerificationRunsRepository
+        from embry0.workflows.verification_runs.engine import VerificationRunEngine
+
+        app.state.verification_runs = VerificationRunEngine(
+            VerificationRunsRepository(db),
+            app.state.verification_backends,
+            metrics=getattr(app.state, "loop_metrics", None),
+        )
     if not hasattr(app.state, "provider_catalogue"):
         from embry0.services.provider_catalogue_store import CatalogueStore
 
@@ -1174,6 +1185,8 @@ async def _init_app_state(
         case_recorder=app.state.case_recorder,
         # #182: a coding job reads its done_when and salvage sections when it starts.
         settings=app.state.settings,
+        # Spec 2026-12-10: the verification runs a job's verification_run node and its cancel reach.
+        verification_runs=app.state.verification_runs,
         budget_policy=app.state.budget_policy,
         # Spec 2026-11-10: the areas the pull requests it opens are labelled with, and where a map's
         # result waits for a person.
@@ -2185,15 +2198,33 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.background_tasks.add(audit_sweep_task)
     audit_sweep_task.add_done_callback(app.state.background_tasks.discard)
 
+    # Spec 2026-12-10: a verification run whose job ended with nobody waiting on it (a restart between the job's
+    # cancel and its run's stop) is stopped and recorded; a running job's node re-attaches to its own.
+    async def _reconcile_verification_runs() -> None:  # pragma: no cover - the loop is exercised by the app
+        while True:
+            try:
+                await app.state.verification_runs.reconcile()
+            except Exception:
+                logger.warning("verification_runs_reconcile_failed", exc_info=True)
+            await asyncio.sleep(600)
+
+    verification_reconcile_task = asyncio.create_task(_reconcile_verification_runs())
+    app.state.background_tasks.add(verification_reconcile_task)
+    verification_reconcile_task.add_done_callback(app.state.background_tasks.discard)
+
     # ADR 0017: job log retention. The sweep object always exists, so the
     # admin preview can dry-run it at any number of days; its loop runs only
     # with JOB_LOG_RETENTION_DAYS set (one sweep now, then daily: a deploy
     # more often than daily must not keep postponing it).
     from embry0.services.job_log_retention import JobLogRetentionSweep
     from embry0.storage.repositories.job_log_retention import JobLogRetentionRepository
+    from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 
     app.state.job_log_retention = JobLogRetentionSweep(
-        JobLogRetentionRepository(db), retention_days=config.job_log_retention_days
+        JobLogRetentionRepository(db),
+        retention_days=config.job_log_retention_days,
+        # Spec 2026-12-10, section 10: the verification runs' output goes with the job's events.
+        verification_runs=VerificationRunsRepository(db),
     )
     if app.state.job_log_retention.enabled:
         job_log_retention_task = asyncio.create_task(app.state.job_log_retention.start())
