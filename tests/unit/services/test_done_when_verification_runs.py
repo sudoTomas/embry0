@@ -15,8 +15,8 @@ from embry0.services.done_when import apply_verdict, check_report, contract, edi
 
 ITEMS = [
     {"done": "The login error is logged", "shown_by": "a unit test"},
-    {"done": "The Gate passes on the branch", "shown_by": "scripts/gate.sh"},
-    {"done": "The gateway timeout is raised", "shown_by": "a config change"},
+    {"done": "The Gate passes.", "shown_by": "ci, scripts/gate.sh"},
+    {"done": "Add tests for the gateway", "shown_by": "a pull request section"},
 ]
 
 
@@ -44,36 +44,45 @@ def test_a_person_may_mark_an_item_on_the_job_page() -> None:
         DoneWhenEditRequest.model_validate({"items": [{"done": "x", "checked_by": "review"}]})
 
 
-def test_covers_marks_an_item_naming_a_phrase_at_a_word_boundary_in_any_case() -> None:
-    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate"])
+def test_covers_marks_an_item_that_says_a_phrase_whole_or_as_a_clause() -> None:
+    """A phrase matches an item's condition or its "shown by", whole or one clause of it, without case, a leading
+    article or closing punctuation."""
+    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate passes"])
     assert listed is not None
-    marked = [i.get("checked_by") for i in listed["items"]]
-    assert marked == [None, "verification_run", None], f"'gateway' is not 'gate'; 'Gate' is: {marked}"
+    assert [i.get("checked_by") for i in listed["items"]] == [None, "verification_run", None], listed["items"]
+    by_clause = mark_covered(parse_done_when({"items": ITEMS}), ["scripts/gate.sh"])
+    assert [i.get("checked_by") for i in (by_clause or {})["items"]] == [None, "verification_run", None]
+
+
+def test_a_phrase_that_is_only_a_word_inside_an_item_does_not_mark_it() -> None:
+    """The over-mark: ``covers: [tests]`` must not mark "Add tests for the gateway", nor ``gate`` "The Gate
+    passes", which name the check no more than any text that holds the word does."""
+    for covers in (["tests"], ["gate"], ["login"]):
+        listed = mark_covered(parse_done_when({"items": ITEMS}), covers)
+        assert [i.get("checked_by") for i in (listed or {})["items"]] == [None, None, None], (covers, listed)
 
 
 def test_covers_leaves_a_list_someone_marked_and_a_list_with_no_phrase_alone() -> None:
     chosen = parse_done_when({"items": [{**ITEMS[0], "checked_by": "verification_run"}, ITEMS[1]]})
-    assert mark_covered(chosen, ["gate"]) == chosen, "a list triage or a person marked is theirs"
+    assert mark_covered(chosen, ["gate passes"]) == chosen, "a list triage or a person marked is theirs"
     plain = parse_done_when({"items": ITEMS})
     assert mark_covered(plain, []) == plain
 
 
 def test_while_the_runs_are_on_a_marked_item_is_pending_not_unmet() -> None:
-    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate"])
+    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate passes"])
     output = '{"done_when": [{"id": "d1", "met": true, "evidence": "t"}, {"id": "d3", "met": true, "evidence": "c"}]}'
     on = check_report(listed, output, verified=True)
     assert on["unmet"] == [] and on["pending_verification"] == ["d2"], on
     off = check_report(listed, output, verified=False)
     assert off["unmet"] == ["d2"] and "pending_verification" not in off, "with the runs off it is the developer's"
     terms = contract(listed, retries=1, on_unmet="pause", verified=True)
-    assert (
-        "[d2] The Gate passes on the branch (shown by: scripts/gate.sh) [checked by embry0's verification run" in terms
-    )
+    assert "[d2] The Gate passes. (shown by: ci, scripts/gate.sh) [checked by embry0's verification run" in terms
 
 
 @pytest.mark.parametrize(("passed", "unmet"), [(True, []), (False, ["d2"])])
 def test_the_run_s_verdict_decides_the_pending_items(passed: bool, unmet: list[str]) -> None:
-    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate"])
+    listed = mark_covered(parse_done_when({"items": ITEMS}), ["gate passes"])
     output = '{"done_when": [{"id": "d1", "met": true, "evidence": "t"}, {"id": "d3", "met": true, "evidence": "c"}]}'
     reported = {**(listed or {}), "report": check_report(listed, output, verified=True)}
     decided = apply_verdict(reported, passed=passed, evidence="verification run vr_x passed on abc")

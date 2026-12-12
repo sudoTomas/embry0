@@ -15,6 +15,7 @@ Every text a run kept is scrubbed already (:mod:`.engine`); these only frame it.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -29,7 +30,29 @@ FOLLOWUP_LINES: Final = 200
 #: The most of the command a prompt quotes.
 COMMAND_CHARS: Final = 600
 
-_FENCE = "~~~~"
+_TILDES = re.compile(r"~+")
+
+
+def _fence(text: str) -> str:
+    """A fence longer than any run of tildes in ``text``, so nothing in it can close the block early."""
+    longest = max((len(m.group(0)) for m in _TILDES.finditer(text)), default=0)
+    return "~" * max(4, longest + 1)
+
+
+def _fenced(text: str) -> list[str]:
+    fence = _fence(text)
+    return [fence, text, fence]
+
+
+def _block(title: str, content: str, room: int) -> str:
+    """``content`` under ``title`` in a fence, its end trimmed so the whole block is at most ``room`` bytes; "" when
+    there is no room for a useful part of it. The fence is chosen for the whole content and never cut."""
+    fence = _fence(content)
+    framing = len(title.encode("utf-8")) + 2 * len(fence) + 3
+    budget = room - framing
+    if budget < 64:
+        return ""
+    return "\n".join([title, fence, trim_tail(content, budget), fence])
 
 
 def _command(settings: VerificationRunsSettings) -> str:
@@ -60,9 +83,7 @@ def developer_note(settings: VerificationRunsSettings) -> str:
             "## Verification run (after you push)",
             "After you push, embry0 runs this command on the pushed commit, on a runner with Docker, outside your "
             "sandbox:",
-            _FENCE,
-            _command(settings),
-            _FENCE,
+            *_fenced(_command(settings)),
             "That command cannot run in your sandbox: do not try to start a Docker daemon or the services it needs. "
             "Before you push, run what you can here (unit tests, type checks, linters). A failing run comes back to "
             "you with its output. Done-when items marked as checked by the verification run need no report from you.",
@@ -80,9 +101,7 @@ def followup(verdict: RunVerdict, settings: VerificationRunsSettings, *, rounds_
         "## Verification run failed: fix it",
         f"embry0's verification run {verdict.run_id} {outcome_words(verdict)} on commit {verdict.head_sha[:12]}.",
         "The command was:",
-        _FENCE,
-        _command(settings),
-        _FENCE,
+        *_fenced(_command(settings)),
     ]
     if verdict.failing_tests:
         head.append("Failing tests: " + ", ".join(verdict.failing_tests[:30]))
@@ -95,17 +114,23 @@ def followup(verdict: RunVerdict, settings: VerificationRunsSettings, *, rounds_
         "new commit."
         + (f" {rounds_left} more fix round(s) after this one." if rounds_left > 0 else " This is the last fix round."),
     ]
-    blocks: list[str] = []
-    if verdict.output_tail:
-        blocks += ["Output (its end):", _FENCE, _tail_lines(verdict.output_tail, FOLLOWUP_LINES), _FENCE]
-    for out in verdict.out_files:
-        if isinstance(out, Mapping) and out.get("excerpt"):
-            blocks += [f"Out file {out.get('path')} (its end):", _FENCE, str(out["excerpt"]), _FENCE]
     fixed = "\n".join(head) + "\n" + "\n".join(tail)
     room = FOLLOWUP_MAX_BYTES - len(fixed.encode("utf-8")) - 2
-    body = trim_tail("\n".join(blocks), max(0, room)) if blocks else ""
-    text = "\n".join(head) + ("\n" + body if body else "") + "\n" + "\n".join(tail)
-    return trim_tail(text, FOLLOWUP_MAX_BYTES)
+    files = [out for out in verdict.out_files if isinstance(out, Mapping) and out.get("excerpt")]
+    blocks: list[str] = []
+    if verdict.output_tail:
+        # The output takes what the out files leave it, at least half the room.
+        share = room - min(len(files) * 2048, room // 2)
+        block = _block("Output (its end):", _tail_lines(verdict.output_tail, FOLLOWUP_LINES), share)
+        if block:
+            blocks.append(block)
+            room -= len(block.encode("utf-8")) + 1
+    for out in files:
+        block = _block(f"Out file {out.get('path')} (its end):", str(out["excerpt"]), room)
+        if block:
+            blocks.append(block)
+            room -= len(block.encode("utf-8")) + 1
+    return "\n".join([*head, *blocks, *tail])
 
 
 def triage_guide(settings: VerificationRunsSettings) -> str:
