@@ -18,6 +18,7 @@ file's name.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +35,10 @@ VERSION = 165
 pytestmark = [pytest.mark.requires_postgres]
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
+#: The statuses of a run that has not ended, and of one that has, written out: what the code's constants and the
+#: table's index and checks must each say, read against these rather than against one another.
+ACTIVE = ("queued", "dispatched", "running")
+ENDED = ("passed", "failed", "error", "timed_out", "superseded", "cancelled")
 DIGEST = "a" * 64
 
 
@@ -135,7 +140,7 @@ async def test_one_active_run_per_repository_and_branch(db_with_migrations: Data
     """D11: a second active run of a branch is refused, whatever its status among the active ones."""
     db = db_with_migrations
     first = await _run(db)
-    for status in ACTIVE_STATUSES:
+    for status in ACTIVE:
         with pytest.raises(asyncpg.UniqueViolationError):
             await _run(db, status=status, head_sha="f" * 40)
     await _run(db, branch="other")
@@ -176,7 +181,7 @@ async def test_a_row_the_engine_could_not_mean_is_refused(
     assert why
 
 
-@pytest.mark.parametrize("status", ENDED_STATUSES)
+@pytest.mark.parametrize("status", ENDED)
 async def test_every_end_is_taken_with_its_finish_time_and_none_without(
     db_with_migrations: DatabasePool, status: str
 ) -> None:
@@ -211,3 +216,35 @@ async def test_the_indexes_the_spec_names_exist(db_with_migrations: DatabasePool
     assert {"verification_runs_head", "verification_runs_job", "verification_runs_active"} <= set(found), found
     unique = found.get("verification_runs_one_active_per_branch", "")
     assert "UNIQUE" in unique and "(repo, branch)" in unique and "queued" in unique, unique
+
+
+def test_the_code_names_the_statuses_the_table_does() -> None:
+    assert ACTIVE_STATUSES == ACTIVE, f"the code's active statuses: {ACTIVE_STATUSES}"
+    assert ENDED_STATUSES == ENDED, f"the code's ended statuses: {ENDED_STATUSES}"
+
+
+def _quoted(definition: str) -> set[str]:
+    return set(re.findall(r"'([a-z_]+)'::text", definition))
+
+
+async def test_the_table_s_index_and_checks_name_the_same_statuses(db_with_migrations: DatabasePool) -> None:
+    """The partial indexes and the finished-time check hold a run active exactly while it is queued, dispatched or
+    running, and the status check takes exactly those and the six ends."""
+    db = db_with_migrations
+    indexes = {
+        row["indexname"]: row["indexdef"]
+        for row in await db.fetch("SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'verification_runs'")
+    }
+    for name in ("verification_runs_active", "verification_runs_one_active_per_branch"):
+        assert _quoted(indexes[name]) == set(ACTIVE), f"{name} holds a run active for {_quoted(indexes[name])}"
+    checks = {
+        row["conname"]: row["def"]
+        for row in await db.fetch(
+            "SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint "
+            "WHERE conrelid = 'verification_runs'::regclass AND contype = 'c'"
+        )
+    }
+    assert _quoted(checks["verification_runs_finished"]) == set(ACTIVE), checks["verification_runs_finished"]
+    assert _quoted(checks["verification_runs_status_check"]) == set(ACTIVE) | set(ENDED), checks[
+        "verification_runs_status_check"
+    ]
