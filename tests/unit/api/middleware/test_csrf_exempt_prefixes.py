@@ -44,6 +44,11 @@ _REVIEWED_EXEMPT_ROUTES: dict[str, str] = {
         "so this path is never published through the tunnel."
     ),
     "/api/v1/telegram/callback": "X-Telegram-Bot-Api-Secret-Token (in-handler compare_digest)",
+    "/api/v1/teams/messages": (
+        "the Bot Framework's JWT: signed by a key of Microsoft's published set and endorsed for Teams, for this "
+        "app id, from this tenant (in-handler BotFrameworkVerifier, every rule contract-tested, no bypass). A "
+        "deployment with no Teams app configured refuses every request."
+    ),
     "/api/v1/internal/qa/presign": "per-sandbox bearer token in body (SandboxTokenRegistry)",
     "/ws/jobs/{job_id}/events": "scoped-token subprotocol / SSO session (in-handler)",
 }

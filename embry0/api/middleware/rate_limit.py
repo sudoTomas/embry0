@@ -43,6 +43,11 @@ _WEBHOOK_PREFIXES = ("/webhook", "/api/v1/webhook")
 # cheap 204 from the handler rather than an error, so they never start a
 # retry storm in the first place.
 _TELEGRAM_PREFIXES = ("/api/v1/telegram/callback",)
+# The Teams messaging endpoint, like the Telegram callback, carries no
+# credential to bucket on until its JWT verifies inside the handler, so it is
+# IP-keyed under a prefix of its own: the Bot Connector service posts from
+# Microsoft's addresses, and a busy webhook stream must not starve it.
+_TEAMS_PREFIXES = ("/api/v1/teams/messages",)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -119,6 +124,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             unauthenticated_prefix = "wh"
         elif any(path.startswith(p) for p in _TELEGRAM_PREFIXES):
             unauthenticated_prefix = "tg"
+        elif any(path.startswith(p) for p in _TEAMS_PREFIXES):
+            unauthenticated_prefix = "ms"
         if unauthenticated_prefix is not None:
             # IP-keyed (RAV-1070): webhooks carry no credential to bucket on
             # until their HMAC verifies inside the handler. The "wh"/"tg"

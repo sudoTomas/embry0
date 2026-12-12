@@ -1,9 +1,9 @@
 """Body-size middleware for public-facing endpoints.
 
 Rejects requests whose Content-Length exceeds a configured ceiling (413) or
-is missing on POST (411). Applied selectively to the webhook + Telegram
-callback paths (the two surfaces exposed past the LAN boundary). Other
-endpoints are not affected.
+is missing on POST (411). Applied selectively to the webhook paths, the
+Telegram callback and the Teams messaging endpoint (the surfaces exposed past
+the LAN boundary). Other endpoints are not affected.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from starlette.types import ASGIApp
 logger = structlog.get_logger(__name__)
 
 DEFAULT_MAX_BYTES = 1_048_576  # 1 MiB
-PROTECTED_PATHS = ("/api/v1/webhook", "/api/v1/telegram/callback")
+PROTECTED_PATHS = ("/api/v1/webhook", "/api/v1/telegram/callback", "/api/v1/teams/messages")
 
 
 class BodySizeMiddleware(BaseHTTPMiddleware):
