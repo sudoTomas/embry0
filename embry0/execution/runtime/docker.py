@@ -63,6 +63,13 @@ class DockerRuntime:
 
     def __init__(self, client: DockerClient) -> None:
         self._client = client
+        # One firewall write at a time. Each helper script lists DOCKER-USER
+        # and then inserts or deletes rules by position, so two at once move
+        # each other's rules under them: a sandbox's new block pushed below
+        # the rules its script keeps, or a delete by number that takes
+        # another rule. Every write below holds it, and so does detach_policy
+        # from its check of the network up to its clear.
+        self._policy_lock = asyncio.Lock()
 
     @property
     def client(self) -> DockerClient:
@@ -104,7 +111,8 @@ class DockerRuntime:
             raise RuntimeError(f"no {_INTERNET_NETWORK} IP on container")
         await enforcer.ensure_helper_image()
         reachable = await self._internet_addresses(enforcer, reachable_containers)
-        await enforcer.apply(source_ip, list(allowed_destinations), proxy_ips=reachable)
+        async with self._policy_lock:
+            await enforcer.apply(source_ip, list(allowed_destinations), proxy_ips=reachable)
         return source_ip
 
     async def refresh_egress(self, proxies: Sequence[str]) -> list[str]:
@@ -122,7 +130,8 @@ class DockerRuntime:
             raise RuntimeError(f"network {_INTERNET_NETWORK!r} reports no IPv4 subnet")
         enforcer = _egress.EgressEnforcer(self._client)
         await enforcer.ensure_helper_image()
-        await enforcer.refresh(addresses, subnets)
+        async with self._policy_lock:
+            await enforcer.refresh(addresses, subnets)
         return addresses
 
     async def _internet_addresses(self, enforcer: _egress.EgressEnforcer, containers: Sequence[str]) -> list[str]:
@@ -159,24 +168,27 @@ class DockerRuntime:
         # address, so removing the container alone would leave them behind.
         # The daemon gives a released address to the next container that joins
         # the network, and the rules keyed on it are then that container's, so
-        # they are cleared only when no container holds it. A network that
-        # cannot be read raises, and the rules stay.
+        # they are cleared only when no container holds it. The check and the
+        # clear run under the lock: no rules are written for the address
+        # between them. A network that cannot be read raises, and the rules stay.
         if address is None:
             return
-        network = await self._client.inspect_network(_INTERNET_NETWORK)
-        for endpoint in (network.get("Containers") or {}).values():
-            if str(endpoint.get("IPv4Address") or "").split("/")[0] == address:
-                logger.info(
-                    "sandbox_egress_clear_skipped_address_reused",
-                    container=container,
-                    address=address,
-                    holder=endpoint.get("Name"),
-                )
-                return
-        await _egress.EgressEnforcer(self._client).clear(address)
+        async with self._policy_lock:
+            network = await self._client.inspect_network(_INTERNET_NETWORK)
+            for endpoint in (network.get("Containers") or {}).values():
+                if str(endpoint.get("IPv4Address") or "").split("/")[0] == address:
+                    logger.info(
+                        "sandbox_egress_clear_skipped_address_reused",
+                        container=container,
+                        address=address,
+                        holder=endpoint.get("Name"),
+                    )
+                    return
+            await _egress.EgressEnforcer(self._client).clear(address)
 
     async def ensure_isolation(self, proxies: Sequence[str]) -> list[str]:
-        return await _isolation.SandboxIsolation(self._client).ensure(proxies)
+        async with self._policy_lock:
+            return await _isolation.SandboxIsolation(self._client).ensure(proxies)
 
     # --- containers -------------------------------------------------------
 
