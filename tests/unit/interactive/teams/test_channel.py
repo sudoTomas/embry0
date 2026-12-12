@@ -174,9 +174,22 @@ def test_the_submit_fallback_is_a_press_that_takes_no_answer() -> None:
     assert isinstance(action, Action) and action.choice_id == "yes" and action.synchronous is False
 
 
+def test_the_address_s_tenant_is_the_one_the_verifier_checked_and_no_other() -> None:
+    action = _parse(
+        _invoke("embry0.answer", {"card": CARD_ID, "choice": "yes"})
+        | {
+            "channelData": {},
+            "conversation": {"id": "a:1PersonalChat", "conversationType": "personal", "tenantId": TENANT},
+        }
+    )
+    assert isinstance(action, Action) and action.delivery.address.tenant_id == ""
+
+
 @pytest.mark.parametrize(
     "activity",
     [
+        {"type": "message", "value": {"card": CARD_ID, "choice": "yes"}},
+        {"type": "message", "value": {"card": CARD_ID, "choice": "yes", "verb": "embry0.view"}},
         {"type": "message", "text": "hello"},
         {"type": "invoke", "name": "composeExtension/query", "value": {}},
         _invoke("embry0.answer", {"choice": "yes"}),
@@ -187,6 +200,8 @@ def test_the_submit_fallback_is_a_press_that_takes_no_answer() -> None:
         {"type": "installationUpdate", "action": "something"},
     ],
     ids=[
+        "submit-without-its-verb",
+        "submit-with-another-verb",
         "typed-message",
         "another-invoke",
         "no-card",

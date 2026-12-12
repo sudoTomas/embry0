@@ -76,7 +76,8 @@ def _address(activity: Mapping[str, Any]) -> Address:
         kind="personal" if personal else "group",
         conversation_id=str(conversation.get("id") or ""),
         service_url=str(activity.get("serviceUrl") or ""),
-        tenant_id=str(tenant.get("id") or "") or str(conversation.get("tenantId") or ""),
+        # The tenant the verifier checked, and no other field: an address is never another tenant's.
+        tenant_id=str(tenant.get("id") or ""),
     )
 
 

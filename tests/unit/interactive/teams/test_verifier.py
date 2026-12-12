@@ -11,6 +11,7 @@ for this pull request).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -193,3 +194,298 @@ async def test_a_jwks_uri_that_is_not_https_is_not_read() -> None:
     with pytest.raises(teams("verifier").Refused) as refused:
         await _verifier(endpoint, [NOW]).verify(f"Bearer {_token()}", _activity())
     assert refused.value.reason == "keys_unavailable" and len(endpoint.reads) == 1
+
+
+# The keys are read at most once per window, however many requests arrive (spec 2026-12-10, 7.2).
+
+_METADATA = "https://login.botframework.com/v1/.well-known/openidconfiguration"
+
+
+def _attempts(endpoint: _Endpoint) -> int:
+    """How many times the keys were read: each read starts with the metadata."""
+    return endpoint.reads.count(_METADATA)
+
+
+async def _outcome(verifier: Any, token: str) -> str:
+    try:
+        await verifier.verify(f"Bearer {token}", _activity())
+    except teams("verifier").Refused as refused:
+        return refused.reason
+    return "verified"
+
+
+async def test_an_outage_with_keys_held_reads_once_per_window_for_unknown_keys() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]})
+    clock = [NOW]
+    verifier = _verifier(endpoint, clock)
+    assert await _outcome(verifier, _token()) == "verified"
+    endpoint.fail = True
+    clock[0] = NOW + 61
+    outcomes = [await _outcome(verifier, _token(kid=f"unknown-{i}")) for i in range(50)]
+    assert _attempts(endpoint) == 2, "50 unknown key ids in an outage read the keys once, not once each"
+    assert set(outcomes) == {"signature"}
+    assert await _outcome(verifier, _token()) == "verified", "the keys held still serve"
+    clock[0] = NOW + 61 + 59
+    await _outcome(verifier, _token(kid="unknown-late"))
+    assert _attempts(endpoint) == 2, "a failed read is not tried again within a minute"
+    clock[0] = NOW + 61 + 60
+    await _outcome(verifier, _token(kid="unknown-later"))
+    assert _attempts(endpoint) == 3, "a minute after a failed read, the next is tried"
+    clock[0] = NOW + 61 + 60 + 119
+    await _outcome(verifier, _token(kid="unknown-again"))
+    assert _attempts(endpoint) == 3, "after two failures in a row, the wait doubles to two minutes"
+
+
+async def test_day_old_keys_in_an_outage_keep_serving_and_are_read_once() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]})
+    clock = [NOW]
+    verifier = _verifier(endpoint, clock)
+    await _outcome(verifier, _token())
+    endpoint.fail = True
+    clock[0] = NOW + 24 * 3600 + 1
+    outcomes = [await _outcome(verifier, _token(now=clock[0])) for _ in range(20)]
+    assert outcomes == ["verified"] * 20, "valid requests are served by the held keys"
+    assert _attempts(endpoint) == 2, "and the keys are read once for all twenty"
+
+
+async def test_held_keys_stop_serving_at_the_hard_maximum_age() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]})
+    clock = [NOW]
+    verifier = _verifier(endpoint, clock)
+    await _outcome(verifier, _token())
+    endpoint.fail = True
+    clock[0] = NOW + teams("verifier").KEY_HARD_MAX_AGE_SECONDS - 1
+    assert await _outcome(verifier, _token(now=clock[0])) == "verified"
+    clock[0] = NOW + teams("verifier").KEY_HARD_MAX_AGE_SECONDS
+    assert await _outcome(verifier, _token(now=clock[0])) == "keys_unavailable"
+
+
+async def test_a_cold_start_in_an_outage_reads_once_per_window() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]})
+    endpoint.fail = True
+    verifier = _verifier(endpoint, [NOW])
+    outcomes = [await _outcome(verifier, _token()) for _ in range(20)]
+    assert outcomes == ["keys_unavailable"] * 20
+    assert _attempts(endpoint) == 1, "twenty requests with no keys held read them once"
+
+
+async def test_concurrent_requests_share_one_read() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]}, delay=0.05)
+    clock = [NOW]
+    verifier = _verifier(endpoint, clock)
+    await _outcome(verifier, _token())
+    clock[0] = NOW + 61
+    unknown = await asyncio.gather(*(_outcome(verifier, _token(kid=f"u{i}")) for i in range(200)))
+    assert set(unknown) == {"signature"}
+    assert _attempts(endpoint) == 2, "200 concurrent unknown key ids read the keys once"
+
+    cold = _Endpoint({"teams-key": ["msteams"]}, delay=0.05)
+    verifier = _verifier(cold, [NOW])
+    forged = f"{_b64({'alg': 'RS256', 'kid': 'zzz'})}.e30.AAAA"
+    outcomes = await asyncio.gather(*(_outcome(verifier, forged) for _ in range(200)))
+    assert set(outcomes) == {"signature"}
+    assert _attempts(cold) == 1, "at a cold start, 200 concurrent forged requests read the keys once"
+
+
+async def test_a_request_during_a_read_uses_the_keys_held() -> None:
+    endpoint = _Endpoint({"teams-key": ["msteams"]})
+    clock = [NOW]
+    verifier = _verifier(endpoint, clock)
+    await _outcome(verifier, _token())
+    endpoint.delay = 0.2
+    clock[0] = NOW + 24 * 3600
+    reading = asyncio.ensure_future(_outcome(verifier, _token(now=clock[0])))
+    await asyncio.sleep(0.05)
+    started = asyncio.get_running_loop().time()
+    assert await _outcome(verifier, _token(now=clock[0])) == "verified"
+    assert asyncio.get_running_loop().time() - started < 0.1, "it did not wait for the read"
+    assert await reading == "verified"
+
+
+def _b64(value: Any) -> str:
+    import base64
+    import json
+
+    return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+
+# Claims and fields, each pinned (spec 2026-12-10, 7.2).
+
+
+@pytest.mark.parametrize(
+    ("claims", "activity", "status", "reason"),
+    [
+        ({"aud": ["99999999-0000-1111-2222-333344445555", "other"]}, {}, 401, "audience"),
+        ({"exp": None}, {}, 401, "expired"),
+        ({"exp": str(int(NOW) + 3600)}, {}, 401, "expired"),
+        ({"nbf": str(int(NOW) + 99_999)}, {}, 401, "expired"),
+        ({"serviceurl": "https://smba.trafficmanager.net/"}, {}, 401, "service_url"),
+        (
+            {},
+            {"channelData": {}, "conversation": {"id": "a:1AbCdEf-ghIJ_kl", "tenantId": TENANT}},
+            403,
+            "tenant",
+        ),
+        ({}, {"conversation": {"id": ".."}}, 403, "conversation"),
+        ({}, {"conversation": {"id": "."}}, 403, "conversation"),
+    ],
+    ids=[
+        "audience-a-list-without-the-app",
+        "no-expiry",
+        "expiry-a-string",
+        "not-before-a-string",
+        "service-url-claim-a-prefix-of-the-activity-s",
+        "tenant-only-in-the-conversation",
+        "conversation-id-dot-dot",
+        "conversation-id-dot",
+    ],
+)
+async def test_each_claim_and_field_is_read_strictly(
+    claims: dict[str, Any], activity: dict[str, Any], status: int, reason: str
+) -> None:
+    refused = await _refused(_token(**claims), _activity(**activity))
+    assert (refused.status, refused.reason) == (status, reason), refused.detail
+
+
+async def test_an_audience_list_naming_the_app_passes() -> None:
+    verifier = _verifier(_Endpoint({"teams-key": ["msteams"]}), [NOW])
+    await verifier.verify(f"Bearer {_token(aud=['other', APP_ID.upper()])}", _activity())
+
+
+async def test_only_rsa_signatures_are_accepted_whatever_the_metadata_lists() -> None:
+    """The metadata lists PS256 too: a token the Bot Framework's key signed with it is still refused, for its
+    algorithm."""
+    endpoint = _Endpoint({"teams-key": ["msteams"]}, algorithms=("RS256", "PS256"))
+    refused = await _refused(_token(alg="PS256"), _activity(), endpoint=endpoint)
+    assert (refused.status, refused.reason) == (401, "signature")
+    assert "algorithm not accepted" in refused.detail, refused.detail
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        _b64([1, 2]) + ".e30.AAAA",
+        _b64({"alg": "RS256", "kid": 5}) + ".e30.AAAA",
+        "W" * 2000 + ".e30.AAAA",
+        _b64({"alg": "RS256", "kid": "teams-key"}) + ".!!!!.AAAA",
+        _b64({"alg": "RS256", "kid": "teams-key"}) + ".e30",
+        _b64({"alg": "RS256", "kid": "teams-key"}) + "." + _b64([1]) + ".AAAA",
+        _b64({"alg": "RS256", "kid": "teams-key", "crit": ["x"]}) + ".e30.AAAA",
+    ],
+    ids=["header-a-list", "kid-a-number", "header-garbage", "payload-garbage", "two-parts", "payload-a-list", "crit"],
+)
+async def test_a_malformed_token_is_refused_never_an_error(token: str) -> None:
+    refused = await _refused(token, _activity())
+    assert (refused.status, refused.reason) == (401, "signature"), refused.detail
+
+
+async def test_a_deeply_nested_header_is_refused_never_an_error() -> None:
+    import base64
+
+    nested = base64.urlsafe_b64encode(b"[" * 5000).rstrip(b"=").decode()
+    refused = await _refused(nested + ".e30.AAAA", _activity())
+    assert refused.reason == "signature"
+
+
+def test_every_reason_the_verifier_gives_is_listed_to_be_counted() -> None:
+    """The refusals are counted by reason, each label seeded at zero (spec 16): the list is the verifier's own."""
+    import inspect
+    import re
+
+    source = inspect.getsource(teams("verifier"))
+    given = set(re.findall(r'Refused\(\s*\d{3},\s*"([a-z_]+)"', source))
+    assert given == set(teams("verifier").REASONS), (given, teams("verifier").REASONS)
+
+
+# Where the bot's token may go: a Bot Framework service URL, read exactly.
+
+
+@pytest.mark.parametrize(
+    ("url", "base"),
+    [
+        ("https://smba.trafficmanager.net/amer/", "https://smba.trafficmanager.net/amer/"),
+        ("https://SMBA.trafficmanager.net/amer", "https://smba.trafficmanager.net/amer/"),
+        ("https://smba.trafficmanager.net", "https://smba.trafficmanager.net/"),
+        ("https://smba.infra.gcc.teams.microsoft.com/gcc/", "https://smba.infra.gcc.teams.microsoft.com/gcc/"),
+    ],
+)
+def test_a_service_url_is_rebuilt_from_its_parts(url: str, base: str) -> None:
+    assert teams("verifier").bot_framework_url(url) == base
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.trafficmanager.net/amer/",
+        "https://evil.smba.trafficmanager.net/amer/",
+        "https://xsmba.trafficmanager.net/amer/",
+        "https://smba.trafficmanager.net.evil.example/",
+        "https://smba.trafficmanager.net./amer/",
+        "http://smba.trafficmanager.net/amer/",
+        "https://smba.trafficmanager.net:8443/amer/",
+        "https://smba.trafficmanager.net:0/",
+        "https://smba.trafficmanager.net:443/",
+        "https://smba.trafficmanager.net:evil/amer/",
+        "https://user@smba.trafficmanager.net/",
+        "https://smba.trafficmanager.net\\@evil.example/",
+        "https://smba.traffic\tmanager.net/amer/",
+        "https://smba.trafficmanager.net\n/",
+        " https://smba.trafficmanager.net/",
+        "https://smba.trafficmanager.net/ amer/",
+        "https://smba.trafficmanager.net?x=@evil.example",
+        "https://smba.trafficmanager.net/amer/?q=1",
+        "https://smba.trafficmanager.net#@evil.example",
+        "https://smba.trafficmanager.net/amer/../../evil",
+        "https://smba.trafficmanager.net/./amer/",
+        "https://smba.trafficmanager.net/amer/%2e%2e/%2e%2e/x",
+        "https://smba.trafficmanager.net/é/",
+        "https://[::1]/",
+        "",
+        None,
+    ],
+)
+def test_anything_else_is_no_service_url(url: Any) -> None:
+    assert teams("verifier").bot_framework_url(url) is None, url
+    assert not teams("verifier").service_url_allowed(url)
+
+
+@pytest.mark.parametrize("value", [".", "..", "...", "a/b", "a%2F", "a b", "", None, "x" * 513])
+def test_an_id_that_is_not_one_plain_path_segment_is_refused(value: Any) -> None:
+    assert not teams("verifier").platform_id_allowed(value)
+
+
+@pytest.mark.parametrize("value", ["a:1AbC-_", "19:abc@thread.v2;messageid=1", "a:1..", "29:1Pat", "1:1Abc.Def"])
+def test_ids_as_teams_writes_them_pass(value: str) -> None:
+    assert teams("verifier").platform_id_allowed(value)
+
+
+async def test_the_keys_are_fetched_without_following_a_redirect() -> None:
+    import httpx
+
+    seen: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "login.botframework.com":
+            return httpx.Response(302, headers={"Location": "https://keys.example.org/"})
+        return httpx.Response(200, json={"keys": []})
+
+    fetch = teams("verifier").http_fetch(
+        httpx.AsyncClient(transport=httpx.MockTransport(answer), follow_redirects=True)
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        await fetch(_METADATA)
+    assert seen == [_METADATA], "the redirect's target was never asked"
+
+    def plain(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jwks_uri": "https://login.botframework.com/v1/.well-known/keys"})
+
+    fetch = teams("verifier").http_fetch(httpx.AsyncClient(transport=httpx.MockTransport(plain)))
+    assert (await fetch(_METADATA))["jwks_uri"].startswith("https://")
+
+
+def test_a_service_url_is_at_most_512_characters() -> None:
+    near = "https://smba.trafficmanager.net" + ("/" + "a" * 63) * 7
+    assert len(near) <= 512 and teams("verifier").bot_framework_url(near) is not None
+    over = "https://smba.trafficmanager.net" + ("/" + "a" * 63) * 8
+    assert len(over) > 512 and teams("verifier").bot_framework_url(over) is None

@@ -7,6 +7,7 @@ fail.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,15 +33,24 @@ def key(kid: str) -> RSAKey:
 
 
 class Endpoint:
-    """The Bot Framework's metadata and keys, as a test serves them, counting each read."""
+    """The Bot Framework's metadata and keys, as a test serves them, counting each read. With ``fail`` set, every read
+    fails, as in an outage; ``delay`` makes each read take that long, so concurrent requests overlap it."""
 
-    def __init__(self, keys: Mapping[str, list[str]], algorithms: tuple[str, ...] = ("RS256",)) -> None:
+    def __init__(
+        self, keys: Mapping[str, list[str]], algorithms: tuple[str, ...] = ("RS256",), *, delay: float = 0.0
+    ) -> None:
         self.keys = dict(keys)
         self.algorithms = algorithms
         self.reads: list[str] = []
+        self.fail = False
+        self.delay = delay
 
     async def __call__(self, url: str) -> Mapping[str, Any]:
         self.reads.append(url)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.fail:
+            raise OSError("the Bot Framework's endpoint is down")
         if url == teams("verifier").OPENID_METADATA_URL:
             return {"jwks_uri": JWKS_URI, "id_token_signing_alg_values_supported": list(self.algorithms)}
         assert url == JWKS_URI, url
