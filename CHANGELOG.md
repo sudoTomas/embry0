@@ -81,6 +81,15 @@ describes what embry0 does rather than listing changes.
 
 ### Upgrade notes
 
+- **The sandbox runner keeps a finished agent's result when its event loop
+  cannot close.** A run whose loop failed to close (`can't start new thread`
+  under the sandbox's pids limit) was recorded as `ERR_AGENT_NO_RESULT`
+  although its agent had finished. The runner is baked into the sandbox
+  images, so the fix reaches agents only once they are rebuilt with the
+  [sandbox recipe](docs/ops/deploy.md#images-registry-pins-and-rebuilds)
+  (the base, `dev-python`, `dev-jvm-python` and QA images); profile images
+  built from an older base and pre-built QA images keep the old runner until
+  they are rebuilt too.
 - **No chat-completions provider's key is in a sandbox.** OpenAI, OpenRouter,
   Google, Groq and DeepSeek are reached through the llm-proxy, which holds the
   key, as the custom provider is

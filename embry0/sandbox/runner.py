@@ -47,6 +47,7 @@ import asyncio  # noqa: E402
 import dataclasses  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
+from collections.abc import Coroutine  # noqa: E402
 from datetime import UTC, datetime  # noqa: E402
 from typing import Any, cast  # noqa: E402
 
@@ -271,6 +272,27 @@ def error_diagnostic(result: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _run_to_end(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
+    """Run the agent on an event loop of its own and return what it returned, even when the loop then fails to close.
+
+    ``asyncio.run`` closes its loop before it returns, and that close starts a thread to shut down the loop's default
+    executor (any DNS lookup through the loop creates one). Under the sandbox's pids limit, with a build's or a test
+    run's processes still alive, the thread cannot start: ``asyncio.run`` then raised ``RuntimeError: can't start new
+    thread`` and dropped the result of an agent that had finished, and the run was recorded as having none. A close
+    that fails is reported on one stderr line instead; an exception of the agent's own still propagates.
+    """
+    runner = asyncio.Runner()
+    try:
+        return runner.run(coro)
+    finally:
+        try:
+            runner.close()
+        except Exception as exc:
+            reason = _one_line(redact_secrets(f"{type(exc).__name__}: {exc}", secret_env_values()))
+            sys.stderr.write(f"the agent's event loop did not close cleanly: {reason[:_DIAGNOSTIC_LIMIT]}\n")
+            sys.stderr.flush()
+
+
 def main() -> None:
     config, session_blob, session_id = _read_config()
     # Kept apart, never in the invocation: it is the orchestrator's mark of this run's own result, and goes out
@@ -281,7 +303,7 @@ def main() -> None:
         session_blob_path=session_blob,
         session_id=session_id,
     )
-    result = asyncio.run(run_agent(**kwargs))
+    result = _run_to_end(run_agent(**kwargs))
     if result.get("is_error"):
         diagnostic = error_diagnostic(result)
         result = {**result, "diagnostic": diagnostic}
