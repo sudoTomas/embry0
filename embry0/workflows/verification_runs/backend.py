@@ -33,10 +33,13 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
   :class:`Cancelled`, and does nothing to one that has ended. Given a handle
   with no external id, it finds the run by its run id first, and stops
   every run carrying that id when more than one does: run ids are embry0's
-  own, so none of them is another's. It answers whether it stopped any.
-  False is no promise that nothing runs: a dispatched run may not be found
-  yet, so the engine repeats find-then-cancel until the run's deadline
-  passes, and records the row only then.
+  own, so none of them is another's. It answers whether it stopped any,
+  and neither answer ends the engine's find-then-cancel loop: False is no
+  promise that nothing runs (a dispatched run may not be found yet), and
+  True may have stopped only a copy someone dispatched with the id, which a
+  strict ``find`` would not adopt. The engine repeats find-then-cancel until
+  ``find`` sees the run itself ended or the run's deadline passes, and
+  records the row only then.
 - A handle rebuilt from the row's ``id``, ``external_id`` and
   ``external_url`` reads the same run: the engine re-attaches to an active
   run after a deploy or a restart.
