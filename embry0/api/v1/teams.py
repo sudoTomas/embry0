@@ -17,7 +17,8 @@ What a verified activity does:
 - anything else is acknowledged and dropped.
 
 Every verified activity also keeps the conversation's stored ``serviceUrl``
-current, as Microsoft asks.
+current, as Microsoft asks. A body larger than :data:`MAX_ACTIVITY_BYTES` is
+refused (413) before it is read.
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ from embry0.interactive.teams.verifier import Refused
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
+#: The largest activity read: far more than Teams sends, and less than the webhook routes take.
+MAX_ACTIVITY_BYTES: Final = 1024 * 1024
 #: What a person who presses a card's button sees until card actions arrive.
 NOT_YET: Final = "embry0 cannot take answers from Teams yet. Answer this on the dashboard."
 
@@ -47,9 +50,14 @@ async def teams_messages(request: Request) -> Response:
     teams = getattr(request.app.state, "teams", None)
     if teams is None:
         return JSONResponse({"error": "teams_unavailable"}, status_code=503)
+    # The body-size middleware refused a request without a Content-Length (411) before this.
+    declared = request.headers.get("content-length", "")
+    if not declared.isdecimal() or int(declared) > MAX_ACTIVITY_BYTES:
+        return JSONResponse({"error": "too_large"}, status_code=413)
     try:
         activity: Any = json.loads(await request.body())
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: a body nested deeper than the parser's stack, as webhook_ingress.parse_webhook_body reads it.
         return JSONResponse({"error": "invalid_json"}, status_code=400)
     if not isinstance(activity, dict):
         return JSONResponse({"error": "invalid_activity"}, status_code=400)

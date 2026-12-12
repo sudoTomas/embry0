@@ -204,5 +204,96 @@ def test_the_middleware_knows_the_route() -> None:
 
     path = "/api/v1/teams/messages"
     assert any(path.startswith(prefix) for prefix in csrf._EXEMPT_PREFIXES), "CSRF does not exempt the route"
+    assert not any("/api/v1/teams/other".startswith(prefix) for prefix in csrf._EXEMPT_PREFIXES), (
+        "the exemption is the route alone, not every path under /api/v1/teams/"
+    )
     assert path in body_size.PROTECTED_PATHS, "the body cap does not cover the route"
     assert path in getattr(rate_limit, "_TEAMS_PREFIXES", ()), "the rate limit gives the route no bucket of its own"
+
+
+async def test_a_body_nested_too_deep_to_read_is_a_bad_request() -> None:
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    app = create_app(Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key="k" * 40))
+    app.state.teams = _teams_runtime()
+    app.state.chat_conversations_repo = _Conversations()
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as c:
+        response = await c.post(
+            "/api/v1/teams/messages",
+            content=b"[" * 200_000 + b"]" * 200_000,
+            headers={"Content-Type": "application/json"},
+        )
+    assert response.status_code == 400, f"a body nested too deep is a bad request: {response.status_code}"
+    assert response.json() == {"error": "invalid_json"}
+
+
+def _limited_app(per_minute: int) -> tuple[FastAPI, _Conversations]:
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    config = Embry0Config(
+        _env_file=None,
+        auth_dev_mode=False,
+        webhook_dev_mode=False,
+        api_key="k" * 40,
+        webhook_rate_limit_per_minute=per_minute,
+    )
+    app = create_app(config)
+    conversations = _Conversations()
+    app.state.teams = _teams_runtime()
+    app.state.chat_conversations_repo = conversations
+    return app, conversations
+
+
+async def test_a_verified_delivery_is_never_limited_by_refused_requests() -> None:
+    """Behind a tunnel every request shares one address. Refused requests fill the bot's bucket; once it is full, a
+    request without a token is refused before verification, but a verified delivery still goes through."""
+    app, conversations = _limited_app(per_minute=10)
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        junk = [(await c.post("/api/v1/teams/messages", json=typing)).status_code for _ in range(15)]
+        assert junk == [401] * 10 + [429] * 5, junk
+        bad = [
+            (await c.post("/api/v1/teams/messages", json=typing, headers={"Authorization": "Bearer x.y.z"})).status_code
+            for _ in range(5)
+        ]
+        assert bad == [401] * 5, "a request with a token is always verified, never refused for the bucket"
+        verified = [
+            (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code for _ in range(20)
+        ]
+        assert verified == [200] * 20, "verified deliveries go through a full bucket, and are never counted"
+
+
+async def test_verified_deliveries_do_not_fill_the_bucket() -> None:
+    app, _ = _limited_app(per_minute=5)
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        for _ in range(20):
+            assert (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code == 200
+        first = (await c.post("/api/v1/teams/messages", json=typing)).status_code
+    assert first == 401, "twenty verified deliveries left the bucket empty: the next refused request is still answered"
+
+
+async def test_a_body_over_a_mebibyte_is_refused_before_it_is_read() -> None:
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    app = create_app(Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key="k" * 40))
+    conversations = _Conversations()
+    app.state.teams = _teams_runtime()
+    app.state.chat_conversations_repo = conversations
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        over = await c.post(
+            "/api/v1/teams/messages",
+            content=b"{" + b" " * (1024 * 1024) + b"}",
+            headers={"Content-Type": "application/json"},
+        )
+        at = await c.post(
+            "/api/v1/teams/messages",
+            content=b" " * (1024 * 1024 - 2) + b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+    assert (over.status_code, over.json()) == (413, {"error": "too_large"})
+    assert at.status_code == 401, "a mebibyte is read, and then refused for its missing token"
+    assert conversations.calls == []
