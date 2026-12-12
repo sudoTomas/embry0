@@ -18,43 +18,12 @@ from typing import Any
 import pytest
 from joserfc import jwt
 from joserfc.jwk import RSAKey
-from joserfc.jws import JWSRegistry
 
 from tests.unit.interactive.teams import teams
-
-APP_ID = "0f0e0d0c-0000-1111-2222-333344445555"
-TENANT = "11111111-2222-3333-4444-555555555555"
-SERVICE_URL = "https://smba.trafficmanager.net/emea/"
-JWKS_URI = "https://login.botframework.com/v1/.well-known/keys"
-NOW = 1_800_000_000.0
-
-_KEYS: dict[str, RSAKey] = {}
-
-
-def _key(kid: str) -> RSAKey:
-    if kid not in _KEYS:
-        _KEYS[kid] = RSAKey.generate_key(2048, parameters={"kid": kid}, private=True)
-    return _KEYS[kid]
-
-
-class _Endpoint:
-    """The Bot Framework's metadata and keys, as a test serves them, counting each read."""
-
-    def __init__(self, keys: Mapping[str, list[str]], algorithms: tuple[str, ...] = ("RS256",)) -> None:
-        self.keys = dict(keys)
-        self.algorithms = algorithms
-        self.reads: list[str] = []
-
-    async def __call__(self, url: str) -> Mapping[str, Any]:
-        self.reads.append(url)
-        if url == teams("verifier").OPENID_METADATA_URL:
-            return {"jwks_uri": JWKS_URI, "id_token_signing_alg_values_supported": list(self.algorithms)}
-        assert url == JWKS_URI, url
-        out = []
-        for kid, endorsements in self.keys.items():
-            public = _key(kid).as_dict(private=False)
-            out.append({"kty": "RSA", "kid": kid, "n": public["n"], "e": public["e"], "endorsements": endorsements})
-        return {"keys": out}
+from tests.unit.interactive.teams.botframework import APP_ID, JWKS_URI, NOW, SERVICE_URL, TENANT
+from tests.unit.interactive.teams.botframework import Endpoint as _Endpoint
+from tests.unit.interactive.teams.botframework import activity as _activity
+from tests.unit.interactive.teams.botframework import token as _token
 
 
 def _verifier(endpoint: _Endpoint, clock: list[float]) -> Any:
@@ -67,32 +36,6 @@ def _verifier(endpoint: _Endpoint, clock: list[float]) -> Any:
     return teams("verifier").BotFrameworkVerifier(
         fetch=endpoint, app_id=app_id, tenant_id=tenant_id, clock=lambda: clock[0]
     )
-
-
-def _token(kid: str = "teams-key", alg: str = "RS256", **claims: Any) -> str:
-    body = {
-        "iss": "https://api.botframework.com",
-        "aud": APP_ID,
-        "exp": int(NOW) + 3600,
-        "nbf": int(NOW) - 60,
-        "serviceurl": SERVICE_URL,
-        **claims,
-    }
-    body = {k: v for k, v in body.items() if v is not None}
-    registry = JWSRegistry(algorithms=[alg])  # RS512 too: the verifier, not the encoder, must refuse it
-    return jwt.encode({"alg": alg, "kid": kid, "typ": "JWT"}, body, _key(kid), registry=registry)
-
-
-def _activity(**changes: Any) -> dict[str, Any]:
-    activity = {
-        "type": "invoke",
-        "channelId": "msteams",
-        "serviceUrl": SERVICE_URL,
-        "conversation": {"id": "a:1AbCdEf-ghIJ_kl"},
-        "channelData": {"tenant": {"id": TENANT}},
-    }
-    activity.update(changes)
-    return activity
 
 
 async def _refused(token: str | None, activity: Mapping[str, Any], *, endpoint: _Endpoint | None = None) -> Any:
