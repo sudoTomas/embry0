@@ -25,11 +25,14 @@ vulnerabilities:
   # docker compose v5.8.1 (QA image) is built with Go 1.27.4 and links
   # containerd 2.4.2 and golang.org/x/net 0.60.0. CVE-2026-78661 (x/net/html)
   # is fixed in x/net 0.62.0, which no compose release links yet: v5.8.1, the
-  # newest, links 0.60.0. compose builds no x/net/html code into the binary
-  # (`go tool nm` lists none of its symbols); Trivy matches the module.
-  # Removed by a compose release that links x/net >= 0.62.0.
+  # newest, links 0.60.0, and so does compose's main branch (both re-checked
+  # 2026-12-12). The advisory is quadratic time in x/net/html's Parse
+  # functions. compose builds no x/net/html code into the binary (`go tool nm`
+  # lists none of its symbols, and 623 of the eight x/net packages it does
+  # link); Trivy matches the module. Removed by a compose release that links
+  # x/net >= 0.62.0.
   - id: CVE-2026-78661
     paths:
       - usr/local/lib/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 links golang.org/x/net 0.60.0; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, links 0.60.0); removed by a compose release that links >= 0.62.0
-    expired_at: 2026-12-15
+    statement: compose v5.8.1 links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-12); removed by a compose release that links >= 0.62.0
+    expired_at: 2026-12-26
