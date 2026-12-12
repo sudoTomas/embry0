@@ -171,6 +171,24 @@ def test_no_weed_is_no_lead() -> None:
     assert weed_leads("acme/app", "", "job-4", None) == []
 
 
+# ---- where a crack's evidence points ----
+
+
+def test_a_crack_keeps_each_line_and_file_its_evidence_cites() -> None:
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Titles reach a shell | `server.mjs:1031-33`, `:1133`; `lib/a.py:40, 52-58`; see README.md | break | Pass argv (small) |
+"""
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.data.get("places") == [
+        ["server.mjs", 1031, 1033],
+        ["server.mjs", 1133, 1133],
+        ["lib/a.py", 40, 40],
+        ["lib/a.py", 52, 58],
+        ["README.md", None, None],
+    ], "a range written 1031-33 ends at 1033, a bare :1133 is the file just named, a file named with no line is whole"
+
+
 # ---- the loop ----
 
 
@@ -215,11 +233,39 @@ class FakeJobs:
 
 
 class FakeLeads:
+    """The leads store as the scout uses it: what it added, and what it saw again."""
+
     def __init__(self) -> None:
         self.stored: list[tuple[list[Any], dict[str, str | None] | None]] = []
+        self.seen: list[list[str]] = []
 
-    async def upsert(self, leads: Any, *, now: datetime, areas: dict[str, str | None] | None = None) -> None:
+    async def scout_leads(self, repo: str, kind: str, template: str, anchors: Any) -> list[dict[str, Any]]:
+        added = [lead for batch, _ in self.stored for lead in batch]
+        return [
+            {
+                "id": lead.id,
+                "kind": lead.kind,
+                "title": lead.title,
+                "severity": lead.severity,
+                "first_seen": T0,
+                "places": lead.data.get("places"),
+                "fingerprint": lead.data.get("fingerprint"),
+                "job_id": lead.data.get("job_id"),
+                "decided": False,
+            }
+            for lead in added
+            if lead.repo == repo and lead.kind == kind and lead.data.get("template") == template
+        ]
+
+    async def annotate(self, patches: Any) -> None:
+        return None
+
+    async def add(self, leads: Any, *, now: datetime, areas: dict[str, str | None] | None = None) -> int:
         self.stored.append((list(leads), areas))
+        return len(leads)
+
+    async def seen_again(self, ids: Any, *, now: datetime) -> None:
+        self.seen.append(list(ids))
 
 
 class Models:

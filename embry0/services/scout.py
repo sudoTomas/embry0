@@ -48,8 +48,13 @@ repository taken out is not scouted on the next tick, and a scouting job of
 it that finishes after that adds no leads.
 
 A unit (repository, area, template) is scouted again after
-``scout.revisit_hours``: a model's reading differs run to run, and the lead id
-of what it found before keeps a repeat from becoming a second lead.
+``scout.revisit_hours``: a model's reading differs run to run, and what it
+found before keeps a plain repeat from becoming a second lead
+(:mod:`embry0.services.scout_identity`): a crack at the same primary place,
+claiming much the same and graded no worse, and a weed making the same
+changes. A repeat moves only its lead's ``last_seen``; the lead keeps the
+words its owners read and whatever answer they gave it. Anything else is a
+new lead, which never overwrites a stored one.
 """
 
 from __future__ import annotations
@@ -69,6 +74,16 @@ from embry0.services.areas import Area
 from embry0.services.background_models import ModelLookup, model_lookup
 from embry0.services.background_scope import Enrollment, enrollment
 from embry0.services.leads import Lead, by_severity
+from embry0.services.scout_identity import (
+    Known,
+    Place,
+    Repeat,
+    anchor,
+    crack_key,
+    diff_fingerprint,
+    file_anchor,
+    sort_out,
+)
 from embry0.settings.layers import PerRepository
 from embry0.settings.sections.scout import SCOUT, TEMPLATES, ScoutSettings
 from embry0.storage.repositories.jobs import OrganizationRemoved
@@ -87,6 +102,15 @@ _DONE = frozenset({"completed", "failed", "partial", "cancelled", "expired", "sk
 _GRADES = {"break": "high", "fracture": "medium", "hairline": "low"}
 _SIZES = ("small", "medium", "large")
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][\w]{0,7})(?::(\d+))?")
+#: A cited line or range of a file: ``server.mjs:120``, ``lib/a.py:40-52``, ``app.ts:1031-33``, ``a.py#L40``,
+#: ``a.py#L40-L52``, ``a.py:L40``, ``a.py line 40``, ``a.py, lines 40-52``, ``a.py (L40)``, ``a.py (40)``.
+_CITED = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][\w]{0,7})"
+    r"(?:(?:#L|:L?|,?\s+lines?\s+)(\d+)(?:\s*[-–]\s*L?(\d+))?"
+    r"|\s*\((?:L|lines?\s*)?(\d+)(?:\s*[-–]\s*L?(\d+))?\))"
+)
+#: More lines of the file just cited: ``, :140``, ``+ :88``, ``, 90-94``.
+_CITED_MORE = re.compile(r"\s*(?:,|;|\+|&|and)\s*(?::(\d+)(?:\s*[-–]\s*(\d+))?|(\d+)\s*[-–]\s*(\d+))")
 #: Extensions that make a bare name a file, not ``userInfo.name`` or ``console.log`` in a quoted line.
 _FILE_EXTENSIONS = frozenset(
     "py pyi js mjs cjs ts tsx jsx java kt kts go rs rb php cs swift scala c h cpp hpp sql md mdx rst txt "
@@ -172,6 +196,43 @@ def _key_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()[:80]
 
 
+# ---- where a crack's evidence points ----
+
+
+def _line_range(first: str, last: str | None) -> tuple[int, int]:
+    start = int(first)
+    if not last:
+        return start, start
+    end = int(last)
+    if end < start and len(last) < len(first):
+        # 1031-33: the end names only the digits that change.
+        end = int(first[: len(first) - len(last)] + last)
+    return (start, end) if end >= start else (start, start)
+
+
+def places(evidence: str) -> tuple[Place, ...]:
+    """Each line or range the evidence cites (``a.py:40``, ``a.py:40-52, :60``), in order; a file it names with
+    no line is a place of the whole file."""
+    found: dict[Place, None] = {}
+    text = evidence or ""
+    for m in _CITED.finditer(text):
+        path = m.group(1).lstrip("./")
+        if "/" not in path and path.rsplit(".", 1)[-1].lower() not in _FILE_EXTENSIONS:
+            continue
+        first, last = (m.group(2), m.group(3)) if m.group(2) else (m.group(4), m.group(5))
+        found.setdefault(Place(path, *_line_range(first, last)), None)
+        pos = m.end()
+        while more := _CITED_MORE.match(text, pos):
+            first, last = (more.group(1), more.group(2)) if more.group(1) else (more.group(3), more.group(4))
+            found.setdefault(Place(path, *_line_range(first, last)), None)
+            pos = more.end()
+    cited = {place.path for place in found}
+    for path in _paths(text):
+        if path not in cited:
+            found.setdefault(Place(path), None)
+    return tuple(found)
+
+
 def parse_ledger(report: str | None) -> list[dict[str, str]]:
     """The kintsugi ledger's rows: ``{id, crack, evidence, grade, seal}``; [] without a ledger."""
     rows: list[dict[str, str]] = []
@@ -234,11 +295,12 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
         evidence = _clean(row["evidence"])
         size = next((s for s in _SIZES if re.search(rf"\b{s}\b", seal.lower())), "medium")
         paths = _paths(row["evidence"])
+        cited = places(evidence)
         out.append(
             Lead(
                 kind="crack",
                 repo=repo,
-                source_key=f"{area}:{paths[0] if paths else ''}:{_key_text(crack)}",
+                source_key=crack_key(area, cited, grade, crack),
                 title=crack[:200],
                 summary=f"A {grade or 'graded'} crack the scout found in {repo.split('/', 1)[-1]}: {crack}"[:1000],
                 details="\n".join(
@@ -261,6 +323,8 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
                     "grade": grade,
                     "evidence": evidence,
                     "seal": seal,
+                    "places": [place.to_list() for place in cited],
+                    "anchor": file_anchor(cited),
                 },
             )
         )
@@ -277,11 +341,15 @@ def weed_leads(repo: str, area: str, job_id: str, report: str | None) -> list[Le
     diff = re.search(r"```diff\n(.*?)```", pull, re.DOTALL)
     diff_text = diff.group(1) if diff else pull
     paths = tuple(dict.fromkeys(re.findall(r"^diff --git a/(\S+)", diff_text, re.MULTILINE))) or _paths(weed)
+    pull = diff_text[:6000]
+    fingerprint = diff_fingerprint(pull)
+    where = ",".join(sorted(paths)) or _key_text(weed)
     return [
         Lead(
             kind="weed",
             repo=repo,
-            source_key=f"{area}:{','.join(sorted(paths)) or _key_text(weed)}",
+            # A weed is its changes: two weeds in one file are two leads, and one never takes the other's id.
+            source_key=f"{area}:{where}:{fingerprint}" if fingerprint else f"{area}:{where}",
             title=f"Weed: {weed}"[:200],
             summary=f"The scout found a weed in {repo.split('/', 1)[-1]}"
             + (f" ({kind})" if kind else "")
@@ -300,14 +368,21 @@ def weed_leads(repo: str, area: str, job_id: str, report: str | None) -> list[Le
             severity="low",
             effort="small",
             paths=paths,
-            data={"job_id": job_id, "template": "garden", "weed_kind": kind, "pull": diff_text[:6000]},
+            data={
+                "job_id": job_id,
+                "template": "garden",
+                "weed_kind": kind,
+                "pull": pull,
+                "fingerprint": fingerprint,
+                "anchor": fingerprint,
+            },
         )
     ]
 
 
-def leads_of(template: str, repo: str, area: str, job_id: str, report: str | None, limit: int) -> list[Lead]:
-    found = weed_leads(repo, area, job_id, report) if template == "garden" else crack_leads(repo, area, job_id, report)
-    return found[:limit]
+def leads_of(template: str, repo: str, area: str, job_id: str, report: str | None) -> list[Lead]:
+    """Everything a finished job found, the worst first; :func:`sort_out` caps the new ones."""
+    return weed_leads(repo, area, job_id, report) if template == "garden" else crack_leads(repo, area, job_id, report)
 
 
 # ---- the loop ----
@@ -328,9 +403,12 @@ class _Jobs(Protocol):
 
 
 class _Leads(Protocol):
-    async def upsert(
-        self, leads: Sequence[Lead], *, now: datetime, areas: dict[str, str | None] | None = None
-    ) -> None: ...
+    async def scout_leads(
+        self, repo: str, kind: str, template: str, anchors: Sequence[str]
+    ) -> list[dict[str, Any]]: ...
+    async def annotate(self, patches: Mapping[str, Mapping[str, Any]]) -> None: ...
+    async def add(self, leads: Sequence[Lead], *, now: datetime, areas: dict[str, str | None] | None = None) -> int: ...
+    async def seen_again(self, found: Mapping[str, Sequence[Mapping[str, Any]]], *, now: datetime) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -394,7 +472,8 @@ class ScoutLoop:
 
     async def harvest(self, read: TickSettings | None = None, scope: Sequence[str] | None = None) -> int:
         """Turn every finished scouting job into leads, once, at most its repository's
-        ``max_leads_per_job`` each; how many leads were stored.
+        ``max_leads_per_job`` new ones each; how many new leads were stored. What a job found again
+        (``scout_identity.sort_out``) moves only the ``last_seen`` of the lead stored before.
 
         A job of a repository no longer in the scout's scope (``scope``, else read now) is marked read
         with no leads: the operator took the repository out.
@@ -419,7 +498,6 @@ class ScoutLoop:
                     str(run.get("area") or ""),
                     str(run["job_id"]),
                     job.get("result_summary"),
-                    read.section.repo(str(run["repo"])).max_leads_per_job,
                 )
             if found and str(run["repo"]).lower() not in in_scope:
                 logger.info(
@@ -430,12 +508,31 @@ class ScoutLoop:
                     reason="the repository left background.scout",
                 )
                 found = []
+            added = 0
+            again: list[Repeat] = []
             if found:
-                area = str(run.get("area") or "") or None
-                await self.leads.upsert(found, now=now, areas={lead.id: area for lead in found})
-            await self.runs.harvested(str(run["job_id"]), leads=len(found), now=now)
-            stored += len(found)
-            logger.info("scout_harvested", job_id=run["job_id"], status=status or "gone", leads=len(found))
+                rows = await self.leads.scout_leads(
+                    str(run["repo"]), found[0].kind, str(run["template"]), sorted({anchor(lead) for lead in found})
+                )
+                known = [Known.of(row, places) for row in rows]
+                # A lead stored before places and fingerprints were kept is read from its evidence once.
+                patches = {k.id: k.patch for k in known if k.patch}
+                if patches:
+                    await self.leads.annotate(patches)
+                area_name = str(run.get("area") or "")
+                cap = read.section.repo(str(run["repo"])).max_leads_per_job
+                new, again = sort_out(found, known, cap, area_name)
+                if again:
+                    # A repeat is no new lead, and what it found is kept on the lead it repeats.
+                    kept: dict[str, list[dict[str, str]]] = {}
+                    for repeat in again:
+                        kept.setdefault(repeat.lead_id, []).append(repeat.to_dict())
+                    await self.leads.seen_again(kept, now=now)
+                if new:
+                    added = await self.leads.add(new, now=now, areas={lead.id: area_name or None for lead in new})
+            await self.runs.harvested(str(run["job_id"]), leads=added, now=now)
+            stored += added
+            logger.info("scout_harvested", job_id=run["job_id"], status=status or "gone", leads=added, again=len(again))
         return stored
 
     async def scope(self, read: TickSettings) -> list[str]:
