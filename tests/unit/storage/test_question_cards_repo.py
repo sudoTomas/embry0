@@ -17,6 +17,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+import structlog
 
 from embry0.settings.layers import resolve
 from embry0.settings.sections import CATALOG
@@ -357,32 +358,83 @@ async def test_deleting_people_or_chats_never_fails_on_their_cards(db_with_migra
     assert await db.fetchval("SELECT count(*) FROM question_cards WHERE state = 'queued'") == 4, "the cards stay"
 
 
-async def test_one_notice_per_wait_episode(db_with_migrations: DatabasePool) -> None:
-    """An account wait's notice is about one park of its job: queued again for the same park it is not a second card,
-    even once sent; the job parked again is told again."""
+async def test_one_notice_per_wait_run(db_with_migrations: DatabasePool) -> None:
+    """A job waiting on a busy local model is parked again every 20 minutes or so: its notice is one card for the whole
+    run, and a re-park queues nothing new. Once the job leaves the wait its card is superseded, and its next run gets
+    one card more."""
     db = db_with_migrations
     await _people(db)
     cards = _cards(db)
     builders = _module("embry0.interactive.builders")
     info = _module("embry0.interactive.builders.info")
 
-    def notice(parked: datetime) -> Any:
+    def parked(until: datetime) -> Any:
         return builders.build(
             info.AccountWaitNotice(
-                job_id="job-1", repo="acme/widgets", title="Fix", provider="Claude", reason="local_busy", since=parked
+                job_id="job-1", repo="acme/widgets", title="Fix", provider="custom", reason="local_busy", until=until
             )
         )
 
-    first_park, second_park = NOW, NOW + timedelta(minutes=7)
-    first = await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada")
-    assert await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada") is None, (
-        "one park, one card, while it waits to be sent"
-    )
+    first = await cards.queue(parked(NOW + timedelta(minutes=20)), channel="teams", recipient_person_id="per-ada")
     await _delivered(cards, first, "chat-000000000001")
-    assert await cards.queue(notice(first_park), channel="teams", recipient_person_id="per-ada") is None, (
-        "one park, one card, once it was sent too"
+    for minutes in (40, 60):
+        assert (
+            await cards.queue(parked(NOW + timedelta(minutes=minutes)), channel="teams", recipient_person_id="per-ada")
+            is None
+        ), "a re-park within the run queues nothing new, even once the run's card was sent"
+    assert await cards.end_subject("info", "wait:job-1", state="superseded", now=NOW) == [first], (
+        "the job left the wait: its run's card is superseded"
     )
-    assert await cards.queue(notice(second_park), channel="teams", recipient_person_id="per-ada"), (
-        "the job parked again is told again"
+    assert await cards.queue(parked(NOW + timedelta(hours=3)), channel="teams", recipient_person_id="per-ada"), (
+        "the job's next run gets one card more"
     )
     assert await db.fetchval("SELECT count(*) FROM question_cards WHERE subject_kind = 'info'") == 2
+
+
+async def test_a_dry_run_card_ends_with_its_subject_so_its_next_occurrence_is_carded(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A pause's subject is its job. Job J paused during a dry run has a dry-run card, which keeps J's pause from a
+    second card (and says so at debug); when J's pause resolves the card is superseded, and J's next pause, after
+    the dry run is off, queues a card of its own."""
+    db = db_with_migrations
+    await _people(db)
+    cards = _cards(db)
+    first = await cards.queue(_built("job-J"), channel="teams", recipient_person_id="per-ada")
+    await cards.claim(now=datetime.now(UTC) + timedelta(seconds=1), limit=1)
+    await cards.dry_run(first, conversation_ref="chat-000000000001", now=NOW)
+    with structlog.testing.capture_logs() as logs:
+        assert await cards.queue(_built("job-J"), channel="teams", recipient_person_id="per-ada") is None
+    assert [(e["log_level"], e["card_id"], e["state"]) for e in logs if e["event"] == "question_card_already_live"] == [
+        ("debug", first, "dry_run")
+    ], "a card not queued because one is live says so, naming the live card"
+    assert await cards.end_subject("pause", "job-J", state="superseded", now=NOW) == [first], (
+        "J's pause resolved: its dry-run card is superseded as a sent one would be"
+    )
+    assert (await _state(db, first))["state"] == "superseded"
+    assert await cards.queue(_built("job-J"), channel="teams", recipient_person_id="per-ada"), (
+        "J's next pause queues a card of its own"
+    )
+
+
+async def test_ending_a_subject_leaves_a_card_being_sent_or_applied(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _people(db)
+    await db.execute(
+        "INSERT INTO chat_conversations (id, channel, kind, name, conversation_id, state) "
+        "VALUES ('chat-00000000000a', 'teams', 'group', 'room-a', '19:a@thread', 'active')"
+    )
+    cards = _cards(db)
+    queued = await cards.queue(_built("job-S"), channel="teams", recipient_person_id="per-ada")
+    sending = await cards.queue(_built("job-S"), channel="teams", recipient_person_id="per-bob")
+    answered = await cards.queue(_built("job-S"), channel="teams", conversation_ref="chat-00000000000a")
+    await db.execute("UPDATE question_cards SET state = 'sending' WHERE id = $1", sending)
+    await db.execute("UPDATE question_cards SET state = 'answered' WHERE id = $1", answered)
+    assert await cards.end_subject("pause", "job-S", state="withdrawn", now=NOW) == [queued]
+    assert [(await _state(db, c))["state"] for c in (queued, sending, answered)] == [
+        "withdrawn",
+        "sending",
+        "answered",
+    ], "a card being sent is its sender's to finish, and one pressed is its answer's"
+    with pytest.raises(ValueError, match="not 'failed'"):
+        await cards.end_subject("pause", "job-S", state="failed", now=NOW)

@@ -4,10 +4,13 @@ Two of them: a job that waits for an LLM account, which goes on by itself
 when the account is ready, and an answer embry0 could not apply when it
 cannot say so in the card that was pressed.
 
-A notice's subject names its episode, so each is sent once: an account wait
-is ``<job>:<since>``, the job and when it was parked (``account_wait.since``),
-so a job parked again is told again, and never twice about one park; an
-answer not applied is the card whose answer it was.
+A notice's subject names what it is about, so each is sent once. An
+account wait's is the job's wait run: from its first park until the job
+leaves the wait (it resumes or ends), however often it is parked again in
+between (a busy local model re-parks a job about every 20 minutes). Its
+card stays live for the run, so a re-park queues nothing new, and is
+superseded when the job leaves the wait. An answer not applied is about the
+card whose answer it was.
 """
 
 from __future__ import annotations
@@ -29,15 +32,18 @@ class AccountWaitNotice:
     provider: str
     #: Why it waits, as ``account_wait.reason`` says it: ``rate_limited``, ``quota_exhausted``, ``local_busy``, ...
     reason: str
-    #: When this park began (``account_wait.since``): the wait's episode. A park with none (a wait for the proxies,
-    #: not for an account) is no wait a person is told about.
-    since: datetime
     until: datetime | None = None
+    #: When the wait run began, its first park, which re-parks keep: ``account_wait`` holds no such time yet (each park
+    #: writes its own ``since``), so step 4 adds it. None keys the run on the job alone.
+    first_parked: datetime | None = None
 
     @property
-    def episode(self) -> str:
-        """The notice's subject: the job and when it was parked, in UTC."""
-        return f"{self.job_id}:{self.since.astimezone(UTC).isoformat()}"
+    def run(self) -> str:
+        """The notice's subject, the job's wait run: ``wait:<job>``, and its first park in UTC once that is known.
+        Nothing in it changes when the job is parked again within the run."""
+        if self.first_parked is None:
+            return f"wait:{self.job_id}"
+        return f"wait:{self.job_id}:{self.first_parked.astimezone(UTC).isoformat()}"
 
 
 @dataclass(frozen=True)
@@ -68,7 +74,7 @@ def build_account_wait_card(notice: AccountWaitNotice, *, dashboard_url: str = "
         links=dashboard_link(dashboard_url, f"/jobs/{path_part(notice.job_id)}"),
     )
     return BuiltCard(
-        subject_kind="info", subject_id=notice.episode, card=card, meanings={}, job_id=notice.job_id, repo=notice.repo
+        subject_kind="info", subject_id=notice.run, card=card, meanings={}, job_id=notice.job_id, repo=notice.repo
     )
 
 

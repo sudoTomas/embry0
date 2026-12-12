@@ -348,7 +348,17 @@ class CardSender:
                 logger.warning("question_card_outcome_write_failed", card_id=card_id, exc_info=True)
                 continue
             del self._unrecorded[card_id]
-            logger.info("question_card_outcome_recorded_late", card_id=card_id, recorded=recorded)
+            if recorded:
+                logger.info("question_card_outcome_recorded_late", card_id=card_id)
+            else:
+                # Another sender's recovery, or its subject, ended the card first: the message is in the chat anyway.
+                logger.warning(
+                    "question_card_outcome_too_late",
+                    card_id=card_id,
+                    conversation_ref=conversation_ref,
+                    activity_id=activity_id,
+                    reason="the card had already ended, but its message reached the chat",
+                )
 
     async def _retry(self, row: Mapping[str, Any], exc: Exception) -> str:
         card_id = str(row["id"])

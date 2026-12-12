@@ -60,6 +60,8 @@ class _Cards:
     recovered: list[dict[str, datetime]] = field(default_factory=list)
     #: How many writes of a send's outcome fail before one lands.
     sent_failures: int = 0
+    #: Each write of a send's outcome and each stale recovery, in the order the sender made them.
+    calls: list[str] = field(default_factory=list)
 
     async def queue(self, built: Any, **kw: Any) -> str | None:
         self.queued.append({"built": built, **kw})
@@ -72,6 +74,7 @@ class _Cards:
         return [dict(r) for r in due]
 
     async def recover_stale(self, *, before: datetime, now: datetime, fail_before: datetime) -> dict[str, int]:
+        self.calls.append("recover_stale")
         self.recovered.append({"before": before, "fail_before": fail_before})
         return {"failed": 0, "requeued": 0}
 
@@ -83,6 +86,7 @@ class _Cards:
         return True
 
     async def sent(self, card_id: str, *, conversation_ref: str, activity_id: str, now: datetime) -> bool:
+        self.calls.append(f"sent {card_id}")
         if self.sent_failures:
             self.sent_failures -= 1
             raise ConnectionError("the database went away")
@@ -559,6 +563,34 @@ async def test_an_outcome_that_never_wrote_is_logged_then_written_at_the_next_ti
     )
     assert any(e["event"] == "question_card_outcome_recorded_late" for e in logs)
     assert len(channel.sent) == 1, "sent once"
+
+
+async def test_a_kept_outcome_is_written_before_the_stale_recovery_looks() -> None:
+    """The recovery fails a card whose send was under way; written after it, a kept outcome would come too late and
+    the card would be failed though its message reached the chat."""
+    rig = _rig(_row(), conversations=[_personal()], channel=_Channel(), enabled=True)
+    rig.cards.sent_failures = 3
+    assert await rig.sender.tick() == {"unrecorded": 1}
+    rig.cards.calls.clear()
+    await rig.sender.tick()
+    assert rig.cards.calls[:2] == ["sent qcard-000000000001", "recover_stale"], (
+        f"the kept outcome is written first, then the stale recovery looks: {rig.cards.calls}"
+    )
+
+
+async def test_a_late_write_that_finds_its_card_ended_warns_naming_the_delivered_message() -> None:
+    """Another sender's recovery, or its subject, ended the card first: its message reached the chat all the same."""
+    rig = _rig(_row(), conversations=[_personal()], channel=_Channel(), enabled=True)
+    rig.cards.sent_failures = 3
+    assert await rig.sender.tick() == {"unrecorded": 1}
+    rig.cards.rows["qcard-000000000001"]["state"] = "failed"
+    with structlog.testing.capture_logs() as logs:
+        await rig.sender.tick()
+    late = [e for e in logs if e["event"] == "question_card_outcome_too_late"]
+    assert [(e["log_level"], e["conversation_ref"], e["activity_id"]) for e in late] == [
+        ("warning", "chat-000000000001", "msg-1")
+    ], f"a warning naming the conversation and the message: {logs}"
+    assert not any(e["event"] == "question_card_outcome_recorded_late" for e in logs), "it is not said to be recorded"
 
 
 async def test_a_card_whose_handling_fails_is_a_failed_attempt_that_ends_after_an_hour() -> None:

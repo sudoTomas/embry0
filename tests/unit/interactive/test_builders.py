@@ -329,19 +329,27 @@ def test_an_account_wait_and_an_answer_not_applied_are_information_cards() -> No
     info = core("builders.info")
     wait = core("builders").build(
         info.AccountWaitNotice(
+            job_id="job-2", repo="acme/widgets", title="Fix", provider="Claude", reason="rate_limited"
+        )
+    )
+    assert (wait.subject_kind, wait.card.options, wait.card.note, wait.card.level) == ("info", (), None, "info")
+    assert _facts(wait)["Why"] == "rate limited"
+    assert wait.subject_id == "wait:job-2", (
+        "an account wait's notice is about the job's wait run, which no re-park changes: the job, until its first "
+        "park is known"
+    )
+    later = core("builders").build(
+        info.AccountWaitNotice(
             job_id="job-2",
             repo="acme/widgets",
             title="Fix",
             provider="Claude",
             reason="rate_limited",
-            since=datetime(2026, 12, 10, 9, 30, tzinfo=UTC),
+            until=datetime(2026, 12, 10, 10, 30, tzinfo=UTC),
+            first_parked=datetime(2026, 12, 10, 9, 30, tzinfo=UTC),
         )
     )
-    assert (wait.subject_kind, wait.card.options, wait.card.note, wait.card.level) == ("info", (), None, "info")
-    assert _facts(wait)["Why"] == "rate limited"
-    assert wait.subject_id == "job-2:2026-12-10T09:30:00+00:00", (
-        "an account wait's notice is about one park of the job: its subject is the job and when it was parked"
-    )
+    assert later.subject_id == "wait:job-2:2026-12-10T09:30:00+00:00", "then the job and the run's first park"
     failed = core("builders").build(info.AnswerNotAppliedNotice(card_id="qcard-1", title="Fix", why="The job ended."))
     assert (failed.subject_kind, failed.subject_id, failed.card.level) == ("info", "not-applied:qcard-1", "attention")
 

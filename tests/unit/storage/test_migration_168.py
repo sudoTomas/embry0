@@ -103,27 +103,29 @@ async def test_a_dry_run_or_a_sent_notice_stays_live(db_with_migrations: Databas
 
 async def test_every_reference_to_another_row_is_indexed(db_with_migrations: DatabasePool) -> None:
     """Deleting a person, a chat or a card looks up the cards that reference it: each referencing column leads an
-    index, so the delete reads only those cards, never the whole history."""
+    index over every card that holds it (its predicate is that the column is set, nothing narrower), so the delete
+    reads only those cards, never the whole history."""
     db = db_with_migrations
     await _setup(db)
     rows = await db.fetch(
         """
         SELECT a.attname AS column_name,
-               EXISTS (
-                   SELECT 1 FROM pg_index i
-                    WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1]
-               ) AS indexed
+               (SELECT array_agg(COALESCE(pg_get_expr(i.indpred, i.indrelid), '') ORDER BY i.indexrelid)
+                  FROM pg_index i
+                 WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1]) AS predicates
           FROM pg_constraint c
           JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
          WHERE c.conrelid = 'question_cards'::regclass AND c.contype = 'f'
          ORDER BY 1
         """
     )
-    found = {r["column_name"]: r["indexed"] for r in rows}
-    assert set(found) == {"answered_by_person_id", "conversation_ref", "recipient_person_id", "reminder_of"}, found
-    assert [column for column, indexed in found.items() if not indexed] == [], (
-        f"columns referencing another row with no index leading with them: {found}"
-    )
+    found = {r["column_name"]: list(r["predicates"] or []) for r in rows}
+    assert found == {
+        "answered_by_person_id": ["(answered_by_person_id IS NOT NULL)"],
+        "conversation_ref": ["(conversation_ref IS NOT NULL)"],
+        "recipient_person_id": ["(recipient_person_id IS NOT NULL)"],
+        "reminder_of": ["(reminder_of IS NOT NULL)"],
+    }, f"each column referencing another row leads one index over every card that holds it: {found}"
 
 
 async def test_a_card_s_values_are_checked(db_with_migrations: DatabasePool) -> None:

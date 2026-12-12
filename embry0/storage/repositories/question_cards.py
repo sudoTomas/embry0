@@ -22,9 +22,12 @@ from datetime import datetime
 from typing import Any, Final
 
 import asyncpg
+import structlog
 
 from embry0.interactive.builders import BuiltCard
 from embry0.storage.database import DatabasePool
+
+logger = structlog.get_logger(__name__)
 
 #: The states a card is live in: waiting to be sent, being sent, sent and waiting for a press, pressed and being
 #: applied, or stored by a dry run in place of a send, so a dry run counts what a live run would send.
@@ -47,6 +50,8 @@ STATES: Final = (
 )
 #: The states the sender ends a card it could not send in.
 UNSENT_ENDS: Final = ("expired", "undeliverable", "failed")
+#: The states a subject's live cards end in when it resolves or moves on elsewhere (:meth:`QuestionCardsRepository.end_subject`).
+SUBJECT_ENDS: Final = ("superseded", "withdrawn", "expired", "timed_out")
 #: Why a card whose sender stopped mid-send is failed rather than sent again.
 OUTCOME_UNKNOWN: Final = (
     "a send was attempted and its outcome is unknown: it may have reached the chat, so it is not sent again"
@@ -128,9 +133,24 @@ class QuestionCardsRepository:
             built.expires_at,
             reminder_of,
         )
-        if conn is not None:
-            return await conn.fetchval(sql, *args)  # type: ignore[no-any-return]
-        return await self._db.fetchval(sql, *args)  # type: ignore[no-any-return]
+        db: Any = conn if conn is not None else self._db
+        queued: str | None = await db.fetchval(sql, *args)
+        if queued is None:
+            live = await db.fetchrow(
+                f"SELECT id, state FROM question_cards WHERE subject_kind = $1 AND subject_id = $2 "
+                f"AND recipient_key = $3 AND ({LIVE_SQL})",
+                built.subject_kind,
+                built.subject_id,
+                key,
+            )
+            logger.debug(
+                "question_card_already_live",
+                subject_kind=built.subject_kind,
+                subject_id=built.subject_id,
+                card_id=live["id"] if live else None,
+                state=live["state"] if live else None,
+            )
+        return queued
 
     async def get(self, card_id: str) -> dict[str, Any] | None:
         row = await self._db.fetchrow("SELECT * FROM question_cards WHERE id = $1", card_id)
@@ -271,6 +291,32 @@ class QuestionCardsRepository:
             until,
             now,
         )
+
+    async def end_subject(
+        self, subject_kind: str, subject_id: str, *, state: str, now: datetime, conn: asyncpg.Connection | None = None
+    ) -> list[str]:
+        """End every live card of a subject that resolved or moved on, so its next occurrence (a job's next pause)
+        queues a card of its own; the ids of the cards it ended.
+
+        ``state`` is what became of the subject (:data:`SUBJECT_ENDS`). A card a dry run stored ends as a sent one
+        does: it stands for a card that would have been sent. A card being sent is left to its sender, and one
+        pressed and being applied to its answer.
+        """
+        if state not in SUBJECT_ENDS:
+            raise ValueError(f"a subject's cards end {', '.join(SUBJECT_ENDS)}, not {state!r}")
+        db: Any = conn if conn is not None else self._db
+        rows = await db.fetch(
+            """
+            UPDATE question_cards SET state = $3, attempt_id = NULL, updated_at = $4
+             WHERE subject_kind = $1 AND subject_id = $2 AND state IN ('queued', 'sent', 'dry_run')
+            RETURNING id
+            """,
+            subject_kind,
+            subject_id,
+            state,
+            now,
+        )
+        return sorted(str(r["id"]) for r in rows)
 
     async def end_unsent(self, card_id: str, *, state: str, error: str | None, now: datetime) -> None:
         """Ended without being sent: ``expired``, ``undeliverable`` or ``failed`` (:data:`UNSENT_ENDS`)."""

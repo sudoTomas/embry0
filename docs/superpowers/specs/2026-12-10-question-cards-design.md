@@ -269,10 +269,19 @@ These have no buttons and use the `info`, `success`, `warning` or `attention` le
 - an account-wait pause;
 - "your answer could not be applied", when it cannot be shown in the card itself.
 
-A notice's subject names its episode, so each recipient gets one card per episode:
-- An account wait's subject is `<job>:<since>`, the job and when it was parked (`account_wait.since`). A job parked
-  again is a new episode, so it is told again; one park is never told twice. A park with no `since` (a re-park for
-  the proxies, `REENROLL_RETRY`) is no account wait and gets no notice.
+A notice's subject names what it is about, so each recipient gets one card for it:
+- **An account wait: one notice per wait run.** A run lasts from the job's first park until it leaves the wait (it
+  resumes or ends), however often it is parked again in between. A job waiting on a busy local model re-parks about
+  every 20 minutes, which would otherwise be about three cards an hour per job, eating the per-person ceiling.
+  - The notice's card stays live for the whole run, so a re-park within it queues nothing new.
+  - It is superseded when the job leaves the wait (`end_subject`), so the job's next run gets one card more. Step 4
+    wires that supersession to the resume and to the job's end.
+  - Its subject is `wait:<job>:<first parked>`, the job and the run's first park, which no re-park changes.
+    `account_wait` holds no such time today: each park writes its own `since`. Step 4 adds it, carried across
+    re-parks. Until then the subject is `wait:<job>`, which no re-park changes either.
+  - A park with no `since` (a re-park for the proxies, `REENROLL_RETRY`) is no account wait and gets no notice.
+  - `since`, and the first-park time step 4 adds, are written by the database (`NOW()` in `JobsRepository.update`),
+    and the write returns neither. Whatever queues the notice re-reads the job after the park commits.
 - An answer not applied is about the card whose answer it was (`not-applied:<card>`).
 
 ### 5.6 Not carded
@@ -312,7 +321,7 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
 | `enabled` | false | deployment | Master switch. While false nothing is sent; live cards are still kept true (edited on expiry or supersession). |
-| `dry_run` | false | deployment | Build, render and store each card, and log its id, kind, subject and counts (never its text or its recipient). Send nothing. A card stored so is live as a sent one is, so a dry run counts what a live run would send; turning it off cards new subjects, not those already stored. |
+| `dry_run` | false | deployment | Build, render and store each card, and log its id, kind, subject and counts (never its text or its recipient). Send nothing. A card stored so is live as a sent one is, so a dry run counts what a live run would send, and it ends with its subject as a sent one does (13.1), so the subject's next occurrence is carded. |
 | `channels` | `[teams]` | deployment | The interactive channels to use, in order of preference per person. |
 | `agent_questions` | false | all | Card each blocking `ask_user` question. |
 | `pauses` | false | all | Card each pause. |
@@ -542,7 +551,8 @@ The presser sees the text and the card keeps its buttons.
 - A card that names approvers none of whom can be reached is held (section 12), never sent as a card anyone in the
   chat could answer.
 
-**Editing in place:** when a card's subject changes anywhere, embry0 updates the sent activity (`PUT`):
+**Editing in place:** when a card's subject changes anywhere, embry0 updates the sent activity (`PUT`). The same
+changes end a card a dry run stored (`dry_run`), as they end a sent one, without the edit: nothing was sent to edit.
 - answered on the dashboard, by API, or by another approver;
 - timed out;
 - expired;
@@ -566,15 +576,19 @@ of its cards.
 
 `CardActions.handle(action)`:
 
-1. **Find the card** (and the item, on a digest) by id, under a row lock. An unknown or foreign card returns a "this
-   card is no longer valid" view.
+Each outcome is a `PressReply` (`embry0/interactive/actions.py`). A `ViewReply` is the card as the presser now sees
+it; a `Refusal` is words, and the card keeps its buttons.
+
+1. **Find the card** (and the item, on a digest) by id, under a row lock. An unknown or foreign card is a `Refusal`:
+   "this card is no longer valid". There is no card of embry0's to view.
 2. **Idempotency.**
-   - If the card or item is already answered, return the answered view. Teams may repeat an invoke, and a second
-     approver may press late.
-   - A different choice after an answer shows "Already answered by <name>: <choice>".
-3. **Identity** (section 9). An unmapped presser gets the refused view: "embry0 doesn't know your Teams account yet;
-   ask an admin to link it." Nothing is applied.
-4. **Authorization:** the same rule as the dashboard for that subject (D6).
+   - If the card or item is already answered, a `ViewReply` of its answered view. Teams may repeat an invoke, and a
+     second approver may press late.
+   - A different choice after an answer is the same `ViewReply`, which says "Already answered by <name>: <choice>".
+3. **Identity** (section 9). An unmapped presser gets a `Refusal`: "embry0 doesn't know your Teams account yet; ask
+   an admin to link it." Nothing is applied.
+4. **Authorization:** the same rule as the dashboard for that subject (D6). A person it refuses gets a `Refusal`
+   saying why ("you aren't one of the approvers").
    - The starter or an owner for inputs and pauses.
    - The `_may_decide` rule for asks and digest rows.
    - Approver membership for merges.
@@ -585,10 +599,12 @@ of its cards.
    - pauses: the resume service with `choice` and `guidance`, and the same "was this choice offered" check;
    - merges: decide;
    - asks and digest rows: the asks answer service.
-6. **Respond** with the view.
-   - A slow subject (a merge that calls the forge) records the decision, answers a `working` view ("Merging…"), and
-     edits the card again when `merge.completed` or `merge.failed` lands.
-   - A refusal by the service (the job ended, the decision moved on) answers a view that says so in words.
+6. **Respond** with a `ViewReply`.
+   - Applied: the answered view.
+   - A slow subject (a merge that calls the forge) records the decision and answers the `working` view
+     ("Merging…"). It edits the card again when `merge.completed` or `merge.failed` lands.
+   - Refused by the service because the subject moved on (the job ended, the decision was answered elsewhere): the
+     view of what became of it (`withdrawn`, `expired`), saying so in words. Its buttons can do nothing any more.
 7. **Edit the other copies.** When the same subject has cards for several people (an ask sent to several owners), the
    others are edited to "Answered by <name>".
 
@@ -643,8 +659,9 @@ the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the t
 | `created_at`, `updated_at` | |
 
 A partial unique index on `(subject_kind, subject_id, recipient_key)` covers the live states: `queued`, `sending`,
-`sent`, `answered` and `dry_run` (a dry run's card stands for a sent one). An information card's subject names its
-episode (5.5), so it needs no exception: one card per episode. A personal chat is never a card's recipient: its card
+`sent`, `answered` and `dry_run` (a dry run's card stands for a sent one, and ends with its subject as a sent one
+does, 13.1). An information card's subject names what it is about (5.5), so it needs no exception: an account wait's
+notice is one card for the job's wait run. A personal chat is never a card's recipient: its card
 is queued for its person (`person:<id>`), so one person has one key. Each column that references another row
 (`recipient_person_id`, `conversation_ref`, `answered_by_person_id`, `reminder_of`) is indexed, so deleting a
 person, a chat or a card reads only its own cards.
@@ -714,7 +731,8 @@ person holds.
 ## 12. Sending, pacing and reliability
 
 - **Outbox:** the card row is written `queued` in the same transaction as the subject's change, where there is one.
-  A worker renders and sends it. A crash leaves a queued row, never a question without a card.
+  A worker renders and sends it. A crash leaves a queued row, never a question without a card. A card whose subject
+  already has a live card for the same recipient is not queued; that is logged at debug, naming the live card.
 - **Attempts:** each send is recorded on the card row (`attempt_id`, counted in `attempts`) before the channel is
   called, and given 30 seconds; a send that takes longer is abandoned and tried again. A card whose handling fails
   before any send is a failed attempt too.
@@ -757,6 +775,12 @@ person holds.
 - **Supersession is event-driven.** Every answer path emits an internal signal (`input.answered`, `pause.resolved`,
   `merge.decided`, `ask.answered`), including dashboard answers, which today emit nothing. The sweep catches any
   signal that was missed.
+- **A dry run's cards follow their subjects too.** Supersession, expiry and the sweep end a `dry_run` card exactly as
+  they end a sent one, without the edit. A repeating subject (a pause, whose subject is the job) paused during a dry
+  run is then carded again when it pauses after the dry run is off.
+- **`end_subject`** (`QuestionCardsRepository`) ends every queued, sent or dry-run card of a subject that resolved or
+  moved on, so its next occurrence queues a card of its own. A card being sent is left to its sender, and one
+  pressed and being applied to its answer.
 
 ### 13.2 An unanswered blocking question becomes a pause (D12)
 
