@@ -170,6 +170,19 @@ def test_the_task_says_what_to_cut_to_fit() -> None:
     assert "Never cut the first two lines or a `misleads` row" in task
 
 
+def test_a_cut_diff_keeps_its_file_headers_and_is_checked_again() -> None:
+    # git refuses a hunk with no file header above it, and the delivery skips
+    # such a patch: a cut that drops a file's headers loses the pull request.
+    task = _task()
+    assert "every hunk under its file's `---` and `+++` lines" in task, "the task does not ask for file headers"
+    assert "each file left in it keeps its `---` and `+++` lines" in task, (
+        "the task lets a cut drop a file's headers and keep its hunks"
+    )
+    assert "After a cut to the diff, save the diff as the report holds it and run `git apply --check` on it again" in (
+        task
+    ), "the task does not check the diff again, as pasted, after a cut"
+
+
 def test_the_task_prescribes_no_command_the_safety_policy_blocks() -> None:
     # The sandbox runs every Bash call through the same patterns as the prompts'.
     task = _task()

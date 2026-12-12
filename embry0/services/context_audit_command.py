@@ -112,8 +112,9 @@ did not resolve, and how many of those you dropped, by reason. With nothing \
 to report, write `No findings.` under the heading and no table.
 
 Then, in this order:
-- `## Pull` - the diff in a diff code block, then the `git apply --check` \
-command and its result; with no certain fix, say so.
+- `## Pull` - the diff in a diff code block, every hunk under its file's \
+`---` and `+++` lines, then the `git apply --check` command and its result \
+for the diff as the block holds it; with no certain fix, say so.
 - `## Unverifiable` - each claim nothing in the repository can confirm, as \
 path:line and the claim.
 - `## Unreachable from a clone` - each reference an agent in a clone cannot \
@@ -129,7 +130,12 @@ The whole report, the diff included, stays under {REPORT_TARGET_CHARS:,} \
 characters. When it does not fit, cut in this order until it does: the \
 `drift` rows and their hunks, then the entries under the last four \
 headings, then the `dead` hunks. Never cut the first two lines or a \
-`misleads` row, and say under the table what you cut.
+`misleads` row, and say under the table what you cut. A cut to the diff \
+removes whole hunks: each file left in it keeps its `---` and `+++` lines, \
+and a file loses them only with its last hunk. After a cut to the diff, \
+save the diff as the report holds it and run `git apply --check` on it \
+again, and quote that run under `## Pull`: embry0 applies the diff the \
+report holds, and opens no pull request from one git refuses.
 
 With no instruction files, the report is `Stale: 0`, then `Files: 0`, then \
 where you looked: the command you ran and what it printed."""
