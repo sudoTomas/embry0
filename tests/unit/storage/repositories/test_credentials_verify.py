@@ -156,3 +156,37 @@ async def test_a_disabled_verify_credential_is_skipped(db_with_migrations: Datab
     found = await _resolver(repo).resolve_verify("acme/backend", "github")
     assert found.label == "owner-verify", found
     assert found.trace[0] == "repo:acme/backend -> repo-verify skipped (disabled)", found.trace
+
+
+class Bare:
+    """A deployment with no forge token outside the registry: nothing but a binding can serve a resolution."""
+
+    github_token = ""
+    gitlab_token = ""
+    gitlab_url = "https://gitlab.example.com"
+
+
+async def test_a_verify_only_binding_never_serves_a_forge_or_model_resolution(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The role's boundary the other way: a token bound only with role verify, at the repository and at its owner,
+    is never the account a job pushes as nor one it runs a model with. Any lookup that let ``verify`` stand in for
+    ``forge`` (a role list in place of one role) would push and open pull requests as the verify token."""
+    repo = CredentialsRepository(db_with_migrations)
+    token = await _token(repo, "verify-only")
+    await repo.replace_bindings("repo", "acme/backend", [{"credential_id": token, "role": "verify"}], created_by="t")
+    await repo.replace_bindings("owner", "github:acme", [{"credential_id": token, "role": "verify"}], created_by="t")
+    for scope_kind, scope_value in (("repo", "acme/backend"), ("owner", "github:acme")):
+        forge = await repo.candidates(scope_kind=scope_kind, scope_value=scope_value, role="forge", provider="github")
+        assert forge == [], f"a verify binding at {scope_kind} is a forge candidate: {[r['label'] for r in forge]}"
+    resolver = CredentialResolver(repo, FakeSecrets(), Bare(), environ={})
+    with pytest.raises(CredentialMissingError) as no_forge:
+        await resolver.resolve_forge("acme/backend", "github", job_id="job-1")
+    assert "verify-only" not in " ".join(no_forge.value.trace), (
+        f"a forge resolution must pass the verify-only token by: {no_forge.value.trace}"
+    )
+    with pytest.raises(CredentialMissingError) as no_model:
+        await resolver.resolve_llm("acme/backend", "anthropic", job_id="job-1")
+    assert "verify-only" not in " ".join(no_model.value.trace), no_model.value.trace
+    assert await repo.uses_for_job("job-1") == [], "nothing was resolved, so nothing was used"
+    assert (await resolver.resolve_verify("acme/backend", "github")).label == "verify-only", "the positive control"
