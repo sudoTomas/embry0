@@ -35,7 +35,8 @@ async def _lead(db: DatabasePool, lead_id: str, state: str) -> None:
 
 
 async def _undo(db: DatabasePool) -> None:
-    """The constraint as it stood before the migration, and the ledger without it."""
+    """The table as it stood before the migration, and the ledger without it."""
+    await db.execute("ALTER TABLE leads DROP COLUMN IF EXISTS offered_at")
     await db.execute("ALTER TABLE leads DROP CONSTRAINT leads_state_check")
     await db.execute("ALTER TABLE leads ADD CONSTRAINT leads_state_check CHECK (state IN ('open', 'gone'))")
     await db.execute("DELETE FROM embry0_migrations WHERE version = $1", VERSION)
@@ -53,6 +54,9 @@ async def test_an_upgrade_lets_a_lead_be_expired_and_keeps_every_lead_s_state(db
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'leads_state_check'"
     )
     assert "'expired'" in str(check), f"after the upgrade a lead may be expired: {check}"
+    assert await db_with_migrations.fetchval(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'leads' AND column_name = 'offered_at'"
+    ), "after the upgrade a lead can say when it was offered again"
     await _lead(db_with_migrations, "crack:after", "expired")
     states = dict(await db_with_migrations.fetch("SELECT id, state FROM leads ORDER BY id"))
     assert states == {"crack:after": "expired", "crack:gone": "gone", "crack:open": "open"}, (

@@ -579,3 +579,46 @@ async def test_a_scout_lead_nobody_answered_expires_after_its_severity_s_days_an
     assert await loop.expire() == 1, "a severity set to null never expires; the others keep their days"
     states = {lead.id: (await store.get(lead.id))["state"] for lead in (late_medium, late_low)}
     assert states == {late_medium.id: "open", late_low.id: "expired"}, states
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_an_expired_crack_found_again_graded_worse_is_offered_again_at_its_new_severity(
+    db_with_migrations: Any,
+) -> None:
+    """Review of #805: a medium crack expired, then the same words came back graded break, and the lead was stored as
+    high but kept expired, so nobody was asked about a break. Found again worse, it is offered as high, for a high
+    lead's days from then: the expired lead reopened (the upsert, here) or a new lead (a store keyed by grade, #797),
+    whichever the scout's store does. The upsert's own rule is pinned in tests/unit/storage."""
+    from embry0.storage.repositories.leads import LeadsRepository
+
+    loop, runs, jobs, _, _ = make_loop(repos=["acme/a"])
+    store = LeadsRepository(db_with_migrations)
+    clock = [T0]
+    loop.leads, loop.clock = store, lambda: clock[0]
+    await runs.record(job_id="job-1", repo="acme/a", area="", template="kintsugi-trace", now=T0)
+    jobs.rows["job-1"] = {"status": "completed", "result_summary": LEDGER}
+    await loop.harvest()
+    medium = next(r["id"] for r in await store.list(repo="acme/a", kind="crack") if r["severity"] == "medium")
+    clock[0] = T0 + timedelta(days=30)
+    await loop.tick()
+    assert (await store.get(medium))["state"] == "expired"
+
+    clock[0] = T0 + timedelta(days=40)
+    worse = LEDGER.replace("| fracture | Match both spellings", "| break | Match both spellings")
+    await runs.record(job_id="job-2", repo="acme/a", area="", template="kintsugi-trace", now=clock[0])
+    jobs.rows["job-2"] = {"status": "completed", "result_summary": worse}
+    await loop.harvest()
+    title = (await store.get(medium))["title"]
+    offered = [p for p in await store.open_leads() if p["title"] == title and p["severity"] == "high"]
+    assert len(offered) == 1, f"the same crack found again graded break is offered as high: {offered}"
+    high = offered[0]["id"]
+
+    clock[0] = T0 + timedelta(days=100)
+    await loop.tick()
+    assert (await store.get(high))["state"] == "open", (
+        "its 90 days as a high lead count from when it was found again, not from when it was first seen"
+    )
+    clock[0] = T0 + timedelta(days=131)
+    await loop.tick()
+    assert (await store.get(high))["state"] == "expired", "after 90 days unanswered as a high lead it expires"

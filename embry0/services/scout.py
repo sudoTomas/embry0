@@ -34,9 +34,11 @@ being asked in chat (``embry0.services.proposal_briefs.held``).
 A finder closes the leads it no longer sees; the scout cannot, since a model
 leaving a finding out of one run is no proof it is gone. So each tick expires
 the scout's leads that nobody answered within ``scout.lead_expiry_days`` of
-being found, days set per severity (#798): they leave the feed, are asked no
-more, and a run that finds one again does not reopen it. An expiry is no
-decision: what people declined stays apart from what nobody answered.
+being put on offer, days set per severity (#798): they leave the feed and are
+asked no more. A run that finds one again does not reopen it, unless it grades
+it worse: then it is offered again at that severity, for that severity's days.
+An expiry is no decision: what people declined stays apart from what nobody
+answered.
 
 Which repositories it reads is ``background.scout`` of the settings document,
 read from the same snapshot (#165): a registered, active repository whose

@@ -52,3 +52,44 @@ async def test_leads_are_kept_up_to_date_closed_and_reopened(db_with_migrations:
     assert back is not None and back["state"] == "open" and back["first_seen"] == T0 and back["gone_at"] is None
     assert await repo.known_ids("acme/web", "ci") == {build.id, lint.id}
     assert [r["id"] for r in await repo.list(repo="ACME/web", kind="ci", state=None, limit=1)] == [lint.id]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_an_expired_lead_seen_again_stays_expired_unless_graded_worse(db_with_migrations: DatabasePool) -> None:
+    """#798: an expiry holds against a repeat of the same finding, but never hides a worse one: seen graded worse, an
+    expired lead is open again, its offer counted from then (``offered_at``)."""
+    repo = LeadsRepository(db_with_migrations)
+
+    def scout(name: str, severity: str) -> Lead:
+        return Lead(
+            kind="crack",
+            repo="acme/web",
+            source_key=f"::{name}",
+            title=name,
+            summary="s",
+            details="d",
+            action="a",
+            severity=severity,
+            data={"template": "kintsugi-trace"},
+        )
+
+    leads = {name: scout(name, "medium") for name in ("worse", "same", "milder")}
+    await repo.upsert(list(leads.values()), now=T0)
+    expired = await repo.expire(
+        before={"medium": T0 + timedelta(days=1)}, now=T0 + timedelta(days=2), templates=["kintsugi-trace"]
+    )
+    assert len(expired) == 3
+
+    later = T0 + timedelta(days=5)
+    await repo.upsert([scout("worse", "high"), scout("same", "medium"), scout("milder", "low")], now=later)
+    rows = {name: await repo.get(lead.id) for name, lead in leads.items()}
+    states = {name: (row["state"], row["severity"]) for name, row in rows.items() if row}
+    assert states == {"worse": ("open", "high"), "same": ("expired", "medium"), "milder": ("expired", "low")}, (
+        f"only a lead found again graded worse is offered again: {states}"
+    )
+    offered = await db_with_migrations.fetchval("SELECT offered_at FROM leads WHERE id = $1", leads["worse"].id)
+    assert offered == later and rows["worse"]["gone_at"] is None
+    assert await repo.expire(before={"high": T0 + timedelta(days=3)}, now=later, templates=["kintsugi-trace"]) == [], (
+        "its offer counts from when it was found again, not from when it was first seen"
+    )

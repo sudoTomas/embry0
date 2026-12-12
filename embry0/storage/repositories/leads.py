@@ -4,7 +4,7 @@
 ``first_seen`` and comes back open if it had gone); ``mark_gone`` closes the
 leads of a repository and kind that a whole read no longer saw. ``expire``
 closes the scout's leads nobody answered in time (#798); an expired lead seen
-again stays expired.
+again stays expired, unless it is seen graded worse, which offers it again.
 """
 
 from __future__ import annotations
@@ -13,8 +13,13 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from embry0.services.leads import Lead
+from embry0.services.leads import SEVERITIES, Lead
 from embry0.storage.database import DatabasePool, read_jsonb_text
+
+#: The stored severities by rank, least first, as ``embry0.services.leads.SEVERITIES`` orders them.
+_RANKED = "ARRAY[" + ", ".join(f"'{severity}'" for severity in SEVERITIES) + "]"
+#: An upsert's lead is graded worse than the row it meets.
+_WORSE = f"array_position({_RANKED}, EXCLUDED.severity) > array_position({_RANKED}, leads.severity)"
 
 _COLUMNS = (
     "id, kind, repo, source_key, title, summary, details, url, severity, effort, action, area, data, state,"
@@ -39,7 +44,7 @@ class LeadsRepository:
         for lead in leads:
             data = {**dict(lead.data), "paths": list(lead.paths), "labels": list(lead.labels)}
             await self._db.execute(
-                """
+                f"""
                 INSERT INTO leads (id, kind, repo, source_key, title, summary, details, url, severity, effort,
                                    action, area, data, state, first_seen, last_seen)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'open', $14, $14)
@@ -48,9 +53,13 @@ class LeadsRepository:
                     url = EXCLUDED.url, severity = EXCLUDED.severity, effort = EXCLUDED.effort,
                     action = EXCLUDED.action, area = EXCLUDED.area, data = EXCLUDED.data,
                     last_seen = EXCLUDED.last_seen,
-                    -- Seen again, a gone lead is open again; an expired one was offered long enough (#798).
-                    state = CASE WHEN leads.state = 'expired' THEN 'expired' ELSE 'open' END,
-                    gone_at = CASE WHEN leads.state = 'expired' THEN leads.gone_at END
+                    -- Seen again, a gone lead is open again. An expired one was offered long enough (#798), unless
+                    -- it is found graded worse: then it is offered again, at its new severity, for that severity's
+                    -- days from now (offered_at).
+                    state = CASE WHEN leads.state <> 'expired' OR {_WORSE} THEN 'open' ELSE 'expired' END,
+                    gone_at = CASE WHEN leads.state = 'expired' AND NOT ({_WORSE}) THEN leads.gone_at END,
+                    offered_at = CASE WHEN leads.state = 'expired' AND {_WORSE} THEN EXCLUDED.last_seen
+                                      ELSE leads.offered_at END
                 """,
                 lead.id,
                 lead.kind,
@@ -116,11 +125,11 @@ class LeadsRepository:
     async def expire(
         self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
     ) -> list[dict[str, Any]]:
-        """Expire, at ``now``, every open lead a scouting job of one of ``templates`` stored that was first seen
-        before its severity's cutoff in ``before`` (a severity it does not name never expires) and that no person
-        answered: no accept, decline or snooze in ``proposal_decisions``. An expiry writes no decision there, so
-        what people decided stays apart from what nobody answered. The leads expired, ``{id, repo, kind,
-        severity}`` each."""
+        """Expire, at ``now``, every open lead a scouting job of one of ``templates`` stored that was put on offer
+        (first seen, or reopened graded worse: ``offered_at``) before its severity's cutoff in ``before`` (a
+        severity it does not name never expires) and that no person answered: no accept, decline or snooze in
+        ``proposal_decisions``. An expiry writes no decision there, so what people decided stays apart from what
+        nobody answered. The leads expired, ``{id, repo, kind, severity}`` each."""
         severities = sorted(before)
         if not severities:
             return []
@@ -128,7 +137,8 @@ class LeadsRepository:
             """
             UPDATE leads SET state = 'expired', gone_at = $1
             FROM unnest($2::text[], $3::timestamptz[]) AS cutoff(severity, before)
-            WHERE leads.state = 'open' AND leads.severity = cutoff.severity AND leads.first_seen < cutoff.before
+            WHERE leads.state = 'open' AND leads.severity = cutoff.severity
+              AND COALESCE(leads.offered_at, leads.first_seen) < cutoff.before
               AND leads.data->>'template' = ANY($4::text[])
               AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
             RETURNING leads.id, leads.repo, leads.kind, leads.severity

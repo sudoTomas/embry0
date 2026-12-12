@@ -5187,16 +5187,20 @@ deliverable under an "Assumptions" heading.$seed$
     ),
     (
         164,
-        "leads.state expired: a scout lead nobody answered within scout.lead_expiry_days (#798)",
+        "leads.state expired, leads.offered_at: a scout lead nobody answered within scout.lead_expiry_days (#798)",
         # #798: a finder closes what it no longer sees (gone); the scout cannot,
         # so its cracks and weeds stayed open for ever. One nobody answered
         # within scout.lead_expiry_days is expired: no longer offered, and not
         # reopened when the scout finds it again. A state of its own rather than
         # gone, which a finder's next sighting reopens, and rather than a row of
-        # proposal_decisions, which holds what people decided.
+        # proposal_decisions, which holds what people decided. offered_at: when
+        # an expired lead found again graded worse was put back on offer, from
+        # which its days count again; null for a lead never reopened, whose days
+        # count from first_seen.
         """
         ALTER TABLE leads DROP CONSTRAINT IF EXISTS leads_state_check;
         ALTER TABLE leads ADD CONSTRAINT leads_state_check CHECK (state IN ('open', 'gone', 'expired'));
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS offered_at TIMESTAMPTZ;
         """,
     ),
 ]
