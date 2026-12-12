@@ -110,6 +110,7 @@ no host port; everything below reaches it through the frontend's nginx.
 | The dashboard (`/`, `/assets/`) | yes | no | yes |
 | `/api/v1/webhook`, `/api/v1/webhook/linear`, `/api/v1/webhook/gitlab` | 404 | yes | yes |
 | `/api/v1/telegram/callback` | 404 | yes, when Telegram is configured | yes |
+| `/api/v1/teams/messages` | 404 | on the bot hostname only, with `expose_bot` | yes |
 | `/api/v1/webhook/alertmanager` | 404 | no | yes |
 | `/api/v1/internal/` | 404 | no | yes |
 | Every other `/api/` route, and `/ws/` | yes | no | yes |
@@ -132,6 +133,13 @@ no host port; everything below reaches it through the frontend's nginx.
   dashboard and the whole API, without the public vhost's hardening. The
   `cloudflare-tunnel` module with `exposure = "webhooks"` applies that
   restriction and refuses a plan that would widen it.
+- **Bot hostname** (question cards, [teams.md](../teams.md)): a second
+  hostname on the webhooks tunnel, the one the Teams app's messaging
+  endpoint names. The `cloudflare-tunnel` module's `expose_bot` routes
+  exactly `^/api/v1/teams/messages$` on `bot_hostname` and nothing else
+  there, and no webhook path; its plan fails for any rule that would widen
+  it. The card-image route joins it when card images arrive. nginx's LAN
+  vhost serves the path; the public dashboard vhost refuses `/api/v1/teams/`.
 - **Authentication applies on every path,** whichever ingress reaches it.
   "API authentication" in [SECURITY.md](../../SECURITY.md#what-holds) lists
   the routes that take something other than an API key or an SSO session.

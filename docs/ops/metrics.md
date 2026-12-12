@@ -29,8 +29,8 @@ gauge cache below.
 
 `/metrics` is **not** reachable from the internet, and must stay that way:
 nginx proxies no `/metrics` location on either vhost (a request falls through
-to the SPA), and the webhooks tunnel admits only `/api/v1/webhook` and
-`/api/v1/telegram/callback`. It carries no secrets, but it does expose queue
+to the SPA), and the webhooks tunnel admits only `/api/v1/webhook`,
+`/api/v1/telegram/callback` and, on the bot hostname, `/api/v1/teams/messages`. It carries no secrets, but it does expose queue
 depth, spend and failure codes. `tests/unit/metrics/test_endpoint.py` pins the
 nginx half; the tunnel side is ingress config, not this repo.
 

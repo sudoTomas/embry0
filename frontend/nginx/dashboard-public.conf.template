@@ -8,9 +8,9 @@
 #   - X-Forwarded-Proto is HARDCODED to https. TLS terminates at the edge and
 #     the edge-to-nginx hop is plain http, so $scheme would say http and break
 #     the OAuth2 redirect and callback URLs.
-#   - Webhook, telegram and internal API paths are refused. They have their
-#     own ingress (the webhooks tunnel) or sandbox-only auth, and must not
-#     gain a second, browser-adjacent one.
+#   - Webhook, telegram, Teams and internal API paths are refused. They have
+#     their own ingress (the webhooks tunnel, the bot hostname) or
+#     sandbox-only auth, and must not gain a second, browser-adjacent one.
 #   - Content-Security-Policy and Strict-Transport-Security.
 #
 # The CSP allows exactly what the built dashboard loads: its own scripts,
@@ -58,6 +58,9 @@ server {
         return 404;
     }
     location /api/v1/telegram/ {
+        return 404;
+    }
+    location /api/v1/teams/ {
         return 404;
     }
     location /api/v1/internal/ {
