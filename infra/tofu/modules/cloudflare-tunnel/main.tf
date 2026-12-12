@@ -18,7 +18,9 @@ locals {
   # nothing else (question cards, spec 2026-12-10, section 7.2): a hostname of
   # its own, so no webhook route answers on it and no bot route on the
   # webhooks hostname.
-  bot_paths         = var.expose_bot ? ["/api/v1/teams/messages"] : []
+  bot_paths = var.expose_bot ? ["/api/v1/teams/messages"] : []
+  # DNS names compare without regard to case.
+  bot_host          = var.bot_hostname == null ? "" : lower(var.bot_hostname)
   bot_path_patterns = [for p in local.bot_paths : "^${p}$"]
 
   routed_rules = var.exposure == "webhooks" ? concat(
@@ -59,8 +61,8 @@ locals {
     for r in slice(local.ingress, 0, length(local.ingress) - 1) :
     startswith(r.service, "http_status:") || (
       r.path != null && (
-        (r.hostname == var.hostname && contains(local.webhook_path_patterns, coalesce(r.path, "-"))) ||
-        (var.expose_bot && r.hostname == var.bot_hostname && contains(local.bot_path_patterns, coalesce(r.path, "-")))
+        (lower(coalesce(r.hostname, "-")) == lower(var.hostname) && contains(local.webhook_path_patterns, coalesce(r.path, "-"))) ||
+        (var.expose_bot && lower(coalesce(r.hostname, "-")) == local.bot_host && contains(local.bot_path_patterns, coalesce(r.path, "-")))
       )
     )
   ])
@@ -83,7 +85,7 @@ resource "cloudflare_zero_trust_tunnel_cloudflared" "this" {
       error_message = "extra_ingress_rules has no effect with config_src = \"local\"; put the rules in cloudflared's config file."
     }
     precondition {
-      condition     = !var.expose_bot || (var.exposure == "webhooks" && var.bot_hostname != null && var.bot_hostname != var.hostname)
+      condition     = !var.expose_bot || (var.exposure == "webhooks" && local.bot_host != "" && local.bot_host != lower(var.hostname))
       error_message = "expose_bot needs exposure = \"webhooks\" and a bot_hostname of its own, other than hostname: the bot's endpoint is published alone on it."
     }
     precondition {
