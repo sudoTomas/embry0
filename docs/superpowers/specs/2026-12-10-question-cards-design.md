@@ -391,16 +391,27 @@ shows it refusing (section 17):
 2. The signing keys come from `jwks_uri` in the OpenID metadata at
    `https://login.botframework.com/v1/.well-known/openidconfiguration`.
    - Both are cached. The keys are refreshed on an unknown `kid`, at most once a minute, and every 24 hours.
-   - The algorithm must be one the metadata lists (`RS256`).
+   - One read runs at a time. Concurrent requests use the keys held while it runs, or wait for it when none are
+     held. A failed read keeps the held keys and is retried after a minute, doubling with each failure in a row up
+     to 15 minutes. Held keys serve until they are 48 hours old. However many requests arrive, the keys are read at
+     most once per window.
+   - The metadata and the keys are fetched without following a redirect.
+   - The algorithm must be an RSA signature (`RS256`, `RS384`, `RS512`) that the metadata lists.
 3. `iss` = `https://api.botframework.com`.
-4. `aud` = the configured app id.
-5. `exp` and `nbf` hold, with five minutes of clock skew.
+4. `aud` = the configured app id (or a list that holds it).
+5. `exp` holds, and `nbf` when present; both must be JSON numbers. Five minutes of clock skew.
 6. The `serviceUrl` claim equals the activity's `serviceUrl`.
 7. The signing key's `endorsements` include the activity's `channelId` (`msteams`). Otherwise 403.
 8. The activity's tenant (`channelData.tenant.id`) is the configured tenant. Otherwise 403 (D5).
-9. The activity's `serviceUrl` is an HTTPS host on the Bot Framework allowlist (`smba.trafficmanager.net` and the
-   documented government clouds). The bot sends its token to that URL, so a forged one would leak it.
-10. The `conversation.id` matches a conservative character set, because it becomes part of a URL path.
+9. The activity's `serviceUrl` is a Bot Framework service URL. The bot sends its token to that URL, so a forged one
+   would leak it.
+   - It must be printable ASCII with no blank, `https`, with a host on the allowlist matched exactly
+     (`smba.trafficmanager.net` and the documented government clouds), never by suffix.
+   - It may carry no user, port, query or fragment, and its path only plain segments: none `.`, `..` or
+     percent-encoded.
+   - Every request is built from the parsed parts (`https://<host><path>/`), never from the string received.
+10. The `conversation.id` matches a conservative character set, and is not made of dots alone, because it becomes
+    part of a URL path. Message and user ids are held to the same rule before any request.
 
 **There is no bypass.** Microsoft's guidance is that an implementer must not expose a way to disable this
 validation, so `WEBHOOK_DEV_MODE` does not touch it. Tests inject a test key set; the running service cannot be
@@ -421,8 +432,15 @@ told to skip a check.
 **Outbound authentication:**
 - The client-credentials grant against `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token`, scope
   `https://api.botframework.com/.default`, with a certificate assertion or a secret.
+  - A certificate assertion is signed PS256, with the certificate's SHA-256 thumbprint in `x5t#S256`, as
+    Microsoft's
+    [certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
+    specify.
+  - The secret is at most 16 KiB, checked before it is parsed. A certificate bundle may carry the chain; the
+    certificate used is the one whose key it holds.
 - Graph calls (7.4) use the same grant with scope `https://graph.microsoft.com/.default`.
-- Tokens are cached until five minutes before they expire.
+- Tokens are cached per scope until five minutes before they expire (at most 24 hours). A token response that is
+  not JSON, not an object, or lacks a token or a numeric lifetime is a failure, retried like any other.
 - A failure is counted and alerted (section 16).
 
 **Calls:**
@@ -438,7 +456,8 @@ told to skip a check.
 
 **Errors:**
 - **Retry with exponential backoff and jitter:** 429, 412, 502, 504 (all named by Microsoft's rate-limit guidance)
-  and other 5xx. `Retry-After` is honoured when present. The attempt and the next try are recorded on the card row.
+  and other 5xx. `Retry-After` is honoured when present, as ASCII seconds or an HTTP date, up to one hour; any other
+  value leaves the default backoff. The attempt and the next try are recorded on the card row.
 - **403 with `MessageWritesBlocked`:** the person blocked or uninstalled the app. Their conversation is marked
   `uninstalled_by_user` (a group's, `removed`) and the card is marked `undeliverable`. The installer (7.4) does not
   reinstall for someone who removed the app; the dashboard says so.
@@ -853,6 +872,15 @@ card, dashboard and key. The details are tracked privately.
 - Card `data` carries embry0 ids only.
 - The bot's token is sent only to allowlisted service hosts.
 
+**What the Bot Framework token does not prove.** The token is not bound to the activity it arrives with. Anyone
+who holds a captured token can send activities of their own making for its lifetime, an approver's
+`from.aadObjectId` included. So:
+- Step 3's authorization stands on its own. A press is applied only when its card and choice ids are those of a
+  stored card that is open, and the presser, mapped from `from.aadObjectId` to a person, may decide that card's
+  subject. The token says only that Microsoft sent the request.
+- The `Authorization` header is never logged, by the route or anything it calls.
+- The key fetch never follows a redirect: the keys come only from the address the metadata names.
+
 **Graph scope:** the one permission lets embry0 manage installations of itself and nothing else (7.4).
 
 **The public surface:**
@@ -872,7 +900,8 @@ These are seeded at zero per tier and channel at start-up, so each series exists
   `withdrawn`)
 - `embry0_cards_pending{tier}` and `embry0_cards_oldest_pending_seconds{tier}` (gauges)
 - `embry0_teams_inbound_rejected_total{reason}` (`no_token`, `signature`, `issuer`, `audience`, `expired`,
-  `service_url`, `endorsement`, `tenant`)
+  `service_url`, `endorsement`, `tenant`, `conversation`, `not_configured`, `keys_unavailable`): seeded with every
+  reason the verifier gives, read from its `REASONS`, which a test holds equal to the reasons it raises
 - `embry0_teams_token_failures_total{scope}` (`connector`, `graph`)
 - `embry0_teams_installs_total{outcome}` (`installed`, `already`, `refused`, `no_event`, `config_fault`)
 - `embry0_cards_unreachable_people` (gauge): people embry0 should card who have no conversation
