@@ -1,0 +1,282 @@
+"""verification_runs: one row per run of a repository's check on a head a job pushed (spec 2026-12-10, section 10).
+
+The engine (:mod:`embry0.workflows.verification_runs.engine`) is the only
+writer. A row is written ``queued`` before the backend is asked, so a crash
+between the two leaves a row the engine finds again; it moves to
+``dispatched`` with the backend's handle, to ``running`` when the backend
+says the command started, and to one ended status once. Every move out of
+an active status is conditional on the row still being active, so two
+writers (a job's waiter and the engine superseding or cancelling its run)
+end a row once: the first wins, the second learns it lost.
+
+The table holds what the engine needs to stay honest without trusting its
+own code (migration 165): at most one active run per repository and branch,
+one row per external run, ``reason`` exactly on ``error``, ``finished_at``
+exactly on an ended run.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from embry0.storage.database import DatabasePool
+from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES
+
+#: The statuses of a run that has not ended, as the table's own SQL names them (migration 165, pinned by its test).
+ACTIVE: tuple[str, ...] = ACTIVE_STATUSES
+
+_COLUMNS = (
+    "id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest, round, attempt, "
+    "status, reason, exit_code, external_id, external_url, queued_at, started_at, finished_at, deadline_at, "
+    "output_tail, failing_tests, report, status_posted"
+)
+#: Every column but the code-bearing ones (``output_tail``, ``failing_tests``, ``report``): what a list reads.
+_SUMMARY_COLUMNS = (
+    "id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest, round, attempt, "
+    "status, reason, exit_code, external_id, external_url, queued_at, started_at, finished_at, deadline_at, "
+    "status_posted"
+)
+
+
+@dataclass(frozen=True)
+class NewRun:
+    """A run as the engine writes it first: ``queued``, before its backend is asked."""
+
+    id: str
+    job_id: str
+    repo: str
+    branch: str
+    head_sha: str
+    base_branch: str
+    pr_number: int | None
+    backend: str
+    command_digest: str
+    round: int
+    attempt: int
+    queued_at: datetime
+    deadline_at: datetime
+
+
+class VerificationRunsRepository:
+    def __init__(self, db: DatabasePool) -> None:
+        self._db = db
+
+    async def insert(self, run: NewRun) -> None:
+        """Write ``run`` as ``queued``. Raises asyncpg's ``UniqueViolationError`` while another run of its repository
+        and branch is active (D11): the caller supersedes that one first."""
+        await self._db.execute(
+            """
+            INSERT INTO verification_runs (
+                id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest,
+                round, attempt, status, queued_at, deadline_at
+            )
+            VALUES ($1, $2, lower($3), $4, $5, $6, $7, $8, $9, $10, $11, 'queued', $12, $13)
+            """,
+            run.id,
+            run.job_id,
+            run.repo,
+            run.branch,
+            run.head_sha,
+            run.base_branch,
+            run.pr_number,
+            run.backend,
+            run.command_digest,
+            run.round,
+            run.attempt,
+            run.queued_at,
+            run.deadline_at,
+        )
+
+    async def get(self, run_id: str) -> dict[str, Any] | None:
+        row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM verification_runs WHERE id = $1", run_id)
+        return dict(row) if row else None
+
+    async def for_attempt(
+        self, *, job_id: str, head_sha: str, command_digest: str, round: int, attempt: int
+    ) -> dict[str, Any] | None:
+        """The run of this job, head, command, round and attempt, newest first: what a node that runs again after a
+        restart or a resume finds, to re-attach to it or reuse its verdict instead of starting another."""
+        row = await self._db.fetchrow(
+            f"""
+            SELECT {_COLUMNS} FROM verification_runs
+            WHERE job_id = $1 AND head_sha = $2 AND command_digest = $3 AND round = $4 AND attempt = $5
+            ORDER BY queued_at DESC, id DESC LIMIT 1
+            """,
+            job_id,
+            head_sha,
+            command_digest,
+            round,
+            attempt,
+        )
+        return dict(row) if row else None
+
+    async def active_on_branch(self, repos: Collection[str], branch: str) -> list[dict[str, Any]]:
+        """The active runs of ``branch`` under any of ``repos`` (a repository's current slug and its old ones)."""
+        rows = await self._db.fetch(
+            f"""
+            SELECT {_COLUMNS} FROM verification_runs
+            WHERE repo = ANY($1::text[]) AND branch = $2 AND status = ANY($3::text[])
+            ORDER BY queued_at, id
+            """,
+            sorted({r.lower() for r in repos}),
+            branch,
+            list(ACTIVE),
+        )
+        return [dict(r) for r in rows]
+
+    async def active_of_job(self, job_id: str) -> list[dict[str, Any]]:
+        rows = await self._db.fetch(
+            f"SELECT {_COLUMNS} FROM verification_runs WHERE job_id = $1 AND status = ANY($2::text[]) "
+            "ORDER BY queued_at, id",
+            job_id,
+            list(ACTIVE),
+        )
+        return [dict(r) for r in rows]
+
+    async def active_of_ended_jobs(self, ended: Collection[str], limit: int = 100) -> list[dict[str, Any]]:
+        """Active runs whose job has ended (its status one of ``ended``): runs nobody waits on any more, which a
+        job's cancel or end should have stopped and a restart interrupted."""
+        rows = await self._db.fetch(
+            f"""
+            SELECT {", ".join(f"v.{c.strip()}" for c in _COLUMNS.split(","))}
+            FROM verification_runs v JOIN jobs j ON j.job_id = v.job_id
+            WHERE v.status = ANY($1::text[]) AND j.status = ANY($2::text[])
+            ORDER BY v.queued_at, v.id LIMIT $3
+            """,
+            list(ACTIVE),
+            sorted({str(s) for s in ended}),
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def for_job(self, job_id: str) -> list[dict[str, Any]]:
+        """Every run of a job, oldest first, without the code-bearing columns."""
+        rows = await self._db.fetch(
+            f"SELECT {_SUMMARY_COLUMNS} FROM verification_runs WHERE job_id = $1 ORDER BY queued_at, id", job_id
+        )
+        return [dict(r) for r in rows]
+
+    async def dispatched(self, run_id: str, *, external_id: str | None, external_url: str) -> bool:
+        """``queued`` → ``dispatched`` with the backend's handle. False when the row is no longer ``queued``."""
+        result = await self._db.execute(
+            "UPDATE verification_runs SET status = 'dispatched', external_id = $2, external_url = $3 "
+            "WHERE id = $1 AND status = 'queued'",
+            run_id,
+            external_id,
+            external_url,
+        )
+        return result.endswith(" 1")
+
+    async def found(self, run_id: str, *, external_id: str, external_url: str) -> bool:
+        """Name the external run an active row has none for yet (``find``). False when it ended or has one."""
+        result = await self._db.execute(
+            "UPDATE verification_runs SET external_id = $2, external_url = $3 "
+            "WHERE id = $1 AND external_id IS NULL AND status = ANY($4::text[])",
+            run_id,
+            external_id,
+            external_url,
+            list(ACTIVE),
+        )
+        return result.endswith(" 1")
+
+    async def started(self, run_id: str, *, started_at: datetime) -> bool:
+        """The command started: ``running``, with its start time. False when the row is not ``queued`` or
+        ``dispatched``."""
+        result = await self._db.execute(
+            "UPDATE verification_runs SET status = 'running', started_at = COALESCE(started_at, $2) "
+            "WHERE id = $1 AND status IN ('queued', 'dispatched')",
+            run_id,
+            started_at,
+        )
+        return result.endswith(" 1")
+
+    async def note(self, run_id: str, report: Mapping[str, Any]) -> None:
+        """Merge ``report`` into the row's ``report``, whatever its status (``superseded_by`` before a cancel)."""
+        await self._db.execute(
+            "UPDATE verification_runs SET report = report || $2::jsonb WHERE id = $1", run_id, dict(report)
+        )
+
+    async def finish(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        finished_at: datetime,
+        reason: str | None = None,
+        exit_code: int | None = None,
+        output_tail: str = "",
+        failing_tests: Sequence[str] = (),
+        report: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """End an active run once. False when it had ended already: another writer ended it first."""
+        result = await self._db.execute(
+            """
+            UPDATE verification_runs SET
+                status = $2, reason = $3, exit_code = $4, output_tail = $5, failing_tests = $6::jsonb,
+                report = report || $7::jsonb, finished_at = $8
+            WHERE id = $1 AND status = ANY($9::text[])
+            """,
+            run_id,
+            status,
+            reason,
+            exit_code,
+            output_tail,
+            list(failing_tests),
+            dict(report or {}),
+            finished_at,
+            list(ACTIVE),
+        )
+        return result.endswith(" 1")
+
+    async def active_counts(self) -> dict[tuple[str, str], int]:
+        """Active runs by backend and state, where ``queued`` counts the runs not started yet (``queued`` and
+        ``dispatched``) and ``running`` the rest."""
+        rows = await self._db.fetch(
+            """
+            SELECT backend, CASE WHEN status = 'running' THEN 'running' ELSE 'queued' END AS state, count(*) AS n
+            FROM verification_runs WHERE status = ANY($1::text[]) GROUP BY 1, 2
+            """,
+            list(ACTIVE),
+        )
+        return {(str(r["backend"]), str(r["state"])): int(r["n"]) for r in rows}
+
+    async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
+        """Active runs past their ``deadline_at`` plus ``grace_seconds``, by backend: runs nobody ended in time."""
+        rows = await self._db.fetch(
+            """
+            SELECT backend, count(*) AS n FROM verification_runs
+            WHERE status = ANY($1::text[]) AND deadline_at + make_interval(secs => $2) < now()
+            GROUP BY 1
+            """,
+            list(ACTIVE),
+            grace_seconds,
+        )
+        return {str(r["backend"]): int(r["n"]) for r in rows}
+
+    async def blank_code(self, *, ended_before: datetime, ended_jobs: Collection[str], dry_run: bool = False) -> int:
+        """Blank the code-bearing columns (``output_tail``, ``failing_tests``, ``report``) of runs that ended before
+        ``ended_before``, of jobs that have ended; the count of runs that held any. Job log retention's part
+        (spec section 10)."""
+        where = """
+            finished_at < $1 AND job_id IN (SELECT job_id FROM jobs WHERE status = ANY($2::text[]))
+            AND (output_tail <> '' OR failing_tests <> '[]'::jsonb OR report <> '{}'::jsonb)
+        """
+        if dry_run:
+            return int(
+                await self._db.fetchval(
+                    f"SELECT count(*) FROM verification_runs WHERE {where}",
+                    ended_before,
+                    sorted({str(s) for s in ended_jobs}),
+                )
+                or 0
+            )
+        result = await self._db.execute(
+            f"UPDATE verification_runs SET output_tail = '', failing_tests = '[]'::jsonb, report = '{{}}'::jsonb "
+            f"WHERE {where}",
+            ended_before,
+            sorted({str(s) for s in ended_jobs}),
+        )
+        return int(result.rsplit(" ", 1)[-1] or 0)
