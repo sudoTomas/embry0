@@ -798,8 +798,8 @@ It:
 | `failed` | any other exit code not in `error_exit_codes` | A fix round while rounds remain, else `done_when.on_unmet`. |
 | `timed_out` | past `timeout_minutes` | Same as `failed`: a hung test is the change's until shown otherwise. The guidance says it timed out. |
 | `error` | exit code in `error_exit_codes`; the command could not start; the result was missing, mismatched or disagreeing; the backend refused or was down; queue timeout; head moved | Re-run up to `error_retries`, then `done_when.on_unmet` with no fix round (D10). Except `not_configured`, which is verification off for that repository: no retry, no `on_unmet`, and the route goes on (17). |
-| `superseded` | a newer run for the branch | Nothing: the newer run decides. |
-| `cancelled` | the job was cancelled | Nothing. |
+| `superseded` | a newer run for the branch | Nothing: the newer run decides. A job still waiting on its own run reads it as no verdict (the `error` row above, D10): its next attempt reads the branch's tip again, which another head now holds (`head_moved`). |
+| `cancelled` | the job was cancelled | Nothing: the job's task is gone. A run a waiting job sees cancelled by someone else is read as no verdict, as `superseded` is. |
 
 ### 9.2 Fix rounds
 
@@ -823,7 +823,7 @@ It:
 - **Who sets it:**
   - **triage**: its done-when guide, when the repository's section has a command, names the check and asks it to mark the items the check shows;
   - **a person**: `PUT /jobs/{id}/done-when` accepts the field;
-  - **the `covers` phrases**: for a list without the marker (from the ticket, or a triage that set none), an item whose `done` or `shown_by` contains one, at a word boundary and in any case, is marked when the list is stored.
+  - **the `covers` phrases**: for a list without the marker (from the ticket, or a triage that set none), an item whose `done` or `shown_by` contains one, at a word boundary and in any case, is marked when the list is stored by triage (`plan_route`), and when a coding run reads a person's list from the job row, with the job's own copy of the section (D13). A list with any item marked is left as it is.
 - **The developer does not report these items.** `check_report` leaves them out of `unmet` and records them `pending_verification`.
 - **What the run decides:**
   - on `passed`, they become met, with evidence "verification run <id> passed on <sha>";
@@ -888,6 +888,8 @@ Indexes:
 **Job state:** `verification_run` (the latest run's summary), `verification_fix_rounds`, `verification_followup` and `verification_run_next`.
 
 **Done-when list:** items gain `checked_by`, and the report gains `pending_verification`.
+
+**The request on the row.** `report.request` keeps what the run was started with: the repository, its forge and the section as the job read it (no credential: the section holds none). A run can then be stopped from its row alone, by a job's cancel or by the reconcile (14.2), with no job state to read.
 
 **Retention:** rows follow their job: they are deleted with it (`ON DELETE CASCADE`), and the job log retention sweep (`JOB_LOG_RETENTION_DAYS`, `embry0/services/job_log_retention.py`) blanks the code-bearing columns (`output_tail`, `failing_tests`, `report`) of an ended job's runs when it redacts the job's events. The sweep's part comes with the engine, the first writer of a row (14.2).
 
@@ -954,9 +956,9 @@ How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "e
 | `embry0_verification_runs_active` | state gauge | `backend`, `state` (`queued`, `running`) |
 | `embry0_verification_runs_overdue` | state gauge | `backend`. Active runs past `deadline_at` plus 15 minutes |
 | `embry0_verification_backend_in_use` | state gauge | `backend`. 1 when any repository's effective section uses it |
-| `embry0_verification_backend_up` | gauge | `backend`. The last health probe (8.1), or a GitHub API reachability probe |
-| `embry0_verification_egress_selftest_ok` | gauge | none |
-| `embry0_verification_backend_paused` | gauge | `backend`. 1 after a failed sweep |
+| `embry0_verification_backend_up` | gauge | `backend`. 1 when this process runs the backend (14.2), and, once a backend's pull request adds one, its last health probe passed (8.1), or a GitHub API reachability probe (14.3) |
+| `embry0_verification_egress_selftest_ok` | gauge | none. The local runner's (14.4) |
+| `embry0_verification_backend_paused` | gauge | `backend`. 1 after a failed sweep. The local runner's (14.4) |
 
 State gauges come from Postgres, through the loop snapshot. The snapshot's existing staleness alert covers a gauge that stops being refreshed.
 
@@ -966,10 +968,10 @@ State gauges come from Postgres, through the loop snapshot. The snapshot's exist
 |---|---|---|
 | `Embry0VerificationRunOverdue` | `runs_overdue > 0` for 10 minutes | The dead-man: a run past its own deadline means the waiter or the backend never answered. |
 | `Embry0VerificationBackendDown` | `backend_up == 0 and on(backend) backend_in_use == 1`, for 15 minutes | Both sides carry the `backend` label, which a test pins (the `and on()` trap of #371). |
-| `Embry0VerificationEgressOpen` (critical) | `egress_selftest_ok == 0` | A blocked target answered, or the self-test tested nothing. |
+| `Embry0VerificationEgressOpen` (critical) | `egress_selftest_ok == 0` | A blocked target answered, or the self-test tested nothing. With the local runner (14.4). |
 | `Embry0VerificationRunsErroring` | `increase(runs_total{outcome="error"}[6h]) >= 3`, per backend | |
 | `Embry0VerificationRunsTimingOut` | `increase(runs_total{outcome="timed_out"}[6h]) >= 2`, per backend | |
-| `Embry0VerificationSweepFailed` | `backend_paused == 1` | |
+| `Embry0VerificationSweepFailed` | `backend_paused == 1` | With the local runner (14.4). |
 
 Each rule's test shows it firing, including from a series created at 0 when the process started. Each rule is also shown capable of firing with only its threshold relaxed to always-true (the guardrails' two ways to be dead).
 
@@ -1029,7 +1031,9 @@ The spec ships on this branch with its implementation; it gets no pull request o
      - An output tail is answered as its end, at most the request's `output_tail_kib`, cut by bytes on a character boundary (`trim_tail`); an observation refuses one over 512 KiB, the column's cap. A backend decodes a run's output with `errors="replace"`: `trim_tail` raises on a lone surrogate, which `surrogateescape` would leave.
    - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
    - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
-2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), the paragraph in `docs/architecture.md`, and section 17's engine items.
+2. **The engine**, in two pull requests so each can be reviewed whole. All exercised with the fake backend.
+   - **2a, the engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, job events, the metrics and alerts the engine feeds (section 12 but the local runner's), the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the paragraph in `docs/architecture.md`, and section 17's engine items.
+   - **2b, what the run shows outside the job.** Merge approvals (9.5, the sweep's run for a head with no run included), the pull request body block and commit statuses (11), and the readiness check of the latest status post (11).
 3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, section 17's `github_workflow` items, `docs/verification-runs.md` and the example workflow.
 4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
 5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
@@ -1064,14 +1068,14 @@ It is not the verification gate: the gate compares base with head inside the san
 
 Found in review of 14.1, and left to the pull request that owns each.
 
-**The engine (14.2).**
+**The engine (14.2).** Each item below is done in 14.2a, as its line says.
 
-- **A deployment-wide command is not an error fleet-wide.** A command in the deployment's document reaches every repository, and one without `workflow_repository` (or `runner_image`) is `not_configured`. The engine treats that as verification off for the repository: no run row's retries, no `on_unmet`, the route goes on as if the section had no command, and the job events say once why. Every other `error` keeps D10.
-- **Cancel before the cascade.** A job's runs go with it (`ON DELETE CASCADE`), so the job delete cancels each active run at its backend first, else a workflow run or a container outlives the row that would have found it.
-- **A rename and the one-active-run index.** The unique index keys on the slug stored, so during a rename (`REPO_RENAMES`) a run under the old slug and one under the new are both active. The engine writes the current slug (`normalize_repo_slug`) and supersedes an active run under any of `repo_slug_variants`.
+- **A deployment-wide command is not an error fleet-wide.** Done: `configuration_refusal` checks the backend's own key before the forge, so a GitHub-workflow section with no `workflow_repository` is `not_configured` on any forge; the developer routes to the node only while it is not, and the node writes no row for it and says so once. A command in the deployment's document reaches every repository, and one without `workflow_repository` (or `runner_image`) is `not_configured`. The engine treats that as verification off for the repository: no run row's retries, no `on_unmet`, the route goes on as if the section had no command, and the job events say once why. Every other `error` keeps D10.
+- **Cancel before the cascade.** A job's runs go with it (`ON DELETE CASCADE`), so the job delete cancels each active run at its backend first, else a workflow run or a container outlives the row that would have found it. Done as it applies: no code path deletes a job's row (an issue's delete is soft, and cancels its jobs through `IssueExecutor.cancel_job`), and a test pins that none does. A job's cancel stops its active runs in the background and records them `cancelled`, and a reconcile every 10 minutes does the same for an active run whose job ended with nobody waiting on it (a restart between the two).
+- **A rename and the one-active-run index.** The unique index keys on the slug stored, so during a rename (`REPO_RENAMES`) a run under the old slug and one under the new are both active. The engine writes the current slug (`normalize_repo_slug`) and supersedes an active run under any of `repo_slug_variants`. Done.
 
-- **Scrub, then trim.** Redaction can lengthen a text (a short token becomes `***REDACTED***`), so the engine scrubs a backend's tail and only then trims it to `output_tail_kib`; trimmed first, a scrubbed tail can pass the column's cap.
-- **Cancel until the deadline, whatever `cancel` answers.** `find` is strict (on `github_workflow`, the workflow, ref, event and actor), but `cancel` given an unfound handle stops every run carrying the id, a copy someone else dispatched included. So neither answer ends the engine's find-then-cancel loop for a superseded or cancelled run: False is no proof that nothing runs, and True may have stopped only a copy. The loop ends when `find` sees the run itself ended, or at the run's deadline, and the row is recorded then (14.1).
+- **Scrub, then trim.** Redaction can lengthen a text (a short token becomes `***REDACTED***`), so the engine scrubs a backend's tail and only then trims it to `output_tail_kib`; trimmed first, a scrubbed tail can pass the column's cap. Done.
+- **Cancel until the deadline, whatever `cancel` answers.** `find` is strict (on `github_workflow`, the workflow, ref, event and actor), but `cancel` given an unfound handle stops every run carrying the id, a copy someone else dispatched included. So neither answer ends the engine's find-then-cancel loop for a superseded or cancelled run: False is no proof that nothing runs, and True may have stopped only a copy. The loop ends when `find` sees the run itself ended, or at the run's deadline, and the row is recorded then (14.1). Done: `VerificationRunEngine.stop`.
 
 **`github_workflow` (14.3).**
 
@@ -1081,6 +1085,10 @@ Found in review of 14.1, and left to the pull request that owns each.
 - **Repositories are compared by GitHub id, not slug**, for the same owner and not-the-target rules: a slug can be renamed or transferred to the same name; the id cannot.
 - **Discovery leaves verify-only credentials out.** Repository discovery fans out across every forge token, so a token bound only with role `verify` offers its verify repository to be registered as a job target.
 - **Binding a verify token on the verify repository itself** (`PUT /repos/{verify}/-/credentials`) registers that repository, as any repository binding does. The binding path refuses it for a repository some layer names as `workflow_repository`.
+
+**The dashboard (14.5).**
+
+- **The done-when editor keeps the marker.** The job page edits a list as lines (`done — shown by`), so a person's edit drops a `checked_by` triage set; only the `covers` phrases mark it again when the next coding run reads it. The editor shows the marker and sends it (`PUT /jobs/{id}/done-when` takes it since 14.2a).
 
 **Smaller.**
 

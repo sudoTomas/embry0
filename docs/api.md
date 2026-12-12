@@ -1189,7 +1189,7 @@ what they would remove is every repository's.
 curl "http://localhost:8200/api/v1/admin/retention/preview?job_log_days=30&agent_session_days=30&qa_image_days=30" \
   -H @<(printf 'Authorization: Bearer %s' "$EMBRY0_API_KEY")
 # -> {"job_logs": {"configured_days": null, "retention_days": 30, "jobs": 412,
-#      "events": 9031, "bytes": 21400000},
+#      "events": 9031, "bytes": 21400000, "verification_runs": 12},
 #     "agent_sessions": {"configured_days": null, "retention_days": 30,
 #      "sessions": 380, "bytes": 61000000},
 #     "qa_images": {"configured_days": null, "retention_days": 30, "images": 3,
@@ -1199,6 +1199,8 @@ curl "http://localhost:8200/api/v1/admin/retention/preview?job_log_days=30&agent
 #      "removed_volumes": []}}
 ```
 
+`verification_runs` counts the ended jobs' verification runs whose output
+(`output_tail`, `failing_tests`, `report`) the sweep blanks with the events.
 `bytes` is what the redacted fields held in `job_logs`, and what the
 sessions hold in `agent_sessions`; `image_bytes` and `volume_bytes` are the
 sizes the daemon reports (`docker system df`, rounded), each image's own
