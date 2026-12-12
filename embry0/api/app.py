@@ -3141,7 +3141,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         integration=app.state.integration_repo,
         credentials=app.state.credentials_repo,
         secrets=app.state.secrets_provider,
-        conversations=app.state.chat_conversations_repo,
     )
 
     logger.info("embry0_started")

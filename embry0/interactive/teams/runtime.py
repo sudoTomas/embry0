@@ -22,7 +22,7 @@ import httpx
 from embry0.interactive.teams.channel import TeamsChannel
 from embry0.interactive.teams.connector import ConnectorClient, TokenProvider
 from embry0.interactive.teams.credential import BotCredential, resolve_bot_credential
-from embry0.interactive.teams.installer import GraphInstaller, PersonInstaller
+from embry0.interactive.teams.installer import GraphInstaller
 from embry0.interactive.teams.verifier import BotFrameworkVerifier, http_fetch
 
 #: How long a call to Microsoft may take, at most, before the client gives up on it.
@@ -37,17 +37,16 @@ class TeamsRuntime:
     connector: ConnectorClient
     channel: TeamsChannel
     graph: GraphInstaller
-    installer: PersonInstaller
 
     async def aclose(self) -> None:
         await self.http.aclose()
 
 
 def build_teams(
-    *, integration: Any, credentials: Any, secrets: Any, conversations: Any, http: httpx.AsyncClient | None = None
+    *, integration: Any, credentials: Any, secrets: Any, http: httpx.AsyncClient | None = None
 ) -> TeamsRuntime:
     """The Teams pieces over ``http`` (a new client when None), reading the integration configuration, the
-    credential registry and its secrets provider, and ``chat_conversations``."""
+    credential registry and its secrets provider."""
     http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False)
 
     async def setting(key: str) -> str:
@@ -67,15 +66,13 @@ def build_teams(
 
     tokens = TokenProvider(http, credential)
     connector = ConnectorClient(http, tokens)
-    graph = GraphInstaller(http, tokens, catalog_app_id=catalog_app_id)
     return TeamsRuntime(
         http=http,
         verifier=BotFrameworkVerifier(fetch=http_fetch(http), app_id=app_id, tenant_id=tenant_id),
         tokens=tokens,
         connector=connector,
         channel=TeamsChannel(connector),
-        graph=graph,
-        installer=PersonInstaller(graph, conversations),
+        graph=GraphInstaller(http, tokens, catalog_app_id=catalog_app_id),
     )
 
 
@@ -110,7 +107,5 @@ async def open_from_environment() -> OpenedTeams:
     secrets = FernetSecretsProvider(
         secret_key=config.environment_secret_key, old_secret_keys=config.environment_secret_keys_old_list
     )
-    teams = build_teams(
-        integration=integration, credentials=CredentialsRepository(db), secrets=secrets, conversations=conversations
-    )
+    teams = build_teams(integration=integration, credentials=CredentialsRepository(db), secrets=secrets)
     return OpenedTeams(teams=teams, db=db, conversations=conversations, integration=integration)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
@@ -122,67 +121,3 @@ async def test_an_upgrade_posts_to_the_installation() -> None:
     await _graph(service).upgrade("pat@example.com", "inst-1")
     (post,) = service.requests
     assert post.method == "POST" and str(post.url) == INSTALLED + "/inst-1/upgrade"
-
-
-class _Conversations:
-    def __init__(self, current: dict[str, Any] | None, claim: dict[str, Any] | None) -> None:
-        self.current = current
-        self.claim = claim
-        self.claims: list[dict[str, Any]] = []
-
-    async def personal(self, person_id: str, *, channel: str) -> dict[str, Any] | None:
-        return self.current
-
-    async def claim_install(self, person_id: str, **kwargs: Any) -> dict[str, Any] | None:
-        self.claims.append(dict(kwargs, person_id=person_id))
-        return self.claim
-
-
-class _Installer:
-    def __init__(self, result: Any) -> None:
-        self.result = result
-        self.users: list[str] = []
-
-    async def install(self, user: str) -> str:
-        self.users.append(user)
-        if isinstance(self.result, Exception):
-            raise self.result
-        return str(self.result)
-
-
-NOW = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
-
-
-@pytest.mark.parametrize(
-    ("current", "claim", "result", "status", "asked"),
-    [
-        ({"state": "active"}, None, "requested", "active", False),
-        ({"state": "uninstalled_by_user"}, None, "requested", "gone", False),
-        ({"state": "installing"}, None, "requested", "waiting", False),
-        (None, {"state": "installing"}, "requested", "requested", True),
-        ({"state": "installing"}, {"state": "installing"}, "installed", "installed", True),
-    ],
-    ids=["active", "removed-by-them", "asked-within-a-day", "asked-now", "installed-but-not-stored"],
-)
-async def test_a_person_is_installed_for_at_most_once_a_day(
-    current: Any, claim: Any, result: str, status: str, asked: bool
-) -> None:
-    installer = _Installer(result)
-    conversations = _Conversations(current, claim)
-    person = teams("installer").PersonInstaller(installer, conversations, now=lambda: NOW)
-    outcome = await person.ensure("per-0123456789ab", "pat@example.com")
-    assert outcome.status == status
-    assert installer.users == (["pat@example.com"] if asked else [])
-    if conversations.claims:
-        assert conversations.claims == [
-            {"channel": "teams", "now": NOW, "every": teams("installer").INSTALL_EVERY, "person_id": "per-0123456789ab"}
-        ]
-
-
-async def test_a_refused_install_is_reported_with_its_reason() -> None:
-    refusal = teams("installer").InstallRefused("forbidden")
-    person = teams("installer").PersonInstaller(
-        _Installer(refusal), _Conversations(None, {"state": "installing"}), now=lambda: NOW
-    )
-    outcome = await person.ensure("per-0123456789ab", "pat@example.com")
-    assert (outcome.status, outcome.reason) == ("refused", "forbidden")

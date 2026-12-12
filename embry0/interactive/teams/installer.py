@@ -16,9 +16,10 @@ install, check and upgrade only itself:
 3. **Upgrade**, after the operator uploads a newer package:
    ``POST …/installedApps/{installationId}/upgrade``.
 
-:class:`PersonInstaller` asks at most once a day for each person, keeps
-their row ``installing`` until the event arrives, and never installs again
-for someone who removed the app.
+Nothing calls it yet. Installs for people come with identity mapping
+(question cards step 3), which links the conversation an install event
+stores to the person it was asked for, asks at most once a day for each
+person, and never again for one who removed the app.
 
 Graph's errors: 401 drops the token, and it, 429 and 5xx are
 :class:`~embry0.interactive.channel.RetryLater`; 404 (no such user), 403
@@ -32,8 +33,6 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal
 from urllib.parse import quote
 
@@ -46,8 +45,6 @@ from embry0.interactive.teams.connector import CALL_TIMEOUT_SECONDS, GRAPH_SCOPE
 logger = structlog.get_logger(__name__)
 
 GRAPH: Final = "https://graph.microsoft.com/v1.0"
-#: How often embry0 asks for its app to be installed for one person, at most.
-INSTALL_EVERY: Final = timedelta(days=1)
 #: A person as Graph takes them in a path: a sign-in name (a guest's carries ``#EXT#``) or an Entra object id.
 _USER: Final = re.compile(r"[A-Za-z0-9._%+'#-]{1,256}@[A-Za-z0-9.-]{1,253}|[0-9a-fA-F-]{36}")
 _GUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -129,7 +126,7 @@ class GraphInstaller:
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=CALL_TIMEOUT_SECONDS,
             )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
             raise RetryLater(f"the Graph call could not be made ({type(exc).__name__})") from None
         status = response.status_code
         if 200 <= status < 300:
@@ -152,56 +149,3 @@ class GraphInstaller:
 
 class _Conflict(Exception):
     """Graph's 409: the app is installed for the person already."""
-
-
-@dataclass(frozen=True)
-class InstallOutcome:
-    """What :meth:`PersonInstaller.ensure` did. ``status``:
-
-    - ``active``: the person has an active personal conversation; nothing to do;
-    - ``gone``: they removed the app, so embry0 does not install it again;
-    - ``waiting``: it was asked for within the last day; the install event is awaited;
-    - ``requested``: asked for now;
-    - ``installed``: Graph lists it as installed, though no conversation is stored for them;
-    - ``refused``: Graph refused (``reason``), so they need the app's link instead.
-    """
-
-    status: Literal["active", "gone", "waiting", "requested", "installed", "refused"]
-    reason: str = ""
-
-
-class PersonInstaller:
-    """Installs the app for a person who has no active personal conversation, at most once a day."""
-
-    def __init__(
-        self,
-        graph: GraphInstaller,
-        conversations: Any,
-        *,
-        channel: str = "teams",
-        now: Callable[[], datetime] = lambda: datetime.now(UTC),
-    ) -> None:
-        self._graph = graph
-        self._conversations = conversations
-        self._channel = channel
-        self._now = now
-
-    async def ensure(self, person_id: str, user: str) -> InstallOutcome:
-        """See that ``person_id``, who signs in to Teams as ``user``, can be messaged, installing the app if it must."""
-        current = await self._conversations.personal(person_id, channel=self._channel)
-        if current is not None and current["state"] == "active":
-            return InstallOutcome("active")
-        if current is not None and current["state"] == "uninstalled_by_user":
-            return InstallOutcome("gone")
-        claimed = await self._conversations.claim_install(
-            person_id, channel=self._channel, now=self._now(), every=INSTALL_EVERY
-        )
-        if claimed is None:
-            return InstallOutcome("waiting")
-        try:
-            result = await self._graph.install(user)
-        except InstallRefused as refused:
-            logger.warning("teams_install_refused", person_id=person_id, reason=refused.reason)
-            return InstallOutcome("refused", refused.reason)
-        logger.info("teams_install_" + result, person_id=person_id)
-        return InstallOutcome(result)
