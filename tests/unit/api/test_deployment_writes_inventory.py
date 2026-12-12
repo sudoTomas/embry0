@@ -158,6 +158,7 @@ OTHER_RULES: dict[tuple[str, str], str] = {
     ("POST", "/api/v1/auth/logout"): "ends the caller's own session",
     ("POST", "/api/v1/internal/qa/presign"): "a sandbox's own request, with its sandbox token, not an API key",
     ("POST", "/api/v1/telegram/callback"): "Telegram's, signed with the bot's secret, not an API key",
+    ("POST", "/api/v1/teams/messages"): "the Bot Connector service's, with the Bot Framework's JWT, not an API key",
     **{
         ("POST", path): "a forge's or a tool's delivery, signed with its secret, not an API key"
         for path in (
