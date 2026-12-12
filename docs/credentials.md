@@ -20,8 +20,8 @@ A credential has a `kind`, a `provider`, a `host`, a `label` unique per provider
 
 Neither `bot_app` nor `signing_key` is bound to a role: there is one Teams app per deployment, and one signing key. embry0 writes the `signing_key` itself, so `POST /api/v1/credentials` refuses that kind. It takes a `bot_app` with provider `teams`, at host `login.microsoftonline.com` (the default), and no `metadata`:
 
-- the secret is the Teams app's client secret, one line; or, as Microsoft prefers, a PEM bundle of the app's unencrypted RSA private key and the certificate uploaded to the app registration, in either order. Only the key and the certificate are stored; anything else in the bundle (an `openssl pkcs12` export's bag attributes) is dropped;
-- the key must be the certificate's; an encrypted key, an EC key or a bundle missing either part is refused, with a message that never repeats the secret;
+- the secret is the Teams app's client secret, one line; or, as Microsoft prefers, a PEM bundle of the app's unencrypted RSA private key and the certificate uploaded to the app registration, in any order. A bundle may carry the certificate's chain: the certificate kept is the one whose public key is the private key's. Only the key and that certificate are stored; anything else in the bundle (the chain, an `openssl pkcs12` export's bag attributes) is dropped. The bot signs its client assertion with it, PS256;
+- a secret larger than 16 KiB is refused before it is read. So are an encrypted key, an EC key, two keys, a bundle missing either part, and one with no certificate of the key. No refusal repeats the secret;
 - `POST /api/v1/credentials/{id}/rotate` takes the same forms, and every other kind still takes one line;
 - the bot reads it again for each token it asks for, so a rotation needs no restart. Only one `bot_app` may be usable (status `ok`) at a time: with two, the bot refuses to sign in until one is disabled.
 

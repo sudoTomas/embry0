@@ -1065,3 +1065,12 @@ async def test_a_bot_app_rotates_to_a_bundle_and_no_other_kind_takes_one(client,
     assert r.status_code == 422 and "whitespace" in r.text, r.text
     assert bundle.splitlines()[1] not in r.text
     assert app.state.credentials_repo.rows[forge]["secret_ciphertext"] == "enc:ghp_abcdefghijklmnop"
+
+
+async def test_a_bot_app_secret_larger_than_16_kib_is_refused_at_once(client):
+    import time
+
+    started = time.monotonic()
+    r = await _bot(client, "-----BEGIN A-----x" * 32_000)
+    assert r.status_code == 422 and "larger than 16 KiB" in r.text, r.text[:300]
+    assert time.monotonic() - started < 2, "refused before any parsing"

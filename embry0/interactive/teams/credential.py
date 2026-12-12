@@ -20,8 +20,29 @@ import re
 from dataclasses import dataclass
 from typing import Any, Final
 
-#: A PEM block: its label and its whole text.
-_PEM_BLOCK: Final = re.compile(r"-----BEGIN ([A-Z ]+)-----.*?-----END \1-----", re.S)
+#: The largest secret read, checked before anything parses it: a key and a certificate chain fit well within it.
+MAX_SECRET_BYTES: Final = 16 * 1024
+#: A PEM boundary line: BEGIN or END, and its label.
+_PEM_LINE: Final = re.compile(r"-----(BEGIN|END) ([A-Z0-9 ]{1,40})-----")
+
+
+def _pem_blocks(text: str) -> list[tuple[str, str]]:
+    """Each PEM block of ``text`` with its label, in order, read line by line in one pass. A block left open, or
+    closed under another label, is dropped."""
+    blocks: list[tuple[str, str]] = []
+    label: str | None = None
+    lines: list[str] = []
+    for line in text.splitlines():
+        boundary = _PEM_LINE.fullmatch(line.strip())
+        if boundary is not None and boundary.group(1) == "BEGIN":
+            label, lines = boundary.group(2), [line.strip()]
+        elif boundary is not None and label is not None:
+            if boundary.group(2) == label:
+                blocks.append((label, "\n".join([*lines, line.strip()]) + "\n"))
+            label, lines = None, []
+        elif label is not None:
+            lines.append(line.strip())
+    return blocks
 
 
 class BotNotConfigured(Exception):
@@ -53,7 +74,11 @@ class AppSecret:
 
 def parse_app_secret(secret: str) -> AppSecret:
     """``secret`` as the app signs in with it; :class:`ValueError`, never repeating it, when it is neither a one-line
-    client secret nor a PEM bundle of an unencrypted RSA private key and its own certificate."""
+    client secret nor a PEM bundle of an unencrypted RSA private key and its own certificate. A bundle may carry the
+    certificate's chain too: the certificate kept is the one whose public key is the private key's. Anything larger
+    than :data:`MAX_SECRET_BYTES` is refused before it is read."""
+    if len(secret.encode("utf-8", "surrogatepass")) > MAX_SECRET_BYTES:
+        raise ValueError(f"the secret is larger than {MAX_SECRET_BYTES // 1024} KiB")
     text = secret.strip()
     if not text:
         raise ValueError("the secret is blank")
@@ -65,27 +90,31 @@ def parse_app_secret(secret: str) -> AppSecret:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
-    blocks = {match.group(1): match.group(0) for match in _PEM_BLOCK.finditer(text)}
-    if "ENCRYPTED PRIVATE KEY" in blocks:
+    blocks = _pem_blocks(text)
+    labels = [label for label, _ in blocks]
+    if "ENCRYPTED PRIVATE KEY" in labels:
         raise ValueError("the private key is encrypted: export it without a passphrase")
-    key_pem = blocks.get("PRIVATE KEY") or blocks.get("RSA PRIVATE KEY")
-    cert_pem = blocks.get("CERTIFICATE")
-    if key_pem is None or cert_pem is None:
+    keys = [pem for label, pem in blocks if label in ("PRIVATE KEY", "RSA PRIVATE KEY")]
+    certificates = [pem for label, pem in blocks if label == "CERTIFICATE"]
+    if len(keys) > 1:
+        raise ValueError("a certificate secret holds one private key")
+    if not keys or not certificates:
         raise ValueError("a certificate secret is a PEM bundle of a private key and its certificate")
     try:
-        key = serialization.load_pem_private_key(key_pem.encode(), password=None)
+        key = serialization.load_pem_private_key(keys[0].encode(), password=None)
     except (TypeError, ValueError):
         raise ValueError("the private key does not read: it must be an unencrypted PEM key") from None
-    try:
-        certificate = x509.load_pem_x509_certificate(cert_pem.encode())
-    except ValueError:
-        raise ValueError("the certificate does not read") from None
     if not isinstance(key, rsa.RSAPrivateKey):
-        raise ValueError("the private key must be an RSA key: the client assertion is signed with RS256")
-    public = certificate.public_key()
-    if not isinstance(public, rsa.RSAPublicKey) or public.public_numbers() != key.public_key().public_numbers():
-        raise ValueError("the certificate is not the private key's")
-    return AppSecret(private_key_pem=key_pem, certificate_pem=cert_pem)
+        raise ValueError("the private key must be an RSA key: the client assertion is signed with PS256")
+    numbers = key.public_key().public_numbers()
+    for cert_pem in certificates:
+        try:
+            public = x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+        except ValueError:
+            raise ValueError("a certificate does not read") from None
+        if isinstance(public, rsa.RSAPublicKey) and public.public_numbers() == numbers:
+            return AppSecret(private_key_pem=keys[0], certificate_pem=cert_pem)
+    raise ValueError("no certificate in the bundle is the private key's")
 
 
 @dataclass(frozen=True)

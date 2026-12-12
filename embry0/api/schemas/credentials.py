@@ -46,7 +46,7 @@ def app_secret(v: str) -> str:
     parsed = parse_app_secret(v)
     if parsed.client_secret is not None:
         return parsed.client_secret
-    return f"{parsed.private_key_pem}\n{parsed.certificate_pem}\n"
+    return f"{(parsed.private_key_pem or '').strip()}\n{(parsed.certificate_pem or '').strip()}\n"
 
 
 def _custom_base_url(metadata: dict[str, Any]) -> str:

@@ -56,7 +56,7 @@ def test_the_thumbprint_is_the_certificate_s_sha256() -> None:
         ),
         (
             lambda: keys.key_pem(keys.rsa_key("other")) + keys.cert_pem(keys.certificate(keys.rsa_key())),
-            "not the private key's",
+            "no certificate in the bundle is the private key's",
         ),
         (lambda: _ec_bundle(), "must be an RSA key"),
     ],
@@ -134,3 +134,48 @@ async def test_a_bot_without_one_app_and_one_credential_is_not_configured(
         await teams("credential").resolve_bot_credential(
             integration=_Integration(**config), credentials=_Credentials(*ciphertexts), secrets=_Secrets()
         )
+
+
+def test_a_bundle_with_the_chain_keeps_the_certificate_of_the_key() -> None:
+    key = keys.rsa_key()
+    leaf = keys.certificate(key, "leaf")
+    issuer = keys.certificate(keys.rsa_key("issuer"), "issuer")
+    for text in (
+        keys.cert_pem(issuer) + keys.key_pem(key) + keys.cert_pem(leaf),
+        keys.key_pem(key) + keys.cert_pem(leaf) + keys.cert_pem(issuer),
+    ):
+        parsed = teams("credential").parse_app_secret(text)
+        assert parsed.certificate_pem.strip() == keys.cert_pem(leaf).strip()
+
+
+def test_a_bundle_of_two_keys_is_refused() -> None:
+    text = (
+        keys.key_pem(keys.rsa_key())
+        + keys.key_pem(keys.rsa_key("other"))
+        + keys.cert_pem(keys.certificate(keys.rsa_key()))
+    )
+    with pytest.raises(ValueError, match="one private key"):
+        teams("credential").parse_app_secret(text)
+
+
+def test_a_secret_larger_than_the_cap_is_refused_before_it_is_read() -> None:
+    import time
+
+    cap = teams("credential").MAX_SECRET_BYTES
+    assert cap == 16 * 1024
+    huge = "-----BEGIN A-----x" * 32_000
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="larger than 16 KiB"):
+        teams("credential").parse_app_secret(huge)
+    assert time.monotonic() - started < 0.5
+
+
+def test_reading_a_bundle_takes_time_in_proportion_to_its_size() -> None:
+    """Just under the cap, the input that made the earlier reading slow takes no time."""
+    import time
+
+    near = "-----BEGIN A-----x\n" * (teams("credential").MAX_SECRET_BYTES // 20)
+    started = time.monotonic()
+    with pytest.raises(ValueError):
+        teams("credential").parse_app_secret(near)
+    assert time.monotonic() - started < 0.5
