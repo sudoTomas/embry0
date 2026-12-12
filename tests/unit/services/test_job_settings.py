@@ -26,6 +26,7 @@ from embry0.services.issue_executor import IssueExecutor
 from embry0.settings.sections import CATALOG
 from embry0.settings.sections.budget import BUDGET
 from embry0.settings.sections.slop_policy import SLOP_POLICY
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
 from embry0.settings.store import build_snapshot
 
 WIDGETS = "acme/widgets"
@@ -305,7 +306,10 @@ async def test_without_a_store_or_with_one_that_fails_a_job_runs_on_the_defaults
         "salvage": {"enabled": True, "commit_subject": WIP},
         # #169: what a slop verdict does to the job (tests/unit/settings/test_slop_policy_section.py pins them).
         "slop_policy": SLOP_POLICY.defaults().model_dump(mode="json"),
+        # Spec 2026-12-10, D13: a job keeps the verification_runs section it read; its command is empty, so off.
+        "verification_runs": VERIFICATION_RUNS.defaults().model_dump(mode="json"),
     }
+    assert defaults["verification_runs"]["command"] == "", "by default no job runs a verification run"
     assert await js.read_for_job(None, WIDGETS) == defaults
     broken = MagicMock()
     broken.snapshot = AsyncMock(side_effect=RuntimeError("database is down"))

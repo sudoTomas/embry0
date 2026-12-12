@@ -20,6 +20,10 @@ _STAGE_WORDS: dict[str, str] = {
     "developer": "Working: the developer is writing the change.",
     "developer_retry": "Working again: the developer is addressing the review.",
     "developer_done_when_retry": "Working again: the developer is finishing the done-when items it had not met.",
+    # Spec 2026-12-10: the verification run on the pushed head, and its fix rounds.
+    "verification_running": "Verifying: embry0 is running the repository's check on the pushed commit.",
+    "verification_fix_round": "Working again: the developer is fixing what the verification run found.",
+    "verification_run_retry": "Verifying again: embry0 is running the repository's check once more.",
     "review": "Checking: the reviewer is reviewing the change.",
     "qa": "Testing: QA is trying the change.",
     "orchestrate_qa": "Testing: QA is trying the change.",
@@ -47,6 +51,9 @@ PAUSE_WORDS: dict[str, str] = {
     # How many retries ran is the job's done_when.retries (#182), which the
     # row does not hold; the pause's own message says it.
     "done_when_unmet": "the branch is pushed, but items of its done-when list are still not met.",
+    # Spec 2026-12-10, 9.4: the run failed after its fix rounds, or gave no verdict after its retries.
+    "verification_run_failed": "the branch is pushed, but its verification run still fails after its fix rounds.",
+    "verification_run_errored": "the branch is pushed, but its verification run gave no verdict after its retries.",
 }
 
 _OPTION_WORDS = {"continue_retrying": "continue", "merge_as_is": "merge it as it is", "abandon": "stop"}

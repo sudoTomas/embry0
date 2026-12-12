@@ -267,6 +267,15 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
     # The skill selection offers the skills the developer's row lets triage
     # add, from a source its skills load; none, or no row, leaves it out.
     developer_row = await load_agent_definition_or_none(config, "developer")
+    # Spec 2026-12-10, 9.3: while the repository's verification runs are on, triage marks the items the run shows.
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+    from embry0.workflows.issue_to_pr.nodes._verification_run import runs_on
+    from embry0.workflows.verification_runs.guidance import triage_guide
+
+    triage_configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+    verification_guide = (
+        triage_guide(job_section(state, VERIFICATION_RUNS)) if await runs_on(state, triage_configurable) else ""
+    )
     triage_system_prompt = build_triage_system_prompt(
         default_model=default_model,
         tier_models=tier_models,
@@ -274,6 +283,7 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
         slop_policy=job_section(state, SLOP_POLICY),
         level_names=meter_levels,
         skill_choices=triage_skill_choices(developer_row or {}),
+        verification_guide=verification_guide,
     )
 
     triage_fallback: dict[str, Any] = {

@@ -60,6 +60,7 @@ from embry0.workflows.issue_to_pr.nodes._triage import (
     _route_qa_failure_action,
     triage_node,
 )
+from embry0.workflows.issue_to_pr.nodes._verification_run import verification_run_node
 from embry0.workflows.issue_to_pr.nodes._verify import verify_node
 
 __all__ = [
@@ -92,5 +93,6 @@ __all__ = [
     "review_node",
     "run_agent_node",
     "triage_node",
+    "verification_run_node",
     "verify_node",
 ]

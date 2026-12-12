@@ -8,7 +8,9 @@ the context auditor's command is written from when its task carries none
 slop, where a code job judged slop is routed and what its reviewer checks
 (#169). So is the ``agent_questions`` section, the caps on how often a job's
 agents may stop to ask a person and how often a person may send it back to
-try again (#179), and the ``budget`` section's ``continue_past_ceiling_max``,
+try again (#179), the ``verification_runs`` section, what a job's verification runs run
+and how its job reacts to them (spec 2026-12-10, D13), and the ``budget``
+section's ``continue_past_ceiling_max``,
 how many of those continues may take a job past the deployment's ceiling; the
 job reads the budget's other keys when it checks them. So is the
 ``account_wait`` section, whether a job waits for a spent account and how
@@ -50,6 +52,7 @@ from embry0.settings.sections.done_when import DONE_WHEN
 from embry0.settings.sections.npm import NPM
 from embry0.settings.sections.salvage import SALVAGE
 from embry0.settings.sections.slop_policy import SLOP_POLICY
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
 
 if TYPE_CHECKING:
     from embry0.settings.store import SettingsStore
@@ -66,6 +69,7 @@ JOB_SECTIONS: Final[tuple[Section[Any], ...]] = (
     NPM,
     SALVAGE,
     SLOP_POLICY,
+    VERIFICATION_RUNS,
 )
 #: The sections a qa, onboard or pr-review job reads when it starts: the others are an issue job's.
 RUNNER_SECTIONS: Final[tuple[Section[Any], ...]] = (ACCOUNT_WAIT, NPM)

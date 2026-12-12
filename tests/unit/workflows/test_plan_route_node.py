@@ -567,3 +567,17 @@ async def test_the_ticket_s_criteria_sit_under_the_job_s_headings():
     assert [i["done"] for i in out["done_when"]["items"]] == ["The export has a header row"], (
         f"the list must come from the job's first heading, Definition of done: {out['done_when']}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_stored_list_is_marked_by_the_covers_phrases_while_the_runs_are_on():
+    """Spec 2026-12-10, 9.3: the items naming a covers phrase are the verification run's, marked as the list is
+    stored; with the runs off the list is stored as triage gave it."""
+    listed = {"items": [{"done": "The Gate passes", "shown_by": "ci"}, {"done": "The cause is written down"}]}
+    section = {"command": "bash gate.sh", "workflow_repository": "o/verify", "covers": ["gate"]}
+    on = {**_state(job_kind="code", done_when=listed), "repo": "o/r", "job_settings": {"verification_runs": section}}
+    out = await plan_route_node(on, _config(_repo(), _RowJobs()))
+    assert [i.get("checked_by") for i in out["done_when"]["items"]] == ["verification_run", None], out["done_when"]
+    off = {**on, "job_settings": {"verification_runs": {**section, "command": ""}}}
+    out = await plan_route_node(off, _config(_repo(), _RowJobs()))
+    assert [i.get("checked_by") for i in out["done_when"]["items"]] == [None, None], "with the runs off: unmarked"
