@@ -158,14 +158,14 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
-| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control, format or separator character but newline and tab (so no NUL, no `\r`, no bidirectional override). Not only whitespace, which would pass every head. No credential-shaped value (the token shapes of `embry0.safety.redaction`): it is a workflow input that readers of the verify repository read. A refusal never repeats the command. |
+| `command` | `""` | D, R | The command, run with `bash -c` from the root of the work tree. Empty means off. At most 2000 characters; a longer one is refused, never cut. No control character but newline and tab, no format character and no space but the plain one (so no NUL, no `\r`, no bidirectional override, no no-break space). Not only whitespace, which would pass every head. No credential written in, since it is a workflow input that readers of the verify repository read: a known token shape (`embry0.safety.redaction`'s) standing as a word of its own with a random part of 16 letters and digits in a row, which a hyphenated name such as `sk-worker-integration-tests` lacks; a private key block; a URL with a password; an `Authorization:` header or a bearer token; a value assigned to a name ending `PASSWORD`, `PASSWD`, `SECRET`, `TOKEN`, `API_KEY`, `SECRET_KEY`, `SECRET_ACCESS_KEY` or `PRIVATE_KEY`. A reference (`$NAME`, `${NAME}`) is never refused. A refusal never repeats the command. |
 | `backend` | `github_workflow` | D, O, R | `github_workflow` or `local_runner`. |
 | `status_context` | `""` | D, O, R | The commit status context embry0 posts on the head; empty posts none. Pattern `[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}`. |
 | `covers` | `[]` | D, O, R | Up to 5 phrases of 2–60 characters once trimmed, one line each, each named once in any case. A done-when item whose text contains one, at a word boundary and in any case, is shown by the run (9.3). |
-| `timeout_minutes` | `60` | D, O, R | 5–360. The command's wall clock, from start. GitHub's hosted job limit is 6 hours. |
+| `timeout_minutes` | `60` | D, O, R | 5–360, at most `timeout_minutes_max`. The command's wall clock, from start. GitHub's hosted job limit is 6 hours. |
 | `queue_timeout_minutes` | `30` | D, O, R | 1–240. Longest wait for the run to start: a GitHub queue, or the local runner's queue. |
-| `fix_rounds` | `2` | D, O, R | 0–5. Developer runs a failed verdict may start before `done_when.on_unmet` applies. |
-| `error_retries` | `1` | D, O, R | 0–3. Re-runs of a run that ended with no verdict. |
+| `fix_rounds` | `2` | D, O, R | 0–5, at most `fix_rounds_max`. Developer runs a failed verdict may start before `done_when.on_unmet` applies. |
+| `error_retries` | `1` | D, O, R | 0–3, at most `error_retries_max`. Re-runs of a run that ended with no verdict. |
 | `error_exit_codes` | `[]` | D, O, R | Up to 10 exit codes, 1–255, each once, that mean "could not judge" (a gate's INCONCLUSIVE, say). They count as `error`, not `failed`. |
 
 **Backend details.**
@@ -178,13 +178,14 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 | `runner_image` | `""` | D, O, R | `sha256:<64 hex>`: an image id on the verify daemon (8.2). |
 | `runner_cpus` | `4` | D, O, R | 1 or more. CPU limit of the runner container. Must not exceed `runner_cpus_max`. |
 | `runner_memory_gib` | `8` | D, O, R | 1 or more. Memory limit of the runner container. Must not exceed `runner_memory_gib_max`. |
-| `runner_pids` | `4096` | D, O, R | 64–32768. Process limit of the runner container. |
+| `runner_pids` | `4096` | D, O, R | 64–32768, at most `runner_pids_max`. Process limit of the runner container. |
 
 **The deployment's own keys.**
 
 | Key | Default | Layers | Meaning |
 |---|---|---|---|
 | `runner_cpus_max`, `runner_memory_gib_max` | `8`, `16` | D | 1–256 and 1–1024. The ceiling a layer may ask for. |
+| `timeout_minutes_max`, `fix_rounds_max`, `error_retries_max`, `runner_pids_max` | `120`, `3`, `2`, `8192` | D | Within the bounds of the key each caps. The most a layer may set: every repository's runs spend the deployment's runner minutes, coding runs and processes. |
 | `local_max_concurrent` | `1` | D | 0–8. Local runs at once. 0 starts none: queued runs wait, then time out. |
 | `output_tail_kib` | `64` | D | 4–512. How much of the end of the output is kept. |
 | `poll_seconds_min`, `poll_seconds_max` | `15`, `60` | D | 5–600 each, min at most max. GitHub polling backoff (7.3). |
@@ -194,7 +195,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 
 **Checks across keys.**
 
-- **Cross-field, on the combined values.** `runner_cpus` may not exceed `runner_cpus_max`, `runner_memory_gib` may not exceed `runner_memory_gib_max`, and `poll_seconds_min` may not exceed `poll_seconds_max`. A combination that breaks this has the offending layer's value dropped and logged as `settings_layer_value_refused`, as section 2 of the layers spec describes. The bounded key is the one refused, and it is checked at its default too: a deployment that lowers `runner_cpus_max` below 4 sets `runner_cpus` with it.
+- **Cross-field, on the combined values.** `timeout_minutes`, `fix_rounds`, `error_retries`, `runner_pids`, `runner_cpus` and `runner_memory_gib` may not exceed their `_max` ceilings, and `poll_seconds_min` may not exceed `poll_seconds_max`. A combination that breaks this has the offending layer's value dropped and logged as `settings_layer_value_refused`, as section 2 of the layers spec describes. The bounded key is the one refused, and it is checked at its default too: a deployment that lowers `runner_cpus_max` below 4 sets `runner_cpus` with it.
 - **Per repository, at read time** (`embry0/workflows/verification_runs/config.py`).
   - `workflow_repository` must have the same owner as the repository and must not be the repository itself; both are compared after `REPO_RENAMES` is applied, in any case. A violation makes the run `error` (`verify_repository_refused`), and the readiness check says why.
   - `github_workflow` verifies GitHub repositories only; any other is `error` (`forge_unsupported`).
@@ -237,6 +238,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 - The table's role check names `verify` (migration 165). `PUT /credentials/bindings`, `PUT /repos/{owner}/{repo}/-/credentials`, the bindings drawer and the MCP binding tools accept role `verify` for a `forge_token` at repo or owner scope, on the scope's forge. One token may be a scope's `forge` and `verify` credential at once. The drawer picks the role beside the scope.
 - `CredentialResolver.resolve_verify(repo, forge)` walks the repository's binding, then its owner's. A registry it cannot read resolves nothing (`CredentialUnavailableError`): there is no step to fall back to. Its message names no credential and points at the dry run.
 - `GET /credentials/resolve?repo=&role=verify` (and the MCP `credential_resolve`) is that dry run.
+- A release before the role refuses to save a scope that holds a `verify` binding, so a rollback past it deletes them first (`docs/ops/deploy.md`).
 - `GET /repos/{owner}/{repo}/-/credentials` shows the effective verify credential beside the forge one, as `effective.verify`, when one resolves: most repositories run no verification runs.
 
 ## 7. Backend `github_workflow`
@@ -287,7 +289,8 @@ That is eight of the 25 inputs GitHub allows. The whole input payload may hold 6
 - **Fallback: the run name.** For a server that answers 204 (an older GitHub Enterprise Server):
   - embry0 lists the workflow's runs (`event=workflow_dispatch`, `created>=` the dispatch time less one minute);
   - it adopts the one whose `display_title` contains the run id, trying for `queue_timeout_minutes`;
-  - a run with another id is never adopted, and two with the same id make the run `error`.
+  - a run with another id is never adopted, and two with the same id make the run `error` (`run_ambiguous`).
+  - This is the backend's `find`, by embry0's run id alone (14.1). It also re-attaches a run dispatched before a crash that came before its id was stored: the row is `dispatched` with no `external_id`.
 
 **Waiting for it.**
 
@@ -794,7 +797,7 @@ It:
 | `passed` | exit 0 | Covered items are met; the route goes on to `verification_run_next`. |
 | `failed` | any other exit code not in `error_exit_codes` | A fix round while rounds remain, else `done_when.on_unmet`. |
 | `timed_out` | past `timeout_minutes` | Same as `failed`: a hung test is the change's until shown otherwise. The guidance says it timed out. |
-| `error` | exit code in `error_exit_codes`; the command could not start; the result was missing, mismatched or disagreeing; the backend refused or was down; queue timeout; head moved | Re-run up to `error_retries`, then `done_when.on_unmet` with no fix round (D10). |
+| `error` | exit code in `error_exit_codes`; the command could not start; the result was missing, mismatched or disagreeing; the backend refused or was down; queue timeout; head moved | Re-run up to `error_retries`, then `done_when.on_unmet` with no fix round (D10). Except `not_configured`, which is verification off for that repository: no retry, no `on_unmet`, and the route goes on (17). |
 | `superseded` | a newer run for the branch | Nothing: the newer run decides. |
 | `cancelled` | the job was cancelled | Nothing. |
 
@@ -865,9 +868,9 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
 | `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified. `job_id` references the job, and a row goes with it. `repo` is stored lowercased, so one repository is one branch key. `head_sha` is 40 lowercase hex. `pr_number` is null or 1 or more |
 | `backend`, `command_digest` (sha256, hex), `round` (0 for a first run), `attempt` (1 for a first try) | |
 | `status` | `queued`, `dispatched`, `running` (active); `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` (ended) |
-| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
+| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost`, `run_ambiguous` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
 | `exit_code` | 0–255; 0 for `passed`, set and not 0 for `failed` |
-| `external_id`, `external_url` | GitHub run id and URL, or container id |
+| `external_id`, `external_url` | GitHub run id and URL, or container id; null on a `dispatched` row until the backend's `find` names it |
 | `queued_at`, `started_at`, `finished_at`, `deadline_at` | `finished_at` is set exactly when the run has ended; `deadline_at` is set when the row is written |
 | `output_tail` | scrubbed, at most 512 KiB |
 | `failing_tests` | jsonb array |
@@ -1018,11 +1021,14 @@ The spec ships on this branch with its implementation; it gets no pull request o
    - The section (`embry0/settings/sections/verification_runs.py`), with `docs/configuration.md`'s generated reference and the example document.
    - The credential role: the binding rules, `resolve_verify`, the dry run, `effective.verify`, the bindings drawer and the MCP tools' descriptions (section 6).
    - One migration, 165: the role in the bindings' check, and the `verification_runs` table.
-   - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
+   - The backend interface and a fake backend (`embry0/workflows/verification_runs/backend.py`, `fake.py`): what a backend is asked (start, find, poll, cancel, readiness), the closed vocabulary it answers in, the run id, and the contract every backend keeps. `app.state.verification_backends` holds the backends a process runs: none in this release.
+     - A request names the repository's `forge`, which the local runner fetches from.
+     - A handle's external id is None until the run is found: `start` may answer one without it (a 204), and `find` finds a run by embry0's run id alone, answering `run_ambiguous` for two. `poll` takes a found handle; `cancel` finds an unfound one first.
+     - An output tail is answered as its end, at most the request's `output_tail_kib`, cut by bytes on a character boundary (`trim_tail`); an observation refuses one over 512 KiB, the column's cap.
    - The read-time rules of section 5 (`config.py`) and the readiness endpoint (`readiness.py`, `GET …/-/verification-runs/readiness`), with the checks that need no backend.
    - The glossary entry, the role in `docs/credentials.md`, the route in `docs/api.md`, and a line in `CHANGELOG.md`; each later pull request extends that line.
-2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), and the paragraph in `docs/architecture.md`.
-3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, `docs/verification-runs.md` and the example workflow.
+2. **The engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, merge approvals, the PR body block, commit statuses, job events, metrics and alerts. All exercised with the fake backend. With them: the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the readiness check of the latest status post (11), the paragraph in `docs/architecture.md`, and section 17's engine items.
+3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, section 17's `github_workflow` items, `docs/verification-runs.md` and the example workflow.
 4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
 5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
 
@@ -1051,3 +1057,24 @@ It is not the verification gate: the gate compares base with head inside the san
 - More than one local daemon per deployment (per-organization trust domains), and an egress allowlist proxy.
 - GitLab pipelines and other forges' CI as backends.
 - Sharding a long command across several runners.
+
+## 17. Recorded for later pull requests
+
+Found in review of 14.1, and left to the pull request that owns each.
+
+**The engine (14.2).**
+
+- **A deployment-wide command is not an error fleet-wide.** A command in the deployment's document reaches every repository, and one without `workflow_repository` (or `runner_image`) is `not_configured`. The engine treats that as verification off for the repository: no run row's retries, no `on_unmet`, the route goes on as if the section had no command, and the job events say once why. Every other `error` keeps D10.
+- **Cancel before the cascade.** A job's runs go with it (`ON DELETE CASCADE`), so the job delete cancels each active run at its backend first, else a workflow run or a container outlives the row that would have found it.
+- **A rename and the one-active-run index.** The unique index keys on the slug stored, so during a rename (`REPO_RENAMES`) a run under the old slug and one under the new are both active. The engine writes the current slug (`normalize_repo_slug`) and supersedes an active run under any of `repo_slug_variants`.
+
+**`github_workflow` (14.3).**
+
+- **Readiness refuses a verify repository that embry0 itself maintains**: one registered in `repos`, whose jobs would run and push there.
+- **Repositories are compared by GitHub id, not slug**, for the same owner and not-the-target rules: a slug can be renamed or transferred to the same name; the id cannot.
+- **Discovery leaves verify-only credentials out.** Repository discovery fans out across every forge token, so a token bound only with role `verify` offers its verify repository to be registered as a job target.
+- **Binding a verify token on the verify repository itself** (`PUT /repos/{verify}/-/credentials`) registers that repository, as any repository binding does. The binding path refuses it for a repository some layer names as `workflow_repository`.
+
+**Smaller.**
+
+- `credential.bound` audit rows name the credential ids, not the role each was bound with. Recording the role says when a token became a `verify` one.
