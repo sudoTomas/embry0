@@ -378,8 +378,9 @@ class CardSender:
     def _delay(self, row: Mapping[str, Any], exc: Exception) -> timedelta:
         """The wait before the next try: what the platform named, else exponential backoff with jitter."""
         named = getattr(exc, "retry_after", None)
-        if isinstance(named, int | float) and named >= 0:
-            return min(timedelta(seconds=float(named)), FAIL_AFTER)
+        if isinstance(named, int | float) and not isinstance(named, bool) and named >= 0:
+            # Compared as seconds first: a wait of many digits, or infinity, makes no timedelta.
+            return FAIL_AFTER if named >= FAIL_AFTER.total_seconds() else timedelta(seconds=float(named))
         attempts = int(row.get("attempts") or 0)
         ceiling: timedelta = min(RETRY_BASE * (2 ** min(attempts, 16)), RETRY_MAX)
         return ceiling * (0.5 + float(self.jitter()) / 2)

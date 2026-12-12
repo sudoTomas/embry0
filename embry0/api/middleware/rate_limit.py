@@ -43,6 +43,17 @@ _WEBHOOK_PREFIXES = ("/webhook", "/api/v1/webhook")
 # cheap 204 from the handler rather than an error, so they never start a
 # retry storm in the first place.
 _TELEGRAM_PREFIXES = ("/api/v1/telegram/callback",)
+# The Teams messaging endpoint carries no credential to bucket on until its
+# JWT verifies inside the handler, and behind a tunnel every request appears
+# to come from the tunnel's own address, Microsoft's deliveries and anyone
+# else's alike. So only the requests the endpoint refuses (a 4xx: no token, a
+# bad one, another tenant or app, a body that is not an activity) count
+# against its bucket, keyed by address under a prefix of its own. Once the
+# bucket is full, a request carrying no bearer token is refused with 429
+# before it reaches the handler. A request with a token is always verified,
+# and a verified delivery is never counted, so refused requests cannot crowd
+# out Microsoft's.
+_TEAMS_PREFIXES = ("/api/v1/teams/messages",)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -89,6 +100,28 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return f"user:{session.email.lower()}"
         return f"ip:{request.client.host if request.client else 'unknown'}"
 
+    def _full(self, key: str, max_rpm: int) -> bool:
+        """Whether *key*'s sliding window is full, recording nothing."""
+        now = time.time()
+        self._requests[key] = [t for t in self._requests[key] if t > now - self._window]
+        return len(self._requests[key]) >= max_rpm
+
+    def _record(self, key: str) -> None:
+        """Count one hit in *key*'s window."""
+        self._requests[key].append(time.time())
+
+    async def _teams(self, request: Request, call_next: Any) -> Response:
+        """The Teams endpoint: only refused requests count, and only a request without a token is refused for a full
+        bucket (_TEAMS_PREFIXES)."""
+        key = f"ms:{request.client.host if request.client else 'unknown'}"
+        bearer = request.headers.get("authorization", "").lower().startswith("bearer ")
+        if not bearer and self._full(key, self._webhook_max_rpm):
+            return self._too_many()
+        resp: Response = await call_next(request)
+        if 400 <= resp.status_code < 500:
+            self._record(key)
+        return resp
+
     def _over_limit(self, key: str, max_rpm: int) -> bool:
         """Record a hit in *key*'s sliding window; True when the window is full."""
         now = time.time()
@@ -119,6 +152,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             unauthenticated_prefix = "wh"
         elif any(path.startswith(p) for p in _TELEGRAM_PREFIXES):
             unauthenticated_prefix = "tg"
+        elif any(path.startswith(p) for p in _TEAMS_PREFIXES):
+            return await self._teams(request, call_next)
         if unauthenticated_prefix is not None:
             # IP-keyed (RAV-1070): webhooks carry no credential to bucket on
             # until their HMAC verifies inside the handler. The "wh"/"tg"

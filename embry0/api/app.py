@@ -3130,6 +3130,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.background_tasks.add(card_sender_task)
     card_sender_task.add_done_callback(app.state.background_tasks.discard)
 
+    # The Teams bot (spec 2026-12-10, section 7): what POST /api/v1/teams/messages
+    # verifies and reads activities with. It refuses every request until the
+    # integration configuration names the Teams app, and reads the app and its
+    # credential again as they change. The sender is not given its channel
+    # until card actions (step 3), so nothing sends a card yet.
+    from embry0.interactive.teams.runtime import build_teams
+
+    app.state.teams = build_teams(
+        integration=app.state.integration_repo,
+        credentials=app.state.credentials_repo,
+        secrets=app.state.secrets_provider,
+    )
+
     logger.info("embry0_started")
     yield
 
@@ -3185,6 +3198,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logger.warning("run_meter_stop_failed", exc_info=True)
     await proxy_mgr.stop()
+    teams_runtime = getattr(app.state, "teams", None)
+    if teams_runtime is not None:
+        try:
+            await teams_runtime.aclose()
+        except Exception:
+            logger.warning("teams_http_client_close_failed", exc_info=True)
     # Close the long-lived GitHub HTTP client used by the github-comment channel.
     gh_client = getattr(app.state, "github_http_client", None)
     if gh_client is not None:
@@ -3398,6 +3417,7 @@ def _register_routers(app: FastAPI) -> None:
         slop_meter,
         standards,
         stats,
+        teams,
         telegram,
         tools,
         traces,
@@ -3535,6 +3555,8 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(gitlab.router, prefix="/api/v1", tags=["gitlab"], dependencies=auth_deps)
     app.include_router(webhooks.router, prefix="/api/v1", tags=["webhooks"])
     app.include_router(telegram.router, prefix="/api/v1", tags=["telegram"])
+    # Spec 2026-12-10, 7.2: authenticated by the Bot Framework's JWT, never an API key.
+    app.include_router(teams.router, prefix="/api/v1", tags=["teams"])
     # Internal sandbox-only endpoints — auth is via per-sandbox bearer
     # token in the request body, not via session cookies, so these paths
     # are also exempted from CSRF middleware.

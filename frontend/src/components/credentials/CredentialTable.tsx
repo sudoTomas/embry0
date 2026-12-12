@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Tooltip } from "@/components/ui/Tooltip";
+import { rolesFor } from "@/lib/bindingRoles";
 import { isLlmProvider } from "@/lib/llmProviders";
 import type { Credential, CredentialKind } from "@/lib/types/credentials";
 import { cn, formatDateTime } from "@/lib/utils";
@@ -41,6 +42,8 @@ const KIND_LABELS: Record<CredentialKind, string> = {
   llm_api_key: "API key",
   ssh_key: "SSH key",
   tailnet_api_key: "Tailnet API key",
+  bot_app: "Teams app",
+  signing_key: "Signing key",
 };
 
 /** An account with no author of its own commits as the deployment's default
@@ -48,6 +51,9 @@ const KIND_LABELS: Record<CredentialKind, string> = {
  * tooltip says where it comes from and what it is unless the deployment
  * overrides it (embry0/branding.py). */
 const DEFAULT_AUTHOR = `${APP_NAME} default`;
+/** Why a Teams app or a signing key has no bindings: there is one of each per deployment, and embry0 reads it by
+ * its kind. */
+const UNBOUND_TITLE = "Not bound to a role: there is one per deployment, read by its kind";
 const DEFAULT_AUTHOR_TITLE =
   "No author set on this account: commits use the deployment's default author, " +
   "EMBRY0_GIT_AUTHOR_NAME <EMBRY0_GIT_AUTHOR_EMAIL>, " +
@@ -147,6 +153,7 @@ export function CredentialTable({
             {credentials.map((credential) => {
               const verifying = verifyingId === credential.id;
               const author = authorLabel(credential);
+              const bindable = rolesFor(credential.kind).length > 0;
               return (
                 <tr
                   key={credential.id}
@@ -183,16 +190,22 @@ export function CredentialTable({
                     <StatusBadge credential={credential} />
                   </td>
                   <td className="hidden sm:table-cell">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="h-8 px-2 font-mono text-xs"
-                      aria-label={`Show ${credential.binding_count} bindings`}
-                      onClick={() => onBindings(credential)}
-                    >
-                      {credential.binding_count}
-                    </Button>
+                    {bindable ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="h-8 px-2 font-mono text-xs"
+                        aria-label={`Show ${credential.binding_count} bindings`}
+                        onClick={() => onBindings(credential)}
+                      >
+                        {credential.binding_count}
+                      </Button>
+                    ) : (
+                      <span className="px-2 text-xs text-muted-foreground" title={UNBOUND_TITLE}>
+                        none
+                      </span>
+                    )}
                   </td>
                   <td className="hidden whitespace-nowrap text-xs text-muted-foreground sm:table-cell">
                     {credential.last_used_at ? formatDateTime(credential.last_used_at) : "never"}
@@ -234,18 +247,20 @@ export function CredentialTable({
                       >
                         <X className="h-3.5 w-3.5" />
                       </GuardedAction>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        className="h-8 w-8 text-muted-foreground"
-                        data-testid="credential-bindings"
-                        aria-label="Show bindings"
-                        title="Bindings"
-                        onClick={() => onBindings(credential)}
-                      >
-                        <Link2 className="h-3.5 w-3.5" />
-                      </Button>
+                      {bindable && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="h-8 w-8 text-muted-foreground"
+                          data-testid="credential-bindings"
+                          aria-label="Show bindings"
+                          title="Bindings"
+                          onClick={() => onBindings(credential)}
+                        >
+                          <Link2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
                     </div>
                   </td>
                 </tr>

@@ -75,6 +75,27 @@ variable "expose_telegram_callback" {
   default     = false
 }
 
+variable "bot_hostname" {
+  description = "The chat bot's own hostname (question cards): with expose_bot, the tunnel routes only the bot's paths on it. A proxied CNAME to the tunnel is created for it. Null for none."
+  type        = string
+  default     = null
+
+  # The same rule as hostname.
+  validation {
+    condition = var.bot_hostname == null ? true : (
+      length(var.bot_hostname) <= 253 &&
+      can(regex("^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$", var.bot_hostname))
+    )
+    error_message = "bot_hostname must be a single DNS name of at least two labels: no scheme, port, path, wildcard or list."
+  }
+}
+
+variable "expose_bot" {
+  description = "With exposure = \"webhooks\", also route the Teams bot's messaging endpoint, /api/v1/teams/messages, on bot_hostname and nothing else there. Set it only once the Teams app is registered with that endpoint."
+  type        = bool
+  default     = false
+}
+
 variable "extra_ingress_rules" {
   description = <<-EOT
     Rules inserted before the final 404, in order. `path` is a regular

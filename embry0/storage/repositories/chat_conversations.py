@@ -8,6 +8,7 @@ events; the sender reads them, and marks one it can no longer reach.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any, Final
@@ -18,6 +19,11 @@ from embry0.storage.database import DatabasePool
 STATES: Final = ("installing", "active", "removed", "uninstalled_by_user", "pending_name")
 #: The states the sender stops sending to: the person removed the app, or the bot was removed from the chat.
 GONE: Final = ("removed", "uninstalled_by_user")
+
+
+def new_conversation_ref() -> str:
+    """A ``chat_conversations`` row's id."""
+    return f"chat-{secrets.token_hex(6)}"
 
 
 class ChatConversationsRepository:
@@ -67,3 +73,102 @@ class ChatConversationsRepository:
             state,
             now,
         )
+
+    async def by_conversation(self, conversation_id: str, *, channel: str) -> dict[str, Any] | None:
+        """The row of the platform's conversation ``conversation_id`` on ``channel``; None when embry0 has none."""
+        row = await self._db.fetchrow(
+            "SELECT * FROM chat_conversations WHERE channel = $1 AND conversation_id = $2", channel, conversation_id
+        )
+        return dict(row) if row else None
+
+    async def record_personal(
+        self,
+        conversation_id: str,
+        *,
+        channel: str,
+        service_url: str,
+        tenant_id: str,
+        platform_user_id: str,
+        entra_object_id: str,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        """A person's personal conversation, from its install event: added, or made active again with what the event
+        says of it. Its person is linked elsewhere (identity mapping), and kept here. None when the conversation is a
+        group's."""
+        row = await self._db.fetchrow(
+            """
+            INSERT INTO chat_conversations
+                   (id, channel, kind, conversation_id, service_url, tenant_id, platform_user_id, entra_object_id,
+                    state, installed_at, created_at, updated_at)
+            VALUES ($1, $2, 'personal', $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), 'active', $8, $8, $8)
+            ON CONFLICT (channel, conversation_id) WHERE conversation_id IS NOT NULL DO UPDATE
+               SET service_url = EXCLUDED.service_url,
+                   tenant_id = EXCLUDED.tenant_id,
+                   platform_user_id = COALESCE(EXCLUDED.platform_user_id, chat_conversations.platform_user_id),
+                   entra_object_id = COALESCE(EXCLUDED.entra_object_id, chat_conversations.entra_object_id),
+                   state = 'active',
+                   installed_at = EXCLUDED.installed_at,
+                   removed_at = NULL,
+                   updated_at = EXCLUDED.updated_at
+             WHERE chat_conversations.kind = 'personal'
+            RETURNING *
+            """,
+            new_conversation_ref(),
+            channel,
+            conversation_id,
+            service_url,
+            tenant_id,
+            platform_user_id,
+            entra_object_id,
+            now,
+        )
+        return dict(row) if row else None
+
+    async def record_group(
+        self, conversation_id: str, *, channel: str, service_url: str, tenant_id: str, now: datetime
+    ) -> dict[str, Any] | None:
+        """A group chat the bot was added to: ``pending_name`` until an admin names it. One it was removed from and is
+        added to again keeps its name, and is active again when it has one. None when the conversation is a
+        person's."""
+        row = await self._db.fetchrow(
+            """
+            INSERT INTO chat_conversations
+                   (id, channel, kind, conversation_id, service_url, tenant_id, state, installed_at, created_at,
+                    updated_at)
+            VALUES ($1, $2, 'group', $3, $4, $5, 'pending_name', $6, $6, $6)
+            ON CONFLICT (channel, conversation_id) WHERE conversation_id IS NOT NULL DO UPDATE
+               SET service_url = EXCLUDED.service_url,
+                   tenant_id = EXCLUDED.tenant_id,
+                   state = CASE WHEN chat_conversations.state <> 'removed' THEN chat_conversations.state
+                                WHEN chat_conversations.name IS NULL THEN 'pending_name'
+                                ELSE 'active' END,
+                   installed_at = CASE WHEN chat_conversations.state = 'removed' THEN EXCLUDED.installed_at
+                                       ELSE chat_conversations.installed_at END,
+                   removed_at = NULL,
+                   updated_at = EXCLUDED.updated_at
+             WHERE chat_conversations.kind = 'group'
+            RETURNING *
+            """,
+            new_conversation_ref(),
+            channel,
+            conversation_id,
+            service_url,
+            tenant_id,
+            now,
+        )
+        return dict(row) if row else None
+
+    async def note_service_url(self, conversation_id: str, *, channel: str, service_url: str, now: datetime) -> bool:
+        """Keep the ``serviceUrl`` the platform last sent for a conversation embry0 has, as Microsoft asks: it can
+        change. Whether a row changed."""
+        status = await self._db.execute(
+            """
+            UPDATE chat_conversations SET service_url = $3, updated_at = $4
+             WHERE channel = $1 AND conversation_id = $2 AND service_url <> $3
+            """,
+            channel,
+            conversation_id,
+            service_url,
+            now,
+        )
+        return str(status).endswith(" 1")

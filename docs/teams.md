@@ -1,0 +1,213 @@
+# Teams
+
+embry0 is its own Microsoft Teams bot. It sends [question cards](superpowers/specs/2026-12-10-question-cards-design.md) to the people it works for and to group chats, and takes their answers from the cards' buttons. It talks to Microsoft's Bot Connector service and to Microsoft Graph directly, with no Teams SDK and no relay.
+
+**What runs today (question cards step 2).** The bot verifies every request Teams sends it, stores each conversation it is installed in or added to, and writes its app package. It sends no card on its own, and installs its app for nobody: the card sender is given the Teams channel with card actions (step 3), and every tier of the [`question_cards` settings](configuration.md#settings-document) is off until then. A button pressed on a card answers that cards cannot be answered from Teams yet. The smoke test below sends a test card by hand.
+
+## What you need
+
+- A Microsoft 365 tenant with Teams, and an account that may register applications, create an Azure Bot resource, grant admin consent and upload apps to the organization's catalog. A development tenant is fine for the smoke test.
+- A public HTTPS hostname of its own for the bot, which Microsoft's cloud can reach: the **bot hostname**. With the `cloudflare-tunnel` module it is a second hostname on the webhooks tunnel ([deploy.md](ops/deploy.md#what-each-ingress-reaches)).
+- An admin API key for embry0 (`$API_KEY` below), and the `embry0` CLI.
+
+## Set it up
+
+Each step names what it gives the next. Nothing here goes into `.env`: the ids are integration configuration and the secret is a credential in the [registry](credentials.md).
+
+### 1. Register the app in Microsoft Entra
+
+1. Entra admin center → **App registrations** → **New registration**. Name it as the bot will be named (embry0, unless you set `teams_bot_name`). **Supported account types: Accounts in this organizational directory only** (single tenant). No redirect URI.
+2. Record the **Application (client) ID** (the app id) and the **Directory (tenant) ID**.
+3. **API permissions** → **Add a permission** → **Microsoft Graph** → **Application permissions** → `TeamsAppInstallation.ReadWriteSelfForUser.All` → **Add**, then **Grant admin consent**. It lets the app install, check and upgrade only itself, for each person; embry0 needs no other permission.
+4. **Certificates & secrets.** A certificate is preferred:
+
+   ```bash
+   umask 077
+   openssl req -x509 -newkey rsa:2048 -nodes -days 730 -subj "/CN=embry0-bot" -keyout bot.key -out bot.crt
+   ```
+
+   Upload `bot.crt` under **Certificates**. Keep `bot.key` for step 2, then delete both files. Or create a **client secret** and copy its value. With a certificate, embry0 signs its client assertion PS256 with the certificate's SHA-256 thumbprint (`x5t#S256`), as Microsoft's [certificate credentials](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials) specify; smoke step 2 checks your tenant takes it.
+
+### 2. Give embry0 the app's credential
+
+The credential is a `bot_app`, provider `teams`: a client secret, one line, or a PEM bundle of the unencrypted RSA key and its certificate ([credentials.md](credentials.md)).
+
+```bash
+cat bot.key bot.crt > bot.pem
+jq -n --rawfile secret bot.pem '{kind: "bot_app", provider: "teams", label: "teams-bot", secret: $secret}' \
+  | curl -s -X POST http://localhost:8200/api/v1/credentials \
+      -H @<(printf 'Authorization: Bearer %s' "$API_KEY") -H "Content-Type: application/json" \
+      -H "X-Requested-With: XMLHttpRequest" --data @- | jq '{id, kind, provider, host, status}'
+shred -u bot.key bot.pem
+```
+
+Only one `bot_app` may be usable at a time. Rotate it with `POST /api/v1/credentials/{id}/rotate`, which takes the same forms; the bot reads the new one for its next token, with no restart.
+
+### 3. Create the Azure Bot
+
+1. Azure portal → **Create a resource** → **Azure Bot**. **Type of App: Single Tenant**, **Creation type: Use existing app registration**, with the app id and tenant id of step 1. The free pricing tier covers Teams.
+2. **Channels** → **Microsoft Teams** → accept the terms → **Apply**.
+3. **Configuration** → **Messaging endpoint**: `https://<bot hostname>/api/v1/teams/messages`.
+
+### 4. Publish the messaging endpoint
+
+With the `cloudflare-tunnel` module on the webhooks tunnel (`exposure = "webhooks"`):
+
+```hcl
+bot_hostname = "bot.example.org"
+expose_bot   = true
+```
+
+It routes exactly `^/api/v1/teams/messages$` on the bot hostname, nothing else there, and creates the hostname's proxied CNAME; any rule that would widen it fails the plan. Another ingress must do the same: publish that one path on a hostname of its own. Check it:
+
+```bash
+curl -s -w ' %{http_code}\n' -X POST https://bot.example.org/api/v1/teams/messages \
+  -H 'Content-Type: application/json' -d '{}'                          # {"error":"no_token"} 401
+curl -s -o /dev/null -w '%{http_code}\n' https://bot.example.org/api/v1/health   # 404: nothing else is published
+```
+
+### 5. Tell embry0 about the app
+
+```bash
+curl -s -X PUT http://localhost:8200/api/v1/config/integrations \
+  -H @<(printf 'Authorization: Bearer %s' "$API_KEY") -H "Content-Type: application/json" \
+  -H "X-Requested-With: XMLHttpRequest" \
+  -d '{"teams_app_id": "<app id>", "teams_tenant_id": "<tenant id>",
+       "bot_public_base_url": "https://bot.example.org"}' | jq '{teams_app_id, teams_tenant_id, bot_public_base_url}'
+```
+
+`teams_bot_name` (30 characters at most) and `teams_bot_short_description` (80) name the app in Teams; they default to embry0's own. Until the app id and the tenant are set, the endpoint refuses every request with 403 `not_configured`.
+
+### 6. Upload the app package
+
+```bash
+embry0 teams manifest --out embry0-teams.zip
+```
+
+It writes `manifest.json` (schema 1.30, the app id as its id and its bot's, the bot hostname as its only valid domain, and the `webApplicationInfo` the self-installation permission needs) and the two icons. Upload it: Teams admin center → **Teams apps** → **Manage apps** → **Upload new app**. In a development tenant, **Apps** → **Manage your apps** → **Upload a custom app** in the Teams client also works.
+
+Then record the id the catalog gave it, which embry0 installs by. It is on the app's page in the Teams admin center (**App ID**), or an admin finds it once in Graph Explorer with `GET https://graph.microsoft.com/v1.0/appCatalogs/teamsApps?$filter=externalId eq '<app id>'`:
+
+```bash
+curl -s -X PUT http://localhost:8200/api/v1/config/integrations \
+  -H @<(printf 'Authorization: Bearer %s' "$API_KEY") -H "Content-Type: application/json" \
+  -H "X-Requested-With: XMLHttpRequest" -d '{"teams_catalog_app_id": "<catalog id>"}' | jq .teams_catalog_app_id
+```
+
+When a release raises the package's version, write and upload it again; installations upgrade from the catalog.
+
+## Smoke test
+
+Run it once on a development tenant after setting up, and again after a change to the Teams adapter. Each step says what to expect; the orchestrator's log names every refusal (`teams_request_refused`, with its reason) and every stored conversation (`chat_conversation_recorded`).
+
+1. **The endpoint refuses what is not Microsoft's.** Step 4's `curl` answers 401 `no_token`. With a made-up token, `-H 'Authorization: Bearer x.y.z'`, it answers 401 `signature`.
+2. **The app signs in.** `signin` asks the tenant for the Connector's token and Graph's, and prints `connector: ok` and `graph: ok`, never a token. With a certificate this is the check that the tenant takes its PS256 client assertion; `teams_token_failed` in the log, with the HTTP status, means it did not.
+3. **Installing stores your conversation.** In Teams, open the uploaded app and **Add** it for yourself. The log shows `chat_conversation_recorded` with `kind=personal`, `state=active`; `status` below lists it.
+4. **A card reaches you and edits in place.** `send <chat id>` sends a test card to that conversation. Press **Yes**: Teams shows "embry0 cannot take answers from Teams yet. Answer this on the dashboard." and the card keeps its buttons. `answered <chat id> <message id>` edits it to say it was answered, with no buttons.
+5. **A group chat waits for its name.** Add the bot to a group chat (the chat's **Add people** or its apps). The log shows `kind=group`, `state=pending_name`. Remove it: `state=removed`.
+6. **Graph sees the app's own installation.** `check <your sign-in name>` asks Graph whether the app is installed for you, and prints `installed <installation id>`; for someone without it, `not installed`. It only reads: nothing is installed for anyone. `forbidden` means admin consent (step 1.3) is missing; `not installed` for yourself, with the app added, means the manifest's `webApplicationInfo` id is not the app id. Installing the app for people comes with question cards step 3.
+7. **Removing the app is recorded.** Remove the app in Teams: your conversation's `state` becomes `uninstalled_by_user`.
+
+The smoke script runs inside the orchestrator's container, with its environment: save it as `teams_smoke.py` and run, for example, `docker exec -i embry0-orchestrator python - status < teams_smoke.py`. It reads the same configuration and credential the bot does. It writes nothing in embry0, and sends nothing but the test card, to a chat you name: `send` refuses a chat id embry0 does not have, or whose conversation is not active.
+
+<!-- teams-smoke-script: tests/unit/interactive/teams/test_smoke_script.py runs this block -->
+```python
+"""embry0's Teams smoke test (docs/teams.md). Verbs: status | signin | send CHAT | answered CHAT MESSAGE | check USER."""
+
+import asyncio
+import sys
+
+from embry0.interactive.card import Card, CardNote, CardOption
+from embry0.interactive.channel import Address, Delivery
+from embry0.interactive.teams.connector import CONNECTOR_SCOPE, GRAPH_SCOPE
+from embry0.interactive.teams.runtime import open_from_environment
+
+CARD = Card(
+    title="embry0 smoke test",
+    body="embry0 reached you in Teams. Press a button: Teams answers that cards cannot be answered from Teams yet.",
+    options=(CardOption(id="yes", label="Yes", recommended=True), CardOption(id="no", label="No", note="optional")),
+    note=CardNote(label="A note", placeholder="Optional"),
+)
+
+
+async def conversation(opened, ref):
+    row = await opened.conversations.get(ref)
+    if row is None or row["state"] != "active" or not row["conversation_id"]:
+        sys.exit(f"no active conversation {ref!r}: run `status` for the ids embry0 has")
+    return row
+
+
+def address(row):
+    return Address(
+        conversation_ref=row["id"],
+        channel="teams",
+        kind=row["kind"],
+        conversation_id=row["conversation_id"],
+        service_url=row["service_url"],
+        tenant_id=row["tenant_id"],
+    )
+
+
+async def main(verb, *args, opened=None):
+    opened = opened or await open_from_environment()
+    try:
+        if verb == "status":
+            rows = await opened.db.fetch(
+                "SELECT id, kind, state, name, platform_user_id, updated_at FROM chat_conversations"
+                " WHERE channel = 'teams' ORDER BY updated_at DESC"
+            )
+            for row in rows:
+                print(row["id"], row["kind"], row["state"], row["name"] or "-", row["platform_user_id"] or "-")
+        elif verb == "signin":
+            for name, scope in (("connector", CONNECTOR_SCOPE), ("graph", GRAPH_SCOPE)):
+                await opened.teams.tokens.token(scope)
+                print(f"{name}: ok")
+        elif verb == "send":
+            row = await conversation(opened, args[0])
+            delivery = await opened.teams.channel.send(CARD, address(row), card_id="smoke-test", attempt_id="smoke")
+            print("sent; message id", delivery.message_id)
+        elif verb == "answered":
+            row = await conversation(opened, args[0])
+            delivery = Delivery(card_id="smoke-test", address=address(row), message_id=args[1])
+            await opened.teams.channel.update(delivery, CARD, "answered")
+            print("edited")
+        elif verb == "check":
+            installation = await opened.teams.graph.installation_id(args[0])
+            print(f"installed {installation}" if installation else "not installed")
+        else:
+            sys.exit(__doc__)
+    finally:
+        await opened.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(main(*sys.argv[1:]))
+```
+
+## When a request is refused
+
+The endpoint answers a refusal with its status and one reason, `{"error": "<reason>"}`, and logs `teams_request_refused` with it. It never says more, and nothing turns a check off: Microsoft's guidance is that a bot must not offer a way to skip this validation, so `WEBHOOK_DEV_MODE` does not touch it.
+
+| Reason | Status | What it means |
+|---|---|---|
+| `no_token` | 401 | No `Authorization: Bearer` header: not the Bot Connector service. |
+| `signature` | 401 | The token is not signed by a key of the Bot Framework's published set, or with an algorithm its metadata does not list. |
+| `issuer` | 401 | The token is not the Bot Framework's. |
+| `audience` | 401 | The token is for another app: `teams_app_id` is not the app id the Azure Bot uses. |
+| `expired` | 401 | The token expired or is not valid yet, beyond five minutes of clock skew: check the host's clock. |
+| `service_url` | 401 or 403 | The token's `serviceUrl` is not the activity's (401), or the activity's is not a Bot Framework host (403). |
+| `endorsement` | 403 | The signing key is not endorsed for Teams. |
+| `tenant` | 403 | The activity is from another tenant than `teams_tenant_id`. |
+| `conversation` | 403 | The conversation id has characters Teams does not use. |
+| `not_configured` | 403 | `teams_app_id` or `teams_tenant_id` is not set. |
+| `keys_unavailable` | 503 | The Bot Framework's keys could not be read, and none were read before. |
+
+The bot reads the Bot Framework's keys again for a key id it does not know, at most once a minute, and every 24 hours. **Body size.** The endpoint takes a body of at most 1 MiB, far more than an activity, and refuses a larger one (413) before reading it, whatever proxy is in front; a request without a `Content-Length` is refused (411), as on the webhook routes.
+
+**Rate limit.** Behind a tunnel every request seems to come from the tunnel's own address, Microsoft's deliveries and anyone else's alike, so the limit cannot tell senders apart. It counts only the requests the endpoint refuses: a 4xx, such as no token, a bad one, another app or tenant, or a body that is not an activity. Once 120 of those (`WEBHOOK_RATE_LIMIT_PER_MINUTE`) have come in a minute, a request with no bearer token is answered 429 before it is read. A request with a token is always verified, and a verified delivery is never counted, so refused requests cannot crowd out Microsoft's.
+
+## What it does not do yet
+
+- **Send cards by itself, and act on a press.** Card actions, identity mapping and editing in place come with question cards step 3; the tiers come with steps 4 to 6.
+- **Welcome a person.** No welcome message is sent on install, background or not.
+- **Card images.** They come with step 7, with their route on the bot hostname.

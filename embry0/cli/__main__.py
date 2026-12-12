@@ -896,6 +896,19 @@ def cmd_people(args: argparse.Namespace) -> None:
     sys.exit(people.run(args, base_url=base, api_key=_resolve_api_key(args.api_key)))
 
 
+def cmd_teams(args: argparse.Namespace) -> None:
+    """Handle ``embry0 teams manifest`` (spec 2026-12-10, section 7.1).
+
+    A thin client of ``/api/v1/config/integrations`` on the running
+    orchestrator: it writes the Teams app package locally. The exit codes are
+    in :mod:`embry0.cli.exit_codes`.
+    """
+    from embry0.cli import teams
+
+    base = (args.api_url or os.environ.get("EMBRY0_API_URL") or "http://localhost:8200").rstrip("/")
+    sys.exit(teams.run(args, base_url=base, api_key=_resolve_api_key(args.api_key)))
+
+
 def cmd_settings(args: argparse.Namespace) -> None:
     """Handle ``embry0 settings check|diff|apply|set|export|revisions|undo`` (#162).
 
@@ -1167,6 +1180,11 @@ def main() -> None:
 
     add_people_parser(subparsers)
 
+    # teams (spec 2026-12-10)
+    from embry0.cli.teams import add_parser as add_teams_parser
+
+    add_teams_parser(subparsers)
+
     args = parser.parse_args()
 
     commands = {
@@ -1188,6 +1206,7 @@ def main() -> None:
         "settings": cmd_settings,
         "areas": cmd_areas,
         "people": cmd_people,
+        "teams": cmd_teams,
     }
     commands[args.command](args)
 

@@ -171,3 +171,145 @@ run "refuses_access" {
 
   expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
 }
+
+# The Teams bot's messaging endpoint (question cards, spec 2026-12-10, 7.2)
+# is published on a hostname of its own, alone.
+
+run "routes_the_bot_endpoint_alone_on_its_own_hostname" {
+  command = apply
+
+  variables {
+    bot_hostname = "bot.example.com"
+    expose_bot   = true
+  }
+
+  assert {
+    condition = jsonencode(output.ingress) == jsonencode([
+      { hostname = "webhooks.example.com", path = "^/api/v1/webhook$", service = "http://frontend:80" },
+      { hostname = "webhooks.example.com", path = "^/api/v1/webhook/linear$", service = "http://frontend:80" },
+      { hostname = "webhooks.example.com", path = "^/api/v1/webhook/gitlab$", service = "http://frontend:80" },
+      { hostname = "bot.example.com", path = "^/api/v1/teams/messages$", service = "http://frontend:80" },
+      { hostname = null, path = null, service = "http_status:404" },
+    ])
+    error_message = "The bot's hostname does not route exactly the anchored messaging endpoint."
+  }
+
+  assert {
+    condition = (
+      length(cloudflare_dns_record.bot) == 1 &&
+      cloudflare_dns_record.bot[0].name == "bot.example.com" &&
+      cloudflare_dns_record.bot[0].proxied == true &&
+      cloudflare_dns_record.bot[0].content == "${cloudflare_zero_trust_tunnel_cloudflared.this.id}.cfargotunnel.com"
+    )
+    error_message = "The bot's hostname has no proxied CNAME to the tunnel."
+  }
+
+  assert {
+    condition     = output.bot_hostname == "bot.example.com"
+    error_message = "The bot hostname output is not the routed hostname."
+  }
+}
+
+run "routes_no_bot_hostname_unless_asked" {
+  command = plan
+
+  variables {
+    bot_hostname = "bot.example.com"
+  }
+
+  assert {
+    condition     = length(cloudflare_dns_record.bot) == 0 && !contains([for r in output.ingress : r.hostname], "bot.example.com")
+    error_message = "The bot's hostname was routed without expose_bot."
+  }
+}
+
+run "refuses_the_bot_without_a_hostname_of_its_own" {
+  command = plan
+
+  variables {
+    expose_bot = true
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
+}
+
+run "refuses_the_bot_on_the_webhooks_hostname" {
+  command = plan
+
+  variables {
+    bot_hostname = "webhooks.example.com"
+    expose_bot   = true
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
+}
+
+run "refuses_the_bot_on_the_webhooks_hostname_in_other_case" {
+  command = plan
+
+  variables {
+    bot_hostname = "WEBHOOKS.Example.com"
+    expose_bot   = true
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared.this]
+}
+
+run "refuses_a_broader_path_on_the_bot_hostname_in_other_case" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    expose_bot          = true
+    extra_ingress_rules = [{ hostname = "BOT.example.com", path = "^/api/", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
+
+run "refuses_a_broader_path_on_the_bot_hostname" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    expose_bot          = true
+    extra_ingress_rules = [{ hostname = "bot.example.com", path = "^/api/", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
+
+run "refuses_a_webhook_path_on_the_bot_hostname" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    expose_bot          = true
+    extra_ingress_rules = [{ hostname = "bot.example.com", path = "^/api/v1/webhook$", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
+
+run "refuses_the_bot_path_on_the_webhooks_hostname" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    expose_bot          = true
+    extra_ingress_rules = [{ hostname = "webhooks.example.com", path = "^/api/v1/teams/messages$", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
+
+run "refuses_the_bot_path_while_expose_bot_is_off" {
+  command = plan
+
+  variables {
+    bot_hostname        = "bot.example.com"
+    extra_ingress_rules = [{ hostname = "bot.example.com", path = "^/api/v1/teams/messages$", service = "http://frontend:80" }]
+  }
+
+  expect_failures = [cloudflare_zero_trust_tunnel_cloudflared_config.this]
+}
