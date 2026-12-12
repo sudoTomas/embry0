@@ -213,11 +213,11 @@ class SandboxManager:
         # Spec 1A §3.2: private CA for a self-managed GitLab. Public material —
         # it rides the exec command line — but never logged.
         self._gitlab_ca_pem = gitlab_ca_pem
-        # EMB-29: container_ids whose sandbox got DOCKER-USER egress rules —
-        # lets destroy() distinguish "must clean rules" (warn on failure)
-        # from the ordinary no-rules case (quiet best-effort) — each with the
-        # address the rules are keyed on, which a stopped container no longer
-        # reports, so destroy() can still clear them.
+        # EMB-29: container_ids whose sandbox got DOCKER-USER egress rules,
+        # each with the address the rules are keyed on. destroy() clears them
+        # by it after removing the container, which then has no address to
+        # read, and tells "must clean rules" (warn on failure) from the
+        # ordinary no-rules case (quiet best-effort).
         self._egress_enforced: dict[str, str] = {}
         # Spec 2026-09-29 §3.2: the registry picks the forge account. None
         # keeps the pre-registry env path (github_tokens/gitlab_tokens).
@@ -1605,23 +1605,24 @@ class SandboxManager:
         except Exception:
             logger.warning("sandbox_unenroll_threw", container=container, exc_info=True)
 
-        # EMB-29: remove any per-sandbox egress rules BEFORE rm, while the
-        # container's address still resolves. Best-effort.
         self._forge_credentials.pop(container, None)
         self._llm_credentials.pop(container, None)
         self._skill_mounts_by_container.pop(container, None)
         self._release_bearers(container)
+
+        # EMB-29: the egress rules are removed after the container, never
+        # before: a sandbox that still runs keeps them, so it never runs
+        # without them, also when a stop or rm below fails. They are keyed on
+        # the address attach_policy returned. A sandbox this process did not
+        # attach (one created before a restart) has its address read now,
+        # while it may still run: a stopped container has none.
         was_enforced = container in self._egress_enforced
         address = self._egress_enforced.pop(container, None)
-        try:
-            await self._runtime.detach_policy(container, address=address)
-        except Exception:  # noqa: BLE001 — teardown is best-effort, never blocks destroy
-            # Orchestrator-restart orphans lose the in-memory marker; a
-            # clear failure only matters when rules were known to exist.
-            if was_enforced:
-                logger.warning("sandbox_egress_clear_failed", container=container, exc_info=True)
-            else:
-                logger.debug("sandbox_egress_clear_skipped", container=container)
+        if address is None:
+            try:
+                address = await self._runtime.policy_address(container)
+            except Exception:  # noqa: BLE001 — teardown is best-effort, never blocks destroy
+                logger.debug("sandbox_egress_address_unreadable", container=container, exc_info=True)
 
         # run_cmd raises TimeoutError for a hung command, and TimeoutError is
         # not a RuntimeError: caught here too, so a stop that hangs still
@@ -1635,13 +1636,30 @@ class SandboxManager:
         except (RuntimeError, TimeoutError):
             logger.warning("sandbox_stop_failed", container=container)
 
+        removed = False
         try:
             rm_cmd = self._docker.build_rm_cmd(container)
             await self._docker.run_cmd(rm_cmd, gone_ok=True)
+            removed = True
         except ObjectGone:
-            pass
+            removed = True
         except (RuntimeError, TimeoutError):
             logger.warning("sandbox_rm_failed", container=container)
+
+        if address is not None and not removed:
+            # It may still run: its rules stay, and its address with them, for the destroy that removes it.
+            self._egress_enforced[container] = address
+            logger.warning("sandbox_egress_rules_kept", container=container, reason="container not removed")
+        elif address is not None:
+            try:
+                await self._runtime.detach_policy(container, address=address)
+            except Exception:  # noqa: BLE001 — teardown is best-effort, never blocks destroy
+                # Orchestrator-restart orphans lose the in-memory marker; a
+                # clear failure only matters when rules were known to exist.
+                if was_enforced:
+                    logger.warning("sandbox_egress_clear_failed", container=container, exc_info=True)
+                else:
+                    logger.debug("sandbox_egress_clear_skipped", container=container)
 
         logger.info("sandbox_destroyed", container=container)
 

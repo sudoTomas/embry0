@@ -164,14 +164,24 @@ class AgentRuntime(Protocol):
         """
         ...
 
-    async def detach_policy(self, container: str, *, address: str | None = None) -> None:
-        """Remove what ``attach_policy`` put in place for ``container``.
+    async def policy_address(self, container: str) -> str | None:
+        """The address ``attach_policy`` keys ``container``'s policy on, read now.
 
-        ``address`` is what ``attach_policy`` returned for it. A container
-        that is stopped or gone has no address to read any more, so its
-        policy is removed by that one, unless another container holds it now.
-        A container that is gone or never had a policy is not an error;
-        raises when rules that exist cannot be removed.
+        None when it has none: it is not on the internet network, it is
+        stopped, or it is gone. Raises when it cannot be read.
+        """
+        ...
+
+    async def detach_policy(self, container: str, *, address: str | None) -> None:
+        """Remove the policy ``attach_policy`` put in place for ``container`` at ``address``.
+
+        Called once the container is removed, so it never runs without its
+        policy: ``address`` is what ``attach_policy`` returned, or what
+        ``policy_address`` read before the container was stopped. None
+        removes nothing. The policy is left in place when another container
+        holds the address now, since it may then be that container's. Raises
+        when the network cannot be read, leaving the policy in place, and
+        when the removal fails.
         """
         ...
 

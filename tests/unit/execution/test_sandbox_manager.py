@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from embry0.execution.docker_client import ObjectGone
 from embry0.execution.runtime.egress import EgressEnforcer as _REAL_EGRESS_ENFORCER
 from embry0.execution.sandbox_manager import SandboxManager, _sanitize_docker_name_component
 
@@ -74,6 +75,7 @@ def manager() -> SandboxManager:
     docker.build_stop_cmd = MagicMock(return_value=["docker", "stop", "..."])
     docker.build_rm_cmd = MagicMock(return_value=["docker", "rm", "..."])
     docker.build_network_cmd = MagicMock(return_value=["docker", "network", "..."])
+    docker.inspect_network = AsyncMock(return_value={"Containers": {}})
     return SandboxManager(docker=docker, proxy_manager=_make_proxy_manager())
 
 
@@ -974,38 +976,111 @@ async def test_destroy_clears_rules_for_enforced_sandbox(manager: SandboxManager
     fake_enforcer.clear.assert_awaited_once_with("172.20.0.9")
 
 
-@pytest.mark.asyncio
-async def test_destroy_clears_a_stopped_sandboxs_rules_by_the_address_they_were_attached_with(
-    manager: SandboxManager, monkeypatch
-):
-    """A sandbox that stopped before destroy (OOM, killed) keeps its entry for the network but no address, which
-    a Docker 29 CLI prints as "invalid IP". Runs the real EgressEnforcer against a client that answers like it."""
-    from embry0.execution.runtime import egress as egress_mod
+class _ScriptedSandbox:
+    """One sandbox on a docker client that answers like the Docker 29 CLI, with the real EgressEnforcer.
 
-    monkeypatch.setattr(egress_mod, "EgressEnforcer", _REAL_EGRESS_ENFORCER)
-    answer = {"address": "172.20.0.9"}
-    helper_scripts: list[str] = []
+    ``state`` is running, stopped or gone: a stopped container keeps its entry for the network but has no
+    address ("invalid IP"); a gone one is not there. ``events`` records, in order, the stop, the rm, and each
+    helper script that writes rules for an address ("attach <ip>") or clears them ("clear <ip>").
+    """
 
-    async def run_cmd(cmd, *args, **kwargs):
-        if any(".IPAddress" in str(part) for part in cmd):
-            return answer["address"] + "\n"
-        if "NET_ADMIN" in cmd:
-            helper_scripts.append(cmd[-1])
+    def __init__(self, docker: MagicMock, address: str = "172.20.0.9") -> None:
+        self.address = address
+        self.state = "running"
+        self.rm_fails = False
+        self.events: list[str] = []
+        docker._build_base_cmd = MagicMock(return_value=["docker"])
+        docker.run_cmd = AsyncMock(side_effect=self._run_cmd)
+        docker.inspect_network = AsyncMock(return_value={"Containers": {}})
+
+    async def _run_cmd(self, cmd, *args, **kwargs):
+        words = [str(part) for part in cmd] if isinstance(cmd, list) else []
+        if any(".IPAddress" in word for word in words):
+            if self.state == "gone":
+                raise ObjectGone("No such object")
+            return (self.address if self.state == "running" else "invalid IP") + "\n"
+        if "NET_ADMIN" in words:
+            script = words[-1]
+            attached = re.search(r"-I DOCKER-USER 1 -s (\S+) -j", script)
+            cleared = re.search(r"src=(\S+)/32", script)
+            if attached:
+                self.events.append(f"attach {attached.group(1)}")
+            elif cleared:
+                self.events.append(f"clear {cleared.group(1)}")
+            return ""
+        if words[:2] == ["docker", "stop"]:
+            self.events.append("stop")
+            self.state = "stopped" if self.state == "running" else self.state
+            return ""
+        if words[:2] == ["docker", "rm"]:
+            self.events.append("rm")
+            if self.rm_fails:
+                raise RuntimeError("Docker command failed: rm")
+            self.state = "gone"
             return ""
         return "container-abc123"
 
-    manager._docker._build_base_cmd = MagicMock(return_value=["docker"])
-    manager._docker.run_cmd = AsyncMock(side_effect=run_cmd)
-    manager._docker.inspect_network = AsyncMock(return_value={"Containers": {}})
 
-    container_id, _tok = await manager.create(job_id="job-stopped", profile={"extra_networks": ["sandbox-internet"]})
-    assert any("-s 172.20.0.9 " in s for s in helper_scripts), "create did not attach the sandbox's rules"
+@pytest.fixture
+def scripted(manager: SandboxManager, monkeypatch) -> _ScriptedSandbox:
+    from embry0.execution.runtime import egress as egress_mod
 
-    helper_scripts.clear()
-    answer["address"] = "invalid IP"
+    monkeypatch.setattr(egress_mod, "EgressEnforcer", _REAL_EGRESS_ENFORCER)
+    return _ScriptedSandbox(manager._docker)
+
+
+@pytest.mark.asyncio
+async def test_destroy_stops_and_removes_a_sandbox_before_clearing_its_rules(manager, scripted):
+    container_id, _tok = await manager.create(job_id="job-order", profile={"extra_networks": ["sandbox-internet"]})
+    assert scripted.events == ["attach 172.20.0.9"], f"create did not attach the sandbox's rules: {scripted.events}"
+
+    scripted.events.clear()
     await manager.destroy(container_id)
-    assert any("src=172.20.0.9/32" in s for s in helper_scripts), (
-        f"the stopped sandbox's rules at 172.20.0.9 were left behind: {helper_scripts}"
+    assert scripted.events == ["stop", "rm", "clear 172.20.0.9"], (
+        f"the rules must be cleared after the sandbox is stopped and removed, not before: {scripted.events}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_destroy_clears_a_stopped_sandboxs_rules_by_the_address_they_were_attached_with(manager, scripted):
+    """A sandbox that stopped before destroy (OOM, killed) has no address left to read."""
+    container_id, _tok = await manager.create(job_id="job-stopped", profile={"extra_networks": ["sandbox-internet"]})
+    scripted.state = "stopped"
+    scripted.events.clear()
+    await manager.destroy(container_id)
+    assert "clear 172.20.0.9" in scripted.events, (
+        f"the stopped sandbox's rules at 172.20.0.9 were left behind: {scripted.events}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_destroy_keeps_the_rules_of_a_sandbox_it_could_not_remove(manager, scripted):
+    """A sandbox whose rm failed may still run: it keeps its rules, and the next destroy clears them."""
+    container_id, _tok = await manager.create(job_id="job-rm-fails", profile={"extra_networks": ["sandbox-internet"]})
+    scripted.events.clear()
+    scripted.rm_fails = True
+    await manager.destroy(container_id)
+    assert not [e for e in scripted.events if e.startswith("clear")], (
+        f"the rules were cleared although the sandbox was not removed: {scripted.events}"
+    )
+
+    scripted.events.clear()
+    scripted.rm_fails = False
+    await manager.destroy(container_id)
+    assert scripted.events[-1:] == ["clear 172.20.0.9"], (
+        f"the destroy that removed the sandbox did not clear its rules: {scripted.events}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_destroy_reads_an_unattached_sandboxs_address_before_stopping_it(manager, scripted):
+    """A sandbox attached by an earlier orchestrator process: this one never saw its address."""
+    container_id, _tok = await manager.create(job_id="job-restart", profile={"extra_networks": ["sandbox-internet"]})
+    restarted = SandboxManager(docker=manager._docker, proxy_manager=_make_proxy_manager())
+    scripted.events.clear()
+    await restarted.destroy(container_id)
+    assert scripted.events == ["stop", "rm", "clear 172.20.0.9"], (
+        f"the rules of a sandbox this process did not attach must be cleared after it is removed: {scripted.events}"
     )
 
 

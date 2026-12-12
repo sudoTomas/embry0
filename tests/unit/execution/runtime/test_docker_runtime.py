@@ -358,13 +358,11 @@ async def test_attach_policy_refuses_a_sandbox_without_an_internet_address(monke
 
 
 @pytest.mark.asyncio
-async def test_detach_policy_clears_by_address_and_ignores_a_gone_container(monkeypatch) -> None:
-    fake = _enforcer(monkeypatch, {"sbx": "172.20.0.9", "gone": RuntimeError("No such container")})
+async def test_policy_address_reads_the_address_and_takes_a_gone_container_for_none(monkeypatch) -> None:
+    fake = _enforcer(monkeypatch, {"sbx": "172.20.0.9", "gone": ObjectGone("No such container: gone")})
     runtime = DockerRuntime(_client())
-    await runtime.detach_policy("sbx")
-    fake.clear.assert_awaited_once_with("172.20.0.9")
-    await runtime.detach_policy("gone")
-    assert fake.clear.await_count == 1
+    assert await runtime.policy_address("sbx") == "172.20.0.9"
+    assert await runtime.policy_address("gone") is None
     assert fake.container_ip.await_args.kwargs.get("gone_ok") is True, "a teardown expects the container may be gone"
 
 
@@ -383,28 +381,27 @@ def _helper_scripts(client: MagicMock) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_detach_policy_of_a_stopped_container_does_not_raise() -> None:
-    client = _client(_STOPPED, "")  # a second answer, so a clear that should not happen runs and is seen
-    client.inspect_network = AsyncMock(return_value=_network())
+async def test_policy_address_of_a_stopped_container_is_none() -> None:
+    client = _client(_STOPPED)
     try:
-        await DockerRuntime(client).detach_policy("sbx")
+        address = await DockerRuntime(client).policy_address("sbx")
     except Exception as exc:  # noqa: BLE001 - raising at all is the failure
-        pytest.fail(f"detach_policy raised for a stopped container: {exc!r}")
-    assert _helper_scripts(client) == [], "with no address to clear by, nothing may be cleared"
+        pytest.fail(f"reading a stopped container's address raised: {exc!r}")
+    assert address is None, f"a stopped container's inspect answer {address!r} was taken for an address"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("inspect", "connected"),
-    [
-        pytest.param(_STOPPED, {}, id="stopped"),
-        pytest.param(ObjectGone("No such container: sbx"), {}, id="gone"),
-        pytest.param(RuntimeError("daemon timeout"), {"sbx": "172.20.0.9"}, id="unreadable-but-still-connected"),
-    ],
-)
-async def test_detach_policy_clears_by_the_attach_address_when_the_container_has_none(inspect, connected) -> None:
-    client = _client(inspect, "")
-    client.inspect_network = AsyncMock(return_value=_network(**connected))
+async def test_detach_policy_without_an_address_clears_nothing() -> None:
+    client = _client("")
+    client.inspect_network = AsyncMock(return_value=_network())
+    await DockerRuntime(client).detach_policy("sbx", address=None)
+    assert _issued(client) == [], "with no address to clear by, nothing may run"
+
+
+@pytest.mark.asyncio
+async def test_detach_policy_clears_by_the_address_no_container_holds() -> None:
+    client = _client("")
+    client.inspect_network = AsyncMock(return_value=_network(other="172.20.0.4"))
     await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
     scripts = _helper_scripts(client)
     assert len(scripts) == 1 and "src=172.20.0.9/32" in scripts[0], (
@@ -413,13 +410,23 @@ async def test_detach_policy_clears_by_the_attach_address_when_the_container_has
 
 
 @pytest.mark.asyncio
-async def test_detach_policy_leaves_an_address_another_container_holds_now() -> None:
-    """The daemon released the stopped container's address and gave it to another: the rules keyed on it may be
-    that container's now."""
-    client = _client(_STOPPED, "")  # a second answer, so a clear that should not happen runs and is seen
-    client.inspect_network = AsyncMock(return_value=_network(other="172.20.0.9"))
+@pytest.mark.parametrize("holder", ["other", "sbx"])
+async def test_detach_policy_leaves_an_address_a_container_holds_now(holder) -> None:
+    """The daemon gives a released address to the next container on the network: the rules keyed on it may be
+    that container's now. A holder of the container's own name is left alone too: it is not gone."""
+    client = _client("")  # an answer, so a clear that should not happen runs and is seen
+    client.inspect_network = AsyncMock(return_value=_network(**{holder: "172.20.0.9"}))
     await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
     assert _helper_scripts(client) == [], "the rules of the container that holds the address now were cleared"
+
+
+@pytest.mark.asyncio
+async def test_detach_policy_keeps_the_rules_when_the_network_cannot_be_read() -> None:
+    client = _client("")  # an answer, so a clear that should not happen runs and is seen
+    client.inspect_network = AsyncMock(side_effect=RuntimeError("daemon timeout"))
+    with pytest.raises(RuntimeError, match="daemon timeout"):
+        await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
+    assert _helper_scripts(client) == [], "the rules were cleared although no one could tell who holds the address"
 
 
 @pytest.mark.asyncio
@@ -467,8 +474,9 @@ async def test_sandbox_manager_enforces_policy_through_its_runtime() -> None:
     manager = SandboxManager(client, proxy_manager=proxy, runtime=runtime)
     assert await manager.ensure_isolation() == ["172.18.0.2"]
     runtime.ensure_isolation.assert_awaited_once_with(["git-proxy"])
+    runtime.policy_address = AsyncMock(return_value="172.20.0.9")
     await manager.destroy("sbx")
-    runtime.detach_policy.assert_awaited_once_with("sbx", address=None)
+    runtime.detach_policy.assert_awaited_once_with("sbx", address="172.20.0.9")
 
 
 @pytest.mark.asyncio

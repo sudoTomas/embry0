@@ -148,38 +148,32 @@ class DockerRuntime:
                 addresses.append(address)
         return addresses
 
-    async def detach_policy(self, container: str, *, address: str | None = None) -> None:
-        # Before the container is removed: the rules live in the daemon's
-        # DOCKER-USER chain, so removing the container alone would orphan them
-        # (and the address could later be given to another sandbox). A
-        # container that is stopped or gone has no address to read any more,
-        # so its rules are cleared by the one they were attached with.
-        enforcer = _egress.EgressEnforcer(self._client)
+    async def policy_address(self, container: str) -> str | None:
         try:
-            source_ip = await enforcer.container_ip(container, _INTERNET_NETWORK, gone_ok=True)
-        except Exception:  # noqa: BLE001 — already-removed / never-networked containers
-            source_ip = None
-        if source_ip is None and address is not None:
-            source_ip = await self._unless_reassigned(container, address)
-        if source_ip:
-            await enforcer.clear(source_ip)
+            return await _egress.EgressEnforcer(self._client).container_ip(container, _INTERNET_NETWORK, gone_ok=True)
+        except ObjectGone:
+            return None
 
-    async def _unless_reassigned(self, container: str, address: str) -> str | None:
-        """``address``, unless another container on the internet network holds it now: then None.
-
-        The daemon releases a stopped container's address and may have given
-        it to another container since; the rules keyed on it may then be that
-        container's, and clearing them would take its policy away. The network
-        lists only the containers connected to it now, never a stopped one.
-        """
+    async def detach_policy(self, container: str, *, address: str | None) -> None:
+        # The rules live in the daemon's DOCKER-USER chain, keyed on the
+        # address, so removing the container alone would leave them behind.
+        # The daemon gives a released address to the next container that joins
+        # the network, and the rules keyed on it are then that container's, so
+        # they are cleared only when no container holds it. A network that
+        # cannot be read raises, and the rules stay.
+        if address is None:
+            return
         network = await self._client.inspect_network(_INTERNET_NETWORK)
-        for key, endpoint in (network.get("Containers") or {}).items():
-            if container in (key, endpoint.get("Name")):
-                continue
+        for endpoint in (network.get("Containers") or {}).values():
             if str(endpoint.get("IPv4Address") or "").split("/")[0] == address:
-                logger.info("sandbox_egress_clear_skipped_address_reused", container=container, address=address)
-                return None
-        return address
+                logger.info(
+                    "sandbox_egress_clear_skipped_address_reused",
+                    container=container,
+                    address=address,
+                    holder=endpoint.get("Name"),
+                )
+                return
+        await _egress.EgressEnforcer(self._client).clear(address)
 
     async def ensure_isolation(self, proxies: Sequence[str]) -> list[str]:
         return await _isolation.SandboxIsolation(self._client).ensure(proxies)
