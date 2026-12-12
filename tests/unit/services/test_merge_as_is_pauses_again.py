@@ -38,8 +38,9 @@ REFUSED = "GitHub refused it: 422 Validation Failed (No commits between develop 
 def _graph() -> StateGraph:
     """The job paused at ``review_unparseable``, with the issue-to-pr graph's own pause and what follows it.
 
-    The routing after ``max_retries`` and every node it leads to (bar ``retry``, which would run the developer
-    again) are taken from the real issue-to-pr graph, so this graph is wired as production's is.
+    The routing after ``max_retries`` and every node it leads to (bar those that run the job's steps again:
+    ``retry`` and ``developer``, which run the developer, and ``verification_run``, which a verification run's
+    pause continues to) are taken from the real issue-to-pr graph, so this graph is wired as production's is.
     """
     from embry0.workflows.issue_to_pr.graph import IssueToprWorkflow
 
@@ -52,7 +53,7 @@ def _graph() -> StateGraph:
     builder.add_node("max_retries", max_retries_node)
     after: dict[str, str] = {}
     for answer, target in (route.ends or {}).items():
-        if target in (END, "retry"):
+        if target in (END, "retry", "developer", "verification_run"):
             after[answer] = END
         else:
             builder.add_node(target, real.nodes[target].runnable, destinations=real.nodes[target].ends)

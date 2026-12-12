@@ -549,6 +549,8 @@ _STOPPED_BECAUSE_CODES: dict[str, str] = {
     # #182: done_when.on_unmet fail. "Did not pass review or QA" would be
     # wrong: neither ran; the coding runs' own report fell short.
     ErrorCode.DONE_WHEN_UNMET.value: "its coding runs did not meet every item of its done-when list",
+    # Spec 2026-12-10: the verification run, not review or QA, judged it.
+    ErrorCode.VERIFICATION_RUN_FAILED.value: "its verification run did not pass within its fix rounds",
 }
 
 

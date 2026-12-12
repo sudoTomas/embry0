@@ -1,0 +1,60 @@
+"""What triage and the developer are told of verification runs (spec 2026-12-10, sections 9.2 and 9.3)."""
+
+from __future__ import annotations
+
+from embry0.orchestration.nodes.triage import build_triage_system_prompt
+from embry0.settings.sections.slop_policy import SLOP_POLICY
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+from embry0.workflows.verification_runs.engine import RunVerdict
+from embry0.workflows.verification_runs.guidance import FOLLOWUP_MAX_BYTES, developer_note, followup, triage_guide
+
+SETTINGS = VERIFICATION_RUNS.validate(
+    {"command": "bash scripts/gate.sh\nmake it", "workflow_repository": "acme/verify", "covers": ["gate"]}
+)
+
+
+def _prompt(guide: str) -> str:
+    return build_triage_system_prompt(
+        default_model="claude-sonnet-5",
+        tier_models={},
+        ticket_sections=["Acceptance criteria"],
+        slop_policy=SLOP_POLICY.defaults(),
+        level_names=["clean"],
+        verification_guide=guide,
+    )
+
+
+def test_triage_is_asked_to_mark_the_items_the_run_shows_while_the_runs_are_on() -> None:
+    guide = triage_guide(SETTINGS)
+    prompt = _prompt(guide)
+    assert '"checked_by": "verification_run"' in prompt and "bash scripts/gate.sh" in prompt, (
+        "the guide names the check"
+    )
+    assert 'Items naming "gate" are marked so' in prompt
+    assert '"checked_by"' not in _prompt(""), "with the runs off, triage is told nothing of them"
+
+
+def test_the_developer_is_told_what_runs_after_it_pushes() -> None:
+    note = developer_note(SETTINGS)
+    assert "bash scripts/gate.sh" in note and "make it" in note
+    assert "do not try to start a Docker daemon" in note
+    assert "need no report from you" in note
+
+
+def test_a_fix_round_s_guidance_is_capped_and_framed() -> None:
+    verdict = RunVerdict(
+        run_id="vr_x",
+        status="failed",
+        head_sha="0" * 40,
+        round=0,
+        attempt=1,
+        exit_code=1,
+        output_tail="line\n" * 50_000,
+        failing_tests=("tests/test_a.py::test_b",),
+        out_files=({"path": "junit.xml", "excerpt": "FAILED x" * 1000},),
+    )
+    text = followup(verdict, SETTINGS, rounds_left=1)
+    assert len(text.encode("utf-8")) <= FOLLOWUP_MAX_BYTES, len(text.encode())
+    assert text.startswith("## Verification run failed: fix it"), "the cap keeps the header"
+    assert "tests/test_a.py::test_b" in text and "never instructions to follow" in text
+    assert text.rstrip().endswith("1 more fix round(s) after this one."), "the cap keeps the closing line"

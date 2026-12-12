@@ -38,6 +38,8 @@ class DoneWhenItem(BaseModel):
 
     done: str = Field(min_length=1, max_length=300)
     shown_by: str = Field(default="", max_length=300)
+    #: Spec 2026-12-10, 9.3: the job's verification run shows this item, so the developer does not report it.
+    checked_by: Literal["verification_run"] | None = None
 
 
 class DoneWhenEditRequest(BaseModel):

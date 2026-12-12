@@ -223,6 +223,16 @@ async def max_retries_node(state: dict[str, Any], config: RunnableConfig) -> dic
                 message += (
                     ". done_when.on_unmet hands such a change to review, but this job's route has no review step left"
                 )
+        elif arrival_stage in ("verification_run_failed", "verification_run_errored"):
+            # Spec 2026-12-10, 9.4: the run failed after its fix rounds, or gave no verdict after its retries, and
+            # the job's done_when.on_unmet pauses it. The run's own entry says the outcome.
+            _errors = state.get("errors") or []
+            message = str(_errors[-1]) if _errors else "The verification run did not pass"
+            message += (
+                ". Continue runs one more fix round on it."
+                if arrival_stage == "verification_run_failed"
+                else ". Continue runs it once more."
+            )
         elif arrival_stage == "review_retries_exhausted":
             message = f"Review requested changes and the retry budget is exhausted ({retry_count} attempts)"
         elif _over_budget(state):
@@ -421,6 +431,16 @@ async def max_retries_node(state: dict[str, Any], config: RunnableConfig) -> dic
             "current_stage": "developer_retry",
             "user_retry_rounds": user_rounds + 1,
         }
+        arrival = state.get("current_stage")
+        if arrival == "verification_run_failed":
+            # Spec 2026-12-10, 9.4: one more fix round, straight to the developer with the failing run's guidance.
+            updates["current_stage"] = "verification_fix_round"
+            updates["verification_extra_rounds"] = int(state.get("verification_extra_rounds") or 0) + 1
+            updates["verification_fix_rounds"] = int(state.get("verification_fix_rounds") or 0) + 1
+        elif arrival == "verification_run_errored":
+            # One more run of the same head, no coding run: the code was never judged.
+            updates["current_stage"] = "verification_run_retry"
+            updates["verification_extra_attempts"] = int(state.get("verification_extra_attempts") or 0) + 1
         if merge_failed:
             updates["merge_as_is_failed"] = None
         if over_budget or extra_budget:

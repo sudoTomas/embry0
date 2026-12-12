@@ -11,6 +11,10 @@ compares base with head inside the sandbox after review.
 - :mod:`.config`: what a repository's section must say before a run can
   start, the rules that need the repository itself.
 - :mod:`.readiness`: whether a repository's runs could run now, and why not.
+- :mod:`.engine`: one run from its row to its verdict, for the graph's
+  ``verification_run`` node (``embry0.workflows.issue_to_pr.nodes._verification_run``).
+- :mod:`.guidance`: what triage and the developer are told of the runs, and a
+  fix round's guidance from a failed run.
 
 Configured by the settings document's ``verification_runs`` section
 (:mod:`embry0.settings.sections.verification_runs`), whose ``command`` is

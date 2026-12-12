@@ -72,6 +72,7 @@ from embry0.workflows.issue_to_pr.nodes import (
     retry_node,
     review_node,
     triage_node,
+    verification_run_node,
     verify_node,
 )
 from embry0.workflows.issue_to_pr.plan_route import finalize_output_node, plan_route_node
@@ -156,8 +157,17 @@ async def _qa_exhausted_node(state: dict[str, Any]) -> dict[str, Any]:
 
 def _after_max_retries(state: dict[str, Any]) -> str:
     """Where the pause's answer goes: a continue to ``retry``; a "merge as is" without a change request yet to
-    ``deliver_as_is`` (#459); anything else ends the job."""
-    if state.get("current_stage") == "developer_retry":
+    ``deliver_as_is`` (#459); anything else ends the job.
+
+    Spec 2026-12-10, 9.4: a continue from a verification run's pause is one more fix round straight to the
+    developer (a failed run: the review's feedback has nothing to do with it), or one more run with no coding run
+    (a run that gave no verdict)."""
+    stage = state.get("current_stage")
+    if stage == "verification_fix_round":
+        return "developer"
+    if stage == "verification_run_retry":
+        return "verification_run"
+    if stage == "developer_retry":
         return "retry"
     if state.get("merged_as_is") and state.get("current_stage") != "completed":
         return "deliver"
@@ -197,6 +207,24 @@ class IssueToprWorkflow:
                 "review",
                 "max_retries",
                 "ask_user_interrupt",
+                "init_orchestrator",
+                "finalize_output",
+                "generic_agent",
+                # Spec 2026-12-10: a coding run that pushed, while the job's verification runs are on.
+                "verification_run",
+                END,
+            ),
+        )
+        # Spec 2026-12-10, section 4: the job's check its sandbox cannot run, run by embry0 on the head the coding
+        # run pushed. No agent. A failure goes back to the developer as a fix round; the job's done_when.on_unmet
+        # decides once the rounds are spent; a pass goes on to the step the developer would have gone to.
+        builder.add_node(
+            "verification_run",
+            verification_run_node,  # type: ignore[type-var]
+            destinations=(
+                "developer",
+                "max_retries",
+                "review",
                 "init_orchestrator",
                 "finalize_output",
                 "generic_agent",
@@ -342,7 +370,13 @@ class IssueToprWorkflow:
         builder.add_conditional_edges(
             "max_retries",
             _after_max_retries,
-            {"retry": "retry", "deliver": "deliver_as_is", END: END},
+            {
+                "retry": "retry",
+                "deliver": "deliver_as_is",
+                "developer": "developer",
+                "verification_run": "verification_run",
+                END: END,
+            },
         )
 
         checkpointer = config.get("checkpointer") if isinstance(config, dict) else None

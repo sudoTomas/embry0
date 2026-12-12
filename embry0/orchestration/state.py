@@ -506,6 +506,18 @@ class JobState(TypedDict, total=False):
     merge_as_is_failed: Annotated[str | None, FoldingLastValue]
     # #459: True once deliver_as_is_node opened the change request, so the executor does not open it again.
     merge_as_is_delivered: Annotated[bool | None, FoldingLastValue]
+    # Verification runs (spec 2026-12-10, section 10). The latest run's summary (no output: the row holds it); the
+    # fix rounds a failed run has started; the failing run's guidance for the next coding run, cleared once one
+    # read it; the step the developer would have gone to, which the verification_run node goes on to; the extra
+    # fix rounds and runs a person's continue granted (9.4); and whether the job said once that its repository's
+    # runs are off (section 17). MUST stay declared (the merge reducer drops undeclared keys).
+    verification_run: Annotated[dict[str, Any] | None, FoldingLastValue]
+    verification_fix_rounds: Annotated[int, max_value]
+    verification_followup: Annotated[str | None, FoldingLastValue]
+    verification_run_next: Annotated[str | None, FoldingLastValue]
+    verification_extra_rounds: Annotated[int, max_value]
+    verification_extra_attempts: Annotated[int, max_value]
+    verification_off_said: Annotated[bool | None, FoldingLastValue]
     result_summary: Annotated[str | None, FoldingLastValue]
     # RAV-603: typed deliverables collected by finalize_output_node
     # ({type, title, content, url, storage_bucket, storage_key, media_type,

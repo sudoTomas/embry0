@@ -383,6 +383,7 @@ def build_triage_system_prompt(
     slop_policy: SlopPolicySettings,
     level_names: Sequence[str],
     skill_choices: Sequence[str] = (),
+    verification_guide: str = "",
 ) -> str:
     """The triage system prompt for one deployment configuration and one repository's settings.
 
@@ -391,7 +392,10 @@ def build_triage_system_prompt(
     and what a verdict does to the route) and ``level_names`` the
     Slop-O-Meter's level names for its repository. ``skill_choices`` are the
     skills triage may add to the developer (``build_skill_selection``); none
-    leaves the skill selection out. Identical for every job of a repository
+    leaves the skill selection out. ``verification_guide`` is what the
+    done-when guide adds while the repository's verification runs are on
+    (spec 2026-12-10, 9.3; ``verification_runs.guidance.triage_guide``), ""
+    when they are off. Identical for every job of a repository
     while the provider settings, those sections and the developer's row are
     unchanged, so the CLI's prompt caching still covers it (EMB-35).
     """
@@ -401,7 +405,8 @@ def build_triage_system_prompt(
         {
             _SLOP_GUIDE_SLOT: slop_policy.classifier_guide,
             _SLOP_ROUTING_SLOT: build_slop_routing(slop_policy, level_names),
-            _DONE_WHEN_GUIDE_SLOT: done_when_guide(ticket_sections),
+            _DONE_WHEN_GUIDE_SLOT: done_when_guide(ticket_sections)
+            + (f"\n{verification_guide}" if verification_guide else ""),
             _MODEL_GUIDANCE_SLOT: guidance,
             _SKILL_SELECTION_SLOT: build_skill_selection(skill_choices),
         },
