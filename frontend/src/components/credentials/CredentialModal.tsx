@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/Input";
 import { Label } from "@/components/ui/Label";
 import { Overlay } from "@/components/ui/Overlay";
 import { Select } from "@/components/ui/Select";
+import { Textarea } from "@/components/ui/Textarea";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { createFocusTrap } from "@/lib/focus-trap";
 import { ENABLE_ROUTE, isLlmProvider, llmProviderStates, type LlmProviderName } from "@/lib/llmProviders";
@@ -159,6 +160,8 @@ export function CredentialModal({
   catalogueProviders,
 }: CredentialModalProps) {
   const isRotate = modeSpec.mode === "rotate";
+  // A Teams app's secret may be a PEM bundle of a key and its certificate, which runs over several lines.
+  const multilineSecret = modeSpec.mode === "rotate" && modeSpec.credential.kind === "bot_app";
   const containerRef = useRef<HTMLDivElement>(null);
   const aliveRef = useRef(true);
   const pendingRef = useRef(false);
@@ -602,20 +605,39 @@ export function CredentialModal({
 
           <div>
             <Label htmlFor="credential-secret">{isRotate ? "New secret" : "Secret"}</Label>
-            <Input
-              id="credential-secret"
-              type="password"
-              autoComplete="off"
-              value={secret}
-              disabled={pending}
-              onChange={(e) => {
-                setSecret(e.target.value);
-                clearField("secret");
-              }}
-              className="mt-1 font-mono"
-              aria-invalid={fieldErrors.secret ? true : undefined}
-              aria-describedby={fieldErrors.secret ? "credential-secret-error" : undefined}
-            />
+            {multilineSecret ? (
+              <Textarea
+                id="credential-secret"
+                autoComplete="off"
+                spellCheck={false}
+                rows={8}
+                placeholder="The client secret, or the PEM bundle of the private key and its certificate"
+                value={secret}
+                disabled={pending}
+                onChange={(e) => {
+                  setSecret(e.target.value);
+                  clearField("secret");
+                }}
+                className="mt-1 font-mono text-xs"
+                aria-invalid={fieldErrors.secret ? true : undefined}
+                aria-describedby={fieldErrors.secret ? "credential-secret-error" : undefined}
+              />
+            ) : (
+              <Input
+                id="credential-secret"
+                type="password"
+                autoComplete="off"
+                value={secret}
+                disabled={pending}
+                onChange={(e) => {
+                  setSecret(e.target.value);
+                  clearField("secret");
+                }}
+                className="mt-1 font-mono"
+                aria-invalid={fieldErrors.secret ? true : undefined}
+                aria-describedby={fieldErrors.secret ? "credential-secret-error" : undefined}
+              />
+            )}
             {fieldErrors.secret && <FieldAlert id="credential-secret-error">{fieldErrors.secret}</FieldAlert>}
           </div>
 
