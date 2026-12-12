@@ -17,9 +17,10 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
   The handle may name no external id yet: a dispatch a server answers with
   no run id (an older GitHub Enterprise Server's 204) is a run that exists
   and is not found yet.
-- **find** answers the run started for a request, by embry0's run id alone
-  (the run name that carries it, a container's label): its handle with the
-  external id, None while there is none, or :class:`NoVerdict`
+- **find** answers the run started for a request, matched on at least
+  embry0's run id (the run name that carries it, a container's label; a
+  backend may also check more, such as the workflow and its ref): its handle
+  with the external id, None while there is none, or :class:`NoVerdict`
   (``run_ambiguous``) when more than one carries the id. It is how the
   engine finds a run whose start it never saw answered: the 204 fallback,
   or a crash between the dispatch and storing the id on the row.
@@ -30,8 +31,12 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
   Once a run has ended, every later poll answers the same end.
 - **cancel** stops an active run, whose polls then answer
   :class:`Cancelled`, and does nothing to one that has ended. Given a handle
-  with no external id, it finds the run by its run id first, so a run
-  superseded before it was found is not left running.
+  with no external id, it finds the run by its run id first, and stops
+  every run carrying that id when more than one does: run ids are embry0's
+  own, so none of them is another's. It answers whether it stopped any.
+  False is no promise that nothing runs: a dispatched run may not be found
+  yet, so the engine repeats find-then-cancel until the run's deadline
+  passes, and records the row only then.
 - A handle rebuilt from the row's ``id``, ``external_id`` and
   ``external_url`` reads the same run: the engine re-attaches to an active
   run after a deploy or a restart.
@@ -41,7 +46,10 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
   ``output_tail_kib`` KiB of UTF-8, cut by bytes on a character boundary
   (:func:`trim_tail`); an observation refuses a tail over
   :data:`OUTPUT_TAIL_MAX_BYTES`, the most ``verification_runs.output_tail``
-  holds.
+  holds. A backend decodes the bytes a run wrote with ``errors="replace"``:
+  the output is the repository's, any bytes at all, and a lone surrogate
+  that ``surrogateescape`` would leave in the text cannot be encoded, so
+  :func:`trim_tail` raises on it.
 
 What a backend answers is unreviewed: its output tail and details come from
 the repository's code. The engine scrubs every text before it is stored,
@@ -150,7 +158,8 @@ def trim_tail(text: str, max_bytes: int) -> str:
     """The end of ``text``, at most ``max_bytes`` bytes of UTF-8, cut on a character boundary.
 
     A character the cut would split is left out whole, so the tail is always
-    valid UTF-8 and never longer than asked.
+    valid UTF-8 and never longer than asked. Text holding a lone surrogate
+    raises :class:`UnicodeEncodeError`: decode output with ``errors="replace"``.
     """
     if max_bytes < 0:
         raise ValueError("a tail is 0 bytes or more")
@@ -322,7 +331,7 @@ class VerificationBackend(Protocol):
 
     async def poll(self, request: RunRequest, handle: RunHandle) -> Observation: ...
 
-    async def cancel(self, request: RunRequest, handle: RunHandle) -> None: ...
+    async def cancel(self, request: RunRequest, handle: RunHandle) -> bool: ...
 
     async def readiness(self, repo: str, forge: str, settings: VerificationRunsSettings) -> tuple[Check, ...]: ...
 

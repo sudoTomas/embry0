@@ -4,7 +4,8 @@ The engine's tests drive every outcome of spec section 9 through it, with no
 GitHub and no daemon. It keeps the contract of :mod:`.backend` like any
 backend: a run that has ended answers the same end on every poll, a cancel
 of an active run ends it as :class:`~.backend.Cancelled`, and a cancel of an
-ended one changes nothing; a run is found again by its run id alone; and an
+ended one changes nothing, and a cancel answers whether it stopped any; a run
+is found again by its run id alone; and an
 output tail is answered trimmed to the request's ``output_tail_kib``. It is
 never wired into a running deployment.
 
@@ -123,16 +124,23 @@ class FakeBackend:
             run.ended = answer
         return answer
 
-    async def cancel(self, request: RunRequest, handle: RunHandle) -> None:
+    async def cancel(self, request: RunRequest, handle: RunHandle) -> bool:
         self.cancelled.append(handle.run_id)
-        if handle.external_id is None:
-            found = await self.find(request)
-            if not isinstance(found, RunHandle):
-                return
-            handle = found
-        run = self._runs.get(str(handle.external_id))
-        if run is not None and run.ended is None:
-            run.ended = Cancelled()
+        if handle.external_id is not None:
+            targets = [self._runs.get(handle.external_id)]
+        else:
+            # Every run carrying the id: run ids are embry0's own, so two carrying one are both this run's.
+            targets = [run for run in self._runs.values() if run.handle.run_id == handle.run_id]
+        stopped = False
+        for run in targets:
+            if run is not None and run.ended is None:
+                run.ended = Cancelled()
+                stopped = True
+        return stopped
+
+    def handles(self, run_id: str) -> tuple[RunHandle, ...]:
+        """Every run carrying ``run_id``, found, as a test reads them past an ambiguous find."""
+        return tuple(run.handle for run in self._runs.values() if run.handle.run_id == run_id)
 
     async def readiness(self, repo: str, forge: str, settings: VerificationRunsSettings) -> tuple[Check, ...]:
         return self.checks

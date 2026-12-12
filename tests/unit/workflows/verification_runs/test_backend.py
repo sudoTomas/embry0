@@ -132,11 +132,12 @@ async def test_a_cancel_ends_an_active_run_and_leaves_an_ended_one_alone() -> No
     assert isinstance(first, RunHandle) and isinstance(second, RunHandle)
     assert await backend.poll(active, first) == Running()
     assert await backend.poll(ended, second) == TimedOut("slow")
-    await backend.cancel(active, first)
-    await backend.cancel(ended, second)
+    assert await backend.cancel(active, first) is True, "a cancel of an active run says it stopped one"
+    assert await backend.cancel(ended, second) is False, "a cancel of an ended run says it stopped none"
+    assert await backend.cancel(active, first) is False, "a second cancel stops nothing more"
     assert await backend.poll(active, first) == Cancelled(), "a cancelled run never answers the rest of its script"
     assert await backend.poll(ended, second) == TimedOut("slow"), "a cancel does not rewrite a run that has ended"
-    assert backend.cancelled == [active.run_id, ended.run_id]
+    assert backend.cancelled == [active.run_id, ended.run_id, active.run_id]
 
 
 async def test_a_handle_rebuilt_from_the_row_reads_the_same_run() -> None:
@@ -224,7 +225,7 @@ async def test_a_cancel_before_the_run_was_found_finds_it_and_stops_it() -> None
     request = _request()
     dispatched = await backend.start(request)
     assert isinstance(dispatched, RunHandle)
-    await backend.cancel(request, dispatched)
+    assert await backend.cancel(request, dispatched) is True, "a cancel finds a run not found yet, and stops it"
     found = await backend.find(request)
     assert isinstance(found, RunHandle)
     assert await backend.poll(request, found) == Cancelled(), "a superseded run found later is not left running"
@@ -261,3 +262,33 @@ async def test_a_backend_answers_the_tail_its_request_keeps() -> None:
         f"the tail is {len(answer.output_tail.encode())} bytes, over the request's 4 KiB"
     )
     assert answer.output_tail.endswith("é the end") and long_tail.endswith(answer.output_tail), "the end is kept"
+
+
+async def test_a_cancel_of_a_run_not_found_says_it_stopped_none() -> None:
+    """False is the engine's signal to find-then-cancel again until the run's deadline: the run may appear later."""
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    assert await backend.cancel(request, RunHandle(request.run_id)) is False, "nothing carries the id yet"
+    await backend.start(request)
+    assert await backend.cancel(request, RunHandle(request.run_id)) is True, "once it appears, the retry stops it"
+
+
+async def test_a_cancel_stops_every_run_carrying_an_ambiguous_id() -> None:
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    await backend.start(request)
+    backend.plant(request)
+    assert isinstance(await backend.find(request), NoVerdict), "two runs carry the id"
+    assert await backend.cancel(request, RunHandle(request.run_id)) is True
+    runs = backend.handles(request.run_id)
+    assert len(runs) == 2, runs
+    answers = [await backend.poll(request, run) for run in runs]
+    assert answers == [Cancelled(), Cancelled()], f"a run carrying the id was left running: {answers}"
+
+
+def test_a_tail_with_a_lone_surrogate_is_refused_by_trim_tail() -> None:
+    """Output decoded with surrogateescape can hold one; the contract says decode with errors="replace"."""
+    raw = b"ok \xff end"
+    with pytest.raises(UnicodeEncodeError):
+        trim_tail(raw.decode("utf-8", errors="surrogateescape"), 4)
+    assert trim_tail(raw.decode("utf-8", errors="replace"), 4) == " end"
