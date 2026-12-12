@@ -43,5 +43,7 @@ async def get_verification_runs_readiness(full_repo: str, request: Request) -> d
         resolver=state.credential_resolver,
         backends=state.verification_backends,
         read=await scopes_read(request, full_repo),
+        # Section 11: the latest commit status post, kept on the runs' rows.
+        runs=getattr(getattr(state, "verification_runs", None), "repo", None),
     )
     return found.as_dict()

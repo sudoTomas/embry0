@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from embry0.services.credentials.resolver import CredentialMissingError, ResolvedCredential
 from embry0.services.credentials.shown import DEPLOYMENT_CREDENTIAL
 from embry0.settings.sections.verification_runs import VerificationRunsSettings
@@ -133,3 +135,42 @@ async def test_the_credential_is_shown_as_the_reader_reads_its_scope() -> None:
         f"a reader of the repository's bindings alone reads no owner label: {limited}"
     )
     assert SECRET not in str(everyone) and SECRET not in str(limited), "no answer carries the secret"
+
+
+class _Runs:
+    """The runs' table as the status check reads it: the latest commit status post, or none."""
+
+    def __init__(self, latest: dict[str, Any] | None) -> None:
+        self.latest = latest
+        self.asked: list[list[str]] = []
+
+    async def latest_status_post(self, repos: list[str]) -> dict[str, Any] | None:
+        self.asked.append(list(repos))
+        return self.latest
+
+
+@pytest.mark.parametrize(
+    ("latest", "ok"),
+    [
+        (None, True),
+        ({"state": "success", "ok": True, "http_status": 201, "detail": "posted"}, True),
+        ({"state": "pending", "ok": False, "http_status": 403, "detail": "the forge refused the commit status"}, False),
+    ],
+)
+async def test_the_latest_status_post_says_whether_the_forge_credential_may_post(
+    latest: dict[str, Any] | None, ok: bool
+) -> None:
+    """Spec section 11, both backends: a post is the only way to know, so the latest one says."""
+    runs = _Runs(latest)
+    answer = await _ready(_settings(command="make gate", status_context="ci/gate"), runs=runs)
+    assert _names(answer)[-1] == ("status", ok), answer
+    assert answer["ready"] is ok, answer
+    if not ok:
+        assert "refused" in answer["checks"][-1]["detail"]
+    assert runs.asked == [["acme/backend"]]
+
+
+async def test_no_status_context_has_no_status_check() -> None:
+    runs = _Runs({"ok": False, "detail": "refused"})
+    answer = await _ready(_settings(command="make gate"), runs=runs)
+    assert "status" not in [name for name, _ in _names(answer)] and runs.asked == [], answer

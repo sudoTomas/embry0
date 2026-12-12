@@ -1143,6 +1143,7 @@ A check a job's sandbox cannot run, such as a gate that needs Docker, run by emb
 - `configuration`: what the section must say for the repository. `github_workflow` needs a `workflow_repository` of the repository's own owner that is not the repository itself, and a GitHub repository; `local_runner` needs a `runner_image`. `reason` is `not_configured`, `verify_repository_refused` or `forge_unsupported`.
 - `credential` (`github_workflow`): a forge token bound with role `verify` to the repository or its owner ([credentials.md](credentials.md#the-verify-role)), else `no_verify_credential`. `credential` is it, shown as every resolution is.
 - the backend: `backend` with `backend_down` when this process runs no such backend, else the backend's own checks.
+- `status`, when the section names a `status_context`: whether the repository's forge credential may post the commit status, as embry0's latest post for its runs said (a post is the only way to know, so none yet holds). A refused post fails it, with what the credential needs; its `reason` is null, since the runs go on without the status.
 
 The answer is the same with the runs off, so a repository can be made ready before its command turns them on. A repository nobody registered, or one the caller's key does not cover, answers 404.
 

@@ -9,7 +9,10 @@ before it hold:
    for the repository, from its own binding or its owner's;
 3. **backend**: this process runs the section's backend, which then adds
    its own checks (the verify repository and its workflow, or the daemon,
-   its image and the egress self-test).
+   its image and the egress self-test);
+4. **status**, when the section names a ``status_context``: whether the
+   forge credential may post a commit status, as the latest post said (a
+   post is the only way to know; none yet holds until one says otherwise).
 
 The answer is the same whether or not the section has a command, so an
 operator can make a repository ready before turning its runs on;
@@ -115,6 +118,21 @@ async def _backend_checks(
         )
 
 
+async def _status_check(repo: str, runs: Any) -> Check:
+    from embry0.storage.repo_renames import repo_slug_variants
+
+    latest = await runs.latest_status_post(repo_slug_variants(repo))
+    if latest is None:
+        return Check(
+            "status",
+            True,
+            "no commit status posted yet: the first run's post says whether the forge credential may post one",
+        )
+    if latest.get("ok"):
+        return Check("status", True, f"the latest commit status ({latest.get('state')}) was posted")
+    return Check("status", False, str(latest.get("detail") or "the latest commit status was not posted"))
+
+
 async def readiness(
     repo: str,
     forge: str,
@@ -123,9 +141,11 @@ async def readiness(
     resolver: VerifyResolver,
     backends: Backends,
     read: Read,
+    runs: Any = None,
 ) -> Readiness:
     """``repo``'s readiness on ``forge`` under ``settings``, the section as it reads it now, shown to a reader of
-    ``read`` (:func:`embry0.api.resolution_view.scopes_read`)."""
+    ``read`` (:func:`embry0.api.resolution_view.scopes_read`). ``runs`` is the runs' table
+    (``VerificationRunsRepository``), which keeps the latest commit status post; None leaves that check out."""
     enabled = bool(settings.command)
     refusal = configuration_refusal(repo, forge, settings)
     if refusal is not None:
@@ -139,4 +159,7 @@ async def readiness(
         if not check.ok:
             return Readiness(repo, enabled, settings.backend, tuple(found))
     found.extend(await _backend_checks(repo, forge, settings, backends))
+    if settings.status_context and runs is not None and all(check.ok for check in found):
+        # Section 11, both backends: the forge credential's right to post the status, as the latest post said.
+        found.append(await _status_check(repo, runs))
     return Readiness(repo, enabled, settings.backend, tuple(found), credential)
