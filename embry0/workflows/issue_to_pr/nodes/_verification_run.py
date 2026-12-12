@@ -26,8 +26,10 @@ says so once (section 17). Like every node here it self-routes via
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Final
 
 import structlog
 from langchain_core.runnables import RunnableConfig
@@ -39,7 +41,9 @@ from embry0.execution import events, sandbox_git
 from embry0.safety.redaction import job_secret_values
 from embry0.services.job_settings import job_section
 from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
+from embry0.storage.database import StoredValueTooDeep
 from embry0.workflows.issue_to_pr.nodes._common import job_repository
+from embry0.workflows.verification_runs.backend import ErrorReason
 from embry0.workflows.verification_runs.config import configuration_refusal
 from embry0.workflows.verification_runs.engine import RunVerdict, VerificationRunEngine, new_request
 from embry0.workflows.verification_runs.guidance import followup, outcome_words
@@ -83,9 +87,30 @@ async def runs_on(state: dict[str, Any], configurable: dict[str, Any]) -> bool:
     return refusal is None or refusal.reason != "not_configured"
 
 
-async def _pushed_head(state: dict[str, Any], configurable: dict[str, Any]) -> tuple[str | None, str | None]:
-    """``(head, problem)``: the commit the coding run pushed (the sandbox's tip of the job's branch), and why it is
-    not the branch's tip on the forge, or None when it is (spec section 4: the gate's tip read, three tries)."""
+#: How many times the branch's tip is read from the forge before the read counts as failed (spec section 4).
+TIP_READS: Final = 3
+
+
+@dataclass(frozen=True)
+class HeadProblem:
+    """Why the pushed commit cannot be verified: ``head_moved`` when the forge's tip is another commit,
+    ``head_unreadable`` when either tip could not be read."""
+
+    reason: ErrorReason
+    text: str
+
+    def __str__(self) -> str:
+        return self.text
+
+
+def _problem(reason: ErrorReason, text: str) -> HeadProblem:
+    return HeadProblem(reason, text)
+
+
+async def _pushed_head(state: dict[str, Any], configurable: dict[str, Any]) -> tuple[str | None, HeadProblem | None]:
+    """``(head, problem)``: the commit the coding run pushed (the sandbox's tip of the job's branch), and why it
+    cannot be verified, or None when the forge's tip of the branch is that commit, read at the URL embry0 cloned
+    from with up to :data:`TIP_READS` tries (spec section 4)."""
     from embry0.workflows.issue_to_pr.nodes._developer import _PROBE_NO_BRANCH, _branch_tip_command
     from embry0.workflows.issue_to_pr.nodes._verify import _forge_url
     from embry0.workflows.verification.runner import _branch_tip
@@ -95,7 +120,7 @@ async def _pushed_head(state: dict[str, Any], configurable: dict[str, Any]) -> t
     branch = str(state.get("branch_name") or "")
     job_id = str(state.get("job_id") or "")
     if docker is None or not container or not branch:
-        return None, "the job's sandbox or branch is not known"
+        return None, _problem("head_unreadable", "the job's sandbox or branch is not known")
     try:
         local = (
             await sandbox_git.run(
@@ -104,29 +129,46 @@ async def _pushed_head(state: dict[str, Any], configurable: dict[str, Any]) -> t
         ).strip()
     except Exception:  # noqa: BLE001 - an unreadable sandbox is no head
         logger.warning("verification_run_head_unreadable", job_id=job_id, exc_info=True)
-        return None, "the sandbox's tip of the job's branch could not be read"
+        return None, _problem("head_unreadable", "the sandbox's tip of the job's branch could not be read")
     if not local or local == _PROBE_NO_BRANCH or len(local) != 40:
-        return None, "the sandbox has no tip of the job's branch"
+        return None, _problem("head_unreadable", "the sandbox has no tip of the job's branch")
     forge_url = await _forge_url(configurable, job_repository(state), job_id)
     if not forge_url:
-        return local, "the job's repository on the forge is not known"
-    try:
-        listing = await sandbox_git.run_from_forge(
-            docker,
-            str(container),
-            sandbox_git.command("ls-remote", forge_url, f"refs/heads/{branch}"),
-            step=sandbox_git.GitStep.BRANCH_PROBE,
-            timeout=30,
-        )
-    except Exception as exc:  # noqa: BLE001 - a branch the forge would not show is not the pushed head
-        refused = sandbox_git.refusal_of(exc)
-        return local, str(refused) if refused is not None else "the job's branch could not be read from the forge"
-    tip = _branch_tip(listing or "", branch)
-    if tip is None:
-        return local, "the job's branch is not on the forge"
-    if tip != local:
-        return local, f"the branch's tip on the forge is {tip[:12]}, not the pushed {local[:12]}"
-    return local, None
+        return local, _problem("head_unreadable", "the job's repository on the forge is not known")
+    problem = ""
+    for _ in range(TIP_READS):
+        try:
+            listing = await sandbox_git.run_from_forge(
+                docker,
+                str(container),
+                sandbox_git.command("ls-remote", forge_url, f"refs/heads/{branch}"),
+                step=sandbox_git.GitStep.BRANCH_PROBE,
+                timeout=30,
+            )
+        except Exception as exc:  # noqa: BLE001 - read again; a read that never succeeds is no verdict
+            refused = sandbox_git.refusal_of(exc)
+            problem = str(refused) if refused is not None else "the job's branch could not be read from the forge"
+            logger.warning("verification_run_tip_read_failed", job_id=job_id, error=type(exc).__name__)
+            continue
+        tip = _branch_tip(listing or "", branch)
+        if tip is None:
+            return local, _problem("head_moved", "the job's branch is not on the forge")
+        if tip != local:
+            return local, _problem(
+                "head_moved", f"the branch's tip on the forge is {tip[:12]}, not the pushed {local[:12]}"
+            )
+        return local, None
+    return local, _problem("head_unreadable", problem)
+
+
+#: The wait before a run that gave no verdict is run again: doubling from the first, never above the last.
+RETRY_DELAY_SECONDS: Final = 30.0
+RETRY_DELAY_MAX_SECONDS: Final = 300.0
+
+
+def retry_delay(attempt: int) -> float:
+    """The wait after ``attempt`` gave no verdict, before the next one (bounded: D10's retries are few)."""
+    return float(min(RETRY_DELAY_SECONDS * 2.0 ** max(0, attempt - 1), RETRY_DELAY_MAX_SECONDS))
 
 
 def _pr_number(state: dict[str, Any]) -> int | None:
@@ -150,14 +192,39 @@ def _without_row(state: dict[str, Any], *, round: int, attempt: int, reason: str
     )
 
 
-async def _persist_list(configurable: dict[str, Any], job_id: str, listed: dict[str, Any] | None) -> None:
+async def _decide_list(
+    configurable: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    passed: bool,
+    evidence: str,
+    keep_pending: bool = False,
+    on_unmet_review: bool = False,
+) -> dict[str, Any] | None:
+    """The run's verdict on the job's list as it is stored now, by item id: a person may have replaced the list on
+    the job page while the run ran, which a run that wrote back the job's own older copy would undo. Only the items
+    the stored report leaves pending for the run change; a stored list with none (a person's new list) is kept as it
+    is and not written. Without a stored list, the job's own copy is decided."""
+    from embry0.services.done_when import apply_verdict, as_list, current
+
+    job_id = str(state.get("job_id") or "")
     jobs_repo = configurable.get("jobs_repo")
-    if listed is None or jobs_repo is None or not job_id:
-        return
     try:
-        await jobs_repo.update(job_id, done_when=listed)
-    except Exception:  # noqa: BLE001 - the state's copy still drives the job
-        logger.warning("verification_run_list_persist_failed", job_id=job_id, exc_info=True)
+        stored = await current(jobs_repo, job_id, state.get("done_when"))
+    except StoredValueTooDeep:
+        raise  # its list may be anything (#527): never decided on a guess
+    except Exception:  # noqa: BLE001 - the job's own copy serves
+        logger.warning("verification_run_list_read_failed", job_id=job_id, exc_info=True)
+        stored = as_list(state.get("done_when"))
+    decided = apply_verdict(stored, passed=passed, evidence=evidence, keep_pending=keep_pending)
+    if on_unmet_review and decided is not None and isinstance(decided.get("report"), dict):
+        decided = {**decided, "report": {**decided["report"], "on_unmet": "review"}}
+    if decided is not None and decided != stored and jobs_repo is not None and job_id:
+        try:
+            await jobs_repo.update(job_id, done_when=decided)
+        except Exception:  # noqa: BLE001 - the state's copy still drives the job
+            logger.warning("verification_run_list_persist_failed", job_id=job_id, exc_info=True)
+    return decided
 
 
 def _after(settings: VerificationRunsSettings, rounds: int) -> str:
@@ -208,6 +275,10 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
     verdict: RunVerdict | None = None
     for attempt in range(1, attempts + 1):
         head, problem = await _pushed_head(state, configurable)
+        # A problem told as plain text (an older caller's) is a moved head, as before the two were told apart.
+        reason: ErrorReason | None = (
+            problem.reason if isinstance(problem, HeadProblem) else ("head_moved" if problem else None)
+        )
         if engine is None:
             # Production always passes the engine (the app's wiring test): a graph without one runs no check, which
             # must never read as a pass.
@@ -215,7 +286,9 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
                 state, round=round_, attempt=attempt, reason="backend_down", detail="no verification-run engine here"
             )
         elif head is None:
-            verdict = _without_row(state, round=round_, attempt=attempt, reason="head_moved", detail=problem or "")
+            verdict = _without_row(
+                state, round=round_, attempt=attempt, reason=reason or "head_unreadable", detail=str(problem or "")
+            )
         else:
             request = new_request(
                 job_id=job_id,
@@ -227,24 +300,41 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
                 pr_number=_pr_number(state),
                 settings=settings,
             )
-            if refusal is not None:
-                verdict = await engine.no_verdict(
-                    request, round=round_, attempt=attempt, reason=refusal.reason, detail=refusal.detail
+            try:
+                if refusal is not None:
+                    verdict = await engine.no_verdict(
+                        request, round=round_, attempt=attempt, reason=refusal.reason, detail=refusal.detail
+                    )
+                elif reason is not None:
+                    verdict = await engine.no_verdict(
+                        request, round=round_, attempt=attempt, reason=reason, detail=str(problem)
+                    )
+                else:
+                    verdict = await engine.run(
+                        request, round=round_, attempt=attempt, scrub_values=scrub_values, say=say
+                    )
+            except StoredValueTooDeep:
+                raise  # a row embry0 cannot read is no verdict on a guess (#527)
+            except Exception:  # noqa: BLE001 - embry0's own failure (its database) is no verdict, never a crash
+                logger.warning("verification_run_engine_failed", job_id=job_id, attempt=attempt, exc_info=True)
+                if engine.metrics is not None:
+                    engine.metrics.verification_backend_error(backend=settings.backend, reason="engine_error")
+                verdict = _without_row(
+                    state,
+                    round=round_,
+                    attempt=attempt,
+                    reason="engine_error",
+                    detail="embry0 could not record or read the run",
                 )
-            elif problem is not None:
-                verdict = await engine.no_verdict(
-                    request, round=round_, attempt=attempt, reason="head_moved", detail=problem
-                )
-            else:
-                verdict = await engine.run(request, round=round_, attempt=attempt, scrub_values=scrub_values, say=say)
         if verdict.status in ("passed", "failed", "timed_out"):
             break
         if attempt < attempts:
+            delay = retry_delay(attempt)
             say(
-                f"Verification run {verdict.run_id or ''}: {outcome_words(verdict)}; running it again.".replace(
-                    "  ", " "
-                )
+                f"Verification run {verdict.run_id or ''}: {outcome_words(verdict)}; running it again in "
+                f"{int(delay)} s.".replace("  ", " ")
             )
+            await (engine.sleep if engine is not None else asyncio.sleep)(delay)
     assert verdict is not None  # noqa: S101 - one attempt at least
     say(
         f"Verification run {verdict.run_id or ''} {outcome_words(verdict)}"
@@ -252,14 +342,13 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
         + "."
     )
     summary = verdict.summary()
-    from embry0.services.done_when import apply_verdict, as_list
-
-    listed = as_list(state.get("done_when"))
     if verdict.status == "passed":
-        decided = apply_verdict(
-            listed, passed=True, evidence=f"verification run {verdict.run_id} passed on {verdict.head_sha[:12]}"
+        decided = await _decide_list(
+            configurable,
+            state,
+            passed=True,
+            evidence=f"verification run {verdict.run_id} passed on {verdict.head_sha[:12]}",
         )
-        await _persist_list(configurable, job_id, decided)
         return go_on(
             {
                 "verification_run": summary,
@@ -283,7 +372,7 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
                 "current_stage": FIX_ROUND_STAGE,
             },
         )
-    return await _rounds_spent(state, configurable, verdict, settings, listed, go_on=go_on, say=say)
+    return await _rounds_spent(state, configurable, verdict, settings, go_on=go_on, say=say)
 
 
 async def _rounds_spent(
@@ -291,13 +380,11 @@ async def _rounds_spent(
     configurable: dict[str, Any],
     verdict: RunVerdict,
     settings: VerificationRunsSettings,
-    listed: dict[str, Any] | None,
     *,
     go_on: Callable[[dict[str, Any]], Command[str]],
     say: Callable[[str], None],
 ) -> Command[str]:
     """The job's done_when.on_unmet, as it read it at start, for a run that did not pass after its rounds (9.4)."""
-    from embry0.services.done_when import apply_verdict
     from embry0.workflows.issue_to_pr.nodes._done_when import unmet_action
 
     job_id = str(state.get("job_id") or "")
@@ -306,11 +393,17 @@ async def _rounds_spent(
     rounds = int(state.get("verification_fix_rounds") or 0)
     words = outcome_words(verdict)
     evidence = f"verification run {verdict.run_id or '(not started)'} {words}"
-    decided = apply_verdict(listed, passed=False, evidence=evidence)
     action = unmet_action(state)
-    if action == "review" and decided is not None and isinstance(decided.get("report"), dict):
-        decided = {**decided, "report": {**decided["report"], "on_unmet": "review"}}
-    await _persist_list(configurable, job_id, decided)
+    # The items stay pending as well as unmet: a continue from the pause runs the check again, and its verdict
+    # decides them (9.4).
+    decided = await _decide_list(
+        configurable,
+        state,
+        passed=False,
+        evidence=evidence,
+        keep_pending=True,
+        on_unmet_review=action == "review",
+    )
     after = _after(settings, rounds)
     entry = f"The verification run {words}{after}" + (
         f"; failing tests: {', '.join(verdict.failing_tests[:10])}" if verdict.failing_tests else ""

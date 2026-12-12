@@ -574,7 +574,7 @@ async def test_a_stored_list_is_marked_by_the_covers_phrases_while_the_runs_are_
     """Spec 2026-12-10, 9.3: the items naming a covers phrase are the verification run's, marked as the list is
     stored; with the runs off the list is stored as triage gave it."""
     listed = {"items": [{"done": "The Gate passes", "shown_by": "ci"}, {"done": "The cause is written down"}]}
-    section = {"command": "bash gate.sh", "workflow_repository": "o/verify", "covers": ["gate"]}
+    section = {"command": "bash gate.sh", "workflow_repository": "o/verify", "covers": ["gate passes"]}
     on = {**_state(job_kind="code", done_when=listed), "repo": "o/r", "job_settings": {"verification_runs": section}}
     out = await plan_route_node(on, _config(_repo(), _RowJobs()))
     assert [i.get("checked_by") for i in out["done_when"]["items"]] == ["verification_run", None], out["done_when"]

@@ -246,13 +246,34 @@ async def person_list(jobs_repo: Any, job_id: str, fallback: Any) -> dict[str, A
     return found if found is not None and found.get("source") == "person" else None
 
 
-def _names_phrase(text: str, phrase: str) -> bool:
-    """Whether ``text`` contains ``phrase`` at a word boundary on both sides, in any case."""
-    return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text, flags=re.IGNORECASE) is not None
+_ARTICLE = re.compile(r"^(?:the|a|an)\s+")
+_CLAUSES = re.compile(r"[,;:()\[\]]|\s+(?:and|or|—|–|-)\s+")
+
+
+def _normal(text: str) -> str:
+    """``text`` as a covers phrase is compared with it: lower case, one space between words, no leading article,
+    no closing punctuation or quotes."""
+    text = " ".join(str(text or "").lower().split()).strip(" .!?'\"`")
+    return _ARTICLE.sub("", text)
+
+
+def _clauses(text: str) -> set[str]:
+    """``text`` whole, and each clause of it (split at commas, semicolons, colons, brackets, and, or, a dash),
+    normalized."""
+    parts = {_normal(text), *(_normal(part) for part in _CLAUSES.split(str(text or "")))}
+    return {part for part in parts if part}
+
+
+def covered_by(item: Mapping[str, Any], covers: Sequence[str]) -> bool:
+    """Whether ``item`` names one of ``covers`` (spec 2026-12-10, 9.3): its ``done`` or its ``shown_by``, whole or
+    one of its clauses, is the phrase, compared normalized. A phrase that is only a word inside the text is not:
+    ``covers: [tests]`` does not mark "Add tests for the parser", which a run of the check does not show."""
+    phrases = {_normal(phrase) for phrase in covers} - {""}
+    return bool(phrases & (_clauses(item.get("done") or "") | _clauses(item.get("shown_by") or "")))
 
 
 def mark_covered(done_when: Any, covers: Sequence[str]) -> dict[str, Any] | None:
-    """``done_when`` with each item whose ``done`` or ``shown_by`` names one of ``covers`` marked as checked by the
+    """``done_when`` with each item that names one of ``covers`` (:func:`covered_by`) marked as checked by the
     verification run; unchanged when no phrase is given or any item is marked already (triage or a person
     chose).
 
@@ -262,12 +283,7 @@ def mark_covered(done_when: Any, covers: Sequence[str]) -> dict[str, Any] | None
     items = items_of(listed)
     if not listed or not items or not covers or any(i.get("checked_by") for i in items):
         return listed
-    marked = []
-    for item in items:
-        text = f"{item.get('done') or ''}\n{item.get('shown_by') or ''}"
-        if any(_names_phrase(text, phrase) for phrase in covers):
-            item = {**item, "checked_by": CHECKED_BY_RUN}
-        marked.append(item)
+    marked = [{**item, "checked_by": CHECKED_BY_RUN} if covered_by(item, covers) else item for item in items]
     return {**listed, "items": marked}
 
 
@@ -414,11 +430,13 @@ def check_report(done_when: Any, output: str, *, now: datetime | None = None, ve
 PENDING_EVIDENCE = "waits for the verification run"
 
 
-def apply_verdict(done_when: Any, *, passed: bool, evidence: str) -> dict[str, Any] | None:
+def apply_verdict(done_when: Any, *, passed: bool, evidence: str, keep_pending: bool = False) -> dict[str, Any] | None:
     """``done_when`` with the items its report left pending for the verification run decided: met on a passed
     run, with ``evidence``; else unmet, with the outcome as ``evidence`` (spec 2026-12-10, 9.3).
 
-    A list with nothing pending is returned as it is.
+    ``keep_pending``: the items stay pending as well as unmet, for a later run to decide: a pause the job's
+    ``done_when.on_unmet`` made, whose continue runs the check again (9.4). A list with nothing pending is returned
+    as it is.
     """
     listed = dict(done_when) if isinstance(done_when, Mapping) else as_list(done_when)
     report = (listed or {}).get("report")
@@ -434,10 +452,11 @@ def apply_verdict(done_when: Any, *, passed: bool, evidence: str) -> dict[str, A
         for e in entries
         if isinstance(e, Mapping)
     ]
-    unmet = [str(u) for u in report.get("unmet") or ()]
+    # An item the run decides is unmet exactly when the run did not pass: a pass after an earlier failure clears it.
+    unmet = [str(u) for u in report.get("unmet") or () if str(u) not in pending]
     if not passed:
-        unmet += [str(i["id"]) for i in items_of(listed) if str(i["id"]) in pending and str(i["id"]) not in unmet]
-    updated = {k: v for k, v in report.items() if k != "pending_verification"}
+        unmet += [str(i["id"]) for i in items_of(listed) if str(i["id"]) in pending]
+    updated = {k: v for k, v in report.items() if k != "pending_verification" or keep_pending}
     return {**listed, "report": {**updated, "items": decided, "unmet": unmet, "verified_by_run": sorted(pending)}}
 
 

@@ -357,3 +357,147 @@ def test_the_graph_has_the_node_with_the_destinations_the_spec_names() -> None:
         "__end__",
     } <= targets, targets
     assert "verification_run" in {e.target for e in graph.edges if e.source == "developer"}
+
+
+# --- review of #827 ---------------------------------------------------------------------------------------------------
+
+
+def _merged(state: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    merged = {**state, **update}
+    if "errors" in update:
+        merged["errors"] = [*(state.get("errors") or []), *update["errors"]]
+    return merged
+
+
+@pytestmark_db
+async def test_a_pass_after_a_continue_from_a_no_verdict_pause_meets_the_items(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    """9.4: the pause keeps the items the run shows pending, so the run its continue starts decides them."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Running(), NoVerdict("result_disagrees", "x"))
+    engine = _engine(db_with_migrations, backend)
+    state = _state(job_settings={"verification_runs": _section(error_retries=0), "done_when": {"on_unmet": "pause"}})
+    paused = await _run_node(state, engine)
+    assert paused.update["current_stage"] == "verification_run_errored"
+    assert paused.update["done_when"]["report"]["pending_verification"] == ["d2"], "the paused list keeps d2 pending"
+    state = _merged(state, paused.update)
+    with (
+        patch.object(nodes_module, "get_stream_writer", return_value=lambda _: None),
+        patch.object(nodes_module, "interrupt", return_value="continue_retrying"),
+    ):
+        state = _merged(state, await nodes_module.max_retries_node(state, config=None))
+    backend.script(Running(), Exited(0))
+    again = await _run_node(state, engine)
+    report = again.update["done_when"]["report"]
+    d2 = next(i for i in report["items"] if i["id"] == "d2")
+    assert d2["met"] is True and report["unmet"] == [], (d2, report["unmet"])
+
+
+@pytestmark_db
+async def test_a_person_s_edit_while_the_run_runs_is_kept(db_with_migrations: DatabasePool, quiet: None) -> None:
+    """The verdict is applied to the list as it is stored when the run ends, by item id: a person's list written
+    meanwhile is never undone by the job's own older copy."""
+    from embry0.storage.repositories.jobs import JobsRepository
+    from embry0.workflows.issue_to_pr.nodes._verification_run import verification_run_node
+
+    await _job(db_with_migrations)
+    jobs = JobsRepository(db_with_migrations)
+    person = parse_done_when({"items": [{"done": "A person's new finish line"}]}, source="person")
+    backend = FakeBackend()
+    engine = _engine(db_with_migrations, backend)
+    real_poll = backend.poll
+
+    async def poll(request: Any, handle: Any) -> Any:
+        await jobs.update("job-1", done_when=person)
+        return await real_poll(request, handle)
+
+    backend.poll = poll  # type: ignore[method-assign]
+    with patch(
+        "embry0.workflows.issue_to_pr.nodes._verification_run._pushed_head", new=AsyncMock(return_value=(HEAD, None))
+    ):
+        cmd = await verification_run_node(_state(), {"configurable": {"verification_runs": engine, "jobs_repo": jobs}})
+    stored = (await jobs.get("job-1"))["done_when"]
+    assert stored["source"] == "person" and stored["items"][0]["done"] == "A person's new finish line", stored
+    assert cmd.update["done_when"]["source"] == "person", "the job goes on with the person's list"
+
+
+@pytestmark_db
+async def test_a_run_with_no_verdict_is_run_again_after_a_bounded_wait(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    from embry0.workflows.issue_to_pr.nodes._verification_run import RETRY_DELAY_MAX_SECONDS, retry_delay
+
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Running(), NoVerdict("result_disagrees", "x"))
+    engine = _engine(db_with_migrations, backend)
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    engine.sleep = sleep
+    state = _state(job_settings={"verification_runs": _section(error_retries=2), "done_when": {}})
+    await _run_node(state, engine)
+    retry_waits = [w for w in waits if w >= 30]
+    assert retry_waits == [30.0, 60.0], f"two retries, waiting 30 s then 60 s: {waits}"
+    assert retry_delay(10) == RETRY_DELAY_MAX_SECONDS == 300.0, "the wait is bounded"
+
+
+@pytestmark_db
+async def test_embry0_s_own_failure_is_no_verdict_and_never_a_crash(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    await _job(db_with_migrations)
+
+    class Broken:
+        metrics = __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock()
+
+        async def run(self, *args: Any, **kwargs: Any) -> Any:
+            raise ConnectionError("the database is down")
+
+        async def sleep(self, seconds: float) -> None:
+            return None
+
+    engine = Broken()
+    state = _state(job_settings={"verification_runs": _section(error_retries=0), "done_when": {}})
+    cmd = await _run_node(state, engine)
+    assert cmd.update["verification_run"]["reason"] == "engine_error", cmd.update["verification_run"]
+    assert cmd.goto == "max_retries"
+    engine.metrics.verification_backend_error.assert_called_with(backend="github_workflow", reason="engine_error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answers", "reason", "reads"),
+    [
+        (["boom", "boom", "boom"], "head_unreadable", 3),
+        (["boom", "boom", f"{HEAD}\trefs/heads/{_BRANCH}"], None, 3),
+        ([f"{'f' * 40}\trefs/heads/{_BRANCH}"], "head_moved", 1),
+    ],
+)
+async def test_the_forge_tip_is_read_three_times_and_a_failed_read_is_no_moved_head(
+    answers: list[str], reason: str | None, reads: int
+) -> None:
+    from embry0.workflows.issue_to_pr.nodes import _verification_run as node
+
+    asked: list[int] = []
+
+    async def from_forge(*args: Any, **kwargs: Any) -> str:
+        asked.append(1)
+        answer = answers[len(asked) - 1]
+        if answer == "boom":
+            raise ConnectionError("the forge did not answer")
+        return answer
+
+    state = {"sandbox_container_id": "C", "branch_name": _BRANCH, "job_id": "job-1", "repo": "o/r"}
+    with (
+        patch.object(node.sandbox_git, "run", new=AsyncMock(return_value=HEAD + "\n")),
+        patch.object(node.sandbox_git, "run_from_forge", new=from_forge),
+        patch("embry0.workflows.issue_to_pr.nodes._verify._forge_url", new=AsyncMock(return_value="https://x/o/r.git")),
+    ):
+        head, problem = await node._pushed_head(state, {"docker": object()})
+    assert head == HEAD and len(asked) == reads, (head, asked)
+    assert (problem.reason if problem else None) == reason, problem
