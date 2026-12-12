@@ -129,6 +129,14 @@ SAFE_TO_REPEAT = {
         "/merge_requests/{number}')",
     ): "a PUT whose state_event closes the merge request",
     ("embry0/notifications/qa_comment.py", "/issues/comments/"): "a PATCH that sets the comment's body",
+    # Spec 2026-12-10: a verification run's commit status. A commit's status under a context is the latest one posted
+    # there, so the same state posted twice leaves what the commit shows as it was.
+    ("embry0/workflows/verification_runs/statuses.py", "/repos/{repo}/statuses/{sha}"): (
+        "GitHub shows a commit's latest status per context: the same state posted again changes nothing shown"
+    ),
+    ("embry0/workflows/verification_runs/statuses.py", "/projects/{encode_project(repo)}/statuses/{sha}"): (
+        "GitLab keeps one status per name and commit: the same state posted again changes nothing shown"
+    ),
 }
 
 

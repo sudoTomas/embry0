@@ -1,0 +1,386 @@
+"""The commit status a verification run posts (spec 2026-12-10, D4, D17, sections 6, 7.6, 10 and 11).
+
+The engine posts ``pending`` when the run is dispatched and its end when it
+ends, under the section's ``status_context`` and only then, once per state
+(``status_posted`` says what it owes after a restart), linking the run's page
+or the job's. A refused post is kept on the row and counted, and the run goes
+on. A superseded run's head gets ``error`` naming the newer head.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from embry0.storage.database import DatabasePool
+from embry0.workflows.verification_runs.backend import Exited, NoVerdict, Running
+from embry0.workflows.verification_runs.fake import FakeBackend
+from embry0.workflows.verification_runs.statuses import ForgeStatusPoster, StatusPost, state_of
+from tests.unit.workflows.verification_runs.test_engine import (
+    HEAD,
+    OTHER_HEAD,
+    START,
+    _engine,
+    _job,
+    _live,
+    _recorded_never,
+    _request,
+    _rows,
+    _settings,
+    _tick,
+)
+
+pg = pytest.mark.requires_postgres
+
+
+@dataclass
+class Poster:
+    """A forge that takes every status, or refuses them with ``refuse``, and records each."""
+
+    refuse: int | None = None
+    posts: list[dict[str, Any]] = field(default_factory=list)
+
+    async def post(self, **kwargs: Any) -> StatusPost:
+        self.posts.append(kwargs)
+        if self.refuse is not None:
+            return StatusPost(kwargs["state"], ok=False, http_status=self.refuse, detail="the forge refused it")
+        return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
+
+
+def _with_poster(db: DatabasePool, backend: FakeBackend, poster: Poster) -> Any:
+    engine, clock, counted = _engine(db, backend)
+    engine.statuses = poster
+    engine.job_page = lambda job_id: f"https://embry0.example/jobs/{job_id}"
+    counted.posts = []  # type: ignore[attr-defined]
+    counted.verification_status_posted = lambda **kw: counted.posts.append(kw)  # type: ignore[attr-defined]
+    return engine, clock, counted
+
+
+@pg
+async def test_a_run_posts_pending_then_its_end_under_the_context(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    backend.script(Running(), Exited(1, output_tail="--- FAIL: TestPool (0.1s)\n"))
+    engine, _clock, counted = _with_poster(db_with_migrations, backend, poster)
+    await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    assert [p["state"] for p in poster.posts] == ["pending", "failure"], poster.posts
+    assert {p["context"] for p in poster.posts} == {"ci/gate"}, "the context the repository's setting names (D17)"
+    assert all(p["sha"] == HEAD and p["repo"] == "acme/backend" for p in poster.posts)
+    assert "TestPool" in poster.posts[-1]["description"], poster.posts[-1]
+    assert poster.posts[0]["target_url"].startswith("https://fake.invalid/runs/"), "a run's own page is the link"
+    (row,) = await _rows(db_with_migrations)
+    assert row["status_posted"] == "failure" and row["report"]["status_post"]["ok"] is True, row
+    assert counted.posts == [{"forge": "github", "result": "posted"}] * 2
+
+
+@pg
+async def test_no_context_posts_nothing(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    poster = Poster()
+    engine, _clock, _counted = _with_poster(db_with_migrations, FakeBackend(), poster)
+    await engine.run(_request(status_context=""), round=0, attempt=1)
+    assert poster.posts == [], "an empty status_context posts none"
+
+
+@pg
+async def test_a_refused_post_is_kept_and_counted_and_the_run_goes_on(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    poster = Poster(refuse=403)
+    engine, _clock, counted = _with_poster(db_with_migrations, FakeBackend(), poster)
+    verdict = await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    assert verdict.status == "passed", "a status the forge refuses never changes the run's verdict"
+    (row,) = await _rows(db_with_migrations)
+    assert row["status_posted"] is None, "nothing was posted, so nothing is owed as posted"
+    assert row["report"]["status_post"]["ok"] is False and row["report"]["status_post"]["http_status"] == 403
+    assert counted.posts[-1] == {"forge": "github", "result": "refused"}
+
+
+@pg
+async def test_a_run_with_no_page_of_its_own_links_the_job(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    poster = Poster()
+    engine, _clock, _counted = _with_poster(db_with_migrations, FakeBackend(), poster)
+    await engine.no_verdict(
+        _request(status_context="ci/gate"), round=0, attempt=1, reason="head_moved", detail="the branch moved"
+    )
+    assert poster.posts[-1]["state"] == "error" and poster.posts[-1]["target_url"].endswith("/jobs/job-1"), poster.posts
+    assert "head_moved" in poster.posts[-1]["description"]
+
+
+@pg
+async def test_a_superseded_run_s_head_says_which_head_superseded_it(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    poster = Poster()
+    backend = FakeBackend()
+    older = _request("job-1", status_context="ci/gate")
+    engine, _clock, _counted = _with_poster(db, backend, poster)
+    backend.script(*([Running()] * 50), Exited(0), run_id=older.run_id)
+    await engine._insert(older, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(
+        older.run_id,
+        {
+            "request": {
+                "repo": older.repo,
+                "forge": "github",
+                "settings": _settings(status_context="ci/gate").model_dump(mode="json"),
+            }
+        },
+    )
+    handle = await backend.start(older)
+    await engine.repo.dispatched(older.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    await engine.run(_request("job-2", head=OTHER_HEAD, status_context="ci/gate"), round=0, attempt=1)
+    await engine.settle()  # the older run's stop goes on in the background, and posts its end when it ends
+    on_older = [p for p in poster.posts if p["sha"] == HEAD]
+    assert on_older and on_older[-1]["state"] == "error", poster.posts
+    assert on_older[-1]["description"] == f"superseded by {OTHER_HEAD[:12]}", on_older[-1]
+
+
+@pg
+async def test_a_waiter_that_reattaches_posts_only_what_it_still_owes(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    request = _request(status_context="ci/gate")
+    engine, _clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(request.run_id, {"request": {"repo": request.repo, "forge": "github"}})
+    handle = await backend.start(request)
+    await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    await engine.repo.status_posted(request.run_id, "pending")
+    await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    assert [p["state"] for p in poster.posts] == ["success"], (
+        "pending was posted before the restart; only the end is owed"
+    )
+
+
+@pg
+async def test_a_post_made_at_once_with_the_run_s_end_never_lands_after_it(db_with_migrations: DatabasePool) -> None:
+    """Run A's pending post is slow at the forge when job B's start supersedes A and A's stop records its end. The
+    stop's post waits for A's, then reads A's row, so the head's last status is A's end: never a pending that
+    landed after it. No run's status lock outlives its posts."""
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    released, holding = asyncio.Event(), asyncio.Event()
+
+    @dataclass
+    class SlowFirst(Poster):
+        async def post(self, **kwargs: Any) -> StatusPost:
+            if kwargs["sha"] == HEAD and kwargs["state"] == "pending" and not holding.is_set():
+                holding.set()
+                await released.wait()  # A's pending post, slow at the forge
+            return await super().post(**kwargs)
+
+    poster = SlowFirst()
+    backend = FakeBackend()
+    engine, _clock, _counted = _with_poster(db, backend, poster)
+    engine.sleep = _tick
+    a = _request("job-1", status_context="ci/gate")
+    b = _request("job-2", head=OTHER_HEAD, status_context="ci/gate")
+    backend.script(*([Running()] * 50000), Exited(0), run_id=a.run_id)
+    backend.script(Running(), Exited(0), run_id=b.run_id)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await asyncio.wait_for(holding.wait(), 10)
+    await asyncio.wait_for(engine.run(b, round=0, attempt=1), 10)
+    while ((await engine.repo.get(a.run_id)) or {}).get("status") != "superseded":
+        await asyncio.sleep(0.005)  # A's stop has recorded its end, and its post waits for A's pending one
+    released.set()
+    await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    on_a = [p["state"] for p in poster.posts if p["sha"] == HEAD]
+    assert on_a == ["pending", "error"], f"A's head shows {on_a[-1:]} last, its run superseded: {on_a}"
+    assert engine._status_locks == {}, f"status locks left behind: {list(engine._status_locks)}"
+
+
+@pg
+async def test_a_run_found_ended_after_a_restart_posts_the_end_it_still_owes(db_with_migrations: DatabasePool) -> None:
+    """A restart came between a run's end and its post: the job's replay of the attempt finds the run ended and
+    posts its end, once."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    request = _request(status_context="ci/gate")
+    engine, _clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    await engine._insert(request, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    handle = await backend.start(request)
+    await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    await engine.repo.status_posted(request.run_id, "pending")
+    assert await engine.repo.finish(request.run_id, status="passed", exit_code=0, finished_at=START)
+    first = await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    again = await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    assert (first.status, again.status) == ("passed", "passed")
+    assert [p["state"] for p in poster.posts] == ["success"], f"the end it owed, once: {poster.posts}"
+
+
+@pg
+async def test_a_refused_start_posts_its_end_and_leaves_the_run_it_gave_back_pending(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B's start supersedes job A's live run and is refused: B's head gets ``error`` with the reason, and A, given
+    back, keeps its ``pending`` until its own end."""
+    db = db_with_migrations
+    await _job(db, "job-1")
+    await _job(db, "job-2")
+    poster = Poster()
+    backend = FakeBackend()
+    engine, _clock, _counted = _with_poster(db, backend, poster)
+    engine.sleep = _tick
+    a = _request("job-1", status_context="ci/gate")
+    b = _request("job-2", head=OTHER_HEAD, status_context="ci/gate")
+    backend.script(*([Running()] * 50000), Exited(0), run_id=a.run_id)
+    real_start = backend.start
+
+    async def start(request: Any) -> Any:
+        if request.run_id == b.run_id:
+            return NoVerdict("backend_down", "the backend refused the start")
+        return await real_start(request)
+
+    backend.start = start  # type: ignore[method-assign]
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    while not [p for p in poster.posts if p["sha"] == HEAD]:
+        await asyncio.sleep(0.005)
+    verdict = await asyncio.wait_for(engine.run(b, round=0, attempt=1), 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    a_waiting = not a_task.done()
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    on_b = [(p["state"], p["description"]) for p in poster.posts if p["sha"] == OTHER_HEAD]
+    on_a = [p["state"] for p in poster.posts if p["sha"] == HEAD]
+    assert verdict.status == "error" and a_waiting
+    assert on_b == [("error", "the verification run gave no verdict (backend_down)")], on_b
+    assert on_a == ["pending"], f"A was given back and still runs, yet its head got {on_a}"
+
+
+@pg
+@pytest.mark.parametrize("ends", ["no_verdict", "cancelled"])
+async def test_a_run_that_ended_before_its_backend_was_asked_posts_its_end(
+    db_with_migrations: DatabasePool, ends: str
+) -> None:
+    """A run recorded with no verdict before any backend was asked (the head moved), or a start cancelled before its
+    backend was asked: its head gets ``error`` saying so, as any run's end."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    engine, _clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    engine.sleep = _tick
+    request = _request(status_context="ci/gate")
+    if ends == "no_verdict":
+        await engine.no_verdict(request, round=0, attempt=1, reason="head_moved", detail="the branch moved on")
+        want = "the verification run gave no verdict (head_moved)"
+    else:
+        recording = _recorded_never(engine, request, fails=False)
+        task = asyncio.create_task(engine.run(request, round=0, attempt=1))
+        await recording.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(engine.settle(), 10)
+        want = "the verification run was cancelled"
+    assert [(p["state"], p["description"]) for p in poster.posts] == [("error", want)], poster.posts
+
+
+@pg
+async def test_a_post_that_cannot_be_recorded_never_fails_the_run(db_with_migrations: DatabasePool) -> None:
+    """The forge took the status, but embry0 could not write that down: the run still gives its verdict, and the
+    next post (here its end) is made as owed."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    engine, _clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    backend.script(Running(), Exited(0))
+
+    async def status_posted(run_id: str, state: str) -> None:
+        raise ConnectionError("the database went away")
+
+    engine.repo.status_posted = status_posted  # type: ignore[method-assign]
+    verdict = await asyncio.wait_for(engine.run(_request(status_context="ci/gate"), round=0, attempt=1), 10)
+    assert verdict.status == "passed", verdict
+    assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [
+        ("passed", "success"),
+        ("failed", "failure"),
+        ("timed_out", "failure"),
+        ("error", "error"),
+        ("running", "pending"),
+    ],
+)
+def test_each_status_posts_the_state_that_says_it(status: str, state: str) -> None:
+    assert state_of(status) == state
+
+
+# --- the production poster ------------------------------------------------------------------------------------------
+
+
+class _Response:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class _Client:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def post(self, path: str, **kwargs: Any) -> _Response:
+        self.calls.append(("POST", path, kwargs))
+        return _Response(self.status_code)
+
+    async def request(self, method: str, path: str, **kwargs: Any) -> _Response:
+        self.calls.append((method, path, kwargs))
+        return _Response(self.status_code)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "ok", "refused"),
+    [(201, True, False), (401, False, True), (403, False, True), (404, False, True), (500, False, False)],
+)
+async def test_github_statuses_are_posted_with_the_repository_s_forge_credential(
+    code: int, ok: bool, refused: bool
+) -> None:
+    client = _Client(code)
+    access = type("Access", (), {"github_token": "", "config": None, "credential_resolver": object()})()
+    with patch("embry0.execution.github_client.GitHubClient", return_value=client) as made:
+        post = await ForgeStatusPoster(access).post(
+            repo="acme/backend",
+            forge="github",
+            sha=HEAD,
+            state="failure",
+            context="ci/gate",
+            description="x" * 400,
+            target_url="https://run",
+        )
+    assert made.call_args.kwargs["credential_resolver"] is access.credential_resolver, "the repository's credential"
+    method, path, kwargs = client.calls[0]
+    assert (method, path) == ("POST", f"/repos/acme/backend/statuses/{HEAD}")
+    assert kwargs["json"]["state"] == "failure" and kwargs["json"]["context"] == "ci/gate"
+    assert len(kwargs["json"]["description"]) <= 140, "GitHub keeps 140 characters of a description"
+    assert (post.ok, post.refused) == (ok, refused), post
+    if refused:
+        assert "Commit statuses: write" in post.detail
+
+
+@pytest.mark.asyncio
+async def test_gitlab_statuses_use_its_own_states_and_path() -> None:
+    client = _Client(201)
+    access = type("Access", (), {"github_token": "", "config": object(), "credential_resolver": object()})()
+    with patch("embry0.execution.gitlab_client.make_gitlab_client", return_value=client):
+        post = await ForgeStatusPoster(access).post(
+            repo="group/app", forge="gitlab", sha=HEAD, state="error", context="ci/gate", description="d", target_url=""
+        )
+    method, path, kwargs = client.calls[0]
+    assert (method, path) == ("POST", f"/projects/group%2Fapp/statuses/{HEAD}"), path
+    assert kwargs["json"] == {"state": "failed", "name": "ci/gate", "description": "d"}, kwargs["json"]
+    assert post.ok

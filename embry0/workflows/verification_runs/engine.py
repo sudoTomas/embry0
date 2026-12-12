@@ -40,7 +40,8 @@ cancel, or a run its job no longer waits on (:meth:`VerificationRunEngine.reconc
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
@@ -75,6 +76,7 @@ from embry0.workflows.verification_runs.backend import (
     new_run_id,
     trim_tail,
 )
+from embry0.workflows.verification_runs.statuses import StatusPoster, StatusState, state_of
 
 logger = structlog.get_logger(__name__)
 
@@ -93,6 +95,8 @@ ENDED_JOB_STATUSES: Final = tuple(sorted(str(s) for s in TERMINAL_JOB_STATUSES))
 
 class RunMetrics(Protocol):
     """What the engine counts (``LoopMetrics``)."""
+
+    def verification_status_posted(self, *, forge: str, result: str) -> None: ...
 
     def verification_run_started(self, *, backend: str, queue_seconds: float) -> None: ...
 
@@ -289,6 +293,12 @@ class VerificationRunEngine:
     #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
     #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
+    #: Posts the commit status under the section's ``status_context`` (spec D4, section 11); None posts none.
+    statuses: StatusPoster | None = None
+    #: The job's page on the dashboard, the link of a status whose run has no page of its own; "" for none.
+    job_page: Callable[[str], str] = lambda _job_id: ""
+    #: Each run's status lock, while a post holds or waits for it (:meth:`_status_lock`).
+    _status_locks: dict[str, tuple[asyncio.Lock, list[int]]] = field(default_factory=dict)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -378,6 +388,7 @@ class VerificationRunEngine:
                 self._starting.discard(request.run_id)
         say(f"Verification run {request.run_id}: dispatched to {settings.backend} for {request.head_sha[:12]}.")
         row = await self.repo.get(request.run_id) or row
+        await self._post_status(request, request.run_id)
         return await self._wait(request, row, known, say)
 
     async def no_verdict(
@@ -417,6 +428,8 @@ class VerificationRunEngine:
         (section 17). A run stopping for a newer run whose start this process is still asking for is waited on as
         an active one: a refused start gives it back."""
         request = _with_id(request, str(found["id"]))
+        # Whatever the row says it still owes: a restart may have come between a state and its post.
+        await self._post_status(request, request.run_id)
         if found["status"] in ACTIVE_STATUSES or self._newer_start_in_flight(found):
             return await self._wait(request, found, known, say)
         if found["status"] == STOPPING:
@@ -475,6 +488,7 @@ class VerificationRunEngine:
                 self._spawn_stop(old_request, old_row)
         current = await self.repo.get(request.run_id) or row
         self._count(request.settings.backend, "error", refusal.reason, current)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended",
             run_id=request.run_id,
@@ -537,7 +551,7 @@ class VerificationRunEngine:
         ``cancelled``, whether it superseded any or none: it ran nothing, so it is never left queued for a stop or a
         replay to wait on. The ids given back; none when that cannot be written either (the caller stops them)."""
         try:
-            return await self.repo.end_unstarted(
+            restored = await self.repo.end_unstarted(
                 request.run_id,
                 reason=None if cancelled else "engine_error",
                 status="cancelled" if cancelled else "error",
@@ -558,6 +572,8 @@ class VerificationRunEngine:
         except Exception:  # noqa: BLE001 - the caller stops them instead
             logger.warning("verification_run_give_back_failed", run_id=request.run_id, exc_info=True)
             return []
+        await self._post_status(request, request.run_id)
+        return restored
 
     async def _ended_unasked(
         self,
@@ -574,6 +590,7 @@ class VerificationRunEngine:
         )
         row = await self.repo.get(request.run_id) or {}
         self._count(request.settings.backend, "error", reason, row)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended", run_id=request.run_id, job_id=request.job_id, status="error", reason=reason
         )
@@ -784,6 +801,7 @@ class VerificationRunEngine:
             if ended:
                 self._count(str(row["backend"]), ending.status, ending.reason, row)
                 logger.info("verification_run_stopped", run_id=run_id, status=ending.status, seen_ended=seen)
+                await self._post_status(request, run_id)
         except StoredValueTooDeep:
             raise  # a row embry0 cannot read is never stopped on a guess (#527)
         except Exception:  # noqa: BLE001 - the reconcile resumes what is left
@@ -958,6 +976,7 @@ class VerificationRunEngine:
             # Another writer ended it, or asked it to stop, first (a supersede, a cancel): its record is the run's.
             return self._verdict_of(current or row)
         self._count(request.settings.backend, status, reason, current or row)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended",
             run_id=request.run_id,
@@ -968,6 +987,59 @@ class VerificationRunEngine:
             exit_code=exit_code,
         )
         return self._verdict_of(current or row)
+
+    async def _post_status(self, request: RunRequest, run_id: str) -> None:
+        """Post on the run's head, under the section's ``status_context``, the state its row records now: ``pending``
+        while it is active or stopping, its end's once it has ended (spec D4, section 11). The row is read under a
+        lock of the run's own, so posts made at once (a dispatch, a stop's end) land in order and the last one
+        posted is the row's latest; a state the row says was posted already is not posted again. A post the forge
+        refuses is kept on the row and counted, and nothing here fails the run (spec section 6)."""
+        context = request.settings.status_context
+        if self.statuses is None or not context:
+            return
+        try:
+            async with self._status_lock(run_id):
+                row = await self.repo.get(run_id)
+                if row is None:
+                    return
+                state = state_of(str(row["status"]))
+                if row.get("status_posted") == state:
+                    return
+                posted = await self.statuses.post(
+                    repo=request.repo,
+                    forge=request.forge,
+                    sha=str(row.get("head_sha") or request.head_sha),
+                    state=state,
+                    context=context,
+                    description=_status_words(row, state),
+                    target_url=str(row.get("external_url") or "") or self.job_page(request.job_id),
+                )
+                if posted.ok:
+                    await self.repo.status_posted(run_id, state)
+                await self.repo.note(run_id, {"status_post": posted.as_record(context=context, at=self.now())})
+            if self.metrics is not None:
+                self.metrics.verification_status_posted(
+                    forge=request.forge, result="posted" if posted.ok else ("refused" if posted.refused else "failed")
+                )
+        except StoredValueTooDeep:
+            raise  # a row embry0 cannot read is never posted on a guess (#527)
+        except Exception:  # noqa: BLE001 - a status that could not be posted or recorded never fails the run
+            logger.warning("verification_status_post_unrecorded", run_id=run_id, exc_info=True)
+
+    @asynccontextmanager
+    async def _status_lock(self, run_id: str) -> AsyncIterator[None]:
+        """The run's own status lock, held while one post reads its row and posts; dropped once nobody holds or
+        waits for it."""
+        entry = self._status_locks.setdefault(run_id, (asyncio.Lock(), [0]))
+        lock, users = entry
+        users[0] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            users[0] -= 1
+            if not users[0]:
+                self._status_locks.pop(run_id, None)
 
     def _count(self, backend: str, status: str, reason: str | None, row: Mapping[str, Any]) -> None:
         if self.metrics is None:
@@ -1020,6 +1092,28 @@ def _was(row: Mapping[str, Any]) -> str:
     report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
     kept = (report or {}).get("stopping")
     return str(kept.get("was") or "") if isinstance(kept, Mapping) else ""
+
+
+def _status_words(row: Mapping[str, Any], state: StatusState) -> str:
+    """A commit status's description: what the run is doing, or how it ended, in a few words."""
+    status = str(row.get("status") or "")
+    if state == "pending":
+        return "embry0 is running the verification run on this commit"
+    if status == "passed":
+        return "the verification run passed"
+    if status == "failed":
+        tests = row.get("failing_tests") if isinstance(row.get("failing_tests"), list) else []
+        named = f": {', '.join(str(t) for t in tests[:3])}" if tests else ""
+        return f"the verification run failed with exit code {row.get('exit_code')}{named}"
+    if status == "timed_out":
+        return "the verification run timed out"
+    report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+    if status == "superseded":
+        sha = str((report or {}).get("superseded_on") or "")[:12]
+        return f"superseded by {sha}" if sha else "superseded by a newer run of the branch"
+    if status == "cancelled":
+        return "the verification run was cancelled"
+    return f"the verification run gave no verdict ({row.get('reason') or 'error'})"
 
 
 def _with_id(request: RunRequest, run_id: str) -> RunRequest:

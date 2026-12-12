@@ -516,6 +516,17 @@ class LoopMetrics:
             ["backend"],
             registry=r,
         )
+        self._verification_status_posts = Counter(
+            "embry0_verification_status_posts_total",
+            "Commit statuses embry0 posted for verification runs, by forge and result (posted; refused: the forge "
+            "said 401, 403 or 404, so the repository's forge credential cannot post them; failed: any other answer, "
+            "or none).",
+            ["forge", "result"],
+            registry=r,
+        )
+        for forge in ("github", "gitlab"):
+            for result in ("posted", "refused", "failed"):
+                self._verification_status_posts.labels(forge=forge, result=result)
         from embry0.workflows.verification_runs.backend import BACKENDS, ENDED_STATUSES, ErrorReason
 
         for backend in BACKENDS:
@@ -568,6 +579,13 @@ class LoopMetrics:
         known: tuple[str, ...] = ErrorReason.__args__  # type: ignore[attr-defined]
         self._verification_backend_errors.labels(
             backend=_verification_backend(backend), reason=_one_of(reason, known, other="backend_down")
+        ).inc()
+
+    @_never_raises
+    def verification_status_posted(self, *, forge: str, result: str) -> None:
+        self._verification_status_posts.labels(
+            forge=_one_of(forge, ("github", "gitlab"), other="github"),
+            result=_one_of(result, ("posted", "refused", "failed"), other="failed"),
         ).inc()
 
     @_never_raises

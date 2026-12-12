@@ -304,6 +304,7 @@ The rules and their `promtool` tests are in `infra/prometheus/run-meter.rules*.y
 | `embry0_verification_run_seconds` | histogram | `backend`, `outcome`; buckets from 1 minute to 6 hours |
 | `embry0_verification_queue_seconds` | histogram | `backend` |
 | `embry0_verification_backend_errors_total` | counter | `backend`, `reason` (the closed set of `ErrorReason`) |
+| `embry0_verification_status_posts_total` | counter | `forge` (`github`, `gitlab`), `result` (`posted`, `refused`, `failed`) |
 | `embry0_verification_runs_active` | gauge | `backend`, `state` (`queued`, `running`) |
 | `embry0_verification_runs_overdue` | gauge | `backend` |
 | `embry0_verification_backend_in_use` | gauge | `backend` |
@@ -312,7 +313,10 @@ The rules and their `promtool` tests are in `infra/prometheus/run-meter.rules*.y
 The runs embry0 runs on a job's pushed head (the glossary's "Verification
 run"). The counters and histograms move when a run starts and ends; the
 counters are seeded 0 for every backend and outcome or reason when the process
-starts. The gauges come from Postgres through the snapshot (source
+starts. `embry0_verification_status_posts_total` counts the commit statuses
+embry0 posts for the runs: `refused` is a 401, 403 or 404 from the forge (the
+repository's forge credential cannot post statuses, which the readiness check
+says too). The gauges come from Postgres through the snapshot (source
 `verification_runs`): the active runs, those still active 15 minutes past
 their deadline, the backends a registered repository's effective section uses,
 and the backends this process runs (a backend's health probe joins this with

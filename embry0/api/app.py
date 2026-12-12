@@ -970,6 +970,26 @@ async def _init_app_state(
         from embry0.services.credentials.health import CredentialHealth
 
         app.state.credential_health = CredentialHealth(app.state.credentials_repo, app.state.config)
+    # Spec 2026-12-10, D4 and section 11: the engine posts each run's commit status with the repository's own forge
+    # credential, linking a run with no page of its own to its job's page on the dashboard.
+    engine = app.state.verification_runs
+    if getattr(engine, "statuses", None) is None:
+        from urllib.parse import quote
+
+        from embry0.services.unfinished_note import ForgeAccess
+        from embry0.workflows.verification_runs.statuses import ForgeStatusPoster
+
+        engine.statuses = ForgeStatusPoster(
+            ForgeAccess(
+                github_token=github_token or "",
+                config=app.state.config,
+                credential_resolver=app.state.credential_resolver,
+            )
+        )
+        dashboard = str(getattr(app.state.config, "dashboard_public_url", "") or "").strip().rstrip("/")
+        engine.job_page = (
+            (lambda job_id: f"{dashboard}/jobs/{quote(job_id, safe='')}") if dashboard else (lambda _job_id: "")
+        )
 
     # RAV-1251: repo registry + DB-backed QA config. Spec 1A §3.8: the
     # registry's fallback forge is config-driven — DEFAULT_FORGE="" makes

@@ -348,6 +348,25 @@ class VerificationRunsRepository:
         )
         return result.endswith(" 1")
 
+    async def status_posted(self, run_id: str, state: str) -> None:
+        """The commit status state embry0 last posted on the run's head (``status_posted``), whatever its status."""
+        await self._db.execute("UPDATE verification_runs SET status_posted = $2 WHERE id = $1", run_id, state)
+
+    async def latest_status_post(self, repos: Collection[str]) -> dict[str, Any] | None:
+        """The newest record of a commit status post on any run of ``repos`` (``report.status_post``), or None when
+        embry0 posted none: what the readiness check says of the forge credential's right to post (section 11)."""
+        value = await self._db.fetchval(
+            "SELECT report -> 'status_post' FROM verification_runs "
+            "WHERE repo = ANY($1::text[]) AND report ? 'status_post' "
+            "ORDER BY (report -> 'status_post' ->> 'at') DESC NULLS LAST, queued_at DESC LIMIT 1",
+            sorted({r.lower() for r in repos}),
+        )
+        if isinstance(value, str):
+            from embry0.storage.database import read_jsonb_text
+
+            value = read_jsonb_text(value)
+        return dict(value) if isinstance(value, Mapping) else None
+
     async def note(self, run_id: str, report: Mapping[str, Any]) -> None:
         """Merge ``report`` into the row's ``report``, whatever its status (``superseded_by`` before a cancel)."""
         await self._db.execute(
