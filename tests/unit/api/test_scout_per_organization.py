@@ -135,8 +135,32 @@ class FakeLeads:
     def __init__(self) -> None:
         self.stored: list[Lead] = []
 
-    async def upsert(self, leads: Sequence[Lead], *, now: datetime, areas: Any = None) -> None:
+    async def scout_leads(self, repo: str, kind: str, template: str, anchors: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": lead.id,
+                "kind": lead.kind,
+                "title": lead.title,
+                "severity": lead.severity,
+                "first_seen": NOW,
+                "places": lead.data.get("places"),
+                "fingerprint": lead.data.get("fingerprint"),
+                "job_id": lead.data.get("job_id"),
+                "decided": False,
+            }
+            for lead in self.stored
+            if lead.repo == repo and lead.kind == kind and lead.data.get("template") == template
+        ]
+
+    async def annotate(self, patches: Any) -> None:
+        return None
+
+    async def add(self, leads: Sequence[Lead], *, now: datetime, areas: Any = None) -> int:
         self.stored += list(leads)
+        return len(leads)
+
+    async def seen_again(self, ids: Sequence[str], *, now: datetime) -> None:
+        return None
 
     def by_repo(self) -> dict[str, list[str]]:
         """Each repository to the severities of the leads stored for it, in order."""

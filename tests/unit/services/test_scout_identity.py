@@ -1,0 +1,145 @@
+"""The rules that say when a scout finding is a lead stored before (#797), each on its own."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from embry0.services.leads import Lead
+from embry0.services.scout_identity import (
+    NEAR_LINES,
+    Known,
+    Place,
+    claim_of,
+    diff_fingerprint,
+    path_of,
+    repeats,
+    same_place,
+    sort_out,
+)
+
+T0 = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def _crack(title: str, place: Place | None, severity: str = "medium", job: str = "job-2") -> Lead:
+    return Lead(
+        kind="crack",
+        repo="acme/a",
+        source_key=f"::{title}:{place}:{severity}",
+        title=title,
+        summary=title,
+        details="",
+        action="",
+        severity=severity,
+        data={"job_id": job, "grade": "fracture", "places": [place.to_list()] if place else []},
+    )
+
+
+def _known(
+    title: str,
+    place: Place | None,
+    *,
+    severity: str = "medium",
+    decided: bool = False,
+    at: int = 0,
+    area: str = "",
+    state: str = "open",
+) -> Known:
+    return Known(
+        id=f"crack:{title}:{at}",
+        decided=decided,
+        first_seen=T0 + timedelta(days=at),
+        severity=severity,
+        area=area,
+        state=state,
+        job_id="job-1",
+        place=place,
+        claim=claim_of(title),
+    )
+
+
+def test_a_path_is_one_file_only_as_written() -> None:
+    assert path_of("./src//a.py") == "src/a.py" == path_of("/src/a.py")
+    assert path_of("index.ts") != path_of("apps/web/src/index.ts"), "a path's tail is another file"
+
+
+def test_one_place_is_one_path_with_lines_near_or_neither_citing_a_line() -> None:
+    at = Place("a.py", 40, 42)
+    assert same_place(at, Place("a.py", 42 + NEAR_LINES)) and not same_place(at, Place("a.py", 43 + NEAR_LINES))
+    assert not same_place(at, Place("a.py")), "a line and the whole file are two places"
+    assert same_place(Place("a.py"), Place("./a.py")), "two citations of the whole file are one place"
+    assert not same_place(at, Place("b.py", 40)) and not same_place(at, None) and same_place(None, None)
+
+
+def test_a_claim_is_its_words_as_written_numbers_and_negations_included() -> None:
+    assert claim_of("The DELETE route doesn't check the session!") == "the delete route doesn t check the session"
+    assert claim_of("The retry limit is 10") != claim_of("The retry limit is 100")
+    assert claim_of("The export checks the role") != claim_of("The export does not check the role")
+
+
+def test_a_diff_s_fingerprint_is_its_changes_file_by_file() -> None:
+    def diff(path: str, line: str, header: str = "@@ -1,1 +1,0 @@") -> str:
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n{line}\n"
+
+    removed = diff("app/a.py", "-import os")
+    assert diff_fingerprint(removed) == diff_fingerprint(diff("app/a.py", "-import  os", "@@ -9,1 +9,0 @@"))
+    assert diff_fingerprint(removed) != diff_fingerprint(diff("app/b.py", "-import os"))
+    assert diff_fingerprint(diff("db/x.sql", "--- one")) != diff_fingerprint(diff("db/x.sql", "--- two")), (
+        "a removed SQL comment is a change, not a header"
+    )
+    deleted = "diff --git a/x.py b/x.py\ndeleted file mode 100644\n--- a/x.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-pass\n"
+    assert diff_fingerprint(deleted) and diff_fingerprint("no diff here") == ""
+
+
+def test_a_finding_repeats_a_stored_crack_only_making_its_claim_at_its_place_graded_no_worse() -> None:
+    stored = _known("Status filter matches one spelling only", Place("server.mjs", 218, 222), decided=True)
+    same = _crack("status filter: matches one spelling ONLY.", Place("server.mjs", 220))
+    assert repeats(same, stored, "")
+    assert not repeats(_crack(same.title, Place("server.mjs", 220), "high"), stored, ""), "graded worse is new"
+    assert not repeats(_crack("Status filter matches only one spelling", Place("server.mjs", 220)), stored, ""), (
+        "a claim in other words is a new lead until a reader of the code can tell"
+    )
+    assert not repeats(same, stored, "Billing"), "another area is another lead"
+    assert not repeats(_crack(same.title, Place("server.mjs", 220), job="job-1"), stored, ""), (
+        "a row of the job that stored it is never its repeat"
+    )
+
+
+def test_an_expired_lead_is_repeated_only_by_its_own_id() -> None:
+    expired = _known("Status filter matches one spelling only", Place("server.mjs", 218), state="expired")
+    finding = _crack("Status filter matches one spelling only", Place("server.mjs", 219))
+    assert not repeats(finding, expired, ""), "an expired lead absorbs nothing but itself found again"
+    itself = Known(**{**expired.__dict__, "id": finding.id})
+    assert repeats(finding, itself, "")
+
+
+def test_sort_out_prefers_the_answered_twin_records_each_repeat_and_never_compares_one_job_s_rows() -> None:
+    older = _known("Status filter matches one spelling", Place("s.mjs", 218), at=0)
+    answered = _known("Status filter matches one spelling", Place("s.mjs", 219), decided=True, at=1)
+    again = _crack("Status filter matches one spelling", Place("s.mjs", 220))
+    first = _crack("No auth on the users endpoint", Place("u.py", 40))
+    second = _crack("No auth on the users endpoint", Place("u.py", 41))
+    third = _crack("A third crack", Place("v.py", 1))
+    new, seen = sort_out([again, first, second, third], [older, answered], limit=2, area="")
+    assert [(r.lead_id, r.job_id, r.claim) for r in seen] == [(answered.id, "job-2", again.title)], (
+        "a repeat of several is the one a person answered, and what found it again is recorded"
+    )
+    assert [lead.title for lead in new] == [first.title, second.title], (
+        "two rows of one job are two leads however alike, and the cap keeps the first two"
+    )
+
+
+def test_a_lead_stored_before_places_were_kept_is_read_from_its_evidence_and_says_what_to_write_back() -> None:
+    read = []
+
+    def read_places(evidence: str) -> list[Place]:
+        read.append(evidence)
+        return [Place("api/server.mjs", 218, 222)]
+
+    row = {"id": "crack:1", "kind": "crack", "title": "t", "first_seen": T0, "evidence": "api/server.mjs:218-222"}
+    old = Known.of(row, read_places)
+    assert old.place == Place("api/server.mjs", 218, 222) and read == ["api/server.mjs:218-222"]
+    assert old.patch == {"places": [["api/server.mjs", 218, 222]], "anchor": "api/server.mjs"}
+    kept = Known.of({**row, "places": [["api/server.mjs", 218, 222]]}, read_places)
+    assert kept.patch == {} and len(read) == 1, "a lead that holds its places is not read again"
+    weed = Known.of({"id": "weed:1", "kind": "weed", "first_seen": T0, "pull": "@@ -1 +0,0 @@\n-x\n"}, read_places)
+    assert weed.fingerprint and weed.patch == {"fingerprint": weed.fingerprint, "anchor": weed.fingerprint}

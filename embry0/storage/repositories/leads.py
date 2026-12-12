@@ -43,6 +43,11 @@ def _row(record: Any) -> dict[str, Any]:
     return row
 
 
+#: Every state the leads table lets a lead be in (``leads_state_check``): ``expired`` is #798's. A query naming them all
+#: reads with the (state, repo, kind) index; a test holds this to the constraint, so a new state cannot be missed.
+LEAD_STATES: tuple[str, ...] = ("open", "gone", "expired")
+
+
 class LeadsRepository:
     def __init__(self, db: DatabasePool) -> None:
         self._db = db
@@ -83,6 +88,88 @@ class LeadsRepository:
                 data,
                 now,
             )
+
+    async def add(self, leads: Sequence[Lead], *, now: datetime, areas: dict[str, str | None] | None = None) -> int:
+        """Store ``leads`` as first seen at ``now``; a lead whose id is stored already is left exactly as it is, so
+        a finding never overwrites what another one stored. How many were stored."""
+        added = 0
+        for lead in leads:
+            data = {**dict(lead.data), "paths": list(lead.paths), "labels": list(lead.labels)}
+            result = await self._db.execute(
+                """
+                INSERT INTO leads (id, kind, repo, source_key, title, summary, details, url, severity, effort,
+                                   action, area, data, state, first_seen, last_seen)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'open', $14, $14)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                lead.id,
+                lead.kind,
+                lead.repo,
+                lead.source_key,
+                lead.title[:500],
+                lead.summary[:1000],
+                lead.details[:8000],
+                lead.url,
+                lead.severity,
+                lead.effort,
+                lead.action,
+                (areas or {}).get(lead.id),
+                data,
+                now,
+            )
+            added += str(result).endswith(" 1")
+        return added
+
+    async def seen_again(self, found: Mapping[str, Sequence[Mapping[str, Any]]], *, now: datetime) -> None:
+        """Mark each lead of ``found`` seen at ``now`` and add what found it again to its ``data.repeats`` (lead id
+        to one record per repeat: the job and what it said, as the scout writes them), so nothing a run found is
+        thrown away. Nothing else changes: what the lead says, its state, its answers."""
+        for lead_id, records in found.items():
+            at = now.isoformat()
+            await self._db.execute(
+                """
+                UPDATE leads SET last_seen = GREATEST(last_seen, $2),
+                       data = jsonb_set(data, '{repeats}', COALESCE(data->'repeats', '[]'::jsonb) || $3::jsonb)
+                WHERE id = $1
+                """,
+                lead_id,
+                now,
+                [{**record, "at": at} for record in records],
+            )
+
+    async def scout_leads(self, repo: str, kind: str, template: str, anchors: Sequence[str]) -> list[dict[str, Any]]:
+        """The leads of ``kind`` a ``template`` scouting job stored for ``repo`` that a new finding could repeat:
+        any state, answered or not (``decided``: any accept, decline or snooze), whose ``anchor`` is one of
+        ``anchors``, and every one stored before anchors were kept, which the scout reads once and writes back
+        (:meth:`annotate`). Only what the comparison reads: never the details a person reads.
+
+        It names every state the table allows (:data:`LEAD_STATES`), so the (state, repo, kind) index finds them."""
+        rows = await self._db.fetch(
+            """
+            SELECT id, kind, source_key, title, severity, first_seen, area, state,
+                   data->>'job_id' AS job_id,
+                   data->'places' AS places,
+                   CASE WHEN data ? 'places' THEN NULL ELSE data->>'evidence' END AS evidence,
+                   data->>'fingerprint' AS fingerprint,
+                   CASE WHEN data ? 'fingerprint' THEN NULL ELSE data->>'pull' END AS pull,
+                   EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id) AS decided
+            FROM leads
+            WHERE state = ANY($1::text[]) AND repo = $2 AND kind = $3 AND data->>'template' = $4
+              AND (data->>'anchor' = ANY($5::text[]) OR NOT data ? 'anchor')
+            ORDER BY first_seen, id
+            """,
+            list(LEAD_STATES),
+            repo,
+            kind,
+            template,
+            sorted(set(anchors)),
+        )
+        return [dict(r) for r in rows]
+
+    async def annotate(self, patches: Mapping[str, Mapping[str, Any]]) -> None:
+        """Add each patch's keys to its lead's ``data`` (lead id to keys), and change nothing else."""
+        for lead_id, patch in patches.items():
+            await self._db.execute("UPDATE leads SET data = data || $2::jsonb WHERE id = $1", lead_id, dict(patch))
 
     async def mark_gone(self, repo: str, kind: str, seen: Collection[str], *, now: datetime) -> int:
         """Close the open leads of ``repo`` and ``kind`` not in ``seen``; how many closed."""
