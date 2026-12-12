@@ -885,6 +885,7 @@ graph TB
         WH["POST /webhook — GitHub"]
         WL["POST /webhook/linear — Linear"]
         TC["POST /telegram/callback"]
+        TM["POST /teams/messages — Bot Framework JWT"]
     end
 
     subgraph Streaming
@@ -1917,9 +1918,10 @@ Two tunnels with disjoint jobs:
 | `/api/v1/webhook/linear` | Linear webhook | Label-trigger dispatch (EMB-47); repo from the project's `repo:` stamp, `LINEAR_REPO_MAP` fallback (RAV-1397) |
 | `/api/v1/webhook/gitlab` | GitLab webhook | Issue Hook label-trigger dispatch (#165); `X-Gitlab-Token` shared-secret auth |
 | `/api/v1/telegram/callback` | Telegram Bot API | Reply-to-message answers |
+| `/api/v1/teams/messages`, on the bot hostname alone (`expose_bot`) | Bot Connector service | Teams activities for question cards: the Bot Framework's JWT, every rule contract-tested ([teams.md](teams.md)) |
 | Everything else | **Blocked** | Not routed by this tunnel |
 
-**Dashboard tunnel** (`cloudflared-dashboard` compose service, RAV-1069) — fronts the full dashboard publicly behind Auth0 SSO (server-side OIDC; the login form is SSO-only on the public origin, Bearer-header API auth works everywhere). nginx on the public vhost 404s the webhook/telegram/internal paths so the two ingress surfaces never overlap, and sends CSP and HSTS. That vhost exists only when `DASHBOARD_PUBLIC_HOSTNAME` (in `infra/.env`) names the public hostname; unset, every Host gets the LAN vhost. The tunnel's ingress is rendered from the same variable by the one-shot `cloudflared-dashboard-config` service, and the tunnel does not start without a valid one. See [sso.md](sso.md#ingress).
+**Dashboard tunnel** (`cloudflared-dashboard` compose service, RAV-1069) — fronts the full dashboard publicly behind Auth0 SSO (server-side OIDC; the login form is SSO-only on the public origin, Bearer-header API auth works everywhere). nginx on the public vhost 404s the webhook/telegram/teams/internal paths so the two ingress surfaces never overlap, and sends CSP and HSTS. That vhost exists only when `DASHBOARD_PUBLIC_HOSTNAME` (in `infra/.env`) names the public hostname; unset, every Host gets the LAN vhost. The tunnel's ingress is rendered from the same variable by the one-shot `cloudflared-dashboard-config` service, and the tunnel does not start without a valid one. See [sso.md](sso.md#ingress).
 
 Verification is always on in production, but **each forge authenticates differently** (all three shapes handled by the shared ingress, `embry0/api/webhook_ingress.py`): GitHub sends a `sha256=`-prefixed HMAC-SHA256 in `X-Hub-Signature-256`, Linear a **bare hex** HMAC-SHA256 in `Linear-Signature`, and GitLab the shared secret **verbatim in plaintext** in `X-Gitlab-Token`. See [webhooks.md](webhooks.md) for setup per forge.
 

@@ -39,6 +39,8 @@ the zone and, with `access`, Access: Apps and Policies write.
 | `origin_service` | string | required | `http(s)://host:port` as cloudflared sees it, `http://frontend:80` for both embry0 tunnels |
 | `exposure` | string | required | `"webhooks"` or `"full"`, below |
 | `expose_telegram_callback` | bool | `false` | Webhooks only: also route `/api/v1/telegram/callback` |
+| `bot_hostname` | string | `null` | The Teams bot's own hostname; a proxied CNAME to the tunnel is created for it with `expose_bot` |
+| `expose_bot` | bool | `false` | Webhooks only: also route `/api/v1/teams/messages` on `bot_hostname`, and nothing else there |
 | `extra_ingress_rules` | list | `[]` | `{hostname, path, service}` rules placed before the final 404 |
 | `config_src` | string | `"cloudflare"` | `"cloudflare"` (remotely managed) or `"local"` |
 | `tunnel_secret` | string, sensitive | `null` | Base64, at least 32 bytes. Needed to create a local tunnel; leave null when importing |
@@ -53,6 +55,7 @@ the zone and, with `access`, Access: Apps and Policies write.
 | `credentials_json` | Sensitive. `creds.json` for a local tunnel created with `tunnel_secret` |
 | `hostname` | The hostname |
 | `ingress` | The rules written to a remote tunnel, for review |
+| `bot_hostname` | The bot's hostname when `expose_bot` routes it, or null |
 | `access_application_aud` | Access audience tag, or null |
 
 ## The webhooks restriction
@@ -64,6 +67,7 @@ webhooks.example.com  ^/api/v1/webhook$            -> origin_service
 webhooks.example.com  ^/api/v1/webhook/linear$     -> origin_service
 webhooks.example.com  ^/api/v1/webhook/gitlab$     -> origin_service
 webhooks.example.com  ^/api/v1/telegram/callback$  -> origin_service   (expose_telegram_callback only)
+bot.example.com       ^/api/v1/teams/messages$     -> origin_service   (expose_bot only)
 *                                                  -> http_status:404
 ```
 
@@ -74,7 +78,8 @@ path, so each path is anchored: a bare `/api/v1/webhook` would also match
 A precondition on the tunnel config checks the ingress that is actually sent
 to Cloudflare, not one input. Every rule before the last must either refuse
 (`service = "http_status:<code>"`) or route one of the paths above on
-`hostname`, and the last must be a bare 404. Anything that would route more
+its own hostname (a webhook path on `hostname`, the bot's on `bot_hostname`
+with `expose_bot`), and the last must be a bare 404. Anything that would route more
 fails the plan. Two more preconditions refuse a webhooks tunnel with
 `config_src = "local"`, whose ingress this module cannot see, and one with
 `access`, which GitHub, GitLab and Linear cannot pass; webhooks authenticate
