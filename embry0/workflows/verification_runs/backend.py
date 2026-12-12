@@ -14,18 +14,34 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
 
 - **start** answers a handle, or :class:`NoVerdict` when the run cannot be
   started at all (no credential, the daemon down), never raises for that.
-- **poll** answers :class:`Queued`, :class:`Running`, or one of the ends:
-  :class:`Exited` (the command ran to an exit status, read from where the
-  command cannot write it), :class:`TimedOut`, :class:`NoVerdict` or
-  :class:`Cancelled`. Once a run has ended, every later poll answers the
-  same end.
+  The handle may name no external id yet: a dispatch a server answers with
+  no run id (an older GitHub Enterprise Server's 204) is a run that exists
+  and is not found yet.
+- **find** answers the run started for a request, by embry0's run id alone
+  (the run name that carries it, a container's label): its handle with the
+  external id, None while there is none, or :class:`NoVerdict`
+  (``run_ambiguous``) when more than one carries the id. It is how the
+  engine finds a run whose start it never saw answered: the 204 fallback,
+  or a crash between the dispatch and storing the id on the row.
+- **poll** takes a handle that names its external id, and answers
+  :class:`Queued`, :class:`Running`, or one of the ends: :class:`Exited`
+  (the command ran to an exit status, read from where the command cannot
+  write it), :class:`TimedOut`, :class:`NoVerdict` or :class:`Cancelled`.
+  Once a run has ended, every later poll answers the same end.
 - **cancel** stops an active run, whose polls then answer
-  :class:`Cancelled`, and does nothing to one that has ended.
+  :class:`Cancelled`, and does nothing to one that has ended. Given a handle
+  with no external id, it finds the run by its run id first, so a run
+  superseded before it was found is not left running.
 - A handle rebuilt from the row's ``id``, ``external_id`` and
   ``external_url`` reads the same run: the engine re-attaches to an active
   run after a deploy or a restart.
 - **readiness** says, without starting anything, whether the backend could
   run the repository's runs now (:class:`Check`).
+- **Output** is answered as its end, at most the request's
+  ``output_tail_kib`` KiB of UTF-8, cut by bytes on a character boundary
+  (:func:`trim_tail`); an observation refuses a tail over
+  :data:`OUTPUT_TAIL_MAX_BYTES`, the most ``verification_runs.output_tail``
+  holds.
 
 What a backend answers is unreviewed: its output tail and details come from
 the repository's code. The engine scrubs every text before it is stored,
@@ -56,7 +72,9 @@ __all__ = [
     "ENDED",
     "ErrorReason",
     "Exited",
+    "Forge",
     "NoVerdict",
+    "OUTPUT_TAIL_MAX_BYTES",
     "Observation",
     "OutFile",
     "Queued",
@@ -68,7 +86,14 @@ __all__ = [
     "VerificationBackend",
     "command_digest",
     "new_run_id",
+    "trim_tail",
 ]
+
+#: The forges a repository a run verifies may be on.
+Forge = Literal["github", "gitlab"]
+#: The most output a run's row keeps, in bytes of UTF-8: ``verification_runs.output_tail``'s cap, and the section's
+#: largest ``output_tail_kib``.
+OUTPUT_TAIL_MAX_BYTES: Final = 512 * 1024
 
 #: A run's status on its row (``verification_runs.status``).
 RunStatus = Literal[
@@ -97,6 +122,7 @@ ErrorReason = Literal[
     "result_disagrees",  # the result's exit code and the run's own conclusion disagree
     "sweep_failed",  # the local runner's daemon kept something a run left
     "runner_lost",  # the run's container or workflow run is gone with no exit recorded
+    "run_ambiguous",  # more than one run carries the run's id, so none is adopted
 ]
 
 #: The id of a run: ``vr_`` and a ULID, 26 characters of lowercase Crockford base32 (no i, l, o or u).
@@ -120,6 +146,25 @@ def new_run_id(*, now_ms: int | None = None) -> str:
     return "vr_" + "".join(reversed(chars))
 
 
+def trim_tail(text: str, max_bytes: int) -> str:
+    """The end of ``text``, at most ``max_bytes`` bytes of UTF-8, cut on a character boundary.
+
+    A character the cut would split is left out whole, so the tail is always
+    valid UTF-8 and never longer than asked.
+    """
+    if max_bytes < 0:
+        raise ValueError("a tail is 0 bytes or more")
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text
+    return data[len(data) - max_bytes :].decode("utf-8", errors="ignore")
+
+
+def _check_tail(tail: str) -> None:
+    if len(tail.encode("utf-8")) > OUTPUT_TAIL_MAX_BYTES:
+        raise ValueError(f"an output tail is at most {OUTPUT_TAIL_MAX_BYTES} bytes of UTF-8: trim it with trim_tail")
+
+
 def command_digest(command: str) -> str:
     """The sha256 of ``command`` as UTF-8, hex: what tells two runs of one head apart when the command changed."""
     return hashlib.sha256(command.encode("utf-8")).hexdigest()
@@ -133,6 +178,8 @@ class RunRequest:
     job_id: str
     #: ``owner/name``, as the forge names it.
     repo: str
+    #: The forge ``repo`` is on: what the local runner fetches from, and what github_workflow refuses but GitHub.
+    forge: Forge
     branch: str
     base_branch: str
     #: The commit to verify: the branch tip the coding run pushed, 40 hex.
@@ -148,6 +195,8 @@ class RunRequest:
             raise ValueError("the head is a commit id of 40 lowercase hex digits")
         if not (self.job_id and self.repo and self.branch and self.base_branch):
             raise ValueError("a run names its job, repository, branch and base branch")
+        if self.forge not in ("github", "gitlab"):
+            raise ValueError("a run's repository is on github or gitlab")
         if self.pr_number is not None and self.pr_number < 1:
             raise ValueError("a pull request number is 1 or more")
         if not self.settings.command:
@@ -167,14 +216,17 @@ class RunHandle:
     """How a backend finds a run again: what the engine keeps on the row, enough to re-attach after a restart."""
 
     run_id: str
-    #: The GitHub workflow run's id, or the runner container's.
-    external_id: str
+    #: The GitHub workflow run's id, or the runner container's; None for a run dispatched and not found yet, which
+    #: :meth:`VerificationBackend.find` finds by ``run_id``.
+    external_id: str | None = None
     #: Where a person reads the run: the GitHub run's page; empty when there is none.
     external_url: str = ""
 
     def __post_init__(self) -> None:
-        if not self.external_id:
-            raise ValueError("a handle names the run where its backend keeps it")
+        if RUN_ID.fullmatch(self.run_id) is None:
+            raise ValueError("a handle names the run's id, vr_ and 26 characters of lowercase base32")
+        if self.external_id is not None and not self.external_id:
+            raise ValueError("an external id is None until the run is found, never empty")
 
 
 @dataclass(frozen=True)
@@ -207,6 +259,7 @@ class Exited:
     def __post_init__(self) -> None:
         if not 0 <= self.exit_code <= 255:
             raise ValueError("an exit status is 0 to 255")
+        _check_tail(self.output_tail)
 
 
 @dataclass(frozen=True)
@@ -214,6 +267,9 @@ class TimedOut:
     """The command ran past ``timeout_minutes`` and was stopped."""
 
     output_tail: str = ""
+
+    def __post_init__(self) -> None:
+        _check_tail(self.output_tail)
 
 
 @dataclass(frozen=True)
@@ -224,6 +280,9 @@ class NoVerdict:
     #: Why, in words a person reads on the job page: names no credential.
     detail: str = ""
     output_tail: str = ""
+
+    def __post_init__(self) -> None:
+        _check_tail(self.output_tail)
 
 
 @dataclass(frozen=True)
@@ -258,6 +317,8 @@ class VerificationBackend(Protocol):
     def name(self) -> Backend: ...
 
     async def start(self, request: RunRequest) -> RunHandle | NoVerdict: ...
+
+    async def find(self, request: RunRequest) -> RunHandle | NoVerdict | None: ...
 
     async def poll(self, request: RunRequest, handle: RunHandle) -> Observation: ...
 

@@ -4,7 +4,10 @@ What the engine asks a backend and what it may answer is the contract in
 ``embry0/workflows/verification_runs/backend.py``: a run that has ended
 answers the same end on every poll, a cancel ends an active run and leaves an
 ended one alone, a handle rebuilt from what the row keeps reads the same run,
-and a start that cannot run answers why instead of raising. The fake keeps it
+a run is found again by its run id alone (a dispatch answered with no run id,
+or a crash before the id was stored), an output tail is answered by bytes
+within what the row keeps, and a start that cannot run answers why instead
+of raising. The fake keeps it
 like any backend, so the engine's tests can drive every outcome through it.
 """
 
@@ -17,6 +20,7 @@ import pytest
 
 from embry0.settings.sections.verification_runs import VerificationRunsSettings
 from embry0.workflows.verification_runs.backend import (
+    OUTPUT_TAIL_MAX_BYTES,
     Cancelled,
     Check,
     Exited,
@@ -29,6 +33,7 @@ from embry0.workflows.verification_runs.backend import (
     VerificationBackend,
     command_digest,
     new_run_id,
+    trim_tail,
 )
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
 
@@ -40,6 +45,7 @@ def _request(run_id: str | None = None, **over: object) -> RunRequest:
         "run_id": run_id or new_run_id(),
         "job_id": "job-1",
         "repo": "acme/backend",
+        "forge": "github",
         "branch": "embry0/issue-1",
         "base_branch": "main",
         "head_sha": HEAD,
@@ -71,6 +77,7 @@ def test_the_command_digest_is_the_sha256_of_the_command() -> None:
         ("head_sha", HEAD[:7]),
         ("branch", ""),
         ("pr_number", 0),
+        ("forge", "bitbucket"),
         ("settings", VerificationRunsSettings()),
     ],
 )
@@ -165,3 +172,92 @@ async def test_readiness_answers_the_checks_it_was_given() -> None:
     checks = (Check("daemon", False, "the daemon is down", "backend_down"),)
     backend = FakeBackend(name="local_runner", checks=checks)
     assert await backend.readiness("acme/backend", "github", VerificationRunsSettings()) == checks
+
+
+def test_a_handle_names_its_external_id_or_none_never_an_empty_one() -> None:
+    run_id = new_run_id()
+    assert RunHandle(run_id).external_id is None, "a run dispatched and not found yet has no external id"
+    with pytest.raises(ValueError):
+        RunHandle(run_id, "")
+    with pytest.raises(ValueError):
+        RunHandle("run-1", "42")
+
+
+async def test_a_run_whose_start_was_not_seen_is_found_by_its_run_id() -> None:
+    """A crash between the dispatch and storing its id leaves a row with the run id alone: find re-attaches."""
+    backend = FakeBackend()
+    request = _request()
+    backend.script(Running(), Exited(0), run_id=request.run_id)
+    started = await backend.start(request)
+    assert isinstance(started, RunHandle) and started.external_id
+    found = await backend.find(request)
+    assert isinstance(found, RunHandle) and found.external_id == started.external_id, found
+    assert await backend.poll(request, found) == Running()
+    assert await backend.find(_request()) is None, "a run id nobody started finds nothing"
+
+
+async def test_a_dispatch_answered_with_no_run_id_is_found_before_it_is_polled() -> None:
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    dispatched = await backend.start(request)
+    assert isinstance(dispatched, RunHandle) and dispatched.external_id is None, dispatched
+    with pytest.raises(ValueError):
+        await backend.poll(request, dispatched)
+    found = await backend.find(request)
+    assert isinstance(found, RunHandle) and found.external_id, found
+    assert await backend.poll(request, found) == Running()
+
+
+async def test_two_runs_carrying_one_run_id_adopt_neither() -> None:
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    await backend.start(request)
+    backend.plant(request)
+    found = await backend.find(request)
+    assert isinstance(found, NoVerdict) and found.reason == "run_ambiguous", (
+        f"two runs carry one run id, so neither may be adopted: {found}"
+    )
+
+
+async def test_a_cancel_before_the_run_was_found_finds_it_and_stops_it() -> None:
+    backend = FakeBackend(hide_ids=True)
+    request = _request()
+    dispatched = await backend.start(request)
+    assert isinstance(dispatched, RunHandle)
+    await backend.cancel(request, dispatched)
+    found = await backend.find(request)
+    assert isinstance(found, RunHandle)
+    assert await backend.poll(request, found) == Cancelled(), "a superseded run found later is not left running"
+
+
+def test_a_tail_is_cut_by_bytes_on_a_character_boundary() -> None:
+    assert trim_tail("abcdef", 4) == "cdef"
+    assert trim_tail("short", 64) == "short"
+    cut = trim_tail("x" + "é" * 10, 5)
+    assert cut == "éé" and len(cut.encode()) == 4, f"a split character is left out whole: {cut!r}"
+    assert trim_tail("€" * 3, 0) == ""
+
+
+def test_an_observation_refuses_a_tail_the_row_cannot_hold() -> None:
+    within = "x" * OUTPUT_TAIL_MAX_BYTES
+    assert Exited(1, within).output_tail == within
+    for make in (lambda t: Exited(1, t), lambda t: TimedOut(t), lambda t: NoVerdict("runner_lost", "", t)):
+        with pytest.raises(ValueError):
+            make(within + "x")
+    with pytest.raises(ValueError):
+        TimedOut("é" * (OUTPUT_TAIL_MAX_BYTES // 2 + 1))
+
+
+async def test_a_backend_answers_the_tail_its_request_keeps() -> None:
+    backend = FakeBackend()
+    request = _request(settings=VerificationRunsSettings(command="make gate", output_tail_kib=4))
+    long_tail = "line " + "é" * 5000 + " the end"
+    backend.script(Exited(1, long_tail), run_id=request.run_id)
+    handle = await backend.start(request)
+    assert isinstance(handle, RunHandle)
+    answer = await backend.poll(request, handle)
+    assert isinstance(answer, Exited), answer
+    assert len(answer.output_tail.encode()) <= 4 * 1024, (
+        f"the tail is {len(answer.output_tail.encode())} bytes, over the request's 4 KiB"
+    )
+    assert answer.output_tail.endswith("é the end") and long_tail.endswith(answer.output_tail), "the end is kept"
