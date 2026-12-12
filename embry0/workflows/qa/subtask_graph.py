@@ -89,6 +89,7 @@ async def run_subtask(
     shared_volume_name: str | None = None,
     turbo_remote_enabled: bool = False,
     expected_head_sha: str | None = None,
+    job_settings: dict[str, Any] | None = None,
     config: dict[str, Any],
 ) -> SubTaskResult:
     """Helper: run one sub-task and return its SubTaskResult.
@@ -101,6 +102,9 @@ async def run_subtask(
 
     ``turbo_remote_enabled`` — Phase-2 E1.  When True, TURBO_* env vars are
     injected into the sandbox env (sourced from os.environ).
+
+    ``job_settings`` — the settings the job read when it started (#785): the
+    sub-task's own state carries them, so its nodes read them with ``job_section``.
     """
     graph = _get_subgraph()
     initial = initial_state_for_app(
@@ -114,6 +118,7 @@ async def run_subtask(
         shared_volume_name=shared_volume_name,
         turbo_remote_enabled=turbo_remote_enabled,
         expected_head_sha=expected_head_sha,
+        job_settings=job_settings,
     )
     final_state = await graph.ainvoke(initial, config=config)
     # SubTaskState.subtask_result is typed SubTaskResult; graph.ainvoke is

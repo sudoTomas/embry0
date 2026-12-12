@@ -903,3 +903,20 @@ async def test_the_job_link_is_the_public_dashboard_url_or_nothing(public_url: s
     ):
         await publish_node(_reviewed(), config)
     assert poster.call_args.kwargs["ctx"].job_url == expected, f"dashboard_public_url={public_url!r}"
+
+
+# ---- #785: the repository's npm settings --------------------------------------------------------
+
+
+@pytest.mark.parametrize("review", [{}, {"from_fork": True, "depth": "read_only"}])
+async def test_init_gives_the_review_sandbox_the_npm_settings_the_job_started_with(review: dict[str, Any]) -> None:
+    """A review sandbox installs the head's dependencies for its dev checks, so it gets the repository's npm
+    settings: a fork's too, since they are its policy, not a secret."""
+    config = _config()
+    state = {**_state(**review), "job_settings": {"npm": {"allow_git": "root", "allow_remote": False}}}
+    out = await init_pr_review_node(state, config)
+
+    assert out["pr_review"]["final_status"] == "pending", out["pr_review"].get("failure_summary")
+    env = config["configurable"]["sandbox_manager"].created[0]["env"]
+    npm = {k: v for k, v in env.items() if k.lower().startswith("npm_config_allow")}
+    assert npm == {"npm_config_allow_git": "root"}, f"the review sandbox must get the job's npm settings: {npm}"

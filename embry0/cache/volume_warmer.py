@@ -15,7 +15,8 @@ its baked ~/.npm cache makes the install mostly link-time). Every round:
    earlier round is served to this one;
 4. runs the repo's install command (``cache.install_command``, default
    ``npm ci --prefer-offline``) only when the recorded lockfile sha differs
-   from this round's (or nothing was recorded), and records it.
+   from this round's (or nothing was recorded), and records it. The
+   repository's npm settings (#785) go to the install command alone.
 
 The bootstrap sandbox is always destroyed in a ``finally`` block so resources
 are freed even if a step fails (the volume may be partially populated; the
@@ -30,7 +31,7 @@ cross-repo sharing is not expressible here.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import structlog
@@ -109,6 +110,7 @@ async def warm_shared_volume(
     requested_head: str,
     keep: Sequence[str] = (),
     install_command: str | None = None,
+    install_env: Mapping[str, str] | None = None,
     prebaked_image_tag: str | None = None,
     forge: str = "github",
     gitlab_url: str = "",
@@ -163,6 +165,10 @@ async def warm_shared_volume(
     keep:
         Extra gitignore-style patterns the clean keeps, after
         :data:`DEFAULT_KEEP` (``cache.shared_volume.keep``).
+    install_env:
+        Variables for the install command alone: the repository's npm
+        settings (``NpmSettings.environment``, #785), whether npm may install
+        git and URL dependencies.
     forge / gitlab_url:
         Which forge the repo lives on, resolved by the caller via
         ``resolve_forge``. Passed to ``SandboxManager.create`` (it decides the
@@ -255,6 +261,7 @@ async def warm_shared_volume(
                 docker.build_exec_cmd(
                     container_id,
                     ["bash", "-c", f"cd /workspace && {install} 2>&1"],
+                    env=dict(install_env or {}),
                 ),
                 timeout=600,
                 max_bytes=LOG_TAIL_BYTES,

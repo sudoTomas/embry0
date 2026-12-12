@@ -208,3 +208,29 @@ async def test_build_refuses_an_unregistered_repo_when_no_forge_can_be_assumed(a
     assert "ERR_REPO_UNREGISTERED" in r.json()["detail"]
     run.assert_not_awaited()
     assert forge.tier() is None, "a repository with no forge is refused before any forge is asked"
+
+
+async def test_build_installs_under_the_repository_s_npm_settings(api_client, forge):
+    """#785: a bake reads the repository's npm settings when it runs, through the settings document, and hands
+    their variables to the builder for its install; with the defaults it hands none."""
+    _wire_fake_deps(api_client.app)
+    with patch("embry0.cache.image_builder_cli.run_build_qa_image", new=AsyncMock(return_value="built")) as run:
+        r = await api_client.post("/api/v1/qa/images/build", json={"repo": "org/repo", "branch": "main"})
+    assert r.status_code == 200, r.text
+    assert not run.await_args.kwargs.get("install_env"), (
+        f"the defaults hand the bake no npm variable: {run.await_args.kwargs.get('install_env')!r}"
+    )
+
+    put = await api_client.put(
+        "/api/v1/config/settings",
+        content="npm:\n  allow_git: all\n  allow_remote: root\n",
+        headers={"Content-Type": "application/yaml"},
+    )
+    assert put.status_code == 200, put.text
+    with patch("embry0.cache.image_builder_cli.run_build_qa_image", new=AsyncMock(return_value="built")) as run:
+        r = await api_client.post("/api/v1/qa/images/build", json={"repo": "org/repo", "branch": "main"})
+    assert r.status_code == 200, r.text
+    assert run.await_args.kwargs.get("install_env") == {
+        "npm_config_allow_git": "all",
+        "npm_config_allow_remote": "root",
+    }, f"the bake must install under the repository's npm settings: {run.await_args.kwargs.get('install_env')!r}"

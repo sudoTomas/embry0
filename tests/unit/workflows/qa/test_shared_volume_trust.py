@@ -315,3 +315,25 @@ async def test_the_per_repo_volume_is_emptied_only_when_its_lockfile_changed(
     assert _warmed_scope(warmed) == ("per-repo", REPO, repo_volume), (
         f"the trusted run warms the repository's per-repo volume either way; warmed {warmed}"
     )
+
+
+@pytest.mark.asyncio
+async def test_the_warm_installs_under_the_npm_settings_the_job_started_with(tmp_path, monkeypatch):
+    """#785: the warmer's install (npm ci by default) gets the variables of the job's npm settings; a job that
+    read the defaults hands it none."""
+    config, _seen, warmed, _daemon = _setup(
+        tmp_path, monkeypatch, run_head=MAIN_HEAD, forge_default=("main", MAIN_HEAD)
+    )
+    await _run(config, branch_name="main", job_settings={"npm": {"allow_git": "all", "allow_remote": "root"}})
+    assert warmed, "the run warmed no shared volume at all"
+    assert warmed.get("install_env") == {"npm_config_allow_git": "all", "npm_config_allow_remote": "root"}, (
+        f"the warmer must install under the job's npm settings; it was handed {warmed.get('install_env')!r}"
+    )
+
+    config, _seen, warmed, _daemon = _setup(
+        tmp_path, monkeypatch, run_head=MAIN_HEAD, forge_default=("main", MAIN_HEAD)
+    )
+    await _run(config, branch_name="main")
+    assert warmed and not warmed.get("install_env"), (
+        f"the defaults hand the warmer no npm variable: {warmed.get('install_env')!r}"
+    )

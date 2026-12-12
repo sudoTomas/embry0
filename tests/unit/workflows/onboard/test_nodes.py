@@ -636,3 +636,89 @@ async def test_a_failed_write_config_completes_its_node_not_ok(monkeypatch):
     assert _node_events(events_out, "write_config") == [("node_started", None), ("node_completed", False)], (
         "a failing write_config still closes its node, with ok=False"
     )
+
+
+# --- #785: the repository's npm settings ----------------------------------------------------------
+
+
+def _npm_of(env: dict[str, str] | None) -> dict[str, str]:
+    return {k: v for k, v in (env or {}).items() if k.lower().startswith("npm_config_allow")}
+
+
+async def test_onboarding_sandboxes_get_the_npm_settings_the_job_started_with(monkeypatch):
+    """The analysis agent may install the repository's dependencies, and the smoke boot runs its boot_command
+    (npm ci by default): both sandboxes get the npm settings the job read when it started."""
+    from types import SimpleNamespace
+
+    from embry0.workflows.onboard.nodes import init_onboard_node, smoke_node
+    from embry0.workflows.qa.qa_yaml_v2 import parse_qa_yaml_v2
+
+    envs: list[dict[str, str] | None] = []
+
+    class _Sb:
+        async def create(self, job_id, profile=None, env=None, repo=None, forge="github", **_kw):
+            envs.append(env)
+            return "cid-1", "tok-" + "A" * 40
+
+        async def destroy(self, cid):
+            return None
+
+    class _Profiles:
+        async def get(self, name):
+            return {"name": name, "base_image": "embry0-sandbox-qa:latest"}
+
+    class _Docker:
+        def _build_base_cmd(self):
+            return ["docker"]
+
+        def build_exec_cmd(self, cid, cmd):
+            return ["docker", "exec", cid, *cmd]
+
+        async def run_cmd(self, cmd, timeout=None):
+            return ""
+
+    async def fake_clone(**kw):
+        from embry0.workflows.qa._subtask_prep import ClonedSandbox
+
+        return ClonedSandbox(head_sha="abc123")
+
+    async def fake_boot(**kw):
+        return SimpleNamespace(outcome="passed", error_message="", failed_checks=[])
+
+    monkeypatch.setattr("embry0.workflows.qa._subtask_prep.prep_qa_sandbox_clone", fake_clone)
+    monkeypatch.setattr("embry0.workflows.qa.boot.run_boot_phase", fake_boot)
+    config = {
+        "configurable": {
+            "docker": _Docker(),
+            "sandbox_manager": _Sb(),
+            "profiles_repo": _Profiles(),
+            "repos_repo": _ForgeRepos("github"),
+            "embry0_config": SimpleNamespace(gitlab_url=""),
+        }
+    }
+    settings = {"npm": {"allow_git": "all", "allow_remote": "root"}}
+    cfg = parse_qa_yaml_v2(_VALID_QA_YAML)
+
+    out = await init_onboard_node({"job_id": "job-1", "repo": "acme/widgets", "job_settings": settings}, config)
+    assert out["onboard"]["final_status"] == "pending", out["onboard"].get("failure_summary")
+    out = await smoke_node(
+        {
+            "job_id": "job-1",
+            "repo": "acme/widgets",
+            "job_settings": settings,
+            "onboard": {
+                "validated": True,
+                "qa_yaml_parsed": cfg.model_dump(mode="json"),
+                "round": 1,
+                "sandbox_id": "sb",
+            },
+        },
+        config,
+    )
+    assert out["onboard"]["smoke"]["failures"] == [], out["onboard"]["smoke"]
+    want = {"npm_config_allow_git": "all", "npm_config_allow_remote": "root"}
+    assert len(envs) >= 2, f"the analysis and the smoke sandboxes were not both created: {envs}"
+    assert _npm_of(envs[0]) == want, f"the analysis sandbox must get the job's npm settings: {_npm_of(envs[0])}"
+    assert all(_npm_of(env) == want for env in envs[1:]), (
+        f"each smoke sandbox must get the job's npm settings: {[_npm_of(env) for env in envs[1:]]}"
+    )

@@ -18,6 +18,8 @@ from langgraph.config import get_stream_writer
 from embry0.execution import events, sandbox_git
 from embry0.safety.error_codes import ErrorCode
 from embry0.services.account_waits import AccountWait, AccountWaitInterrupt
+from embry0.services.job_settings import job_section
+from embry0.settings.sections.npm import NPM
 from embry0.workflows.pipeline_graphs import pr_review_pipeline_graph
 from embry0.workflows.pr_review import publish as _publish
 from embry0.workflows.pr_review.agent_seed import AGENT_TYPE, PR_REVIEWER_AGENT_SEED
@@ -157,6 +159,9 @@ async def init_pr_review_node(state: dict[str, Any], config: RunnableConfig) -> 
     # and a depth that runs nothing, get none of the repo's variables.
     if not rv.get("from_fork") and rv.get("depth") != "read_only" and state.get("user_env_vars"):
         env.update(_filter_user_env_for_sandbox(state["user_env_vars"], qa_active=False))
+    # #785: whether npm may install git and URL dependencies is the repository's policy, not a secret, so a
+    # fork's review gets it too.
+    env.update(job_section(state, NPM).environment())
     try:
         container_id, sandbox_token = await sandbox_mgr.create(
             job_id,

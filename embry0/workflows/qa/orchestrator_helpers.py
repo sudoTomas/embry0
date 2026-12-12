@@ -138,6 +138,7 @@ async def fan_out_subtasks(
     shared_volume_name: str | None = None,
     turbo_remote_enabled: bool = False,
     expected_head_sha: str | None = None,
+    job_settings: dict[str, Any] | None = None,
     max_concurrent: int,
     config: dict[str, Any],
     budget_spent: Callable[[], Awaitable[bool]] | None = None,
@@ -158,6 +159,9 @@ async def fan_out_subtasks(
 
     ``turbo_remote_enabled`` — Phase-2 E1.  When True, TURBO_* env vars are
     injected into each sub-task's sandbox env (sourced from os.environ).
+
+    ``job_settings`` — the settings the job read when it started, for each
+    sub-task's own state (#785).
     """
     sem = asyncio.Semaphore(max_concurrent)
 
@@ -218,6 +222,7 @@ async def fan_out_subtasks(
                     shared_volume_name=shared_volume_name,
                     turbo_remote_enabled=turbo_remote_enabled,
                     expected_head_sha=expected_head_sha,
+                    job_settings=job_settings,
                     config=config,
                 )
             except Exception as exc:  # noqa: BLE001
