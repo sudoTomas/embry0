@@ -72,7 +72,9 @@ Traffic that passes them leaves through slirp4netns, as the daemon's account.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import secrets
 import shlex
 import socket
 from collections.abc import Iterable
@@ -80,11 +82,15 @@ from typing import Any
 
 import structlog
 
-from embry0.execution.docker_client import DAEMON_LISTING_MAX_BYTES
+from embry0.execution.docker_client import DAEMON_LISTING_MAX_BYTES, ObjectGone
 
 logger = structlog.get_logger(__name__)
 
 HELPER_IMAGE = "embry0-egress-helper:latest"
+#: The name of each iptables helper container starts with this; every run adds a random suffix.
+HELPER_NAME_PREFIX = "embry0-iptables-helper-"
+#: How long a helper left running by its client's timeout or cancel is given to finish before it is removed.
+HELPER_FINISH_SECONDS = 30
 _HELPER_DOCKERFILE = "FROM alpine:3.20\nRUN apk add --no-cache iptables\n"
 
 LOG_PREFIX = "embry0-egress-block: "
@@ -272,12 +278,25 @@ class EgressEnforcer:
         self._helper_image = helper_image
 
     async def _run_in_dind_netns(self, script: str, timeout: int = 30) -> str:
-        """Run ``sh -c <script>`` in DinD's network namespace with NET_ADMIN."""
+        """Run ``sh -c <script>`` in DinD's network namespace with NET_ADMIN.
+
+        Returns or raises only once the helper container has stopped. A timeout
+        or a cancel kills the ``docker run`` client, not the container, which
+        goes on running its script; a caller that holds the firewall lock must
+        not release it while that script still writes. So when the client ends
+        any other way than with the script's exit status, the container is
+        given time to finish and then removed, to the end, even when the caller
+        is cancelled again meanwhile; a cancel that arrives then is raised
+        afterwards.
+        """
+        name = f"{HELPER_NAME_PREFIX}{secrets.token_hex(6)}"
         cmd = self._docker._build_base_cmd()  # noqa: SLF001 — the runtime owns its client
         cmd.extend(
             [
                 "run",
                 "--rm",
+                "--name",
+                name,
                 "--network",
                 "host",
                 "--cap-add",
@@ -289,8 +308,37 @@ class EgressEnforcer:
                 script,
             ]
         )
-        # `iptables -S DOCKER-USER` lists a few rules for every sandbox on the daemon.
-        return str(await self._docker.run_cmd(cmd, timeout=timeout, max_bytes=DAEMON_LISTING_MAX_BYTES))
+        try:
+            # `iptables -S DOCKER-USER` lists a few rules for every sandbox on the daemon.
+            return str(await self._docker.run_cmd(cmd, timeout=timeout, max_bytes=DAEMON_LISTING_MAX_BYTES))
+        except BaseException as exc:
+            stopping = asyncio.ensure_future(self._stop_helper(name))
+            cancelled = False
+            while not stopping.done():
+                try:
+                    await asyncio.shield(stopping)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled and not isinstance(exc, asyncio.CancelledError):
+                raise asyncio.CancelledError() from exc
+            raise
+
+    async def _stop_helper(self, name: str) -> None:
+        """Let helper container ``name`` finish its script, for up to ``HELPER_FINISH_SECONDS``, then remove it.
+
+        Never raises. A helper that already exited is gone (``--rm``): the wait fails and the removal finds nothing.
+        """
+        base = self._docker._build_base_cmd()  # noqa: SLF001
+        try:
+            await self._docker.run_cmd([*base, "wait", name], timeout=HELPER_FINISH_SECONDS, expected_failure=True)
+        except Exception:  # noqa: BLE001 — gone already, or still running after the wait: removed below either way
+            pass
+        try:
+            await self._docker.run_cmd([*base, "rm", "-f", name], timeout=30, gone_ok=True)
+        except ObjectGone:
+            pass
+        except Exception as exc:  # noqa: BLE001 — nothing more can stop it; the caller's own error is raised
+            logger.error("egress_helper_not_removed", helper=name, error=str(exc))
 
     async def ensure_helper_image(self) -> None:
         """Build the iptables helper image on the DinD daemon if absent."""
@@ -329,12 +377,19 @@ class EgressEnforcer:
         self, container_id: str, network: str = "sandbox-internet", *, gone_ok: bool = False
     ) -> str | None:
         """``container_id``'s address on ``network``, None when it has none there. ``gone_ok`` for a teardown, where
-        the container may already be gone: the daemon's answer that it is not there is logged at debug (#720)."""
+        the container may already be gone: the daemon's answer that it is not there is logged at debug (#720).
+
+        A stopped container keeps its entry for the network but has no address, which a Docker 29 CLI prints as
+        ``invalid IP``: anything that is not an address is None."""
         base = self._docker._build_base_cmd()  # noqa: SLF001
         fmt = f'{{{{with index .NetworkSettings.Networks "{network}"}}}}{{{{.IPAddress}}}}{{{{end}}}}'
         cmd = [*base, "inspect", "--format", fmt, container_id]
         out = str(await self._docker.run_cmd(cmd, timeout=15, gone_ok=gone_ok)).strip()
-        return out or None
+        try:
+            ipaddress.ip_address(out)
+        except ValueError:
+            return None
+        return out
 
     async def apply(
         self,

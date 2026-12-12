@@ -137,7 +137,10 @@ def _chain_docker(tmp_path, *, restore_broken: bool = False) -> tuple[MagicMock,
     if restore_broken:
         env["FAKE_RESTORE_BROKEN"] = "1"
 
-    async def run_cmd(cmd: list[str], timeout: int = 30, *, max_bytes: int | None = None) -> str:
+    async def run_cmd(cmd: list[str], timeout: int = 30, *, max_bytes: int | None = None, **_kwargs: object) -> str:
+        if "NET_ADMIN" not in cmd:
+            # The wait for and removal of a helper whose run failed: it ran here to its end, so it is gone.
+            return ""
         done = subprocess.run(["sh", "-c", cmd[-1]], env=env, capture_output=True, text=True)
         if done.returncode:
             raise RuntimeError(f"Docker command failed: {done.stderr.strip()}")

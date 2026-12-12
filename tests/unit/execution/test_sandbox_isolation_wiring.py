@@ -36,6 +36,8 @@ def _docker() -> MagicMock:
     docker.build_network_cmd = MagicMock(return_value=["docker", "network", "..."])
     docker.build_exec_cmd = MagicMock(side_effect=lambda container, cmd, **_kw: ["exec", container, *cmd])
     docker.build_inspect_running_cmd = MagicMock(return_value=["inspect-running"])
+    # destroy() clears a sandbox's egress rules only when no container on the network holds its address.
+    docker.inspect_network = AsyncMock(return_value={"Containers": {}})
     return docker
 
 

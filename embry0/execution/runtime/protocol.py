@@ -136,7 +136,7 @@ class AgentRuntime(Protocol):
         *,
         allowed_destinations: Sequence[str],
         reachable_containers: Sequence[str],
-    ) -> None:
+    ) -> str:
         """Close the sandbox's internet-network egress to private addresses.
 
         Public destinations stay open. ``allowed_destinations`` (hostnames,
@@ -145,6 +145,9 @@ class AgentRuntime(Protocol):
         must still reach). A named container whose address cannot be read is
         left out, which keeps it closed. Raises when the policy cannot be put
         in place; the caller must not hand that sandbox to a job.
+
+        Returns the sandbox's address the policy is keyed on, which
+        ``detach_policy`` takes back.
 
         The proxy exceptions are shared by every sandbox, so this also
         rewrites them for every sandbox (#568).
@@ -161,11 +164,24 @@ class AgentRuntime(Protocol):
         """
         ...
 
-    async def detach_policy(self, container: str) -> None:
-        """Remove what ``attach_policy`` put in place for ``container``.
+    async def policy_address(self, container: str) -> str | None:
+        """The address ``attach_policy`` keys ``container``'s policy on, read now.
 
-        A container that is gone or never had a policy is not an error;
-        raises when rules that exist cannot be removed.
+        None when it has none: it is not on the internet network, it is
+        stopped, or it is gone. Raises when it cannot be read.
+        """
+        ...
+
+    async def detach_policy(self, container: str, *, address: str | None) -> None:
+        """Remove the policy ``attach_policy`` put in place for ``container`` at ``address``.
+
+        Called once the container is removed, so it never runs without its
+        policy: ``address`` is what ``attach_policy`` returned, or what
+        ``policy_address`` read before the container was stopped. None
+        removes nothing. The policy is left in place when another container
+        holds the address now, since it may then be that container's. Raises
+        when the network cannot be read, leaving the policy in place, and
+        when the removal fails.
         """
         ...
 

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from embry0.config import Embry0Config
-from embry0.execution.docker_client import DockerClient
+from embry0.execution.docker_client import DockerClient, ObjectGone
 from embry0.execution.runtime import AgentRuntime, DockerRuntime, build_runtime
 from embry0.execution.sandbox_manager import SandboxManager
 from tests.fixtures.hung_process import hung_script, run_until_it_raises
@@ -358,14 +358,90 @@ async def test_attach_policy_refuses_a_sandbox_without_an_internet_address(monke
 
 
 @pytest.mark.asyncio
-async def test_detach_policy_clears_by_address_and_ignores_a_gone_container(monkeypatch) -> None:
-    fake = _enforcer(monkeypatch, {"sbx": "172.20.0.9", "gone": RuntimeError("No such container")})
+async def test_policy_address_reads_the_address_and_takes_a_gone_container_for_none(monkeypatch) -> None:
+    fake = _enforcer(monkeypatch, {"sbx": "172.20.0.9", "gone": ObjectGone("No such container: gone")})
     runtime = DockerRuntime(_client())
-    await runtime.detach_policy("sbx")
-    fake.clear.assert_awaited_once_with("172.20.0.9")
-    await runtime.detach_policy("gone")
-    assert fake.clear.await_count == 1
+    assert await runtime.policy_address("sbx") == "172.20.0.9"
+    assert await runtime.policy_address("gone") is None
     assert fake.container_ip.await_args.kwargs.get("gone_ok") is True, "a teardown expects the container may be gone"
+
+
+# A stopped container keeps its entry for the network but has no address, which a Docker 29 CLI prints as
+# "invalid IP". These run the real EgressEnforcer against a client that answers like that CLI.
+_STOPPED = "invalid IP\n"
+
+
+def _network(**holders: str) -> dict[str, object]:
+    """``docker network inspect`` of the internet network, listing ``holders`` (container -> address) as connected."""
+    return {"Containers": {cid: {"Name": f"name-{cid}", "IPv4Address": f"{ip}/16"} for cid, ip in holders.items()}}
+
+
+def _helper_scripts(client: MagicMock) -> list[str]:
+    return [cmd[-1] for cmd, _timeout in _issued(client) if "NET_ADMIN" in cmd]
+
+
+@pytest.mark.asyncio
+async def test_policy_address_of_a_stopped_container_is_none() -> None:
+    client = _client(_STOPPED)
+    try:
+        address = await DockerRuntime(client).policy_address("sbx")
+    except Exception as exc:  # noqa: BLE001 - raising at all is the failure
+        pytest.fail(f"reading a stopped container's address raised: {exc!r}")
+    assert address is None, f"a stopped container's inspect answer {address!r} was taken for an address"
+
+
+@pytest.mark.asyncio
+async def test_detach_policy_without_an_address_clears_nothing() -> None:
+    client = _client("")
+    client.inspect_network = AsyncMock(return_value=_network())
+    await DockerRuntime(client).detach_policy("sbx", address=None)
+    assert _issued(client) == [], "with no address to clear by, nothing may run"
+
+
+@pytest.mark.asyncio
+async def test_detach_policy_clears_by_the_address_no_container_holds() -> None:
+    client = _client("")
+    client.inspect_network = AsyncMock(return_value=_network(other="172.20.0.4"))
+    await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
+    scripts = _helper_scripts(client)
+    assert len(scripts) == 1 and "src=172.20.0.9/32" in scripts[0], (
+        f"the rules attached at 172.20.0.9 were not cleared: {scripts}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", ["other", "sbx"])
+async def test_detach_policy_leaves_an_address_a_container_holds_now(holder) -> None:
+    """The daemon gives a released address to the next container on the network: the rules keyed on it may be
+    that container's now. A holder of the container's own name is left alone too: it is not gone."""
+    client = _client("")  # an answer, so a clear that should not happen runs and is seen
+    client.inspect_network = AsyncMock(return_value=_network(**{holder: "172.20.0.9"}))
+    await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
+    assert _helper_scripts(client) == [], "the rules of the container that holds the address now were cleared"
+
+
+@pytest.mark.asyncio
+async def test_detach_policy_keeps_the_rules_when_the_network_cannot_be_read() -> None:
+    client = _client("")  # an answer, so a clear that should not happen runs and is seen
+    client.inspect_network = AsyncMock(side_effect=RuntimeError("daemon timeout"))
+    with pytest.raises(RuntimeError, match="daemon timeout"):
+        await DockerRuntime(client).detach_policy("sbx", address="172.20.0.9")
+    assert _helper_scripts(client) == [], "the rules were cleared although no one could tell who holds the address"
+
+
+@pytest.mark.asyncio
+async def test_attach_policy_leaves_out_a_stopped_proxy_and_returns_the_address() -> None:
+    # The sandbox's inspect, the helper image's, the proxy's, then the helper run that writes the rules.
+    client = _client("172.20.0.9\n", "", _STOPPED, "")
+    try:
+        address = await DockerRuntime(client).attach_policy(
+            "sbx", allowed_destinations=[], reachable_containers=["git-proxy"]
+        )
+    except Exception as exc:  # noqa: BLE001 - raising at all is the failure
+        pytest.fail(f"a stopped proxy failed the sandbox's policy: {exc!r}")
+    assert address == "172.20.0.9", f"attach_policy returned {address!r}, not the address the rules are keyed on"
+    scripts = _helper_scripts(client)
+    assert len(scripts) == 1 and "-s 172.20.0.9 " in scripts[0], f"the sandbox's rules were not written: {scripts}"
 
 
 @pytest.mark.asyncio
@@ -398,8 +474,9 @@ async def test_sandbox_manager_enforces_policy_through_its_runtime() -> None:
     manager = SandboxManager(client, proxy_manager=proxy, runtime=runtime)
     assert await manager.ensure_isolation() == ["172.18.0.2"]
     runtime.ensure_isolation.assert_awaited_once_with(["git-proxy"])
+    runtime.policy_address = AsyncMock(return_value="172.20.0.9")
     await manager.destroy("sbx")
-    runtime.detach_policy.assert_awaited_once_with("sbx")
+    runtime.detach_policy.assert_awaited_once_with("sbx", address="172.20.0.9")
 
 
 @pytest.mark.asyncio
