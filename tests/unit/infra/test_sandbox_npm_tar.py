@@ -1,6 +1,6 @@
 """The sandbox images run npm on tar 8.
 
-npm 12.2.1, the npm the sandbox images pin, vendors tar 7.5.22, whose HIGH
+npm 12.2.3, the npm the sandbox images pin, vendors tar 7.5.22, whose HIGH
 advisories only tar 8 fixes, and no npm release vendors tar 8 yet. tar 8 is a
 new API, so it does not drop in: infra/npm/use-tar8 puts it in place of npm's
 tar, applies infra/npm/tar8.patch, which moves npm's tar calls to it, and runs
@@ -36,7 +36,7 @@ PATCH = NPM / "tar8.patch"
 CHECK = NPM / "check-tar8.js"
 MOUNT = "--mount=type=bind,source=infra/npm,target=/opt/npm"
 RUN_SCRIPT = "sh /opt/npm/use-tar8"
-#: The files of npm 12.2.1 that call tar, each moved to tar 8's API, and the
+#: The files of npm 12.2.3 that call tar, each moved to tar 8's API, and the
 #: package.json of each package that depends on tar, so that npm accepts tar 8
 #: for all of them (`npm ls -g tar`).
 TAR_CALLERS = {
@@ -237,7 +237,7 @@ def test_use_tar8_replaces_npm_s_tar_applies_the_patch_and_runs_the_check(use_ta
 
 
 def test_use_tar8_refuses_an_npm_the_patch_is_not_made_for(use_tar8: UseTar8) -> None:
-    done = use_tar8.run(npm_version="12.2.3")
+    done = use_tar8.run(npm_version="12.2.1")
     _assert_stopped(done, "npm is not the release the patch is made for")
     assert not done.called("curl"), f"nothing is downloaded for another npm: {done.calls}"
 
