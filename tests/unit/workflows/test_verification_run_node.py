@@ -501,3 +501,34 @@ async def test_the_forge_tip_is_read_three_times_and_a_failed_read_is_no_moved_h
         head, problem = await node._pushed_head(state, {"docker": object()})
     assert head == HEAD and len(asked) == reads, (head, asked)
     assert (problem.reason if problem else None) == reason, problem
+
+
+# --- the delta review of #827 ----------------------------------------------------------------------------------------
+
+
+@pytestmark_db
+async def test_a_continue_does_not_wait_after_attempts_it_only_replays(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    """D10's backoff is between runs. A continue replays the attempts that already gave no verdict from their rows,
+    which ran nothing now: the new run starts without waiting after them."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Running(), NoVerdict("result_disagrees", "x"))
+    engine = _engine(db_with_migrations, backend)
+    state = _state(job_settings={"verification_runs": _section(error_retries=1), "done_when": {"on_unmet": "pause"}})
+    paused = await _run_node(state, engine)
+    assert paused.update["current_stage"] == "verification_run_errored" and len(backend.started) == 2
+    state = {**state, **paused.update, "verification_extra_attempts": 1}
+    waits: list[tuple[int, float]] = []
+    real = engine.sleep
+
+    async def sleep(seconds: float) -> None:
+        waits.append((len(backend.started), seconds))
+        await real(seconds)
+
+    engine.sleep = sleep
+    backend.script(Running(), Exited(0))
+    again = await _run_node(state, engine)
+    assert again.update["current_stage"] == "verification_run_passed", again.update
+    assert [s for n, s in waits if n == 2 and s >= 30] == [], f"waited after replayed attempts: {waits}"

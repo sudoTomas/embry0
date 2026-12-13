@@ -274,6 +274,7 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
     scrub_values = job_secret_values(state.get("user_env_vars"))
     verdict: RunVerdict | None = None
     for attempt in range(1, attempts + 1):
+        asked_for = ""  # the id of the run this attempt would start, when it asks the engine for one
         head, problem = await _pushed_head(state, configurable)
         # A problem told as plain text (an older caller's) is a moved head, as before the two were told apart.
         reason: ErrorReason | None = (
@@ -300,6 +301,7 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
                 pr_number=_pr_number(state),
                 settings=settings,
             )
+            asked_for = request.run_id
             try:
                 if refusal is not None:
                     verdict = await engine.no_verdict(
@@ -329,12 +331,17 @@ async def verification_run_node(state: dict[str, Any], config: RunnableConfig) -
         if verdict.status in ("passed", "failed", "timed_out"):
             break
         if attempt < attempts:
-            delay = retry_delay(attempt)
-            say(
-                f"Verification run {verdict.run_id or ''}: {outcome_words(verdict)}; running it again in "
-                f"{int(delay)} s.".replace("  ", " ")
-            )
-            await (engine.sleep if engine is not None else asyncio.sleep)(delay)
+            # Back off only after an attempt that ran in this call: one that started its run, or one that could not
+            # be recorded. An attempt replayed from its row (a continue, a restart) ran nothing now, so the next
+            # attempt follows it at once (D10's retries are about runs, not replays).
+            ran_now = not verdict.recorded or verdict.run_id == asked_for
+            if ran_now:
+                delay = retry_delay(attempt)
+                say(
+                    f"Verification run {verdict.run_id or ''}: {outcome_words(verdict)}; running it again in "
+                    f"{int(delay)} s.".replace("  ", " ")
+                )
+                await (engine.sleep if engine is not None else asyncio.sleep)(delay)
     assert verdict is not None  # noqa: S101 - one attempt at least
     say(
         f"Verification run {verdict.run_id or ''} {outcome_words(verdict)}"
