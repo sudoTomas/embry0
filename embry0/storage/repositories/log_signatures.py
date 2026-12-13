@@ -212,6 +212,21 @@ class LogSignaturesRepository:
         )
         return _row(row) if row else None
 
+    async def seen_since(self, since: datetime, *, repo: str | None = None, limit: int = 5000) -> list[SignatureRow]:
+        """The signatures this repo logged at or after ``since``, the most recently seen first, at most ``limit``.
+
+        What the watcher reads to tell whether a case's template fits one line
+        of late or several, and confirm-healed to tell whether a line a case's
+        template fits was seen since its deploy.
+        """
+        rows = await self._db.fetch(
+            "SELECT * FROM log_signatures WHERE repo = $1 AND last_seen_at >= $2 ORDER BY last_seen_at DESC LIMIT $3",
+            repo or "",
+            since,
+            limit,
+        )
+        return [_row(r) for r in rows]
+
     async def known_ids(self, signature_ids: Sequence[str], *, repo: str | None = None) -> set[str]:
         """Which of these signatures has this repo seen before?
 

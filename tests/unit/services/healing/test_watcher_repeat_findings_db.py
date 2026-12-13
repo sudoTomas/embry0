@@ -568,3 +568,230 @@ async def test_open_cases_of_is_every_open_case_of_the_repository_whatever_its_a
         f"expected the repository's open cases, the most recently seen first, of any age: {rows}"
     )
     assert {"title", "origin", "stage", "tracker_key", "signature_id", "signature", "detected_at"} <= set(rows[1])
+
+
+# ---- round 3: no healed verdict while the case's lines fire, no flips -----------
+
+
+async def _sweep(db: DatabasePool) -> dict[str, int]:
+    return await ConfirmHealedSweep(
+        cases_repo=HealingCasesRepository(db),
+        cases_service=_service(db),
+        signatures_repo=LogSignaturesRepository(db),
+        config=SimpleNamespace(watcher_repo=REPO),
+        commenter=AsyncMock(),
+    ).run_once()
+
+
+async def _deployed(db: DatabasePool, case_id: str, now: datetime) -> None:
+    service = _service(db)
+    await service.record_merge(
+        case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - timedelta(hours=7)
+    )
+    await service.record_deploy(case_id, sha="d1", marker_at=now - timedelta(hours=6))
+
+
+async def _old_history(
+    db: DatabasePool, stored: str, now: datetime, *, count: int, first_hours: int, last_hours: int
+) -> None:
+    await LogSignaturesRepository(db).record_window(
+        [
+            LogCluster(
+                signature_id=signature_id(stored),
+                template=stored,
+                count=count,
+                first_seen=now - timedelta(hours=first_hours),
+                last_seen=now - timedelta(hours=last_hours),
+            )
+        ],
+        repo=REPO,
+        observed_at=now - timedelta(hours=last_hours),
+    )
+
+
+async def test_a_case_ambiguous_once_is_not_moved_by_a_window_that_shows_one_of_its_lines(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The first window shows both lines the case's template fits; the second, one of them. The watcher remembers
+    the other: one window does not settle what two lines left open."""
+    first, second = _json_pair()
+    stored = _template_before_the_correlation_rule(first)
+    case_id = await _open_draft(
+        db_with_migrations, title="Settlement rejected", key="ENG-41", days_ago=9, signature=stored
+    )
+    now = datetime.now(UTC)
+    svc, linear, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known", "NO_ISSUE\nRATIONALE: known"]
+    )
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([first, second] * 2, base=now - timedelta(hours=3)))  # type: ignore[method-assign]
+    await svc.run_once()
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([first] * 3, base=now - timedelta(hours=1)))  # type: ignore[method-assign]
+    await svc.run_once()
+
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    moves = [e["detail"].get("updates") for e in case["events"] if e["event"] == "signature_rekeyed"]
+    assert moves == [], f"a window that showed one of two lines moved the case: {moves}"
+
+
+async def test_an_ambiguous_case_whose_lines_fire_after_the_deploy_is_not_healed(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The case stays on an id nothing gives any more; its lines fire under theirs, before and after the fix."""
+    first, second = _json_pair()
+    stored = _template_before_the_correlation_rule(first)
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Settlement rejected", key="ENG-41", days_ago=3, signature=stored
+    )
+    await _old_history(db_with_migrations, stored, now, count=48, first_hours=56, last_hours=10)
+    await _deployed(db_with_migrations, case_id, now)
+    svc, linear, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known", "NO_ISSUE\nRATIONALE: known"]
+    )
+    linear.states["ENG-41"] = "backlog"
+    for hours in (9, 1):
+        svc._fetch_log_entries = AsyncMock(  # type: ignore[method-assign]
+            return_value=_as_entries([first, second] * 2, base=now - timedelta(hours=hours))
+        )
+        await svc.run_once()
+
+    tally = await _sweep(db_with_migrations)
+    assert tally["healed"] == 0, f"a case whose lines fire since the deploy was confirmed healed: {tally}"
+    assert tally.get("not_healed") == 1, (
+        f"the lines it holds, seen since the deploy, were not read as not healed: {tally}"
+    )
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    [verdict] = [e for e in case["events"] if e["event"] == "verdict_recorded"]
+    held = verdict["detail"]["updates"]["verdict_evidence"]["held_signature_ids"]
+    assert held == sorted({signature_id(normalize_line(first)), signature_id(normalize_line(second))}), held
+
+
+async def test_a_case_on_an_id_its_line_no_longer_has_is_not_judged_healed_on_silence(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Opened before the rule, never moved: its id went quiet at the rule change, whatever the fix did."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail", key="ENG-41", days_ago=3, signature=stored
+    )
+    await _old_history(db_with_migrations, stored, now, count=48, first_hours=56, last_hours=8)
+    await _deployed(db_with_migrations, case_id, now)
+
+    tally = await _sweep(db_with_migrations)
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    assert tally["healed"] == 0 and case["healed_verdict"] == "inconclusive", (
+        f"a case on an id its line no longer has was judged {case['healed_verdict']!r} on silence: {tally}"
+    )
+
+
+async def test_a_line_seen_after_the_fix_is_not_healed_however_long_ago_its_case_opened(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Opened thirty days ago on a per-request id seen once, moved at the rule change, seen again after the fix:
+    not healed. The single old sighting must not stretch the line's history to thirty days and make it too rare."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail", key="ENG-41", days_ago=30, signature=stored
+    )
+    await _old_history(db_with_migrations, stored, now, count=1, first_hours=720, last_hours=720)
+    svc, linear, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known", "NO_ISSUE\nRATIONALE: known"]
+    )
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = _window(_FIRST_IDS, base=now - timedelta(days=2))  # type: ignore[method-assign]
+    await svc.run_once()  # the rule change: the case follows its line
+    await _deployed(db_with_migrations, case_id, now)
+    svc._fetch_log_entries = _window(_LATER_IDS, base=now - timedelta(hours=1))  # type: ignore[method-assign]
+    await svc.run_once()  # after the fix, the line again
+
+    tally = await _sweep(db_with_migrations)
+    assert tally.get("not_healed") == 1, f"a line seen since the deploy was not judged not healed: {tally}"
+
+
+async def test_a_case_moved_on_a_burst_is_not_judged_healed_on_the_burst_s_rate(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Moved at the rule change on three lines a second apart, then quiet since the fix: the burst says thousands an
+    hour, the line fires weekly. With no history spanning an hour the window is the longest one, not fifteen
+    minutes."""
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    now = datetime.now(UTC)
+    case_id = await _open_draft(
+        db_with_migrations, title="Stock lookups fail", key="ENG-41", days_ago=30, signature=stored
+    )
+    await _old_history(db_with_migrations, stored, now, count=1, first_hours=720, last_hours=720)
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    linear.states["ENG-41"] = "backlog"
+    svc._fetch_log_entries = _window(_FIRST_IDS, base=now - timedelta(days=2))  # type: ignore[method-assign]
+    await svc.run_once()
+    await _deployed(db_with_migrations, case_id, now)
+
+    tally = await _sweep(db_with_migrations)
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    assert tally["healed"] == 0 and case["healed_verdict"] == "pending", (
+        f"a line known from one burst was judged {case['healed_verdict']!r} six hours after the fix: {tally}"
+    )
+
+
+def _pod_line(prefix: str, suffix: str) -> str:
+    return f"{prefix} pod checkout-5d8f7bq9mx-{suffix} restarted after the probe failed"
+
+
+async def test_a_case_on_a_pod_s_line_does_not_flip_between_pods(db_with_migrations: DatabasePool) -> None:
+    """A pod name's five-character suffix is not an id the rule masks, so today's template of a long line cut inside
+    it ends like one stored before the rule. Its own pod's line is among those it fits: it stays, whichever pod a
+    window shows."""
+    opening = "WARN readiness probe failed for the deployment while the node was draining " + "and retrying " * 20
+    lengths = [k for k in range(200, 320) if normalize_line(_pod_line(opening[:k], "x2k9p")).endswith("-x2…")]
+    assert lengths, "the fixture: no prefix puts the cut inside the pod's suffix"
+    prefix = opening[: lengths[0]]
+    stored = normalize_line(_pod_line(prefix, "x2k9p"))
+    case_id = await _open_draft(
+        db_with_migrations, title="Readiness probe fails", key="ENG-41", days_ago=2, signature=stored
+    )
+    now = datetime.now(UTC)
+    svc, linear, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"] * 4)
+    linear.states["ENG-41"] = "backlog"
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        for hours, suffix in ((4, "x2k9p"), (3, "q8w7e"), (2, "x2k9p"), (1, "z4r2t")):
+            svc._fetch_log_entries = AsyncMock(  # type: ignore[method-assign]
+                return_value=_as_entries([_pod_line(prefix, suffix)] * 3, base=now - timedelta(hours=hours))
+            )
+            await svc.run_once()
+    attempts = [entry for entry in logs if entry.get("event") == "watcher_case_signature_rekeyed"]
+    assert attempts == [], f"the watcher tried to move a case whose own line fires: {attempts}"
+
+    case = await _service(db_with_migrations).get(case_id)
+    assert case is not None
+    moves = [e["detail"].get("from_signature_id") for e in case["events"] if e["event"] == "signature_rekeyed"]
+    assert moves == [] and case["signature_id"] == signature_id(stored), f"the case flipped between pods: {moves}"
+
+
+async def test_rekeyed_from_is_each_earlier_id_once_and_the_case_s_own(db_with_migrations: DatabasePool) -> None:
+    """Moved X to Y, Y back to X, X to Z: its earlier ids are X and Y, once each, and another case has none of them."""
+    service = _service(db_with_migrations)
+    now = datetime.now(UTC)
+    moved = await _open_draft(
+        db_with_migrations, title="Moved three times", key="ENG-41", days_ago=3, signature="x" * 40
+    )
+    other = await _open_draft(db_with_migrations, title="Never moved", key="ENG-42", days_ago=3, signature="y" * 40)
+    for case_id in (moved, other):
+        await _deployed(db_with_migrations, case_id, now)
+    x = signature_id("x" * 40)
+    for target in ("y" * 16, x, "z" * 16):
+        await service.rekey_signature(moved, signature_id=target, signature=f"t-{target}", event_key=f"k-{target}")
+
+    rows = {row["id"]: row for row in await HealingCasesRepository(db_with_migrations).awaiting_verdict(repo=REPO)}
+    assert rows[moved]["rekeyed_from"] == [x, "y" * 16], f"earlier ids not once each: {rows[moved]['rekeyed_from']}"
+    assert rows[other]["rekeyed_from"] == [], (
+        f"a case was given another case's earlier ids: {rows[other]['rekeyed_from']}"
+    )

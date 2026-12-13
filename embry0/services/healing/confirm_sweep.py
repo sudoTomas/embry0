@@ -33,7 +33,6 @@ case stays ``verified`` for a person to decide.
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -42,6 +41,7 @@ import structlog
 
 from embry0.services.healing.confirm import Judgement, Readiness, judge, plan_verification
 from embry0.services.healing.lifecycle import Stage, Verdict
+from embry0.services.log_signatures import EarlierTemplate
 from embry0.services.loop_schedule import seconds_until_next_run
 
 logger = structlog.get_logger(__name__)
@@ -71,6 +71,42 @@ class _Cases(Protocol):
 
 class _Signatures(Protocol):
     async def get(self, signature_id: str, *, repo: str | None = ...) -> Any: ...
+
+
+#: The least span a re-keyed case's history must cover for its rate to size the window: shorter, it is the burst the
+#: case was moved on, and a line that fires once a week would read as thousands an hour.
+_TRUSTED_SPAN_SECONDS = 3600.0
+
+
+def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool) -> float | None:
+    """The rate the window is sized from: the case's live row, and for a re-keyed case the history of its earlier ids.
+
+    An earlier id counts only with a span of its own (more than one
+    sighting): a per-request id seen once says when the case opened, not how
+    often the line fires, and folding it would stretch the span to that day.
+    A re-keyed case whose history spans less than :data:`_TRUSTED_SPAN_SECONDS`
+    has no rate yet: the window is the longest, never a burst's.
+    """
+    if not rekeyed:
+        rate = getattr(row, "rate_per_hour", None) if row is not None else None
+        return float(rate) if rate is not None else None
+    rows = [each for each in earlier if each.occurrence_count > 1 and each.span_seconds > 0]
+    if row is not None:
+        rows.append(row)
+    if not rows:
+        return None
+    span = float((max(each.last_seen_at for each in rows) - min(each.first_seen_at for each in rows)).total_seconds())
+    if span < _TRUSTED_SPAN_SECONDS:
+        return None
+    return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
+
+
+def _settled(case: dict[str, Any]) -> bool:
+    """Whether a watcher case's signature id is still the one today's rules give its line (built-in rules)."""
+    stored = case.get("signature")
+    if case.get("origin") != "watcher" or not stored:
+        return True
+    return EarlierTemplate.read(str(stored)) is None
 
 
 class ConfirmHealedSweep:
@@ -199,25 +235,29 @@ class ConfirmHealedSweep:
             return "too_early"
 
         signature_id = case.get("signature_id")
-        row = None
-        if signature_id:
-            try:
-                row = await self._signatures.get(str(signature_id), repo=case.get("repo"))
-            except Exception:
-                # Unreadable is not the same as absent: the counter may be back
-                # next pass, so wait rather than record a verdict on nothing.
-                logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
-                return "too_early"
+        repo = case.get("repo")
+        earlier_ids = list(
+            dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
+        )
+        try:
+            row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
+            earlier = [
+                found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None
+            ]
+            competing = await self._lines_it_holds(case, deployed_at, known={str(signature_id), *earlier_ids})
+        except Exception:
+            # Unreadable is not the same as absent: the counter may be back
+            # next pass, so wait rather than record a verdict on nothing.
+            logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
+            return "too_early"
 
-        earlier_ids = [str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id]
-        if earlier_ids:
-            try:
-                row = await self._with_earlier_history(row, earlier_ids, repo=case.get("repo"))
-            except Exception:
-                logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
-                return "too_early"
-
-        prior_rate = getattr(row, "rate_per_hour", None) if row is not None else None
+        # Any sighting since the deploy, under the case's id, an id it had before a re-key, or a line its template
+        # fits, is not healed: whatever the rate, a sighting is never weighed away.
+        everything = [each for each in (row, *earlier, *competing) if each is not None]
+        seen = [each for each in everything if each.last_seen_at > deployed_at]
+        last_seen = max((each.last_seen_at for each in everything), default=None)
+        prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids))
+        settled = _settled(case)
         plan = plan_verification(
             deployed_at=deployed_at,
             now=self._clock(),
@@ -225,22 +265,21 @@ class ConfirmHealedSweep:
         )
         # A case with no signature can never be counted, so waiting out a
         # seven-day window would only delay the same answer. Say so now.
-        if plan.readiness is Readiness.TOO_EARLY and signature_id:
+        if plan.readiness is Readiness.TOO_EARLY and signature_id and not seen:
             logger.debug("confirm_healed_too_early", case_id=case_id, reason=plan.reason)
             return "too_early"
 
-        last_seen = getattr(row, "last_seen_at", None) if row is not None else None
-        seen_since = bool(last_seen and last_seen > deployed_at)
         judgement = judge(
             signature_id=str(signature_id) if signature_id else None,
-            repo=str(case.get("repo") or ""),
-            seen_since_deploy=seen_since,
-            occurrences_after_at_least=int(getattr(row, "last_window_count", 0) or 0),
+            repo=str(repo or ""),
+            seen_since_deploy=bool(seen),
+            occurrences_after_at_least=max((int(each.last_window_count or 0) for each in seen), default=0),
             prior_rate_per_hour=prior_rate,
             plan=plan,
             last_seen_at=last_seen,
             deployed_at=deployed_at,
             signature_source=case.get("signature_source"),
+            settled=settled,
         )
 
         # Keyed on the deploy anchor and the verdict, so a second sweep over
@@ -249,8 +288,12 @@ class ConfirmHealedSweep:
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
         if earlier_ids:
-            # The counts include the history of the ids the case had before a rule change moved it.
+            # The ids the case had before a rule change moved it: their sightings count, and their history sizes
+            # the window where it has a span of its own.
             evidence["earlier_signature_ids"] = earlier_ids
+        if competing:
+            # Lines its template fits, under ids it was never moved to (ambiguous, or not moved yet).
+            evidence["held_signature_ids"] = sorted(each.signature_id for each in competing)
         retries_spent = False
         if judgement.verdict is Verdict.NOT_HEALED:
             # Stated in the verdict itself, so the ledger says why a case that
@@ -287,28 +330,26 @@ class ConfirmHealedSweep:
         await self._comment(case, judgement, retries_spent=retries_spent)
         return judgement.verdict.value
 
-    async def _with_earlier_history(self, row: Any, earlier_ids: list[str], *, repo: str | None) -> Any:
-        """``row`` with the history of the ids its case had before a rule change re-keyed it (``rekeyed_from``).
+    async def _lines_it_holds(self, case: dict[str, Any], deployed_at: datetime, *, known: set[str]) -> list[Any]:
+        """The lines logged since the deploy that the case's stored template fits under today's rules, other than
+        ``known`` ids.
 
-        The new id's own history starts at the move: a burst of three lines a
-        second apart reads as thousands an hour, and a line that fires once a
-        week would be judged healed six hours after its fix. Its occurrences,
-        first and last sightings folded with the earlier ids' give the rate
-        the line has had all along. The last window's count stays the live
-        row's: it is the lower bound of what was seen since the deploy.
+        A watcher case whose template fits more than one of today's lines is
+        not moved to any of them (``WatcherService._rekey_held_cases``), and
+        one cut inside an id-like token fits its siblings: under the case's
+        own id they are silent, under theirs they fire. Built-in rules only: a
+        mask of the stack's own is not known here.
         """
-        rows = [found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
-        if not rows:
-            return row
-        everything = [*rows, *([row] if row is not None else [])]
-        latest = max(everything, key=lambda each: each.last_seen_at)
-        return dataclasses.replace(
-            latest,
-            first_seen_at=min(each.first_seen_at for each in everything),
-            last_seen_at=latest.last_seen_at,
-            occurrence_count=sum(each.occurrence_count for each in everything),
-            last_window_count=row.last_window_count if row is not None else latest.last_window_count,
-        )
+        stored = case.get("signature")
+        lines_since = getattr(self._signatures, "seen_since", None)
+        if case.get("origin") != "watcher" or not stored or lines_since is None:
+            return []
+        template = EarlierTemplate.of(str(stored))
+        return [
+            line
+            for line in await lines_since(deployed_at, repo=case.get("repo"))
+            if line.signature_id not in known and template.holds(line.template)
+        ]
 
     async def _comment(self, case: dict[str, Any], judgement: Judgement, *, retries_spent: bool = False) -> None:
         """Say so on the ticket. The only thing this sweep writes outside the

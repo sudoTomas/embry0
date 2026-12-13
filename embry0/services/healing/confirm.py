@@ -151,6 +151,7 @@ def judge(
     last_seen_at: datetime | None = None,
     deployed_at: datetime | None = None,
     signature_source: str | None = None,
+    settled: bool = True,
 ) -> Judgement:
     """Healed, not healed, or inconclusive — with the counts behind it.
 
@@ -166,6 +167,15 @@ def judge(
     keeps no per-range history, so the exact number since the deploy is not
     recoverable; the evidence names the field accordingly rather than
     presenting a bound as a measurement.
+
+    Any sighting since the deploy is ``not_healed``, however rare the
+    signature was before it: a rate decides how long silence must last, never
+    whether a sighting counts.
+
+    ``settled`` is False when the case's signature id is one today's rules no
+    longer give its line (they changed since the case was opened, and the
+    watcher has not moved the case to its line's id): its silence says
+    nothing, so the verdict without a sighting is ``inconclusive``.
 
     ``signature_source`` is how the watcher chose the signature (#657). A
     ``fallback`` signature is the window's loudest line, not one the case's
@@ -207,29 +217,33 @@ def judge(
         )
         return Judgement(Verdict.INCONCLUSIVE, evidence, "the signature is not one the finding's evidence quotes")
 
+    if seen_since_deploy:
+        return Judgement(
+            Verdict.NOT_HEALED,
+            evidence,
+            (
+                f"still firing: seen at least {occurrences_after_at_least} time(s) in the "
+                f"{_hms(plan.elapsed)} since the deploy (was {prior_rate_per_hour or 0:.2f}/h)"
+            ),
+        )
+    if not settled:
+        evidence["reason"] = (
+            "the case's signature id is one today's rules no longer give its line, and no line it holds was seen "
+            "since the deploy"
+        )
+        return Judgement(Verdict.INCONCLUSIVE, evidence, "the case's signature id is not its line's any more")
     if plan.readiness is Readiness.UNJUDGEABLE:
         evidence["reason"] = plan.reason
         return Judgement(Verdict.INCONCLUSIVE, evidence, f"too rare to verify: {plan.reason}")
-
-    if not seen_since_deploy:
-        return Judgement(
-            Verdict.HEALED,
-            evidence,
-            (
-                f"not seen since the deploy. Before: {prior_rate_per_hour:.2f}/h"
-                if prior_rate_per_hour
-                else "not seen since the deploy"
-            )
-            + f" ({expected:.0f} expected over {_hms(plan.window)} if unfixed)",
-        )
-
     return Judgement(
-        Verdict.NOT_HEALED,
+        Verdict.HEALED,
         evidence,
         (
-            f"still firing: seen at least {occurrences_after_at_least} time(s) in the "
-            f"{_hms(plan.elapsed)} since the deploy (was {prior_rate_per_hour or 0:.2f}/h)"
-        ),
+            f"not seen since the deploy. Before: {prior_rate_per_hour:.2f}/h"
+            if prior_rate_per_hour
+            else "not seen since the deploy"
+        )
+        + f" ({expected:.0f} expected over {_hms(plan.window)} if unfixed)",
     )
 
 

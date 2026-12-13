@@ -508,6 +508,8 @@ def _known_issue_lines(open_cases: Sequence[dict[str, Any]] | None, recent_title
     return lines
 
 
+#: How far back the watcher looks for the lines a case's template fits before it moves the case to one of them.
+_REKEY_MEMORY_DAYS = 30
 #: Closed cases read for the one a regression links back to by its template (:meth:`WatcherService._closed_case_holding`).
 _REGRESSION_SCAN_LIMIT = 200
 
@@ -967,37 +969,47 @@ class WatcherService:
         So the case is moved to the line's id now, in the ledger, before any of
         them reads it this tick. Only a case whose stored template today's
         rules change is a candidate (:func:`_earlier_templates`); once moved,
-        its template is today's, so it is not read again. A case moves to one
-        line at most, and only when exactly one of the window's lines is its:
-        a cut template that opens two of them stays put. Best effort: a
-        ledger that cannot be read or written costs no tick.
+        its template is today's, so it is not read again. A case moves only
+        when exactly one line it fits was logged in the last
+        :data:`_REKEY_MEMORY_DAYS` days, that line is in this window, and its
+        own line is not among them: a template that fits two lines stays put
+        however the windows that follow fall, so none of them can flip it.
+        Best effort: a ledger that cannot be read or written costs no tick.
         """
         if not clusters or not self._ledger_on():
             return
         try:
-            for case, earlier in _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks):
-                holding = [cluster for cluster in clusters if earlier.holds(cluster.template)]
+            candidates = _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+            if not candidates:
+                return
+            window = {cluster.signature_id: cluster.template for cluster in clusters}
+            # The lines of late, not this window's alone: a case whose template fits two lines must not follow
+            # whichever of them a window happens to show (the watcher's memory of them is log_signatures).
+            lines = dict(window)
+            if self._signatures is not None:
+                since = self._now() - timedelta(days=_REKEY_MEMORY_DAYS)
+                for row in await self._signatures.seen_since(since, repo=self._repo or None):
+                    lines.setdefault(row.signature_id, row.template)
+            for case, earlier in candidates:
+                holding = sorted(signature for signature, template in lines.items() if earlier.holds(template))
+                if case.get("signature_id") in holding:
+                    continue  # its own line still fires: nothing was taken from it
                 if len(holding) > 1:
-                    # A cut template's head that opens two of this window's lines
-                    # says which of them it is no more than it says the other: the
-                    # case stays where it is rather than follow a guess.
-                    logger.info(
-                        "watcher_case_rekey_ambiguous",
-                        case_id=case["id"],
-                        signature_ids=[cluster.signature_id for cluster in holding],
-                    )
+                    # A template that fits two lines says which of them it is no more than it says the other: the
+                    # case stays where it is, and confirm-healed reads both (confirm_sweep).
+                    logger.info("watcher_case_rekey_ambiguous", case_id=case["id"], signature_ids=holding)
                     continue
-                if not holding:
+                if not holding or holding[0] not in window:
                     continue
-                [cluster] = holding
+                [signature] = holding
                 moved = await self._recorder.signature_rekeyed(
-                    str(case["id"]), signature_id=cluster.signature_id, signature=cluster.template
+                    str(case["id"]), signature_id=signature, signature=window[signature]
                 )
                 logger.info(
                     "watcher_case_signature_rekeyed",
                     case_id=case["id"],
                     from_signature_id=case.get("signature_id"),
-                    signature_id=cluster.signature_id,
+                    signature_id=signature,
                     written=moved,
                 )
         except Exception:

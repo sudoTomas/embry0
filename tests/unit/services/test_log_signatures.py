@@ -222,6 +222,7 @@ def test_words_and_longer_hyphenated_names_are_not_read_as_correlation_ids(token
         ("audio-pcm16le-stereo", "audio-pcm24le-stereo"),
         ("video-h264main-profile", "video-h265main-profile"),
         ("apache-log4j2-appender", "apache-commons2x-appender"),
+        ("db-mssql19-sqlsrv1", "db-mssql17-sqlsrv2"),  # two words with numbers, neither one to say
     ],
 )
 def test_names_that_differ_in_a_numbered_word_stay_two_signatures(a: str, b: str):
@@ -244,6 +245,56 @@ def test_names_that_differ_in_a_numbered_word_stay_two_signatures(a: str, b: str
 def test_two_parts_that_pass_for_names_one_at_a_time_and_neither_a_word_are_an_id(line: str):
     out = normalize_line(line)
     assert "[checkout-<id>]" in out, f"a random pair that passes for names part by part was kept: {out!r}"
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("image node-22-alpine pulled", "image node-<n>-alpine pulled"),
+        ("artifact build-1a2b3c4d5e-ubuntu missing", "artifact build-<hex>-ubuntu missing"),
+        # Beside an id, a part with digits in it is one too, however well it reads.
+        ("span trace-0123456789abcdef-lokima27 dropped", "span trace-<id> dropped"),
+        ("file upload-1767225600123-kemupa4 stored", "file upload-<id> stored"),
+    ],
+)
+def test_beside_a_folded_number_or_hex_only_a_word_without_digits_is_kept(line: str, expected: str):
+    assert normalize_line(line) == expected, f"{line!r} normalised to {normalize_line(line)!r}"
+
+
+def _base36(n: int) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+    return out
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "trace-{hex16}-{random}",  # a trace id, then a random part
+        "upload-{clock_ms}-{random}",  # a millisecond clock, then a random part
+        "checkout-{clock36}-{random}",  # a base-36 clock, then a random part
+    ],
+)
+def test_generated_ids_beside_an_id_or_a_clock_are_masked_nineteen_times_in_twenty(shape: str):
+    """Measured on 2,000 seeded ids each: a part beside a hex run or a leading number reads as a name only when it is
+    a word to say with no digit in it, which a random base-36 part seldom is."""
+    import random
+
+    rng = random.Random(793)
+    escaped = 0
+    for _ in range(2000):
+        clock = rng.randrange(1_767_225_600_000, 1_830_297_600_000)
+        token = shape.format(
+            hex16="".join(rng.choice("0123456789abcdef") for _ in range(16)),
+            random=_base36(int(rng.random() * 36**10))[:8].rjust(8, "0"),
+            clock_ms=clock,
+            clock36=_base36(clock),
+        )
+        escaped += "<id>" not in normalize_line(f"WARN {token} failed")
+    assert escaped < 100, f"{escaped} of 2,000 {shape} ids were kept as names (the bound is 1 in 20)"
 
 
 def test_two_flows_with_ids_stay_two_signatures():

@@ -229,3 +229,37 @@ def test_an_evidence_or_unrecorded_source_is_judged_as_before(source: str | None
     )
     assert j.verdict is expected
     assert j.evidence["signature_source"] == source
+
+
+def test_a_sighting_since_the_deploy_is_not_healed_however_rare_the_signature_was() -> None:
+    """A rate decides how long silence must last, never whether a sighting counts: a line seen again after the fix
+    is not healed, even when it was too rare before to size a window for."""
+    plan = plan_verification(deployed_at=NOW - timedelta(hours=6), now=NOW, prior_rate_per_hour=0.002)
+    assert plan.readiness is Readiness.UNJUDGEABLE, "the fixture: a signature too rare to judge"
+    j = judge(
+        signature_id="sig1",
+        repo="owner/repo",
+        seen_since_deploy=True,
+        occurrences_after_at_least=2,
+        prior_rate_per_hour=0.002,
+        plan=plan,
+    )
+    assert j.verdict is Verdict.NOT_HEALED, f"a line seen since the deploy was judged {j.verdict.value}"
+
+
+def test_a_case_whose_id_its_line_no_longer_has_is_never_judged_healed() -> None:
+    import inspect
+
+    assert "settled" in inspect.signature(judge).parameters, (
+        "judge cannot be told the case's id is no longer its line's"
+    )
+    j = judge(
+        signature_id="sig1",
+        repo="owner/repo",
+        seen_since_deploy=False,
+        occurrences_after_at_least=0,
+        prior_rate_per_hour=5.0,
+        plan=_ready(rate=5.0),
+        settled=False,
+    )
+    assert j.verdict is Verdict.INCONCLUSIVE, f"silence under an id its line no longer has read as {j.verdict.value}"

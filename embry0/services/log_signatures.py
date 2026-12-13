@@ -185,6 +185,26 @@ def _a_word(part: str) -> bool:
     return bool(letters) and letters.isalpha() and letters.isascii() and _pronounceable(letters)
 
 
+#: A word with a number after it, the number present: ``mssql19``, ``sqlsrv1``.
+_NUMBERED_WORD = re.compile(r"[a-z]+\d+")
+
+
+def _beside_an_id(first: str, second: str) -> str | None:
+    """The part beside one an earlier rule folded as an id or as a leading number, or None.
+
+    A run of hex (``trace-<hex>-…``) is an id itself, and a number in front
+    (``upload-<n>-…``) is a clock or a counter; a version number comes last
+    (``bcprov-jdk18on-<n>``) and is not one of these.
+    """
+    if _folded(second) and second != "<hex>":
+        return None if first != "<hex>" else second
+    if first == "<hex>" or first.startswith("<n>"):
+        return second
+    if second == "<hex>":
+        return first
+    return None
+
+
 def _correlation_id(match: re.Match[str]) -> str:
     """``<name>-<id>`` for a correlation id, the token otherwise.
 
@@ -194,25 +214,42 @@ def _correlation_id(match: re.Match[str]) -> str:
     line that carried a fresh id on every request was a new signature every
     time it was logged: never a recurrence, never deduplicated.
 
-    The pair is judged, not each part. It is a name when both parts read as
-    names (:func:`_reads_as_name`) and one of them is a word to say or a part
-    an earlier rule folded: ``redis-cache01-primary``,
-    ``react-i18next-provider``, ``node-c5xlarge-useast1``,
-    ``acme-invoices-2026q4``, ``bcprov-jdk18on-<n>`` keep their words, quoted
-    or not. Anything else is an id: one part that mixes letters and digits as
-    no name does (``lq3k9z2a-hokwenu4``, though ``hokwenu4`` alone reads as a
-    word with a number), or two parts that pass for names one at a time and
-    neither of which is a word (``mwxqdbkz-tq7rhvlx``). An id whose parts
-    happen to read as a name and a word is not recognised: about one in
-    twenty-five of the base-36 shape above.
+    The pair is judged, not each part. Two parts an earlier rule folded are
+    that rule's (``sess-<hex>-<hex>``). Beside a run of hex or a leading
+    number (:func:`_beside_an_id`), the other part is a name only as a word
+    to say with no digit in it (``node-<n>-alpine``): next to an id, a part
+    that mixes letters and digits is one too. Otherwise the pair is a name's
+    when both parts read as names (:func:`_reads_as_name`) and one of them is
+    a word to say or a version number after it, or both are words with a
+    number after them: ``redis-cache01-primary``, ``react-i18next-provider``,
+    ``node-c5xlarge-useast1``, ``acme-invoices-2026q4``,
+    ``bcprov-jdk18on-<n>`` and ``db-mssql19-sqlsrv1`` keep their words,
+    quoted or not. Anything else is an id: a part no name has
+    (``lq3k9z2a-hokwenu4``, though ``hokwenu4`` alone reads as a name), or two
+    parts that each pass for a name but neither is a word to say
+    (``mwxqdbkz-kzx4vbn``).
+
+    What a rule on one token cannot tell apart, measured over generated ids:
+    about one in twenty-four base-36 clock-and-random ids reads as a name and
+    a word; beside a word (``payment-intent-<random>``) a random part reads as
+    a numbered name about two times in five, since ``abc7defo`` is built as
+    ``pcm16le`` and ``h264main`` are; and two numbered names side by side
+    (``pg15primary-pg15replica``, ``h264main-aac128k``) read as an id.
 
     The name before the id is kept: it says which flow the request belongs
     to. Standing alone keeps a longer hyphenated name whole
     (``spring-security-oauth2-client``).
     """
     first, second = match.group(2), match.group(3)
+    if _folded(first) and _folded(second):
+        return match.group(0)
+    beside = _beside_an_id(first, second)
+    if beside is not None:
+        return match.group(0) if beside.isalpha() and _a_word(beside) else f"{match.group(1)}-<id>"
     if _reads_as_name(first) and _reads_as_name(second):
         if _folded(first) or _folded(second) or _a_word(first) or _a_word(second):
+            return match.group(0)
+        if _NUMBERED_WORD.fullmatch(first) and _NUMBERED_WORD.fullmatch(second):
             return match.group(0)
     return f"{match.group(1)}-<id>"
 
@@ -458,8 +495,10 @@ def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
     be moved every tick to whatever line opens the same way. The split token
     counts only when it is the start of a correlation id whose first part is
     generated: a template stored before the rule, cut inside an id the rule
-    masks today. Today's templates never end so, since the rule masks the
-    whole id before the cut.
+    masks today. A template of today's ends so only when the token was
+    id-like but not one the rule masks (a pod name's short suffix, a third
+    part, a part past 24 characters); a case on it holds its own line, and
+    the watcher leaves it there (``WatcherService._rekey_held_cases``).
     """
     if not stored.endswith(_CUT):
         return normalize_line(stored, masks) != stored
@@ -484,6 +523,15 @@ class EarlierTemplate:
     head: str | None
 
     @classmethod
+    def of(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate:
+        """``stored`` under today's rules, whether or not they change it: what confirm-healed asks which of today's
+        lines a case holds, so that none of them seen since its deploy reads as healed."""
+        head = None
+        if stored.endswith(_CUT):
+            head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
+        return cls(normalize_line(stored, masks), head)
+
+    @classmethod
     def read(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate | None:
         """``stored`` under today's rules, or None when they leave what it holds as it is.
 
@@ -495,10 +543,7 @@ class EarlierTemplate:
         """
         if not stored or not _rules_changed(stored, masks):
             return None
-        head = None
-        if stored.endswith(_CUT):
-            head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
-        return cls(normalize_line(stored, masks), head)
+        return cls.of(stored, masks)
 
     def holds(self, template: str) -> bool:
         """Whether ``template``, one today's rules make, is this one's line.
