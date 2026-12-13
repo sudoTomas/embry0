@@ -251,7 +251,7 @@ async def person_list(jobs_repo: Any, job_id: str, fallback: Any) -> dict[str, A
 
 
 _ARTICLE = re.compile(r"^(?:the|a|an)\s+")
-_CLAUSES = re.compile(r"[,;:()\[\]]|\s+(?:and|or|—|–|-)\s+")
+_CLAUSES = re.compile(r"[,;:()\[\]]|\s+(?:and|or|—|–|-)\s+", re.IGNORECASE)
 
 
 def _normal(text: str) -> str:

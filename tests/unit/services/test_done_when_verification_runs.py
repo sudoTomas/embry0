@@ -91,3 +91,11 @@ def test_the_run_s_verdict_decides_the_pending_items(passed: bool, unmet: list[s
     assert report["unmet"] == unmet and "pending_verification" not in report, report
     entry = next(e for e in report["items"] if e["id"] == "d2")
     assert entry["met"] is passed and entry["evidence"] == "verification run vr_x passed on abc", entry
+
+
+def test_a_clause_is_split_at_and_or_or_in_any_case() -> None:
+    listed = mark_covered(
+        parse_done_when({"items": [{"done": "The parser is fixed And the docs build", "shown_by": "x"}]}),
+        ["the docs build"],
+    )
+    assert (listed or {})["items"][0].get("checked_by") == "verification_run", listed
