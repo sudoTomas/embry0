@@ -532,3 +532,36 @@ async def test_a_continue_does_not_wait_after_attempts_it_only_replays(
     again = await _run_node(state, engine)
     assert again.update["current_stage"] == "verification_run_passed", again.update
     assert [s for n, s in waits if n == 2 and s >= 30] == [], f"waited after replayed attempts: {waits}"
+
+
+@pytestmark_db
+async def test_pause_continue_pass_decides_the_stored_list(db_with_migrations: DatabasePool, quiet: None) -> None:
+    """Production's path: the stored list, as check_done_when stored it, decides the items across the pause."""
+    from embry0.storage.repositories.jobs import JobsRepository
+    from embry0.workflows.issue_to_pr.nodes._verification_run import verification_run_node
+
+    await _job(db_with_migrations)
+    jobs = JobsRepository(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Running(), NoVerdict("result_disagrees", "x"))
+    engine = _engine(db_with_migrations, backend)
+    state = _state(job_settings={"verification_runs": _section(error_retries=0), "done_when": {"on_unmet": "pause"}})
+    await jobs.update("job-1", done_when=state["done_when"])
+
+    async def node(state: dict[str, Any]) -> Any:
+        with patch(
+            "embry0.workflows.issue_to_pr.nodes._verification_run._pushed_head",
+            new=AsyncMock(return_value=(HEAD, None)),
+        ):
+            return await verification_run_node(
+                state, {"configurable": {"verification_runs": engine, "jobs_repo": jobs}}
+            )
+
+    paused = await node(state)
+    stored = (await jobs.get("job-1"))["done_when"]
+    assert stored["report"]["pending_verification"] == ["d2"] and "d2" in stored["report"]["unmet"], stored["report"]
+    backend.script(Running(), Exited(0))
+    again = await node({**state, **paused.update, "verification_extra_attempts": 1})
+    stored = (await jobs.get("job-1"))["done_when"]
+    d2 = next(i for i in stored["report"]["items"] if i["id"] == "d2")
+    assert d2["met"] is True and stored["report"]["unmet"] == [] and again.update["done_when"] == stored
