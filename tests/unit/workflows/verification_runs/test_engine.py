@@ -613,3 +613,49 @@ async def test_a_backend_that_answers_nothing_holds_the_job_no_longer_than_its_q
     await engine.settle()
     (row,) = await _rows(db_with_migrations)
     assert (row["status"], row["reason"]) == ("error", "backend_down"), "the background stop records the end"
+
+
+async def test_after_a_restart_an_attempt_waits_for_its_own_run_s_stop(db_with_migrations: DatabasePool) -> None:
+    """Section 17: the job's next attempt never starts a second run over a live one. A restart left attempt 1
+    stopping (its queue timeout); the node runs attempt 1 again, which waits for that stop (here until GitHub lists
+    the run, 40 minutes in), and only then does attempt 2 start."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    backend.script(*([Queued()] * 5000), Exited(0))
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    first = _request(queue_timeout_minutes=5)
+    await engine._insert(first, round=0, attempt=1, queued_at=START, deadline=START + timedelta(minutes=100))
+    await engine.repo.note(
+        first.run_id,
+        {"request": {"repo": first.repo, "forge": "github", "settings": first.settings.model_dump(mode="json")}},
+    )
+    await backend.start(first)
+    backend.undiscoverable.add(first.run_id)
+    await engine.repo.dispatched(first.run_id, external_id=None, external_url="")
+    assert await engine.repo.stopping(first.run_id, Ending("error", "queue_timeout", "x").as_dict())
+    clock.at = START + timedelta(minutes=5)
+    real_sleep = clock.sleep
+
+    async def sleep(seconds: float) -> None:
+        await real_sleep(seconds)
+        if clock.at - START >= timedelta(minutes=40):
+            backend.undiscoverable.discard(first.run_id)
+
+    engine.sleep = sleep
+    again = await engine.run(first, round=0, attempt=1)
+    assert (again.status, again.reason) == ("error", "queue_timeout"), again
+    seen: list[tuple[timedelta, bool]] = []
+    real_start = backend.start
+
+    async def start(request: Any) -> Any:
+        live = any(r.handle.run_id == first.run_id and r.ended is None for r in backend._runs.values())  # noqa: SLF001
+        seen.append((clock.at - START, live))
+        return await real_start(request)
+
+    backend.start = start  # type: ignore[method-assign]
+    await engine.run(_request(queue_timeout_minutes=5), round=0, attempt=2)
+    assert seen and seen[0][0] >= timedelta(minutes=40) and not seen[0][1], (
+        f"attempt 2 started at {seen[0][0]} with attempt 1's run live: {seen[0][1]}"
+    )

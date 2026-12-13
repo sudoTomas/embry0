@@ -295,6 +295,10 @@ class VerificationRunEngine:
                 request = _with_id(request, str(found["id"]))
                 say("Verification run: waiting on run " + request.run_id + " again.")
                 return await self._wait(request, found, known, say)
+            if found["status"] == STOPPING:
+                # This attempt's own run, asked to stop before a restart: its waiter waits for the stop again, so the
+                # job's next attempt never starts a second run over a live one (section 17).
+                return await self._await_stop(found)
             return self._verdict_of(found)
         request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
         settings = request.settings
@@ -365,6 +369,15 @@ class VerificationRunEngine:
             if kept is not None:
                 self._spawn_stop(kept, found)
         return found
+
+    async def _await_stop(self, row: Mapping[str, Any]) -> RunVerdict:
+        """The verdict of this attempt's run that is stopping: once its stop ends, as its waiter would have had it,
+        except for a backend that is down, which is never waited on (its stop goes on in the background)."""
+        run_id = str(row["id"])
+        task = self._stops.get(run_id)
+        if task is not None and Ending.of(row).reason != "backend_down":
+            await asyncio.shield(task)
+        return self._verdict_of(await self.repo.get(run_id) or row)
 
     async def _ended_unasked(
         self,
