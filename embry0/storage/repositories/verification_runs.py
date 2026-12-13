@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import asyncpg
+
 from embry0.storage.database import DatabasePool
 from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, LIVE_STATUSES
 
@@ -34,6 +36,14 @@ from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, LIVE_STA
 ACTIVE: tuple[str, ...] = ACTIVE_STATUSES
 #: The statuses of a run that has not ended: the active ones and ``stopping`` (migration 171).
 LIVE: tuple[str, ...] = LIVE_STATUSES
+
+#: A stopping run made active again, in the status it had, its stop and its supersede forgotten.
+_RESUME = """
+    UPDATE verification_runs SET
+        status = report -> 'stopping' ->> 'was',
+        report = report - 'stopping' - 'superseded_by' - 'superseded_on'
+    WHERE id = $1 AND status = 'stopping' AND report -> 'stopping' ->> 'was' = ANY($2::text[])
+"""
 
 _COLUMNS = (
     "id, job_id, repo, branch, head_sha, base_branch, pr_number, backend, command_digest, round, attempt, "
@@ -175,16 +185,48 @@ class VerificationRunsRepository:
         return [dict(r) for r in rows]
 
     async def stopping(self, run_id: str, end: Mapping[str, Any]) -> bool:
-        """An active run asked to stop: ``stopping``, with the end it records once stopped in ``report.stopping``.
-        False when it is no longer active: another writer ended it, or asked it to stop, first."""
+        """An active run asked to stop: ``stopping``, with the end it records once stopped in ``report.stopping``
+        (and the status it had, for :meth:`end_unstarted`). False when it is no longer active: another writer ended it, or
+        asked it to stop, first."""
         result = await self._db.execute(
             "UPDATE verification_runs SET status = 'stopping', report = report || jsonb_build_object('stopping', "
-            "$2::jsonb) WHERE id = $1 AND status = ANY($3::text[])",
+            "$2::jsonb || jsonb_build_object('was', status)) WHERE id = $1 AND status = ANY($3::text[])",
             run_id,
             dict(end),
             list(ACTIVE),
         )
         return result.endswith(" 1")
+
+    async def end_unstarted(
+        self, run_id: str, *, reason: str, finished_at: datetime, report: Mapping[str, Any], restore: Collection[str]
+    ) -> list[str]:
+        """End a run whose start its backend refused (``error``, ``reason``) and give the branch back to the runs it
+        asked to stop (``restore``), in one transaction, so no reader sees those runs stopping for a newer run that
+        already ended. The ids restored; a run another writer ended meanwhile, or one whose branch another run took,
+        is left stopping."""
+        restored: list[str] = []
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE verification_runs SET status = 'error', reason = $2, report = report || $3::jsonb,
+                    finished_at = $4
+                WHERE id = $1 AND status = ANY($5::text[])
+                """,
+                run_id,
+                reason,
+                dict(report),
+                finished_at,
+                list(ACTIVE),
+            )
+            for old_id in restore:
+                async with conn.transaction():  # a savepoint: a branch another run took leaves this one stopping
+                    try:
+                        result = await conn.execute(_RESUME, old_id, list(ACTIVE))
+                    except asyncpg.UniqueViolationError:
+                        continue
+                if result.endswith(" 1"):
+                    restored.append(old_id)
+        return restored
 
     async def stopping_rows(self, limit: int = 100) -> list[dict[str, Any]]:
         """Runs asked to stop whose stop has not ended, oldest first: what a restart left for the reconcile."""

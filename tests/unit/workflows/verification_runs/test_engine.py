@@ -659,3 +659,100 @@ async def test_after_a_restart_an_attempt_waits_for_its_own_run_s_stop(db_with_m
     assert seen and seen[0][0] >= timedelta(minutes=40) and not seen[0][1], (
         f"attempt 2 started at {seen[0][0]} with attempt 1's run live: {seen[0][1]}"
     )
+
+
+@pytest.mark.parametrize("refusal", ["refused", "raised"])
+async def test_a_start_that_gives_no_verdict_supersedes_nothing(db_with_migrations: DatabasePool, refusal: str) -> None:
+    """A start the backend refuses, or that raises, ran nothing: the run it asked to stop is active again, its stop
+    never started, and that job's waiter goes on."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    backend.script(*([Running()] * 5000), Exited(0))
+    engine, _clock, _counted = _engine(db, backend)
+    live = _request("job-A")
+    await engine._insert(live, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(
+        live.run_id,
+        {"request": {"repo": live.repo, "forge": "github", "settings": live.settings.model_dump(mode="json")}},
+    )
+    handle = await backend.start(live)
+    await engine.repo.dispatched(live.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    if refusal == "refused":
+        backend.refuse = NoVerdict("backend_down", "the backend refused the start")
+    else:
+
+        async def start_raises(request: Any) -> Any:
+            raise ConnectionError("the backend is unreachable")
+
+        backend.start = start_raises  # type: ignore[method-assign]
+    verdict = await engine.run(_request("job-B", head=OTHER_HEAD), round=0, attempt=1)
+    assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+    await engine.settle()
+    row = await engine.repo.get(live.run_id)
+    assert row is not None and row["status"] == "dispatched", f"job-A's live run is {row and row['status']}"
+    assert "superseded_by" not in row["report"] and "stopping" not in row["report"], row["report"]
+    assert backend.cancelled == [], "nothing was asked to stop at the backend"
+
+
+async def test_a_waiter_is_not_superseded_while_the_newer_run_s_start_is_in_flight(
+    db_with_migrations: DatabasePool,
+) -> None:
+    from embry0.workflows.verification_runs.engine import Ending
+
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    engine, _clock, _counted = _engine(db, FakeBackend())
+    older, newer = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    await engine._insert(older, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.dispatched(older.run_id, external_id="ext", external_url="")
+    await engine.repo.note(older.run_id, {"superseded_by": newer.run_id})
+    assert await engine.repo.stopping(older.run_id, Ending("superseded").as_dict())
+    await engine._insert(newer, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    row = await engine.repo.get(older.run_id)
+    assert await engine._newer_start_in_flight(row) is True, "the newer run is still queued: its start may be refused"
+    await engine.repo.dispatched(newer.run_id, external_id="ext-b", external_url="")
+    assert await engine._newer_start_in_flight(row) is False, "dispatched: the older run is superseded"
+
+
+async def test_a_waiter_whose_run_a_refused_start_gave_back_goes_on_to_its_verdict(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job A's run is asked to stop while job B's start is in flight; the backend refuses B's start, so A's run is
+    active again, and A's waiter, which saw it stopping meanwhile, goes on to A's own verdict, never superseded."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    released, b_asked = asyncio.Event(), asyncio.Event()
+    real_start = backend.start
+
+    async def poll(request: Any, handle: Any) -> Any:
+        return Exited(0) if released.is_set() else Running()
+
+    async def start(request: Any) -> Any:
+        if request.run_id == b.run_id:
+            b_asked.set()
+            for _ in range(200):  # B's start takes a while; A's waiter polls meanwhile
+                if released.is_set():
+                    break
+                await asyncio.sleep(0.005)
+            return NoVerdict("backend_down", "the backend refused the start")
+        return await real_start(request)
+
+    backend.poll = poll  # type: ignore[method-assign]
+    backend.start = start  # type: ignore[method-assign]
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await b_asked.wait()
+    await asyncio.sleep(0.05)  # A's waiter sees its run stopping while B's start is in flight
+    released.set()
+    b_verdict, a_verdict = await b_task, await a_task
+    assert (b_verdict.status, b_verdict.reason) == ("error", "backend_down"), b_verdict
+    assert a_verdict.status == "passed", f"job A's waiter read {a_verdict.status} while B's start was in flight"
