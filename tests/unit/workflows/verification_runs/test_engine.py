@@ -586,3 +586,30 @@ async def test_the_reconcile_never_stops_a_run_twice_and_bounds_its_stops(db_wit
     await engine.settle()
     assert inflight["calls"] == 5 and inflight["most"] == 2, inflight
     assert {r["status"] for r in await _rows(db)} == {"cancelled"}
+
+
+# --- the delta review of #827 ----------------------------------------------------------------------------------------
+
+
+async def test_a_backend_that_answers_nothing_holds_the_job_no_longer_than_its_queue_time(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A backend that answers no poll answers no stop either: waiting for its stop held the job until the run's
+    deadline (1:40 with the defaults). The waiter returns at the queue timeout; the stop goes on in the background."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+
+    async def raises(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionError("the backend is unreachable")
+
+    backend.poll = raises  # type: ignore[method-assign]
+    backend.find = raises  # type: ignore[method-assign]
+    backend.cancel = raises  # type: ignore[method-assign]
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(queue_timeout_minutes=30, timeout_minutes=60), round=0, attempt=1)
+    held = clock.at - START
+    assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+    assert held <= timedelta(minutes=31), f"the waiter was held {held}"
+    await engine.settle()
+    (row,) = await _rows(db_with_migrations)
+    assert (row["status"], row["reason"]) == ("error", "backend_down"), "the background stop records the end"

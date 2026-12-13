@@ -453,8 +453,9 @@ class VerificationRunEngine:
                 else:
                     ending = Ending("timed_out")
                 # The waiter's own stop runs here, not in the background: the job's next attempt must not start a second
-                # run while this one may still live at its backend (section 17).
-                return await self._stop_with(request, latest, ending, wait=True)
+                # run while this one may still live at its backend (section 17). Not for a backend that is down: it
+                # answers no stop either, and waiting for it would hold the job until the run's deadline.
+                return await self._stop_with(request, latest, ending, wait=ending.reason != "backend_down")
             await self.sleep(delay)
             if started:
                 delay = min(delay * 2, float(settings.poll_seconds_max))
@@ -669,7 +670,8 @@ class VerificationRunEngine:
         return taken
 
     async def settle(self) -> None:
-        """Wait for every background stop to end: for a test, and for a clean shutdown."""
+        """Wait for every background stop to end, for a test. A shutdown does not wait for them (a stop may last
+        until its run's deadline): the reconcile resumes a stopping run after the restart."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
