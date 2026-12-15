@@ -313,6 +313,29 @@ describe("CredentialModal", () => {
     await user.click(screen.getByRole("button", { name: /rotate/i }));
     expect(onSubmit).toHaveBeenCalledWith({ secret: "ghp_zzzzzzzzzzzzzzzz" });
   });
+
+  it("rotates a Teams app's secret in a multi-line field, so a PEM bundle keeps its lines", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const credential = {
+      id: "cred-00000000000c", kind: "bot_app", label: "teams-bot", provider: "teams", host: "login.microsoftonline.com",
+    } as never;
+    render(<CredentialModal modeSpec={{ mode: "rotate", credential }} onSubmit={onSubmit} onClose={vi.fn()} gitlabHost={null} />);
+    const field = screen.getByLabelText(/new secret/i);
+    expect(field.tagName).toBe("TEXTAREA");
+    // Built at run time: nothing key-shaped is written in the tree.
+    const bundle = ["PRIVATE KEY", "CERTIFICATE"].map((label) => `-----BEGIN ${label}-----\nAAAA\n-----END ${label}-----`).join("\n");
+    fireEvent.change(field, { target: { value: `${bundle}\n` } });
+    fireEvent.click(screen.getByRole("button", { name: /rotate/i }));
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledWith({ secret: bundle }));
+  });
+
+  it("keeps a one-line password field to rotate any other secret", () => {
+    const credential = { id: "cred-000000000001", kind: "forge_token", label: "alice", provider: "github", host: "github.com" } as never;
+    render(<CredentialModal modeSpec={{ mode: "rotate", credential }} onSubmit={vi.fn()} onClose={vi.fn()} gitlabHost={null} />);
+    const field = screen.getByLabelText(/new secret/i);
+    expect(field.tagName).toBe("INPUT");
+    expect(field).toHaveAttribute("type", "password");
+  });
 });
 
 afterEach(() => {

@@ -1,8 +1,16 @@
 import type { LlmProviderName } from "../llmProviders";
 
-export type CredentialKind = "forge_token" | "llm_oauth" | "llm_api_key" | "ssh_key" | "tailnet_api_key";
-/** github, gitlab, ssh or tailscale, or an LLM provider: any the provider catalogue names (#173). */
-export type CredentialProvider = "github" | "gitlab" | "ssh" | "tailscale" | LlmProviderName;
+export type CredentialKind =
+  | "forge_token"
+  | "llm_oauth"
+  | "llm_api_key"
+  | "ssh_key"
+  | "tailnet_api_key"
+  | "bot_app"
+  | "signing_key";
+/** github, gitlab, ssh, tailscale, teams (the Teams bot's app) or card_images (the key card image URLs are signed
+ * with), or an LLM provider: any the provider catalogue names (#173). */
+export type CredentialProvider = "github" | "gitlab" | "ssh" | "tailscale" | "teams" | "card_images" | LlmProviderName;
 export type CredentialStatus = "ok" | "disabled" | "quarantined";
 export type BindingRole = "forge" | "llm" | "deploy" | "tailnet" | "verify";
 export type ScopeKind = "repo" | "owner" | "host" | "global";

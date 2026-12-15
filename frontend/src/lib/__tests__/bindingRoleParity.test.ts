@@ -4,7 +4,7 @@
 // host scope) fails here instead of on save.
 import { describe, expect, it } from "vitest";
 import credentialsPy from "../../../../embry0/storage/repositories/credentials.py?raw";
-import { ROLES_FOR_KIND, SCOPES_FOR_ROLE } from "../bindingRoles";
+import { ROLES_FOR_KIND, SCOPES_FOR_ROLE, rolesFor } from "../bindingRoles";
 
 /** A `NAME: dict[str, set[str]] = {...}` table of embry0/storage/repositories/credentials.py, values sorted. */
 function backendTable(name: string): Record<string, string[]> {
@@ -25,6 +25,15 @@ describe("binding roles match the backend", () => {
       Object.entries(ROLES_FOR_KIND).map(([kind, roles]) => [kind, [...roles].sort()]),
     );
     expect(frontend).toEqual(Object.fromEntries(Object.entries(backend).map(([kind, roles]) => [kind, roles.sort()])));
+  });
+
+  it("binds a Teams app and a signing key with no role, as the backend takes neither", () => {
+    const bound = Object.values(backendTable("KIND_FOR_ROLE")).flat();
+    for (const kind of ["bot_app", "signing_key"] as const) {
+      expect(bound).not.toContain(kind);
+      expect(rolesFor(kind)).toEqual([]);
+    }
+    expect(rolesFor("forge_token")).toEqual(ROLES_FOR_KIND.forge_token);
   });
 
   it("gives each role exactly the scopes the backend takes it at", () => {

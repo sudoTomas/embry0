@@ -331,3 +331,28 @@ async def test_owner_scope_needs_a_forge_prefix_matching_the_credential(db_with_
             "owner", "gitlab:acme", [{"credential_id": a["id"], "role": "forge"}], created_by="t"
         )
     assert await repo.bindings_for_scope("owner", "gitlab:acme") == []
+
+
+async def test_the_usable_credentials_of_a_kind_are_its_ok_rows_oldest_first(db_with_migrations: DatabasePool) -> None:
+    """The Teams bot reads its one ``bot_app`` credential this way: a kind no role is bound to (spec 2026-12-10)."""
+    repo = CredentialsRepository(db_with_migrations)
+    assert hasattr(repo, "usable_of_kind"), "the bot's credential is read by kind (question cards, step 2)"
+
+    async def bot(label: str) -> dict:
+        return await repo.create(
+            kind="bot_app",
+            provider="teams",
+            host="login.microsoftonline.com",
+            label=label,
+            secret_ciphertext="enc:" + label,
+            masked_preview="••••••••",
+            created_by="test",
+        )
+
+    first, disabled, second = await bot("first"), await bot("disabled"), await bot("second")
+    await _gh(repo, "alice")
+    await repo.set_status(disabled["id"], "disabled")
+    usable = await repo.usable_of_kind("bot_app")
+    assert [r["id"] for r in usable] == [first["id"], second["id"]]
+    assert usable[0]["secret_ciphertext"] == "enc:first", "the bot decrypts what it reads"
+    assert await repo.usable_of_kind("signing_key") == []

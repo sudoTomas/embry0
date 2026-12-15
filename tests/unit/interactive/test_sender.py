@@ -477,8 +477,12 @@ async def test_a_failed_send_backs_off_from_ten_seconds_to_ten_minutes_with_jitt
     )
 
 
-@pytest.mark.parametrize(("named", "seconds"), [(30, 30), (7200, 3600)], ids=["as-named", "at-most-an-hour"])
-async def test_the_wait_a_platform_names_is_honoured_up_to_an_hour(named: int, seconds: int) -> None:
+@pytest.mark.parametrize(
+    ("named", "seconds"),
+    [(30, 30), (7200, 3600), (1e25, 3600), (float("inf"), 3600)],
+    ids=["as-named", "at-most-an-hour", "a-wait-of-many-digits", "an-endless-wait"],
+)
+async def test_the_wait_a_platform_names_is_honoured_up_to_an_hour(named: float, seconds: int) -> None:
     channel = _Channel(script=[core("channel").RetryLater("429 Too Many Requests", retry_after=named)])
     rig = _rig(_row(), conversations=[_personal()], channel=channel, enabled=True)
     assert await rig.sender.tick() == {"retried": 1}

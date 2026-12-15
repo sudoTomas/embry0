@@ -53,6 +53,8 @@ from embry0.api.schemas.credentials import (
     XaiDeviceLoginPoll,
     XaiDeviceLoginStart,
     XaiDeviceLoginStarted,
+    app_secret,
+    one_line_secret,
 )
 from embry0.api.schemas.repo_path import validate_repo_path
 from embry0.api.served import ServedRoute
@@ -100,6 +102,9 @@ def _expected_host(config: Any, provider: str, metadata: Mapping[str, Any] | Non
         return default_host(provider)
     if provider == "tailscale":
         return TAILNET_API_HOST
+    if provider == "teams":
+        # Where the Teams app's secret is sent: the Microsoft identity platform's token endpoint.
+        return "login.microsoftonline.com"
     if provider == "gitlab":
         return (urlparse(str(getattr(config, "gitlab_url", "") or "")).hostname or "gitlab.com").lower()
     return "github.com"
@@ -779,9 +784,18 @@ async def update_credential(credential_id: str, req: CredentialUpdate, request: 
 )
 async def rotate_credential(credential_id: str, req: CredentialRotate, request: Request) -> CredentialOut:
     st = _state(request)
-    secret_ciphertext = await st.secrets_provider.encrypt(req.secret)
+    current = await st.credentials_repo.get(credential_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail="credential not found")
+    secret = req.secret
+    try:
+        # The schema let a PEM text through: only a bot_app takes one, and every other kind one line.
+        secret = app_secret(secret) if current["kind"] == "bot_app" else one_line_secret(secret)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"secret: {exc}") from None
+    secret_ciphertext = await st.secrets_provider.encrypt(secret)
     row = await st.credentials_repo.rotate(
-        credential_id, secret_ciphertext=secret_ciphertext, masked_preview=masked_preview(req.secret)
+        credential_id, secret_ciphertext=secret_ciphertext, masked_preview=masked_preview(secret)
     )
     if row is None:
         raise HTTPException(status_code=404, detail="credential not found")
