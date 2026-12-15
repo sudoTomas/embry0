@@ -20,7 +20,10 @@ operator set another; #182); still unmet after that → the job's
   did not finish is opened for it, or an existing one is marked so.
 
 The report is kept on the list, on state and on the job row, so review and
-the job page see it.
+the job page see it. It is applied to the list as the row holds it when the
+run ends, by item id, and written over that same value only
+(``services.done_when.rewrite_stored``): a person may replace the list while
+the run works, and the run's older copy must not undo that (#830).
 """
 
 from __future__ import annotations
@@ -33,10 +36,13 @@ from langgraph.graph import END
 
 from embry0.execution import events
 from embry0.services.done_when import (
+    NOT_CHECKED_EVIDENCE,
     after_retries,
+    apply_report,
     check_report,
     followup_text,
     items_of,
+    rewrite_stored,
     unmet_summary,
 )
 from embry0.services.job_settings import job_section
@@ -95,25 +101,35 @@ async def check_done_when(
     """
     if not items_of(done_when):
         return {}, None
-    report = check_report(done_when, _last_output(result))
+    ran = check_report(done_when, _last_output(result))
     retries = int(state.get("done_when_retries") or 0)
     allowed = job_section(state, DONE_WHEN).retries
-    action = unmet_action(state) if report["unmet"] and retries >= allowed else None
-    if action == "review":
-        # The report says the change went on with these items unmet (#182):
-        # the pull request names them when the job delivers it.
-        report = {**report, "on_unmet": "review"}
-    checked = {**(done_when or {}), "report": report}
-    updates: dict[str, Any] = {"done_when": checked, "done_when_followup": None}
-    jobs_repo = configurable.get("jobs_repo")
+
+    def decide(stored: dict[str, Any] | None) -> dict[str, Any] | None:
+        # The run's report on the list as it is stored now, by item id (#830): a person's edit made while the run
+        # worked is kept, and the items the run did not work to are unmet, for the next run.
+        checked = apply_report(stored, done_when, ran)
+        report = (checked or {}).get("report") or {}
+        if report.get("unmet") and retries >= allowed and unmet_action(state) == "review":
+            # The report says the change went on with these items unmet (#182):
+            # the pull request names them when the job delivers it.
+            checked = {**(checked or {}), "report": {**report, "on_unmet": "review"}}
+        return checked
+
     job_id = str(state.get("job_id") or "")
-    if jobs_repo is not None and job_id:
-        try:
-            await jobs_repo.update(job_id, done_when=checked)
-        except Exception:  # noqa: BLE001 - the state's copy still drives the job
-            logger.warning("done_when_report_persist_failed", job_id=job_id, exc_info=True)
-    total, unmet = len(report["items"]), list(report["unmet"])
-    logger.info("done_when_checked", job_id=job_id, items=total, unmet=unmet, reported=report["reported"])
+    checked = await rewrite_stored(configurable.get("jobs_repo"), job_id, done_when, decide) or {}
+    report = checked.get("report") or {}
+    action = unmet_action(state) if report.get("unmet") and retries >= allowed else None
+    updates: dict[str, Any] = {"done_when": checked, "done_when_followup": None}
+    total, unmet = len(report.get("items") or []), list(report.get("unmet") or [])
+    if items_of(checked) != items_of(done_when):
+        logger.info(
+            "done_when_edited_during_run",
+            job_id=job_id,
+            items=total,
+            not_checked=[e.get("id") for e in report.get("items") or [] if e.get("evidence") == NOT_CHECKED_EVIDENCE],
+        )
+    logger.info("done_when_checked", job_id=job_id, items=total, unmet=unmet, reported=report.get("reported"))
     if not unmet:
         writer(events.progress(message=f"Done when: all {total} items met.", node="developer"))
         return updates, None
