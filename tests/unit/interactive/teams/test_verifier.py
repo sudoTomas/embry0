@@ -514,8 +514,22 @@ async def test_the_token_is_checked_without_the_activity() -> None:
 
 @pytest.mark.parametrize(
     ("claims", "says"),
-    [({"exp": 10**400}, "expired"), ({"nbf": 10**400}, "expired"), ({"exp": 1e308}, "expired")],
-    ids=["expiry-of-400-digits", "not-before-of-400-digits", "expiry-1e308"],
+    [
+        ({"exp": 10**400}, "expired"),
+        ({"nbf": 10**400}, "expired"),
+        ({"exp": 1e308}, "expired"),
+        ({"exp": -(10**400)}, "expired"),
+        ({"nbf": -(10**400)}, "expired"),
+        ({"nbf": -(10**12) - 1}, "expired"),
+    ],
+    ids=[
+        "expiry-of-400-digits",
+        "not-before-of-400-digits",
+        "expiry-1e308",
+        "expiry-of-400-digits-before-1970",
+        "not-before-of-400-digits-before-1970",
+        "not-before-just-past-the-bound-before-1970",
+    ],
 )
 async def test_a_signed_time_too_large_to_be_one_is_refused_not_an_error(claims: dict[str, Any], says: str) -> None:
     verifier = _verifier(_Endpoint({"teams-key": ["msteams"]}), [NOW])

@@ -4,6 +4,7 @@ construct happily without it, so it is pinned here."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -230,3 +231,66 @@ async def test_with_no_good_read_a_failing_store_is_asked_once_per_window() -> N
             raised.append(type(exc).__name__)
     assert len(reads) == 1, f"50 requests read a failing store {len(reads)} times, not once"
     assert set(raised) == {"SettingsUnavailable"}, raised
+
+
+class _Hangs:
+    """A store that answers once, then hangs (a pool with no free connection, a database that does not answer) until
+    released."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+        self.hang = False
+        self.release = asyncio.Event()
+
+    async def get(self) -> dict[str, Any]:
+        self.reads += 1
+        if self.hang:
+            await self.release.wait()
+        return dict(CONFIG)
+
+
+async def test_a_read_that_hangs_holds_up_no_request_while_a_held_read_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.3, raising=False)
+    clock = [1000.0]
+    store = _Hangs()
+    settings = runtime.CachedSettings(store, clock=lambda: clock[0])
+    assert await settings.get("teams_app_id") == botframework.APP_ID
+    store.hang = True
+    clock[0] += 10  # a read is due; the held one is 10 s old, well within five minutes
+    reading = asyncio.ensure_future(settings.get("teams_app_id"))
+    await asyncio.sleep(0.01)
+    try:
+        others = await asyncio.wait_for(asyncio.gather(*(settings.get("teams_app_id") for _ in range(50))), 0.15)
+    except TimeoutError:
+        others = []
+    assert others == [botframework.APP_ID] * 50, "requests arriving during a hanging read are served the held read"
+    try:
+        first = await asyncio.wait_for(reading, 2.0)
+    except TimeoutError:
+        first = "still waiting after 2 s"
+    assert first == botframework.APP_ID, f"the request that started the read is answered when it times out: {first}"
+    assert store.reads == 2, f"one read hung, and no request started another: {store.reads}"
+    store.release.set()
+
+
+async def test_a_read_that_hangs_with_nothing_held_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.3, raising=False)
+    store = _Hangs()
+    store.hang = True
+    settings = runtime.CachedSettings(store, clock=lambda: 1000.0)
+
+    async def outcome() -> str:
+        try:
+            return await settings.get("teams_app_id")
+        except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+            return type(exc).__name__
+
+    try:
+        results = await asyncio.wait_for(asyncio.gather(*(outcome() for _ in range(20))), 2.0)
+    except TimeoutError:
+        results = ["still waiting after 2 s"]
+    assert results == ["SettingsUnavailable"] * 20, f"a hanging read with nothing held: {sorted(set(results))}"
+    assert store.reads == 1, f"20 requests started {store.reads} reads of a hanging store"
+    store.release.set()

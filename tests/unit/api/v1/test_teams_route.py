@@ -532,3 +532,65 @@ async def test_a_database_outage_answers_503_without_a_read_per_request(monkeypa
         reads = Integration.reads - before
     assert codes == [503] * 50, f"50 requests in a long outage were answered {sorted(set(codes))}, not 503"
     assert reads <= 2, f"the failing store was read {reads} times for 55 requests, not once per few seconds"
+
+
+async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that hangs instead of failing: requests arriving meanwhile are answered from the held read, forged
+    ones refused and verified ones taken, and the request that started the read is answered when it times out."""
+    import asyncio
+
+    import httpx
+
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    runtime = teams("runtime")
+    clock = [5000.0]
+    monkeypatch.setattr(runtime, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0])}))
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.5, raising=False)
+    release = asyncio.Event()
+
+    class Integration:
+        hang = False
+
+        async def get(self) -> dict[str, Any]:
+            if Integration.hang:
+                await release.wait()
+            return {"teams_app_id": botframework.APP_ID, "teams_tenant_id": botframework.TENANT}
+
+    def microsoft(request: httpx.Request) -> httpx.Response:
+        if "openidconfiguration" in str(request.url):
+            return httpx.Response(200, json={"jwks_uri": botframework.JWKS_URI})
+        public = botframework.key("teams-key").as_dict(private=False)
+        entry = {"kty": "RSA", "kid": "teams-key", "n": public["n"], "e": public["e"], "endorsements": ["msteams"]}
+        return httpx.Response(200, json={"keys": [entry]})
+
+    app = create_app(Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key="k" * 40))
+    app.state.teams = runtime.build_teams(
+        integration=Integration(),
+        credentials=None,
+        secrets=None,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    app.state.chat_conversations_repo = _Conversations()
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as c:
+        assert (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code == 200
+        Integration.hang = True
+        clock[0] += 10
+
+        async def answered(body: Any, headers: dict[str, str]) -> str:
+            try:
+                return str(
+                    (
+                        await asyncio.wait_for(c.post("/api/v1/teams/messages", json=body, headers=headers), 2.0)
+                    ).status_code
+                )
+            except TimeoutError:
+                return "still waiting after 2 s"
+
+        codes = await asyncio.gather(
+            *(answered({}, FORGED) for _ in range(50)), *(answered(typing, _bearer()) for _ in range(5))
+        )
+        release.set()
+    assert sorted(codes) == sorted(["401"] * 50 + ["200"] * 5), f"while a read hangs: {sorted(set(codes))}"
