@@ -9,10 +9,11 @@ worse crack beside a stored one. So a repeat is told only where nothing a run fo
   punctuation and spacing are set aside (numbers, signs, operators, negations and quoted code as written, its case and
   every mark, count; any script's letters count), at the same primary place (the same path in the same area, lines at
   most :data:`NEAR_LINES` apart, or neither citing a line), graded no worse, both graded one of :data:`GRADES`,
-  found by another job. A lead that expired is repeated only by its own id;
+  found by another job;
 - a **weed** repeats a stored one when its diff makes the same changes to the same files.
 
-The line tolerance has a cost: a claim general enough to be true of two calls
+The same rules hold for a lead that expired (#805): a repeat leaves it expired, and a finding graded worse is a new
+lead offered at its own severity. The line tolerance has a cost: a claim general enough to be true of two calls
 three lines apart ("the result of ``fetch`` is not checked") is taken for the stored lead, recorded on it and not
 asked again.
 
@@ -210,7 +211,7 @@ class Known:
     severity: str = "medium"
     #: The area it was found in; '' for a whole repository.
     area: str = ""
-    #: Its state: an expired lead is repeated only by its own id.
+    #: Its state: a repeat leaves an expired lead expired, and one graded worse is a new lead.
     state: str = "open"
     #: The job that found it; '' for none recorded.
     job_id: str = ""
@@ -268,10 +269,10 @@ class Known:
 
 def repeats(lead: Lead, known: Known, area: str) -> bool:
     """Whether ``lead``, just found in ``area``, is ``known`` found again (the module's rules)."""
+    if known.state == "expired" and severity_rank(lead.severity) > severity_rank(known.severity):
+        return False
     if lead.id == known.id:
         return True
-    if known.state == "expired":
-        return False
     if lead.kind == "weed":
         mine = str(lead.data.get("fingerprint") or "")
         return bool(mine) and mine == known.fingerprint

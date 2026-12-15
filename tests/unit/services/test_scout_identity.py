@@ -131,12 +131,14 @@ def test_a_finding_repeats_a_stored_crack_only_making_its_claim_at_its_place_gra
     )
 
 
-def test_an_expired_lead_is_repeated_only_by_its_own_id() -> None:
+def test_an_expired_lead_is_repeated_by_the_same_rules_and_never_by_a_worse_finding() -> None:
+    """#805 keeps an expired lead expired unless it is found graded worse; a lead's id changed with #797, so the
+    rule cannot rest on the id."""
     expired = _known("Status filter matches one spelling only", Place("server.mjs", 218), state="expired")
     finding = _crack("Status filter matches one spelling only", Place("server.mjs", 219))
-    assert not repeats(finding, expired, ""), "an expired lead absorbs nothing but itself found again"
-    itself = Known(**{**expired.__dict__, "id": finding.id})
-    assert repeats(finding, itself, "")
+    assert repeats(finding, expired, ""), "the same claim at its place is the expired lead found again"
+    worse = _crack("Status filter matches one spelling only", Place("server.mjs", 218), severity="high")
+    assert not repeats(worse, Known(**{**expired.__dict__, "id": worse.id}), ""), "graded worse, even its own id"
 
 
 def test_sort_out_prefers_the_answered_twin_records_each_repeat_and_never_compares_one_job_s_rows() -> None:

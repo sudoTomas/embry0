@@ -35,11 +35,11 @@ A finder closes the leads it no longer sees; the scout cannot, since a model
 leaving a finding out of one run is no proof it is gone. So each tick expires
 the scout's leads that nobody answered within ``scout.lead_expiry_days`` of
 being put on offer, days set per severity (#798): they leave the feed and are
-asked no more. A run that finds an expired lead again, the same claim at the
-same place graded the same (its own id), leaves it expired; anything else it
-finds beside it, graded otherwise or cited at another line, is a new lead,
-offered for its own severity's days (#797). An expiry is no decision: what
-people declined stays apart from what nobody answered.
+asked no more. A run that finds an expired lead again by the repeat rules
+below, graded no worse, records the repeat and leaves it expired; graded
+worse, it is a new lead offered at that severity for its days (#797). An
+expiry is no decision: what people declined stays apart from what nobody
+answered.
 
 Which repositories it reads is ``background.scout`` of the settings document,
 read from the same snapshot (#165): a registered, active repository whose

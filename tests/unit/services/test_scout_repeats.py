@@ -525,3 +525,67 @@ async def test_another_piece_of_code_at_the_same_line_is_a_new_lead(
     at one line shared a key and the second was taken for the first, declined."""
     added, _ = await _two_runs(db_with_migrations, _row(first, "`api/users.ts:12`"), _row(second, "`api/users.ts:12`"))
     assert added == 1, f"{second!r} at the declined {first!r}'s line is a new lead"
+
+
+async def _expired_then(db: Any, line: int, grade: str) -> tuple[int, list[tuple[str, str]]]:
+    """A fracture at api/save.py:40 that nobody answered expires; a run then finds the same claim at ``line`` graded
+    ``grade``: how many new leads, and every lead's (state, severity)."""
+    loop, runs, jobs, _, _, clock = await _setup(db)
+    claim = "A failed save answers ok"
+    await _harvest(loop, runs, jobs, "job-1", _ledger(_row(claim, "`api/save.py:40`", "fracture")))
+    clock[0] = T0 + timedelta(days=30)
+    assert await loop.expire() == 1
+    clock[0] = T0 + timedelta(days=31)
+    added = await _harvest(loop, runs, jobs, "job-2", _ledger(_row(claim, f"`api/save.py:{line}`", grade)))
+    rows = await db.fetch("SELECT state, severity FROM leads ORDER BY first_seen")
+    return added, [(r["state"], r["severity"]) for r in rows]
+
+
+@pytest.mark.parametrize(
+    ("line", "grade", "added", "states"),
+    [
+        (40, "fracture", 0, [("expired", "medium")]),
+        (41, "fracture", 0, [("expired", "medium")]),
+        (40, "hairline", 0, [("expired", "medium")]),
+        (40, "break", 1, [("expired", "medium"), ("open", "high")]),
+        (44, "fracture", 1, [("expired", "medium"), ("open", "medium")]),
+    ],
+    ids=["same-line", "a-line-lower", "graded-milder", "graded-worse", "another-place"],
+)
+async def test_an_expired_lead_found_again_no_worse_stays_expired(
+    db_with_migrations: Any, line: int, grade: str, added: int, states: list[tuple[str, str]]
+) -> None:
+    """#805: an expired lead stays expired unless it is found graded worse. The same claim at its place, graded no
+    worse, is recorded on it; graded worse, or somewhere else, it is a new lead."""
+    got = await _expired_then(db_with_migrations, line, grade)
+    assert got == (added, states), f"found again at :{line} graded {grade}: (new leads, states) = {got}"
+
+
+async def test_an_expired_lead_stored_before_this_change_stays_expired_when_found_again(
+    db_with_migrations: Any,
+) -> None:
+    """Every lead stored before #797 has an id the scout no longer makes; once one expires, the same crack found again
+    word for word at its line must leave it expired, not come back as a new lead."""
+    from embry0.services.leads import Lead
+
+    loop, runs, jobs, store, _, clock = await _setup(db_with_migrations)
+    stored = Lead(
+        kind="crack",
+        repo="acme/a",
+        source_key=":api/save.py:a failed save answers ok",
+        title="A failed save answers ok",
+        summary="s",
+        details="Evidence: api/save.py:40",
+        action="Mend it",
+        severity="medium",
+        paths=("api/save.py",),
+        data={"template": "kintsugi-trace", "grade": "fracture", "evidence": "api/save.py:40"},
+    )
+    await store.upsert([stored], now=T0)
+    clock[0] = T0 + timedelta(days=30)
+    assert await loop.expire() == 1
+    clock[0] = T0 + timedelta(days=31)
+    found = _ledger(_row("A failed save answers ok", "`api/save.py:40`"))
+    assert await _harvest(loop, runs, jobs, "job-1", found) == 0, "the expired lead found again is no new lead"
+    row = await store.get(stored.id)
+    assert (row["state"], row["data"]["repeated"]["count"]) == ("expired", 1), (row["state"], row["data"])
