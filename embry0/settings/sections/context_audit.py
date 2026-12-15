@@ -122,19 +122,22 @@ class ContextAuditSettings(SectionModel):
     )
     # A change to the files is due at once after an audit that did its work. After
     # one that failed, a repository whose files were edited again and again was
-    # started on every wake, each start failing as the one before (#818).
+    # started on every wake, each start failing as the one before (#818). The
+    # wait doubles with each failure in a row, so a failure that repeats for
+    # weeks costs an audit or two a week, not four a day.
     failure_retry_hours: float = Field(
         default=6.0,
         ge=0,
         le=FAILURE_RETRY_HOURS_MAX,
         description=(
-            "How long after a repository's newest audit started, when that audit failed for a cause outside its "
-            "own run (an upstream or sandbox error, a restart, a cancel, a provider's limit), a change to the "
-            "instruction files waits before it makes the repository due again; never longer than days. An audit "
-            "whose own run fell short (its turn cap or time, its budget, an unusable report) is not started again "
-            "until days have passed, changed files or not: the same run falls short the same way. 0: a change is "
-            "due at once after such a failure. A run by hand reads it too, and starts a held repository when it "
-            "names it with force."
+            "How long after a repository's newest audit started, when that audit failed, a change to the "
+            "instruction files waits before it makes the repository due again: this many hours after the first "
+            "failure in a row, doubled for each one after it (6, 12, 24...), never longer than days. A failure in "
+            "a row is counted back to the newest audit that did its work, or that a person forced. An audit whose "
+            "run hit its own limits (ERR_AGENT_MAX_TURNS, ERR_BUDGET_OVERRUN) waits days instead: the same run "
+            "hits them again. 0: a change is due at once after any other failure. A run by hand reads it too, and "
+            "starts a held repository at once when it names it with force, as after raising a cap or fixing a "
+            "configuration."
         ),
     )
     # A wake reads the forge: one commit listing per repository, and its tree

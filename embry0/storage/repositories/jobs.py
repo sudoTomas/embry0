@@ -525,6 +525,47 @@ class JobsRepository:
         )
         return {str(r["repo"]): dict(r) for r in rows}
 
+    async def recent_per_repo(
+        self,
+        repos: Collection[str],
+        *,
+        limit: int,
+        pipeline_template: str | None = None,
+        dispatched_by: str | None = None,
+        exclude_dispatched_by: Collection[str] = (),
+        leader_agent: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """The newest ``limit`` jobs of each repository in ``repos``, newest first, that :meth:`newest_per_repo`
+        would read: the same match and the same exclusions, a job the budget gate refused left out (#331). Each
+        row carries ``job_id``, ``status``, ``created_at``, ``error_code`` and ``pipeline_config``. The
+        context audit counts its failures in a row from them (#818); a repository with no such job is absent."""
+        if not repos or limit < 1:
+            return {}
+        rows = await self._db.fetch(
+            f"""
+            SELECT repo, job_id, status, created_at, error_code, pipeline_config FROM (
+                SELECT repo, job_id, status, created_at, error_code, pipeline_config,
+                       row_number() OVER (PARTITION BY repo ORDER BY created_at DESC, job_id DESC) AS rank
+                FROM jobs
+                WHERE repo = ANY($1::text[]) AND (pipeline_template = $2 OR dispatched_by = $3 OR leader_agent = $5)
+                  AND NOT (COALESCE(dispatched_by, '') = ANY($4::text[]))
+                  AND NOT {gate_refusal_sql("jobs")}
+            ) ranked
+            WHERE rank <= $6
+            ORDER BY repo, rank
+            """,
+            sorted(set(repos)),
+            pipeline_template,
+            dispatched_by,
+            sorted(set(exclude_dispatched_by)),
+            leader_agent,
+            limit,
+        )
+        recent: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            recent.setdefault(str(r["repo"]), []).append(dict(r))
+        return recent
+
     async def result_summaries(self, job_ids: Collection[str]) -> dict[str, str | None]:
         """Each job's ``result_summary``, its report, for the jobs in ``job_ids`` that exist."""
         if not job_ids:

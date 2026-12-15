@@ -1210,8 +1210,9 @@ async def context_audit_status(owner: str, refresh: bool = False) -> dict[str, A
     one that finished its work, completed or its pull request merged or closed since, stale and
     files_read, the counts its report starts with), whether the schedule
     would start one now (due) and why (reason: first, changed, aged, live, current, off, or held: its
-    files changed but its newest audit failed, and context_audit.failure_retry_hours, or the full
-    interval when the audit's own run fell short, has not passed since that audit started), and its own
+    files changed but its newest audit failed and its wait is not over: context_audit.failure_retry_hours
+    doubled for each failure in a row, or the full interval when the run hit its own limits; held_until
+    says until when), and its own
     days, its repository's layer included. unread lists the repositories the forge did not answer
     for, with why; deferred, those not read while the organization's credential is down to
     context_audit.rate_reserve_percent of its rate limit. Each repository's last reading
@@ -1239,7 +1240,9 @@ async def context_audit_run(
     the settings document's budget.context_audit_job_usd as the organization reads it. Returns started (repo, job_id, reason) and
     skipped (repo, reason: live, current, held, limit, refused, gated, unread or no_instruction_files,
     and detail; gated means the budget gate refused, no job was written and the repository stays due;
-    held, that its newest audit failed too recently, which force with repo starts anyway);
+    held, that its files changed after a failed audit whose wait is not over, or, with the schedule
+    off, after one whose run hit its own limits, held until forced; force with repo starts it anyway,
+    as after raising a cap or fixing a configuration);
     follow a job with job_wait and job_deliverables. Use this rather than
     job_create(pipeline_template="context-audit"): that job records no fingerprint, so the schedule
     cannot compare a later change with it. Needs an operate-scope key, and a key limited to some

@@ -332,6 +332,8 @@ export interface ContextAuditRepo {
   refused_at: string | null;
   due: boolean;
   reason: ContextAuditReason;
+  /** While `reason` is `held`, when the wait after its failed audit ends; null otherwise, and while it is held until forced. */
+  held_until?: string | null;
 }
 
 /** What the context audit reads for one owner: each registered repository with instruction files. */

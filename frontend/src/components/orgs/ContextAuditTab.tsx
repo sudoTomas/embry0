@@ -16,7 +16,9 @@ import type { JobStatus } from "@/lib/types";
 import { cn, formatCost, formatDate, formatDateTime } from "@/lib/utils";
 import { TABLE_BOX, TD, TH } from "./styles";
 
-const NEXT: Record<ContextAuditReason, { label: string; tone: BadgeTone; title: string }> = {
+type Next = { label: string; tone: BadgeTone; title: string };
+
+const NEXT: Record<ContextAuditReason, Next> = {
   first: { label: "Due: never audited", tone: "warning", title: "Starts on the schedule's next round" },
   changed: { label: "Due: files changed", tone: "warning", title: "An instruction file changed since the last audit" },
   aged: { label: "Due: interval passed", tone: "warning", title: "The interval passed and the branch moved since" },
@@ -27,10 +29,24 @@ const NEXT: Record<ContextAuditReason, { label: string; tone: BadgeTone; title: 
     tone: "neutral",
     title:
       "Its instruction files changed, but its last audit failed: the schedule starts it again once " +
-      "context_audit.failure_retry_hours have passed, or the interval when the audit's own run fell short",
+      "context_audit.failure_retry_hours have passed, doubled for each failure in a row, or the interval when the " +
+      "audit's own run is too big for its limits. Force a run by hand to start it now.",
   },
   off: { label: "Schedule off", tone: "neutral", title: "The schedule is off: audits start only by hand" },
 };
+
+/**
+ * What the Next column says for a row: its reason's words, with when a held repository is due again. A reason this
+ * build does not know (a newer server's) is shown as it is, never a crash.
+ */
+function nextFor(row: ContextAuditRepo): Next {
+  const known: Next | undefined = (NEXT as Partial<Record<string, Next>>)[row.reason];
+  const next = known ?? { label: String(row.reason), tone: "neutral", title: "" };
+  if (row.reason === "held" && row.held_until) {
+    return { ...next, label: `${next.label} until ${formatDateTime(row.held_until)}` };
+  }
+  return next;
+}
 
 /** Why an audit failed, in a few words, for the codes an audit meets; any other code is shown as it is. */
 const FAILURE: Record<string, string> = {
@@ -172,7 +188,7 @@ export function ContextAuditTable({ survey }: { survey: ContextAuditSurvey }) {
           <tbody>
             {rows.map((row) => {
               const job = row.newest_job;
-              const next = NEXT[row.reason];
+              const next = nextFor(row);
               return (
                 <tr key={row.repo} data-testid="context-audit-row">
                   <td className={cn(TD, "[overflow-wrap:anywhere]")}>

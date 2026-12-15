@@ -196,6 +196,34 @@ class FakeJobs:
                 out[repo] = {**newest, "live": any(r["status"] in _LIVE for r in mine)}
         return out
 
+    async def recent_per_repo(
+        self,
+        repos: Collection[str],
+        *,
+        limit: int,
+        pipeline_template: str,
+        dispatched_by: str | None = None,
+        exclude_dispatched_by: Collection[str] = (),
+        leader_agent: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        self.recent_reads = [*getattr(self, "recent_reads", []), sorted(repos)]
+        out: dict[str, list[dict[str, Any]]] = {}
+        for repo in repos:
+            mine = [
+                r
+                for r in self.rows
+                if r["repo"] == repo
+                and (
+                    r["pipeline_template"] == pipeline_template
+                    or (dispatched_by and r["dispatched_by"] == dispatched_by)
+                    or (leader_agent and r.get("leader_agent") == leader_agent)
+                )
+                and (r["dispatched_by"] or "") not in exclude_dispatched_by
+            ]
+            if mine:
+                out[repo] = sorted(mine, key=lambda r: r["created_at"], reverse=True)[:limit]
+        return out
+
     def finish(self, repo: str, status: str, when: datetime, report: str | None = None) -> None:
         row = next(r for r in reversed(self.rows) if r["repo"] == repo)
         row.update(status=status, finished_at=when, result_summary=report)
@@ -297,7 +325,7 @@ class World:
                 raise self.credential_error
             return self.forge
 
-        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool) -> str:
+        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool, **extra: Any) -> str:
             self.attempts.append(context.repo)
             return await start_context_audit_job(
                 context,
@@ -306,6 +334,7 @@ class World:
                 templates=self.templates,
                 budget_usd=budget_usd,
                 open_pr=open_pr,
+                **extra,
             )
 
         # The settings document's budget section: the deployment's caps, and
@@ -910,6 +939,7 @@ async def test_the_survey_says_per_repository_what_the_read_endpoint_shows() -> 
                 "due": False,
                 "reason": OFF,
                 "days": None,
+                "held_until": None,
             }
         ],
         "unread": [],

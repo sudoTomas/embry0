@@ -4,14 +4,17 @@ A change to a repository's instruction files makes it due at once, so a
 repository whose files a person edited again and again had an audit started
 on every wake while each one failed, ``ERR_UPSTREAM_HTTP`` or the turn cap,
 each start paid for. A failed audit now holds such a change: a full interval
-when its own run fell short (the same run falls short the same way), and
-``context_audit.failure_retry_hours`` of the settings document after any other
-failure, at most the interval. A completed audit, and a start refused before a
-job existed, hold nothing.
+when its own run is too big for its limits (its turn cap, its own budget: the
+same run hits them again), and ``context_audit.failure_retry_hours`` of the
+settings document after any other failure, doubled for each earlier failure in
+a row and at most the interval. A completed audit, and a start refused before a
+job existed, hold nothing; a completed audit, or one a person forced, starts the
+count of failures in a row again.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 from datetime import timedelta
 from typing import Any
@@ -90,8 +93,9 @@ MOVED = {"head": "2" * 40}
         (failed(24 * 7 - 0.1, TURNS), EDITED, 7, 6.0, HELD),
         (failed(24 * 7, TURNS), EDITED, 7, 6.0, CHANGED),
         (failed(7, TURNS), EDITED, 7, 0.0, HELD),
-        (failed(7, "ERR_AGENT_TIMEOUT"), EDITED, 7, 6.0, HELD),
         (failed(7, "ERR_BUDGET_OVERRUN"), EDITED, 7, 6.0, HELD),
+        # A start the recording clock put ahead of this one holds until its own start plus the wait.
+        (failed(-7), EDITED, 7, 6.0, HELD),
         # A change after an audit that did its work, or after a start refused before a job existed, is due at once.
         (completed(0.25), EDITED, 7, 6.0, CHANGED),
         (Attempt(started_at=T0 - timedelta(minutes=15), fingerprint=FP, head_sha=HEAD), EDITED, 7, 6.0, CHANGED),
@@ -108,6 +112,85 @@ def test_a_change_after_a_failed_audit_waits_by_the_failure(
     newest: Attempt | None, current: dict[str, str], days: int, retry_hours: float, reason: str
 ) -> None:
     assert _due(newest, current, days=days, failure_retry_hours=retry_hours) == reason
+
+
+def _in_a_row(attempt: Attempt | None, failures: int) -> Attempt:
+    """``attempt``, the newest of ``failures`` failed audits in a row."""
+    assert attempt is not None
+    if "failures_in_a_row" not in {f.name for f in dataclasses.fields(Attempt)}:
+        pytest.fail("Attempt carries no count of failures in a row: every failure waits the same, without backoff")
+    return dataclasses.replace(attempt, failures_in_a_row=failures)
+
+
+#: One code of every failure category, and none: the hours a change waits after the 1st, 2nd and 3rd failure in a
+#: row, with failure_retry_hours 6 and days 7 (168 hours). Only a run too big for its own limits waits the interval.
+WAITS = [
+    ("infra", UPSTREAM, (6, 12, 24)),
+    ("infra: the sandbox image", "ERR_SANDBOX_IMAGE_STALE", (6, 12, 24)),
+    ("agent: its turn cap", TURNS, (168, 168, 168)),
+    ("agent: the CLI's catch-all, where an overload lands", "ERR_AGENT_PROCESS_FAILED", (6, 12, 24)),
+    ("agent: its time", "ERR_AGENT_TIMEOUT", (6, 12, 24)),
+    ("budget: its own hard cap", "ERR_BUDGET_OVERRUN", (168, 168, 168)),
+    ("budget: a call the day or month cap refused", "ERR_BUDGET_CALL_REFUSED", (6, 12, 24)),
+    ("config: a provider's quota", "ERR_PROVIDER_QUOTA_EXHAUSTED", (6, 12, 24)),
+    ("config: credentials", "ERR_AUTH_REJECTED", (6, 12, 24)),
+    ("verification, which an audit cannot reach", "ERR_MAX_RETRIES", (6, 12, 24)),
+    ("cancelled", "ERR_ABANDONED", (6, 12, 24)),
+    ("unknown", "ERR_UNKNOWN", (6, 12, 24)),
+    ("a code this build does not know", "ERR_NOT_A_CODE_THIS_BUILD_KNOWS", (6, 12, 24)),
+    ("no code", None, (6, 12, 24)),
+]
+
+
+@pytest.mark.parametrize(("category", "code", "hours"), WAITS, ids=[w[0] for w in WAITS])
+def test_each_failure_waits_by_its_code_and_doubles_with_each_failure_in_a_row(
+    category: str, code: str | None, hours: tuple[int, int, int]
+) -> None:
+    waited = []
+    for failures in (1, 2, 3):
+        wait = hours[failures - 1]
+        held = _in_a_row(failed(wait - 0.01, code), failures)
+        due = _in_a_row(failed(wait, code), failures)
+        reasons = (
+            _due(held, EDITED, days=7, failure_retry_hours=6.0),
+            _due(due, EDITED, days=7, failure_retry_hours=6.0),
+        )
+        waited.append(reasons)
+    assert waited == [(HELD, CHANGED)] * 3, (
+        f"{category} ({code}): after failures 1, 2 and 3 in a row a change must wait {hours} hours, "
+        f"held just before and due at it: {waited}"
+    )
+
+
+def test_the_doubling_stops_at_the_interval() -> None:
+    sixth = _in_a_row(failed(24 * 7 - 0.01), 6)  # 6 h doubled five times is 192 h, past the 168 of 7 days
+    assert _due(sixth, EDITED, days=7, failure_retry_hours=6.0) == HELD
+    assert _due(_in_a_row(failed(24 * 7), 6), EDITED, days=7, failure_retry_hours=6.0) == CHANGED
+    many = _in_a_row(failed(24 * 7), 10_000)
+    assert _due(many, EDITED, days=7, failure_retry_hours=6.0) == CHANGED, "a long streak never waits past days"
+
+
+@pytest.mark.parametrize(
+    ("statuses", "count"),
+    [
+        (["failed", "failed", "completed", "failed"], 2),
+        (["failed", "cancelled", "expired", "partial", "failed"], 5),
+        (["failed", "skipped", "failed"], 1),
+        (["failed", "pr_merged", "failed"], 1),
+        (["failed", "failed!", "failed", "failed"], 2),  # "failed!": failed, forced by a person
+        (["failed!", "failed"], 1),
+        (["completed", "failed"], 0),
+        ([], 0),
+    ],
+)
+def test_failures_in_a_row_stop_at_a_completed_audit_and_count_a_forced_one_as_the_first(
+    statuses: list[str], count: int
+) -> None:
+    counter = getattr(context_audit, "failures_in_a_row", None)
+    if counter is None:
+        pytest.fail("embry0.services.context_audit has no failures_in_a_row: failures are not counted")
+    rows = [{"status": s.rstrip("!"), "pipeline_config": {"forced": True} if s.endswith("!") else {}} for s in statuses]
+    assert counter(rows) == count, statuses
 
 
 def test_live_and_off_come_before_the_hold() -> None:
@@ -220,6 +303,71 @@ async def test_a_run_by_hand_passes_a_held_repository_over_unless_named_with_for
     assert ([s.repo for s in run.started], [(s.repo, s.reason) for s in run.skipped]) == ([], [("acme/web", HELD)])
     forced = await world.loop.run(org("acme", days=7), repo="acme/web", force=True)
     assert [(s.repo, s.reason) for s in forced.started] == [("acme/web", FORCED)]
+
+
+async def _failing_hourly(world: Any, hours: int, *, force_at: int | None = None) -> list[int]:
+    """A tick every hour for ``hours``, the instruction file edited before each; every audit fails upstream at once.
+    At ``force_at`` a person forces a run instead of the tick. Returns the hours audits started at."""
+    started: list[int] = []
+    for hour in range(hours):
+        world.clock.now = T0 + timedelta(hours=hour)
+        world.forge.put("acme/web", f"{hour + 1:040}", {"CLAUDE.md": f"{hour + 1:040x}"})
+        if hour == force_at:
+            run = await world.loop.run(org("acme", days=7), repo="acme/web", force=True)
+            begun = [s.repo for s in run.started]
+        else:
+            begun = await world.loop.tick()
+        if begun:
+            started.append(hour)
+            _fail(world, "acme/web", UPSTREAM, world.clock.now + timedelta(minutes=1))
+    return started
+
+
+@pytest.mark.asyncio
+async def test_each_failure_in_a_row_doubles_the_wait_up_to_the_interval() -> None:
+    """With an edit before every wake and every audit failing upstream, the starts are 6, 12, 24, 48, 96 hours apart,
+    then an interval (168 h): over 30 days 9 audits, not the 120 a fixed 6-hour wait starts."""
+    world = World(org("acme", days=7), repos=(reg("acme/web"),))
+    started = await _failing_hourly(world, 30 * 24)
+    assert started == [0, 6, 18, 42, 90, 186, 354, 522, 690], f"audits started at hours {started}"
+
+
+@pytest.mark.asyncio
+async def test_a_forced_run_starts_the_count_of_failures_in_a_row_again() -> None:
+    world = World(org("acme", days=7), repos=(reg("acme/web"),))
+    started = await _failing_hourly(world, 40, force_at=20)
+    # 0, 6, 18 fail: the next waits 24 h, to 42. A person forces one at 20, which fails: it is the first again.
+    assert started == [0, 6, 18, 20, 26, 38], f"audits started at hours {started}"
+    assert world.jobs.rows[3]["pipeline_config"].get("forced") is True, "the forced job records it"
+
+
+@pytest.mark.asyncio
+async def test_an_audit_that_did_its_work_starts_the_count_again() -> None:
+    world = World(org("acme", days=7), repos=(reg("acme/web"),))
+    assert await _failing_hourly(world, 7) == [0, 6], "two failures: the next waits 12 hours"
+    world.jobs.finish("acme/web", "completed", T0 + timedelta(hours=7))  # the second one did its work after all
+    world.clock.now = T0 + timedelta(hours=8)
+    world.forge.put("acme/web", "8" * 40, {"CLAUDE.md": "8" * 40})
+    assert await world.loop.tick() == ["acme/web"], "a change after an audit that did its work is due at once"
+    _fail(world, "acme/web", UPSTREAM, world.clock.now + timedelta(minutes=1))
+    world.clock.now = T0 + timedelta(hours=14)
+    world.forge.put("acme/web", "9" * 40, {"CLAUDE.md": "9" * 40})
+    assert await world.loop.tick() == ["acme/web"], "one failure since it did its work: 6 hours, not 24"
+
+
+@pytest.mark.asyncio
+async def test_the_read_endpoint_says_until_when_a_repository_is_held() -> None:
+    world = World(org("acme", days=7), repos=(reg("acme/web"),))
+    assert await _failing_hourly(world, 7) == [0, 6]
+    world.forge.put("acme/web", "8" * 40, {"CLAUDE.md": "8" * 40})  # edited again after the second failure
+    survey = await world.loop.survey(org("acme", days=7))
+    state = survey.repos[0]
+    expected = T0 + timedelta(hours=6 + 12)
+    assert (state.reason, getattr(state, "held_until", None)) == (HELD, expected), "the second failure waits 12 h"
+    assert state.to_dict().get("held_until") == expected.isoformat()
+    world.clock.now = T0 + timedelta(hours=18)
+    current = await world.loop.survey(org("acme", days=7))
+    assert current.repos[0].to_dict()["held_until"] is None, "a repository that is due is held until nothing"
 
 
 # ---- read from the settings document, as each repository resolves it ----
