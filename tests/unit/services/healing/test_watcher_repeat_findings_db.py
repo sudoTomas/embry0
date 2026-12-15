@@ -910,13 +910,14 @@ async def test_a_moved_case_s_hour_of_sightings_does_not_size_its_window_alone(
 
 
 async def test_a_moved_case_with_no_earlier_history_gets_the_longest_window(db_with_migrations: DatabasePool) -> None:
-    """Its old id has no row (the memory never had it): the burst it was moved on is all that is known, and a burst
-    is not a rate. Six hours after the fix it is too early."""
+    """Its old id has no row (the memory never had it): the burst it was moved on, half an hour before the fix, is
+    all that is known, and a burst is not a rate. Six hours after the fix it is too early."""
     db = db_with_migrations
     now = datetime.now(UTC)
     stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
     case_id = await _open_draft(db, title="Stock lookups fail", key="ENG-41", days_ago=30, signature=stored)
-    await _tick(db, [_WARNING.format(n=i, id=cid) for i, cid in enumerate(_FIRST_IDS)], base=now - timedelta(days=2))
+    burst = [_WARNING.format(n=i, id=cid) for i, cid in enumerate(_FIRST_IDS)]
+    await _tick(db, burst, base=now - timedelta(hours=6, minutes=30))
     assert await _moves(db, case_id), "the fixture: the case did not follow its line"
     await _deployed(db, case_id, now)
 
@@ -1119,3 +1120,150 @@ async def test_a_tick_that_shows_none_of_a_held_case_s_lines_reads_no_signature_
 
     await _tick(db, _UNRELATED, base=now - timedelta(hours=1))
     assert reads == [], f"a tick that showed none of the case's lines read the signature memory: {reads}"
+
+
+# ---- the span ends at the deploy, evidence stays small, the store matches as holds does ----
+
+
+async def test_a_moved_case_known_from_two_sightings_minutes_apart_is_not_healed_minutes_after_the_fix(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Seen once under the old id three days ago; five minutes later, after the rule change, once under its line's
+    id, and the case moved; then three days of silence and the fix. Two sightings in three days do not say
+    twenty-four an hour: twenty minutes after the fix it is too early."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    start = now - timedelta(days=3)
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    case_id = await _open_draft(db, title="Stock lookups fail", key="ENG-41", days_ago=3, signature=stored)
+    await _seen(db, stored, count=1, first=start, last=start)
+    await _tick(db, [_WARNING.format(n=1, id=_FIRST_IDS[0]), *_UNRELATED], base=start + timedelta(minutes=5))
+    assert await _moves(db, case_id), "the fixture: the case did not follow its line"
+    await _deployed_at(db, case_id, now - timedelta(minutes=20))
+
+    tally = await _sweep(db)
+    verdict = await _verdict(db, case_id)
+    assert tally["healed"] == 0 and verdict == "pending", (
+        f"a line seen twice, minutes apart, three days before the fix was judged {verdict!r} twenty minutes after "
+        f"it: {tally}"
+    )
+
+
+async def test_a_case_whose_template_fits_a_thousand_lines_still_gets_its_verdict(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A cut template fits a line per request when an id past its head escapes the rules: a thousand of them seen
+    since the fix. The verdict names the first fifty and counts the rest, so it stays under the ledger's 16 KiB and
+    is recorded, rather than failing every sweep and leaving the case pending for good."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    first, _ = _json_pair()
+    stored = _template_before_the_correlation_rule(first)
+    case_id = await _open_draft(db, title="Settlement rejected", key="ENG-41", days_ago=3, signature=stored)
+    await _old_history(db, stored, now, count=48, first_hours=56, last_hours=10)
+    await _deployed(db, case_id, now)
+    head = log_signatures.EarlierTemplate.of(stored).head
+    assert head is not None and len(head) >= log_signatures.CUT_HEAD_MIN_CHARS, "the fixture: no head to fit lines"
+    await db.execute(
+        """
+        INSERT INTO log_signatures (signature_id, repo, template, first_seen_at, last_seen_at, occurrence_count,
+                                    ticks_seen, last_window_count)
+        SELECT left(md5(g::text), 16), $1, $2 || ' intent=' || md5(g::text), $3::timestamptz, $3::timestamptz, 1, 1, 1
+          FROM generate_series(1, 1000) AS g
+        """,
+        REPO,
+        head,
+        now - timedelta(hours=1),
+    )
+
+    tally = await _sweep(db)
+    assert (tally["failed"], tally["not_healed"]) == (0, 1), (
+        f"a case whose template fits a thousand lines seen since the fix got no verdict: {tally}"
+    )
+    case = await _service(db).get(case_id)
+    assert case is not None
+    [verdict] = [e for e in case["events"] if e["event"] == "verdict_recorded"]
+    evidence = verdict["detail"]["updates"]["verdict_evidence"]
+    assert (len(evidence["held_signature_ids"]), evidence.get("held_lines")) == (50, 1000), (
+        f"the verdict did not name fifty held lines and count all of them: {len(evidence['held_signature_ids'])}, "
+        f"{evidence.get('held_lines')}"
+    )
+
+
+async def test_each_case_s_lines_are_read_from_its_own_deploy(db_with_migrations: DatabasePool) -> None:
+    """Two cases of one stack, fixes deployed eight days and one day ago. The first one's other line fired six days
+    ago, after its own deploy and before the other's: it is read, and the first case is not healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    first, second = _json_pair()
+    stored = _template_before_the_correlation_rule(first)
+    case_id = await _open_draft(db, title="Settlement rejected", key="ENG-41", days_ago=45, signature=stored)
+    await _seen(db, normalize_line(second), count=2, first=now - timedelta(days=41), last=now - timedelta(days=40))
+    await _tick(db, [first, first, *_UNRELATED], base=now - timedelta(days=9))
+    assert await _moves(db, case_id), "the fixture: the case did not follow the line the window showed"
+    await _deployed_at(db, case_id, now - timedelta(days=8))
+    await _tick(db, [second, second, *_UNRELATED], base=now - timedelta(days=6))
+    later = normalize_line("WARN c.e.c.PriceClient : price lookup failed: upstream answered 404")
+    later_id = await _open_draft(db, title="Price lookups fail", key="ENG-42", days_ago=5, signature=later)
+    await _seen(db, later, count=48, first=now - timedelta(days=5), last=now - timedelta(days=2))
+    await _deployed_at(db, later_id, now - timedelta(days=1))
+
+    tally = await _sweep(db)
+    case = await _service(db).get(case_id)
+    assert case is not None
+    verdicts = [
+        e["detail"]["updates"].get("healed_verdict") for e in case["events"] if e["event"] == "verdict_recorded"
+    ]
+    assert verdicts == ["not_healed"], (
+        f"the line the earlier-deployed case's template fits, seen after its own deploy, was not read: {verdicts}, "
+        f"{tally}"
+    )
+
+
+#: A head with what a LIKE pattern reads as wildcards or an escape (``%``, ``_``, ``\``) and characters past ASCII,
+#: one of them four bytes long, around where half a template ends. Invented text.
+_SPECIAL_HEAD = (
+    "ERR 100%_done path=\\\\srv\\share\\x_y c.e.payments.SettlementClient : payment provider rejected the "
+    "settlement request because the merchant account for region naïveté 🚀 ünïcödé 日本語 configuration is "
+    "incomplete and the onboarding steps are not finished"
+)
+
+
+async def test_the_store_returns_exactly_the_lines_a_head_holds(db_with_migrations: DatabasePool) -> None:
+    """``lines_like`` and ``EarlierTemplate.holds`` decide the same: lines a cut head shorter or longer than the
+    stored one holds, whole lines that open with it, and none of those that only share its first half or differ in a
+    character a LIKE pattern would read as a wildcard or an escape. The database returns only what holds keeps, so
+    lines that merely open the same way never cross the wire."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    head = _SPECIAL_HEAD
+    floor = log_signatures.CUT_HEAD_MIN_CHARS
+    earlier = log_signatures.EarlierTemplate(again="WARN a template of its own", head=head)
+    corpus = [head[:k] + " qq…" for k in range(floor - 20, len(head) + 1)]
+    corpus += [head[:k] + "qq…" for k in range(floor - 20, len(head) + 1)]
+    corpus += [head[:k] + " and another ending" for k in (floor + 10, floor + 40, len(head) - 5)]
+    corpus += [head + " goes on past the stored head…", head + " and the rest of the line", head, earlier.again]
+    corpus += [head.replace(char, "X", 1) + " and the rest" for char in ("%", "_", "\\", "🚀", "ï")]
+    corpus += [head[:k] + " ab-c_d9…" for k in range(floor - 5, len(head) + 1, 7)]
+    corpus += [head[:k] + "-x9…" for k in range(floor - 5, len(head) + 1, 7)]
+    corpus += [head[:100] + " " + "tok" * 80 + "…"]
+    corpus = list(dict.fromkeys(corpus))
+    for i, template in enumerate(corpus):
+        seen_at = now - timedelta(minutes=10, seconds=i)
+        await _seen(db, template, count=1, first=seen_at, last=seen_at)
+    expected = {template for template in corpus if earlier.holds(template)}
+    assert 100 < len(expected) < len(corpus) - 20, f"the fixture: {len(expected)} of {len(corpus)} held"
+    long_head = getattr(earlier, "long_head", None)
+    assert long_head == head and "heads" in inspect.signature(LogSignaturesRepository.lines_like).parameters, (
+        "the store is not asked for a cut template's whole head: it can only narrow by the head's first half, and "
+        "every line that opens the same way crosses the wire"
+    )
+
+    rows = await LogSignaturesRepository(db).lines_like(
+        templates=[earlier.again], heads=[long_head], since=now - timedelta(days=1), repo=REPO
+    )
+    got = {row.template for row in rows}
+    assert got == expected, (
+        f"the store and holds disagree: returned but not held {sorted(got - expected)[:3]}, held but not returned "
+        f"{sorted(expected - got)[:3]}"
+    )

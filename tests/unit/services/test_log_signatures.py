@@ -566,36 +566,19 @@ def test_a_long_line_stored_before_the_rule_is_held_by_today_s_template_wherever
     assert all(covered.values()), f"the fixture missed a place the cut can fall: {covered}"
 
 
-def test_a_store_narrowed_to_the_opening_misses_no_line_a_cut_template_holds():
-    """The database is asked for ``again`` and the templates that open with ``opening``; :meth:`holds` decides among
-    them. Every template it holds must be among them: a cut template whose head is shorter than the stored one's
-    (down to half a template), one whose head goes on past it, and a whole line that opens with it."""
+def test_a_store_is_asked_for_a_head_only_when_it_can_decide_a_match():
+    """A stored template that was not cut holds its whole line alone, and a head under half a template decides
+    nothing: neither may widen what the store returns. A head of half a template or more is asked for whole."""
     template_class = getattr(log_signatures, "EarlierTemplate", None)
     assert template_class is not None, "log_signatures cannot read a template stored under earlier rules"
-    head = ("payment provider rejected the settlement request for the merchant account in this region " * 4)[:262]
     floor = log_signatures.CUT_HEAD_MIN_CHARS
-    assert " " not in head[floor - 1 : floor + 1], "the fixture: the shortest head must end inside a word"
-    earlier = template_class(again="another template altogether", head=head)
-    opening = getattr(earlier, "opening", None)
-    assert opening is not None, "a cut template with a head of more than half a template gave the store no opening"
-    candidates = [head[:k] + " qq…" for k in range(150, len(head) + 1)]
-    candidates += [head + " and the request goes on past the stored head…", head + " and the rest of the line"]
-    held = [each for each in candidates if earlier.holds(each)]
-    missed = [each for each in held if each != earlier.again and not each.startswith(opening)]
-    assert missed == [], f"lines it holds that a store narrowed to {opening[-20:]!r} would not return: {missed[:3]}"
-    assert head[: log_signatures.CUT_HEAD_MIN_CHARS] + " qq…" in held, "the fixture: the shortest head never held"
-    assert len(held) > 90, f"the fixture: only {len(held)} of the templates are held"
-
-
-def test_a_template_held_whole_gives_the_store_no_opening():
-    """A stored template that was not cut holds its whole line alone, and one whose head is under half a template
-    decides nothing by it: neither may widen what the store returns."""
-    template_class = getattr(log_signatures, "EarlierTemplate", None)
-    assert template_class is not None, "log_signatures cannot read a template stored under earlier rules"
-    whole = getattr(template_class(again="whole", head=None), "opening", "no opening at all")
-    assert whole is None, f"a template held whole widened the store to {whole!r}"
-    short = getattr(template_class(again="cut", head="x" * (log_signatures.CUT_HEAD_MIN_CHARS - 1)), "opening", "none")
-    assert short is None, f"a head under half a template widened the store to {short!r}"
+    whole = getattr(template_class(again="whole", head=None), "long_head", "no long_head at all")
+    assert whole is None, f"a template held whole asked the store for {whole!r}"
+    short = getattr(template_class(again="cut", head="x" * (floor - 1)), "long_head", "no long_head at all")
+    assert short is None, f"a head under half a template asked the store for {short!r}"
+    head = "y" * floor
+    long_head = getattr(template_class(again="cut", head=head), "long_head", "no long_head at all")
+    assert long_head == head, f"a head of half a template asked the store for {long_head!r}, not the head"
 
 
 def test_blank_and_non_string_lines_are_safe():

@@ -113,6 +113,20 @@ async def test_a_signature_silent_since_the_deploy_is_recorded_healed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_two_sightings_minutes_apart_days_before_the_fix_are_not_a_rate_of_minutes() -> None:
+    """Seen twice, five minutes apart, three days before the fix, and not since. Two in three days is how often the
+    line fires, not twenty-four an hour: twenty minutes after the fix it is too early, not healed. The span the rate
+    is read over ends at the deploy, not at the last sighting (also for a case that never moved)."""
+    case = _case(deployed_at=NOW - timedelta(minutes=20), deploy_marker_at=NOW - timedelta(minutes=20))
+    row = _row(last_seen_at=NOW - timedelta(days=3), occurrences=2, span_hours=5 / 60)
+    sweep, service = _sweep([case], row)
+    tally = await sweep.run_once()
+    assert (tally["healed"], tally["too_early"], service.verdicts) == (0, 1, []), (
+        f"two sightings three days before the fix were read as a rate of minutes: {tally}, {service.verdicts}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_signature_seen_after_the_deploy_is_recorded_not_healed() -> None:
     sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(minutes=30)))
     tally = await sweep.run_once()

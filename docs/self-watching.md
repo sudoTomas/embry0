@@ -270,18 +270,24 @@ failed for record <record>: upstream timeout`.
   one it had before a move, matched with the stack's own masks as the
   watcher made the lines. So a case left where it was because its template
   fits two lines, or moved to one of two when the other was older than the
-  watcher's 30 days, is not healed while the other fires. A case whose id
-  today's rules (the stack's masks among them) no longer give its line, and
-  that no line it fits shows since the deploy, is `inconclusive`. A
-  re-keyed case's rate counts every id it had, a per-request id seen once
-  included, so a line that fires weekly stays as rare as it is; with no row
-  for any id it had before the move, it has no rate and the window is the
-  longest. A stack whose masks or lines cannot be read waits for the next
-  sweep. The sweep reads each stack's lines once, without their samples.
+  watcher's 30 days, is not healed while the other fires. A case whose
+  stored template today's rules would change (a built-in rule or a stack
+  mask added since it was opened), and that no line it fits shows since the
+  deploy, is `inconclusive`. A case's rate is its sightings before the fix
+  over the time from the first of them to the deploy, so the silence before
+  the fix counts: two sightings minutes apart, days before it, are not a
+  rate of minutes. A re-keyed case counts every id it had, a per-request id
+  seen once included, so a line that fires weekly stays as rare as it is;
+  with no row for any id it had before the move, it has no rate and the
+  window is the longest. A stack whose masks or lines cannot be read waits
+  for the next sweep. The sweep reads each stack's lines once, without
+  their samples, and the database returns only the lines a template fits.
   What it cannot see: a line that changed in a way none of the case's
-  templates fits (an id the rules leave unmasked, such as a pod name a
-  deploy renames, makes it another line, #833), so that case's silence can
-  still read as healed once its window has passed.
+  templates fits, so that case's silence can still read as healed once its
+  window has passed. Two known ways: an id the rules leave unmasked, such as
+  a pod name a deploy renames (#833), and a stack mask removed or renamed
+  after the case opened, whose placeholder the case's template keeps while
+  no line has it any more (#835).
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

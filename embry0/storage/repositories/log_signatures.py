@@ -23,7 +23,7 @@ from typing import Any
 
 import structlog
 
-from embry0.services.log_signatures import LogCluster
+from embry0.services.log_signatures import CUT_HEAD_MIN_CHARS, CUT_MARK, CUT_TOKEN_CHARS, LogCluster
 from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
@@ -229,22 +229,29 @@ class LogSignaturesRepository:
         self,
         *,
         templates: Sequence[str],
-        openings: Sequence[str],
+        heads: Sequence[str],
         since: datetime,
         repo: str | None = None,
     ) -> list[SignatureLine]:
-        """Every signature this repo logged at or after ``since`` whose template is one of ``templates`` or opens with
-        one of ``openings``, the most recently seen first.
+        """Every signature this repo logged at or after ``since`` whose template is one of ``templates`` or that one
+        of ``heads`` holds, the most recently seen first.
 
-        The database does the matching, so the answer is whole however many
-        other lines the repo logged: what the watcher reads to tell whether a
-        case's template fits one line of late or several, and confirm-healed
-        to tell whether a line a case's template fits was seen since its
-        deploy (:attr:`~embry0.services.log_signatures.EarlierTemplate.opening`
-        says what to ask for). Ids, templates, times and counts only: the
-        samples are most of a row, and neither reader looks at them.
+        A head holds what :meth:`EarlierTemplate.holds
+        <embry0.services.log_signatures.EarlierTemplate.holds>` says it holds
+        (each head at least :data:`CUT_HEAD_MIN_CHARS` long, its
+        :attr:`~embry0.services.log_signatures.EarlierTemplate.long_head`): a
+        template that was not cut and opens with it; or a cut one whose head,
+        without the token the cut may have split, opens with it, or is at
+        least :data:`CUT_HEAD_MIN_CHARS` long and opens it. The database
+        decides, so the answer is whole however many other lines the repo
+        logged, and only lines a head holds cross the wire, however many open
+        the same way. Ids, templates, times and counts only: the samples are
+        most of a row, and neither reader looks at them. What the watcher
+        reads to tell whether a case's template fits one line of late or
+        several, and confirm-healed to tell whether a line a case's template
+        fits was seen since its deploy.
         """
-        if not templates and not openings:
+        if not templates and not heads:
             return []
         rows = await self._db.fetch(
             """
@@ -252,13 +259,27 @@ class LogSignaturesRepository:
               FROM log_signatures
              WHERE repo = $1 AND last_seen_at >= $2
                AND (template = ANY($3::text[])
-                    OR EXISTS (SELECT 1 FROM unnest($4::text[]) AS o(opening) WHERE starts_with(template, o.opening)))
+                    OR EXISTS (
+                        SELECT 1 FROM unnest($4::text[]) AS h(head)
+                         WHERE CASE
+                                 -- Every line a head holds opens with its first CUT_HEAD_MIN_CHARS characters: the
+                                 -- cheap test first, the cut template's own head only for what passes it.
+                                 WHEN NOT starts_with(template, left(h.head, $5)) THEN false
+                                 WHEN right(template, 1) <> $6 THEN starts_with(template, h.head)
+                                 ELSE (SELECT starts_with(c.cut_head, h.head)
+                                              OR (char_length(c.cut_head) >= $5 AND starts_with(h.head, c.cut_head))
+                                         FROM (SELECT rtrim(regexp_replace(left(template, -1), $7, ''), ' ')
+                                                      AS cut_head) AS c)
+                               END))
              ORDER BY last_seen_at DESC, signature_id
             """,
             repo or "",
             since,
             list(dict.fromkeys(templates)),
-            list(dict.fromkeys(openings)),
+            list(dict.fromkeys(heads)),
+            CUT_HEAD_MIN_CHARS,
+            CUT_MARK,
+            f"[{CUT_TOKEN_CHARS}]+$",
         )
         return [
             SignatureLine(

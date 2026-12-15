@@ -74,32 +74,39 @@ class _Signatures(Protocol):
     async def get(self, signature_id: str, *, repo: str | None = ...) -> Any: ...
 
     async def lines_like(
-        self, *, templates: Sequence[str], openings: Sequence[str], since: datetime, repo: str | None = ...
+        self, *, templates: Sequence[str], heads: Sequence[str], since: datetime, repo: str | None = ...
     ) -> list[Any]: ...
 
 
-def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool) -> float | None:
-    """The rate the window is sized from: the case's live row, and for a re-keyed case the history of its earlier ids.
+def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> float | None:
+    """The rate the window is sized from: the line's sightings before the fix, over the time from the first of them
+    to the deploy.
 
-    Every earlier id folds in, a per-request id seen once included: its
-    sightings count, and it stretches the span back to when the line was
-    first seen. A longer span lowers the rate, which can make a silent case
-    wait longer or read as too rare to judge, never read as healed sooner;
-    a sighting since the deploy is decided before the rate is read
-    (:func:`~embry0.services.healing.confirm.judge`). A re-keyed case none
-    of whose earlier ids has a row has no rate: its live row starts at the
-    move, perhaps on a burst, so the window is the longest.
+    The span ends at the deploy, not at the last sighting: the silence
+    before the fix is part of how often the line fires. Two sightings five
+    minutes apart three days before the deploy are two in three days, not
+    twenty-four an hour. For a re-keyed case every earlier id folds in, a
+    per-request id seen once included. A longer span lowers the rate, which
+    can make a silent case wait longer or read as too rare to judge, never
+    read as healed sooner; a sighting since the deploy is decided before the
+    rate is read (:func:`~embry0.services.healing.confirm.judge`). A re-keyed
+    case none of whose earlier ids has a row has no rate: its live row starts
+    at the move, so the window is the longest.
     """
-    if not rekeyed:
-        rate = getattr(row, "rate_per_hour", None) if row is not None else None
-        return float(rate) if rate is not None else None
-    if not earlier:
+    if rekeyed and not earlier:
         return None
     rows = [*earlier, *([row] if row is not None else [])]
-    span = float((max(each.last_seen_at for each in rows) - min(each.first_seen_at for each in rows)).total_seconds())
+    if not rows:
+        return None
+    end = max(deployed_at, *(each.last_seen_at for each in rows))
+    span = float((end - min(each.first_seen_at for each in rows)).total_seconds())
     if span <= 0:
         return None
     return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
+
+
+#: Held lines a verdict names by id; the rest are counted (``held_lines``).
+_HELD_IDS_KEPT = 50
 
 
 def _anchor(case: dict[str, Any]) -> datetime | None:
@@ -300,7 +307,7 @@ class ConfirmHealedSweep:
                 ]
                 lines = await self._signatures.lines_like(
                     templates=[each.again for each in templates],
-                    openings=[opening for each in templates if (opening := each.opening) is not None],
+                    heads=[head for each in templates if (head := each.long_head) is not None],
                     since=min(anchor for case in of_repo if (anchor := _anchor(case)) is not None),
                     repo=repo or None,
                 )
@@ -365,7 +372,7 @@ class ConfirmHealedSweep:
         everything = [each for each in (row, *earlier, *competing) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids))
+        prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
         settled = _settled(case, stack.masks if stack is not None else ())
         plan = plan_verification(
             deployed_at=deployed_at,
@@ -402,8 +409,11 @@ class ConfirmHealedSweep:
             evidence["earlier_signature_ids"] = earlier_ids
         if competing:
             # Lines its templates fit, under ids it was never moved to (ambiguous, not moved yet, or the other line
-            # an earlier template fitted).
-            evidence["held_signature_ids"] = sorted(each.signature_id for each in competing)
+            # an earlier template fitted): the first of them and how many, as the ledger refuses evidence over 16 KiB
+            # and a template can fit a line per request.
+            held = sorted(each.signature_id for each in competing)
+            evidence["held_signature_ids"] = held[:_HELD_IDS_KEPT]
+            evidence["held_lines"] = len(held)
         retries_spent = False
         if judgement.verdict is Verdict.NOT_HEALED:
             # Stated in the verdict itself, so the ledger says why a case that

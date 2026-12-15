@@ -172,10 +172,12 @@ def judge(
     signature was before it: a rate decides how long silence must last, never
     whether a sighting counts.
 
-    ``settled`` is False when the case's signature id is one today's rules no
-    longer give its line (they changed since the case was opened, and the
-    watcher has not moved the case to its line's id): its silence says
-    nothing, so the verdict without a sighting is ``inconclusive``.
+    ``settled`` is False when today's rules would change the case's stored
+    template (a rule or mask was added since the case was opened, and the
+    watcher has not moved the case to its line's id): its id may not be its
+    line's any more, so its silence says nothing and the verdict without a
+    sighting is ``inconclusive``. A mask removed or renamed since leaves the
+    template as it is and is not seen this way (#835).
 
     ``signature_source`` is how the watcher chose the signature (#657). A
     ``fallback`` signature is the window's loudest line, not one the case's

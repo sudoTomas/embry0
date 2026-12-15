@@ -458,7 +458,11 @@ def signature_id(template: str) -> str:
 
 
 #: What :func:`normalize_line` puts after a template it cut at :data:`TEMPLATE_MAX_CHARS`.
-_CUT = "…"
+CUT_MARK = "…"
+
+#: The characters of the token a cut may have split: ASCII letters, digits, underscores and hyphens (a hyphenated id
+#: is one token, so its parts go with it). Hyphen last, so the set reads the same as a regex bracket expression.
+CUT_TOKEN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
 
 #: The least of a cut template's head that may decide it is a line's: half a template. A head the rules
 #: shrank below this says too little about its line to match one on.
@@ -466,19 +470,18 @@ CUT_HEAD_MIN_CHARS = TEMPLATE_MAX_CHARS // 2
 
 
 def _without_cut_token(text: str) -> str:
-    """``text`` without the run of letters, digits, underscores and hyphens it ends in: the token a cut may have
-    split (a hyphenated id is one token, so its parts go with it)."""
+    """``text`` without the run of :data:`CUT_TOKEN_CHARS` it ends in: the token a cut may have split."""
     end = len(text)
-    while end and text[end - 1].isascii() and (text[end - 1].isalnum() or text[end - 1] in "_-"):
+    while end and text[end - 1] in CUT_TOKEN_CHARS:
         end -= 1
     return text[:end]
 
 
 def _cut_head(template: str) -> str | None:
     """A cut template up to the token its cut may have split; None for a template that was not cut."""
-    if not template.endswith(_CUT):
+    if not template.endswith(CUT_MARK):
         return None
-    return _without_cut_token(template[: -len(_CUT)]).rstrip()
+    return _without_cut_token(template[: -len(CUT_MARK)]).rstrip()
 
 
 #: A cut that fell inside a correlation id's last part: the name, a whole first part, and the start of the last.
@@ -500,9 +503,9 @@ def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
     part, a part past 24 characters); a case on it holds its own line, and
     the watcher leaves it there (``WatcherService._rekey_held_cases``).
     """
-    if not stored.endswith(_CUT):
+    if not stored.endswith(CUT_MARK):
         return normalize_line(stored, masks) != stored
-    body = stored[: -len(_CUT)]
+    body = stored[: -len(CUT_MARK)]
     head = _without_cut_token(body).rstrip()
     if normalize_line(head, masks) != head:
         return True
@@ -527,8 +530,8 @@ class EarlierTemplate:
         """``stored`` under today's rules, whether or not they change it: what confirm-healed asks which of today's
         lines a case holds, so that a sighting of any of them since its deploy reads as not healed."""
         head = None
-        if stored.endswith(_CUT):
-            head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
+        if stored.endswith(CUT_MARK):
+            head = normalize_line(_without_cut_token(stored[: -len(CUT_MARK)]), masks)
         return cls(normalize_line(stored, masks), head)
 
     @classmethod
@@ -569,18 +572,17 @@ class EarlierTemplate:
         return _opens(shorter, longer)
 
     @property
-    def opening(self) -> str | None:
-        """What every template this one holds opens with, ``again`` aside: the first :data:`CUT_HEAD_MIN_CHARS`
-        characters of its head; None when it holds ``again`` alone.
+    def long_head(self) -> str | None:
+        """Its head when the head can decide a match, at least :data:`CUT_HEAD_MIN_CHARS` long; None when it holds
+        ``again`` alone.
 
-        Whichever head decides a match is at least that long and opens the
-        template it holds, and the other head opens with it (:meth:`holds`), so
-        a store can narrow its rows to ``again`` and this opening, all of
-        them, and leave the decision to :meth:`holds`.
+        What a store is asked for besides ``again``: ``LogSignaturesRepository.lines_like``
+        matches a head the way :meth:`holds` does, so only the lines this
+        template holds come back.
         """
         if self.head is None or len(self.head) < CUT_HEAD_MIN_CHARS:
             return None
-        return self.head[:CUT_HEAD_MIN_CHARS]
+        return self.head
 
 
 def _opens(head: str, text: str) -> bool:

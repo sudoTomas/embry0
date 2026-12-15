@@ -998,7 +998,7 @@ class WatcherService:
                 since = self._now() - timedelta(days=_REKEY_MEMORY_DAYS)
                 for row in await self._signatures.lines_like(
                     templates=[earlier.again for _, earlier in candidates],
-                    openings=[opening for _, earlier in candidates if (opening := earlier.opening) is not None],
+                    heads=[head for _, earlier in candidates if (head := earlier.long_head) is not None],
                     since=since,
                     repo=self._repo or None,
                 ):
