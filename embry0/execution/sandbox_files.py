@@ -76,9 +76,13 @@ _EXIT_REASON = {3: READ_LINK, 4: READ_MISSING, 5: READ_PERMISSION, 6: READ_NOT_R
 # Written as root (-I, cwd /). Makes the root-only drop directory, writes stdin
 # into a fresh O_EXCL|O_NOFOLLOW file inside it, and leaves it root-owned and
 # readable through its other bits (no chown: the sandbox has no CAP_CHOWN, and
-# a chowned file would be agent-writable).
+# a chowned file would be agent-writable). Its own umask, as sandbox_git's
+# config writer sets: every directory it makes has the mode it names, and
+# /run/embry0, if it makes it, the 0755 sandbox_git gives it, whatever umask
+# docker exec hands it.
 _WRITE = r"""
 import os, sys
+os.umask(0o022)
 drop_root, token, name, mode_s = sys.argv[1:5]
 mode = int(mode_s, 8) | 0o044
 os.makedirs(drop_root, mode=0o711, exist_ok=True)
