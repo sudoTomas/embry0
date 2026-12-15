@@ -24,6 +24,11 @@ output "hostname" {
   value       = var.hostname
 }
 
+output "bot_hostname" {
+  description = "The bot's hostname, when expose_bot routes it. Null otherwise."
+  value       = var.expose_bot ? var.bot_hostname : null
+}
+
 output "ingress" {
   description = "The ingress rules written to a remotely managed tunnel, in order. Empty for a local tunnel."
   value       = local.remote ? local.ingress : []

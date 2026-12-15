@@ -489,3 +489,56 @@ def test_a_service_url_is_at_most_512_characters() -> None:
     assert len(near) <= 512 and teams("verifier").bot_framework_url(near) is not None
     over = "https://smba.trafficmanager.net" + ("/" + "a" * 63) * 8
     assert len(over) > 512 and teams("verifier").bot_framework_url(over) is None
+
+
+# The token is checked before the activity is read (question cards step 2 review).
+
+
+async def test_the_token_is_checked_without_the_activity() -> None:
+    verifier = _verifier(_Endpoint({"teams-key": ["msteams"]}), [NOW])
+    authenticate = getattr(verifier, "authenticate", None)
+    check_activity = getattr(verifier, "check_activity", None)
+    assert authenticate is not None and check_activity is not None, (
+        "the token's rules are checked apart from the activity's, so the body is read only for a signed token"
+    )
+    authenticated = await authenticate(f"Bearer {_token()}")
+    assert authenticated.claims["aud"] == APP_ID and authenticated.endorsements == frozenset({"msteams"})
+    assert check_activity(authenticated, _activity()).claims["aud"] == APP_ID
+    with pytest.raises(teams("verifier").Refused) as refused:
+        check_activity(authenticated, _activity(channelData={"tenant": {"id": "99999999-2222-3333-4444-555555555555"}}))
+    assert refused.value.reason == "tenant"
+    with pytest.raises(teams("verifier").Refused) as refused:
+        await authenticate(f"Bearer {_token(kid='stranger')}")
+    assert refused.value.reason == "signature"
+
+
+@pytest.mark.parametrize(
+    ("claims", "says"),
+    [({"exp": 10**400}, "expired"), ({"nbf": 10**400}, "expired"), ({"exp": 1e308}, "expired")],
+    ids=["expiry-of-400-digits", "not-before-of-400-digits", "expiry-1e308"],
+)
+async def test_a_signed_time_too_large_to_be_one_is_refused_not_an_error(claims: dict[str, Any], says: str) -> None:
+    verifier = _verifier(_Endpoint({"teams-key": ["msteams"]}), [NOW])
+    try:
+        await verifier.verify(f"Bearer {_token(**claims)}", _activity())
+    except teams("verifier").Refused as refused:
+        assert refused.reason == says, refused.detail
+    except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+        pytest.fail(f"a signed {list(claims)} too large to be a time raised {type(exc).__name__}, not a refusal")
+    else:
+        pytest.fail("a signed time too large to be one was accepted")
+
+
+async def test_a_configuration_that_cannot_be_read_refuses_with_503() -> None:
+    async def down() -> str:
+        raise ConnectionError("the database is down")
+
+    verifier = teams("verifier").BotFrameworkVerifier(
+        fetch=_Endpoint({"teams-key": ["msteams"]}), app_id=down, tenant_id=down, clock=lambda: NOW
+    )
+    try:
+        await verifier.verify(f"Bearer {_token()}", _activity())
+    except teams("verifier").Refused as refused:
+        assert (refused.status, refused.reason) == (503, "configuration_unavailable"), refused.detail
+    except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+        pytest.fail(f"a configuration that cannot be read raised {type(exc).__name__}, not a 503")

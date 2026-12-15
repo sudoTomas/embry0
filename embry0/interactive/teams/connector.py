@@ -125,16 +125,19 @@ def retry_after_seconds(value: str | None, *, now: float) -> float | None:
 
 
 def _lifetime(value: Any) -> float | None:
-    """A token response's ``expires_in``: a number, or a string of digits, of seconds; None for anything else."""
+    """A token response's ``expires_in``: a number, or a string of digits, of seconds, at most
+    :data:`TOKEN_MAX_SECONDS`; None for anything else."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, int | float):
+    if isinstance(value, int):
+        # An int of any size, bounded before it becomes a float: one past 1e308 would not convert.
+        return float(min(value, int(TOKEN_MAX_SECONDS))) if value > 0 else None
+    if isinstance(value, float):
+        return min(value, TOKEN_MAX_SECONDS) if math.isfinite(value) and value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 9:
         seconds = float(value)
-    elif isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 9:
-        seconds = float(value)
-    else:
-        return None
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
+        return min(seconds, TOKEN_MAX_SECONDS) if seconds > 0 else None
+    return None
 
 
 @dataclass
@@ -194,7 +197,7 @@ class TokenProvider:
         if not isinstance(value, str) or not value or lifetime is None:
             logger.warning("teams_token_failed", scope=scope, status=200, reason="malformed_response")
             raise RetryLater("the token response is not one the identity platform sends")
-        self._tokens[scope] = _Token(value=value, expires_at=now + min(lifetime, TOKEN_MAX_SECONDS))
+        self._tokens[scope] = _Token(value=value, expires_at=now + lifetime)
         return value
 
 

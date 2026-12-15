@@ -43,6 +43,12 @@ _WEBHOOK_PREFIXES = ("/webhook", "/api/v1/webhook")
 # cheap 204 from the handler rather than an error, so they never start a
 # retry storm in the first place.
 _TELEGRAM_PREFIXES = ("/api/v1/telegram/callback",)
+# The Teams messaging endpoint limits itself (embry0/api/v1/teams.py): it can
+# tell a request the Bot Framework signed from one it did not before reading
+# the body, so it counts and refuses only the latter. This middleware passes it
+# through; the per-address API limit below would refuse Microsoft's deliveries,
+# which behind a tunnel all seem to come from one address.
+_TEAMS_PREFIXES = ("/api/v1/teams/messages",)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -119,6 +125,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             unauthenticated_prefix = "wh"
         elif any(path.startswith(p) for p in _TELEGRAM_PREFIXES):
             unauthenticated_prefix = "tg"
+        elif any(path.startswith(p) for p in _TEAMS_PREFIXES):
+            passed: Response = await call_next(request)
+            return passed
         if unauthenticated_prefix is not None:
             # IP-keyed (RAV-1070): webhooks carry no credential to bucket on
             # until their HMAC verifies inside the handler. The "wh"/"tg"

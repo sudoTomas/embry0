@@ -3,7 +3,7 @@
 The frontend image serves two vhosts. The LAN one (``frontend/nginx.conf``)
 is the default_server. The public one is rendered at container start from
 ``frontend/nginx/dashboard-public.conf.template`` for the hostname in
-``DASHBOARD_PUBLIC_HOSTNAME``. It refuses the webhook, telegram and internal
+``DASHBOARD_PUBLIC_HOSTNAME``. It refuses the webhook, telegram, Teams and internal
 API paths, forwards ``X-Forwarded-Proto: https``, and sends CSP and HSTS.
 With the variable unset there is no public vhost at all.
 
@@ -52,6 +52,7 @@ INGRESS_ONLY_PATHS = [
     "/api/v1/webhook",
     "/api/v1/webhook/github",
     "/api/v1/telegram/update",
+    "/api/v1/teams/messages",
     "/api/v1/internal/qa/presign",
 ]
 # Every value the render script must refuse. Shared with the tunnel tests.

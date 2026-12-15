@@ -17,6 +17,8 @@ _EXEMPT_PREFIXES = (
     "/ws/",
     "/api/v1/webhook",
     "/api/v1/telegram/callback",
+    # The Bot Connector service authenticates with its JWT, and sends no X-Requested-With.
+    "/api/v1/teams/messages",
     "/api/v1/internal/",
 )
 

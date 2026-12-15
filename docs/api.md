@@ -552,6 +552,10 @@ One message to one person about one decision, tracked from `queued` to `answered
 - `GET /api/v1/asks/decision/{code}`: one decision by its code, `{"code", "decision", "actions"}`. 404 for a code no decision has, or one in a repository the caller's key does not cover; 409 once it was answered or moved on.
 - `GET /api/v1/asks?limit=`: the latest asks. Through a key with a [repository allowlist](#repository-allowlist), only those about decisions in the repositories the key covers, closed ones included.
 
+## Teams messaging endpoint
+
+`POST /api/v1/teams/messages` is where the Bot Connector service posts every activity Teams sends embry0's bot ([teams.md](teams.md)). It takes no API key or session: each request is authenticated by the Bot Framework's JWT, and one that breaks a rule is answered `{"error": "<reason>"}` with 401, 403 or 503 ([the reasons](teams.md#when-a-request-is-refused)). Until `teams_app_id` and `teams_tenant_id` are set it refuses everything (403 `not_configured`). A verified install or membership event stores its conversation and answers 200; a press on a card answers, for now, with a message that cards cannot be answered from Teams yet; anything else answers 200 with no body. It is published only on the bot hostname ([deploy.md](ops/deploy.md#what-each-ingress-reaches)).
+
 ## Leads
 
 Work embry0 finds by itself and offers as owner proposals ([leads.md](leads.md), [the design](superpowers/specs/2026-10-25-leads-design.md)).

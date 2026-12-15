@@ -369,13 +369,14 @@ retired keys.
    permission is needed.
 
 **`embry0 teams manifest --out embry0-teams.zip`** (CLI) generates the app package from the configuration:
-- `manifest.json` at the schema version the generator was tested against (1.2x, pinned in code);
+- `manifest.json` at the schema version the generator was checked against (1.30, pinned in code), with the app id as
+  its `id`;
 - `bots[0].botId` = the app id, with scopes `personal` and `groupChat`, `supportsFiles: false`;
 - `validDomains` = the bot hostname;
 - `webApplicationInfo` = `{id: app id, resource: api://<bot hostname>/<app id>}`, which the self-installation
   permission requires;
 - the name and descriptions from configuration;
-- the two icons.
+- the two icons, drawn by the generator with no image library.
 
 The operator uploads the package to the organization's app catalog, then records the catalog id embry0 needs for
 installs (section 7.4).
@@ -886,7 +887,16 @@ who holds a captured token can send activities of their own making for its lifet
 **The public surface:**
 - One dedicated hostname with two routes: the messaging endpoint (authenticated by JWT) and card images (capability
   URLs with a MAC, an expiry and revocation).
-- Both are off unless configured, and rate-limited per source.
+- Both are off unless configured.
+- The messaging endpoint checks a request's size and its token (rules 1 to 5) before it reads the body, so a token
+  the Bot Framework did not sign costs a signature check: no body parsed, no database read (the app id and tenant
+  are read at most every 5 seconds; when that read fails, the last good one serves for up to 5 minutes, then
+  requests get 503).
+- Its rate limit counts the requests it refuses, at most a minute's limit per address. Behind a tunnel every
+  request seems to come from one address, so the limit cannot tell Microsoft from anyone else by address. Once a
+  minute's limit was refused, any request that would be refused is answered 429 instead. A token the Bot Framework signed for this app and tenant passes every
+  check, so a verified delivery is never limited. Refusals are logged at most once a minute per reason and status,
+  a limited one under its own reason.
 
 **Volume:** the per-person ceiling and the breaker bound what a misbehaving loop can send.
 
@@ -900,7 +910,8 @@ These are seeded at zero per tier and channel at start-up, so each series exists
   `withdrawn`)
 - `embry0_cards_pending{tier}` and `embry0_cards_oldest_pending_seconds{tier}` (gauges)
 - `embry0_teams_inbound_rejected_total{reason}` (`no_token`, `signature`, `issuer`, `audience`, `expired`,
-  `service_url`, `endorsement`, `tenant`, `conversation`, `not_configured`, `keys_unavailable`): seeded with every
+  `service_url`, `endorsement`, `tenant`, `conversation`, `not_configured`, `keys_unavailable`,
+  `configuration_unavailable`): seeded with every
   reason the verifier gives, read from its `REASONS`, which a test holds equal to the reasons it raises
 - `embry0_teams_token_failures_total{scope}` (`connector`, `graph`)
 - `embry0_teams_installs_total{outcome}` (`installed`, `already`, `refused`, `no_event`, `config_fault`)
@@ -991,8 +1002,12 @@ Each step is one pull request, shippable with its tier off:
      credential (create and rotate, a client secret or a certificate bundle), the renderer, and the `teams`
      channel that reads each verified activity. Nothing calls them yet.
    - **2b**, what the world reaches: the route, the install and conversation events stored in `chat_conversations`,
-     the Graph installer, the manifest generator, the ingress rows and `docs/teams.md` with the smoke steps.
+     the Graph installer's three calls (not yet called), the manifest generator, the ingress rows and
+     `docs/teams.md` with the smoke steps.
 3. Card actions and the shared service functions (D6), identity mapping, editing in place, and the sweep.
+   - Installing the app for a person comes here, with identity mapping: asking at most once a day for each person,
+     and never again for one who removed the app, needs the conversation an install event stores linked to the
+     person it was asked for. Its test goes through the stored install event (`record_event`), not around it.
 4. Pauses and merge approvals for one repository, then all repositories, with the pacing and the breaker of
    section 12, and the metrics and alerts.
 5. Agent questions: the `issue_inputs` columns, the question anchors, and the unanswered-question pause (D12). The
