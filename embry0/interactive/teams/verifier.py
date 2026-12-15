@@ -50,7 +50,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -249,13 +249,7 @@ class BotFrameworkVerifier:
         if scheme.lower() != "bearer" or not token.strip():
             raise Refused(401, "no_token", "no bearer token")
         token = token.strip()
-        try:
-            app_id = (await self._app_id()).strip().lower()
-            tenant_id = (await self._tenant_id()).strip().lower()
-        except Exception:  # noqa: BLE001 - the configuration's store failed: nothing can be verified
-            raise Refused(503, "configuration_unavailable", "the Teams configuration could not be read") from None
-        if not app_id or not tenant_id:
-            raise Refused(403, "not_configured", "the Teams app id and tenant are not configured")
+        app_id, tenant_id = await self._configuration()
 
         header = _header(token)
         kid, alg = header.get("kid"), header.get("alg")
@@ -274,6 +268,30 @@ class BotFrameworkVerifier:
 
         if claims.get("iss") != ISSUER:
             raise Refused(401, "issuer", "the token is not the Bot Framework's")
+        self._check_audience_and_time(claims, app_id)
+        return Authenticated(claims=claims, endorsements=keys.endorsements.get(kid, frozenset()), tenant_id=tenant_id)
+
+    async def recheck(self, authenticated: Authenticated) -> Authenticated:
+        """The token's rules that depend on the configuration or the time, again, for a caller that read the body
+        after :meth:`authenticate`: that read has no deadline of its own, and meanwhile the configuration may have
+        changed or stopped being readable, or the token expired. The token as checked now, with the tenant now
+        configured, for :meth:`check_activity`."""
+        app_id, tenant_id = await self._configuration()
+        self._check_audience_and_time(authenticated.claims, app_id)
+        return replace(authenticated, tenant_id=tenant_id)
+
+    async def _configuration(self) -> tuple[str, str]:
+        """The configured app id and tenant, lower-cased."""
+        try:
+            app_id = (await self._app_id()).strip().lower()
+            tenant_id = (await self._tenant_id()).strip().lower()
+        except Exception:  # noqa: BLE001 - the configuration's store failed: nothing can be verified
+            raise Refused(503, "configuration_unavailable", "the Teams configuration could not be read") from None
+        if not app_id or not tenant_id:
+            raise Refused(403, "not_configured", "the Teams app id and tenant are not configured")
+        return app_id, tenant_id
+
+    def _check_audience_and_time(self, claims: Mapping[str, Any], app_id: str) -> None:
         audience = claims.get("aud")
         audiences = audience if isinstance(audience, list) else [audience]
         if app_id not in {a.strip().lower() for a in audiences if isinstance(a, str)}:
@@ -286,7 +304,6 @@ class BotFrameworkVerifier:
             not_before = _number(claims.get("nbf"))
             if not_before is None or now < not_before - CLOCK_SKEW_SECONDS:
                 raise Refused(401, "expired", "the token is not valid yet")
-        return Authenticated(claims=claims, endorsements=keys.endorsements.get(kid, frozenset()), tenant_id=tenant_id)
 
     def check_activity(self, authenticated: Authenticated, activity: Mapping[str, Any]) -> VerifiedRequest:
         """The activity's rules (6 to 10), for a token :meth:`authenticate` took."""
