@@ -748,27 +748,28 @@ def _sweep(db: DatabasePool, at: datetime) -> ConfirmHealedSweep:
 
 
 async def test_a_case_is_not_healed_on_time_the_watcher_had_not_recorded(db_with_migrations: DatabasePool) -> None:
-    """#841: swept twenty minutes after the deploy, with the last window ending five minutes before it, the case
-    waits; the next tick records the line firing since the deploy, and the case is not healed. On main it is
-    healed at the first sweep, and stays healed."""
+    """#841: swept four hours after the deploy, past the line's window on the clock (about three hours: ten
+    episodes in ten hours), with the last window ending five minutes before the deploy, the case waits; the next
+    tick records the line firing since the deploy, and the case is not healed. On main it is healed at the first
+    sweep, and stays healed."""
     db = db_with_migrations
     deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
     case_id = await _deployed_case(db, deploy)
 
-    await _sweep(db, deploy + timedelta(minutes=20)).run_once()
+    await _sweep(db, deploy + timedelta(hours=4)).run_once()
     first = await _service(db).get(case_id)
     assert first is not None and first["healed_verdict"] == "pending", (
         f"judged {first and first['healed_verdict']!r} with no window recorded since the deploy"
     )
 
-    await _record(db, count=22, first=deploy + timedelta(minutes=1), last=deploy + timedelta(minutes=55))
+    await _record(db, count=90, first=deploy + timedelta(minutes=1), last=deploy + timedelta(hours=3, minutes=55))
     await _run(
         db,
         start=deploy - timedelta(minutes=5),
-        end=deploy + timedelta(minutes=55),
-        recorded=(deploy - timedelta(minutes=5), deploy + timedelta(minutes=55)),
+        end=deploy + timedelta(hours=3, minutes=55),
+        recorded=(deploy - timedelta(minutes=5), deploy + timedelta(hours=3, minutes=55)),
     )
-    tally = await _sweep(db, deploy + timedelta(minutes=80)).run_once()
+    tally = await _sweep(db, deploy + timedelta(hours=4, minutes=20)).run_once()
     later = await _service(db).get(case_id)
     assert later is not None
     verdicts = [e["detail"]["updates"]["healed_verdict"] for e in later["events"] if e["event"] == "verdict_recorded"]
@@ -797,16 +798,16 @@ async def _verdicts(db: DatabasePool, case_id: str) -> list[str]:
 async def test_a_fix_that_silences_its_stack_is_confirmed_while_its_service_logs(
     db_with_migrations: DatabasePool, logging: str | None, first: str, eighth_day: str
 ) -> None:
-    """The reviews' c3 and S2: the case's line came from orders (24 an hour). After the fix no line matches: every
-    tick is quiet. Orders logging on: those ticks claim its time, and the case is healed once its window has passed
-    in it. Nothing logging (orders or its shipper stopped), or only postgres: nothing claims orders' time, the case
-    waits and is inconclusive at eight days."""
+    """The reviews' c3 and S2: the case's line came from orders (ten episodes in ten hours, so a window of about three
+    hours). After the fix no line matches: the tick four hours on is quiet. Orders logging on: it claims its time, and
+    the case is healed once its window has passed in it. Nothing logging (orders or its shipper stopped), or only
+    postgres: nothing claims orders' time, the case waits and is inconclusive at eight days."""
     db = db_with_migrations
     now = datetime.now(UTC).replace(microsecond=0)
-    deploy = now - timedelta(minutes=40)
+    deploy = now - timedelta(hours=4)
     case_id = await _deployed_case(db, deploy)
     loki = _Loki()
-    for minute in range(0, 60, 4) if logging else ():
+    for minute in range(0, 250, 4) if logging else ():
         loki.log(now - timedelta(minutes=minute, seconds=20), "INFO checkpoint or export done", service=logging)
     out = await _reading(db, loki).run_once()
     assert out["action"] == "skipped_quiet", out

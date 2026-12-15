@@ -56,6 +56,13 @@ MAX_WINDOW = timedelta(days=7)
 #: One per day over MAX_WINDOW is 7 occurrences — already marginal.
 MIN_JUDGEABLE_RATE_PER_HOUR = EXPECTED_OCCURRENCES / MAX_WINDOW.total_seconds() * 3600.0
 
+#: Sightings closer together than this are one episode of the fault (#838): the
+#: watcher's default tick, the finest it tells one look from the next. A burst,
+#: a retry loop or a stack trace's lines say once that the fault happened, not
+#: how often, so a rate counts at most one episode per hour of a line's history
+#: (and per tick that recorded it).
+EPISODE = timedelta(hours=1)
+
 #: How long after its deploy a case waits for the watcher to have recorded its
 #: window (#841). The window is counted in recorded time only, which runs
 #: behind the clock by up to a tick and stops while the watcher is down; a case

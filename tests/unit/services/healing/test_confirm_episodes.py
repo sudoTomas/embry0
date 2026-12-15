@@ -1,0 +1,213 @@
+"""A case's rate counts episodes, not lines, and is never faster than its silence before the fix (#838).
+
+The window confirm-healed waits is the time in which three sightings would be
+expected if the fault were still live. That holds for independent sightings;
+log lines are not: a burst, a retry loop or a stack trace's lines arrive
+together. Counting lines, a burst two hours before the fix read as 25 an hour
+and was healed fifteen minutes after it, and two bursts nine days before the
+fix were healed within the hour.
+
+Pure: the rate on rows and the plan it gives. The database half is
+``test_confirm_episodes_db.py``.
+"""
+
+from __future__ import annotations
+
+import random
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+from embry0.services.healing import confirm, confirm_sweep
+from embry0.services.healing.confirm import MIN_JUDGEABLE_RATE_PER_HOUR, Readiness, judge, plan_verification
+
+DEPLOY = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+def _row(*, lines: int, ticks: int, first: timedelta, last: timedelta) -> Any:
+    """A signature row seen ``first`` to ``last`` before the deploy."""
+    return SimpleNamespace(
+        first_seen_at=DEPLOY - first, last_seen_at=DEPLOY - last, occurrence_count=lines, ticks_seen=ticks
+    )
+
+
+def _rate(row: Any, earlier: list[Any] | None = None, *, rekeyed: bool = False) -> Any:
+    found = confirm_sweep._prior_rate(row, earlier or [], rekeyed=rekeyed, deployed_at=DEPLOY)
+    assert hasattr(found, "per_hour"), (
+        "the rate is a bare number: it cannot say how many episodes it counted or which bound set it"
+    )
+    return found
+
+
+def _rate_on_main(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> float | None:
+    """The rate from lines as main reads it (a36a4fef1), the reference every bound here must stay under."""
+    if rekeyed and not earlier:
+        return None
+    rows = [*earlier, *([row] if row is not None else [])]
+    if not rows:
+        return None
+    first = min(each.first_seen_at for each in rows)
+    last = max(each.last_seen_at for each in rows)
+    if last <= first:
+        return None
+    span = float((max(deployed_at, last) - first).total_seconds())
+    return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
+
+
+# ---- each bound --------------------------------------------------------------
+
+
+def test_a_burst_in_one_tick_is_one_episode_and_waits_the_longest_window() -> None:
+    """Fifty lines a second apart, two hours before the fix: on main 25 an hour, a 15-minute window."""
+    rate = _rate(_row(lines=50, ticks=1, first=2 * HOUR + timedelta(seconds=49), last=2 * HOUR))
+    assert rate.episodes == 1, f"a burst in one tick counted {rate.episodes} episodes"
+    assert rate.per_hour == MIN_JUDGEABLE_RATE_PER_HOUR and rate.basis == "one_episode", (
+        f"one burst two hours before the fix gave a rate of {rate.per_hour}/h ({rate.basis})"
+    )
+
+
+def test_a_burst_that_straddles_two_ticks_is_still_one_episode() -> None:
+    rate = _rate(_row(lines=50, ticks=2, first=2 * HOUR + timedelta(minutes=2), last=2 * HOUR))
+    assert rate.episodes == 1, f"a two-minute burst across a tick boundary counted {rate.episodes} episodes"
+
+
+def test_one_episode_long_before_the_fix_is_too_rare_to_judge() -> None:
+    """One line, or one burst, thirty days before the fix: on main one line waits seven days and reads healed."""
+    for lines in (1, 500):
+        burst = timedelta(seconds=30) if lines > 1 else timedelta(0)  # one line is one instant
+        rate = _rate(_row(lines=lines, ticks=1, first=30 * 24 * HOUR + burst, last=30 * 24 * HOUR))
+        assert rate.per_hour is not None and rate.per_hour < MIN_JUDGEABLE_RATE_PER_HOUR, (
+            f"{lines} line(s) thirty days before the fix gave {rate.per_hour}/h, not too rare to judge"
+        )
+
+
+def test_episodes_are_counted_once_per_tick_not_per_line() -> None:
+    """Steady at 500 an hour over two days of hourly ticks: 48 episodes, not 24,000 lines."""
+    rate = _rate(_row(lines=24_000, ticks=48, first=48 * HOUR, last=timedelta(minutes=1)))
+    assert rate.episodes == 48 and rate.basis == "episodes", rate
+    assert abs(rate.per_hour - 48 / 48.0) < 0.01, f"two days of hourly ticks read as {rate.per_hour}/h"
+    assert rate.line_rate_per_hour and rate.line_rate_per_hour > 400, "the rate from lines is kept for the evidence"
+
+
+def test_ticks_beyond_one_an_hour_count_as_one_an_hour() -> None:
+    """A stack that ticks every five minutes, or a moved case's per-request ids each seen in one tick."""
+    rate = _rate(_row(lines=600, ticks=576, first=48 * HOUR, last=timedelta(minutes=1)))
+    assert rate.episodes == 48, f"576 ticks over 48 hours counted {rate.episodes} episodes"
+    per_request = [_row(lines=1, ticks=1, first=10 * HOUR, last=10 * HOUR) for _ in range(5)]
+    moved = _rate(_row(lines=3, ticks=1, first=9 * HOUR, last=9 * HOUR), per_request, rekeyed=True)
+    assert moved.episodes == 2, f"five per-request ids seen in one tick, then the live id, counted {moved.episodes}"
+
+
+def test_the_rate_is_never_faster_than_once_per_the_silence_before_the_fix() -> None:
+    """Two daily bursts and a third, the last eight days before the fix: the fix gets no credit for a silence the
+    line had already shown."""
+    rate = _rate(_row(lines=48, ticks=48, first=10 * 24 * HOUR, last=8 * 24 * HOUR))
+    assert rate.basis == "silence_before_fix" and rate.per_hour < MIN_JUDGEABLE_RATE_PER_HOUR, (
+        f"a line quiet eight days before the fix gave {rate.per_hour}/h ({rate.basis})"
+    )
+    recent = _rate(_row(lines=48, ticks=48, first=56 * HOUR, last=8 * HOUR))
+    assert recent.basis == "silence_before_fix" and abs(recent.per_hour - 1 / 8) < 1e-9, recent
+
+
+def test_a_moved_case_with_no_earlier_row_is_at_most_the_longest_window() -> None:
+    rate = _rate(_row(lines=300, ticks=10, first=10 * HOUR, last=timedelta(minutes=5)), rekeyed=True)
+    assert rate.per_hour <= MIN_JUDGEABLE_RATE_PER_HOUR, f"a history that starts at the move gave {rate.per_hour}/h"
+
+
+def test_a_deploy_at_the_only_sighting_divides_by_nothing() -> None:
+    rate = _rate(_row(lines=3, ticks=1, first=timedelta(0), last=timedelta(0)))
+    assert rate.per_hour == MIN_JUDGEABLE_RATE_PER_HOUR, rate
+
+
+def test_a_row_with_no_tick_counts_one_episode() -> None:
+    """The store writes a tick with every row, but a row without one (written by hand) must not count as no
+    episode at all: a rate of nothing waits the longest window and then reads healed, where one episode a month
+    before the fix is too rare to judge."""
+    rate = _rate(_row(lines=2, ticks=0, first=30 * 24 * HOUR + timedelta(seconds=30), last=30 * 24 * HOUR))
+    assert rate.episodes == 1 and 0 < rate.per_hour < MIN_JUDGEABLE_RATE_PER_HOUR, rate
+
+
+def test_no_history_has_no_rate() -> None:
+    assert _rate(None).per_hour is None
+
+
+# ---- never sooner than main ----------------------------------------------------
+
+
+def _generated(rng: random.Random) -> tuple[Any, list[Any], bool]:
+    def one() -> Any:
+        last = timedelta(seconds=rng.choice([0, rng.uniform(0, 3600), rng.uniform(0, 40 * 86400)]))
+        span = timedelta(seconds=rng.choice([0, rng.uniform(0, 1), rng.uniform(0, 7200), rng.uniform(0, 30 * 86400)]))
+        lines = rng.choice([1, 2, rng.randint(1, 60), rng.randint(1, 100_000)])
+        ticks = rng.randint(1, max(1, min(lines, rng.choice([1, 3, 50, 1000]))))
+        if rng.random() < 0.05:
+            last = -timedelta(seconds=rng.uniform(0, 7200))  # seen after the deploy
+        return _row(lines=lines, ticks=ticks, first=last + span, last=last)
+
+    rekeyed = rng.random() < 0.3
+    earlier = [one() for _ in range(rng.choice([0, 1, 1, 3]))] if rekeyed else []
+    row = one() if rng.random() < 0.95 else None
+    return row, earlier, rekeyed
+
+
+def _effective(rate: float | None) -> float:
+    """No rate waits the longest window, which is the rate MIN_JUDGEABLE_RATE_PER_HOUR."""
+    return MIN_JUDGEABLE_RATE_PER_HOUR if rate is None else rate
+
+
+def test_the_rate_is_never_above_main_s_over_generated_histories() -> None:
+    """Every bound only lowers the rate. Over 120,000 generated histories (one row or several, moved or not, a
+    burst, an instant, a sighting after the deploy) the rate is never above main's, reading no rate as the longest
+    window's, and never a rate where main would wait the longest window with none at all."""
+    rng = random.Random(838)
+    lowered = 0
+    for _ in range(120_000):
+        row, earlier, rekeyed = _generated(rng)
+        new = _rate(row, earlier, rekeyed=rekeyed).per_hour
+        main = _rate_on_main(row, earlier, rekeyed=rekeyed, deployed_at=DEPLOY)
+        if row is None and not earlier:
+            assert new is None, "a case with no history got a rate"
+            continue
+        assert new is not None and new <= _effective(main) * (1 + 1e-12), (
+            f"rate {new} above main's {main}: {row=} {earlier=} {rekeyed=}"
+        )
+        lowered += new < _effective(main) * (1 - 1e-9)
+    assert lowered > 10_000, f"the generator lowered the rate only {lowered} times: it measured nothing"
+
+
+def test_no_generated_history_reads_healed_where_main_does_not() -> None:
+    """The verdict a silent, settled case gets at a sweep after its deploy, with each rate: wherever the episode
+    rate gives healed, main's gives healed too (and so never sooner)."""
+    rng = random.Random(8380)
+    healed = 0
+    for _ in range(60_000):
+        row, earlier, rekeyed = _generated(rng)
+        if row is None and not earlier:
+            continue
+        now = DEPLOY + timedelta(seconds=rng.choice([rng.uniform(0, 7200), rng.uniform(0, 9 * 86400)]))
+
+        def verdict(rate: float | None) -> str:
+            plan = plan_verification(deployed_at=DEPLOY, now=now, prior_rate_per_hour=rate)
+            if plan.readiness is Readiness.TOO_EARLY:
+                return "too_early"
+            return judge(
+                signature_id="sig1",
+                repo="owner/repo",
+                seen_since_deploy=False,
+                occurrences_after_at_least=0,
+                prior_rate_per_hour=rate,
+                plan=plan,
+            ).verdict.value
+
+        new = verdict(_rate(row, earlier, rekeyed=rekeyed).per_hour)
+        if new == "healed":
+            assert verdict(_rate_on_main(row, earlier, rekeyed=rekeyed, deployed_at=DEPLOY)) == "healed", (
+                f"healed at {now - DEPLOY} where main is not: {row=} {earlier=} {rekeyed=}"
+            )
+            healed += 1
+    assert healed > 1000, f"the generator reached healed only {healed} times"
+
+
+def test_the_episode_is_an_hour() -> None:
+    assert getattr(confirm, "EPISODE", None) == HOUR, "no episode length is defined"

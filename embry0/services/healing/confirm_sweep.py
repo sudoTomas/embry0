@@ -40,7 +40,15 @@ from typing import Any, Protocol
 
 import structlog
 
-from embry0.services.healing.confirm import KEPT_FOR, Judgement, Readiness, judge, plan_verification
+from embry0.services.healing.confirm import (
+    EPISODE,
+    KEPT_FOR,
+    MIN_JUDGEABLE_RATE_PER_HOUR,
+    Judgement,
+    Readiness,
+    judge,
+    plan_verification,
+)
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -80,38 +88,75 @@ class _Signatures(Protocol):
     ) -> list[Any]: ...
 
 
-def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> float | None:
-    """The rate the window is sized from: the line's sightings before the fix, over the time from the first of them
-    to the deploy.
+@dataclass(frozen=True)
+class PriorRate:
+    """The rate a case's window is sized from, and what it was bounded by (#838).
 
-    The span ends at the deploy, not at the last sighting: the silence
-    before the fix is part of how often the line fires. Two sightings five
-    minutes apart three days before the deploy are two in three days, not
-    twenty-four an hour. For a re-keyed case every earlier id folds in, a
-    per-request id seen once included. A longer span lowers the rate, which
-    can make a silent case wait longer or read as too rare to judge, never
-    read as healed sooner; a sighting since the deploy is decided before the
-    rate is read (:func:`~embry0.services.healing.confirm.judge`).
-
-    No rate, so the longest window, when the history has no span of its
-    own: a line seen at one moment only (once, or counted many times at one
-    timestamp, as a tick whose lines carry none records them) says nothing
-    about how often it fires, and the time to the deploy would make one up.
-    Nor for a re-keyed case none of whose earlier ids has a row: its live
-    row starts at the move.
+    ``per_hour`` is None only for a case with no history at all, which waits
+    the longest window. ``basis`` says which bound set it: ``episodes``,
+    ``silence_before_fix`` or ``one_episode``. ``line_rate_per_hour`` is the
+    rate from lines alone, as it was before episodes were counted, for the
+    evidence.
     """
-    if rekeyed and not earlier:
-        return None
+
+    per_hour: float | None
+    basis: str | None
+    episodes: int
+    line_rate_per_hour: float | None
+
+
+def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> PriorRate:
+    """The rate the window is sized from: the line's episodes before the fix, over the time from the first of them
+    to the deploy (#838).
+
+    **Episodes, not lines.** A burst, a retry loop or a stack trace's lines
+    arrive together, and say once that the fault happened, not how often.
+    So the history counts at most one episode per tick that recorded the line
+    (``ticks_seen``) and at most one per hour of its span
+    (:data:`~embry0.services.healing.confirm.EPISODE`): a burst that straddles
+    two ticks, or a moved case's per-request ids seen in one tick, is one.
+
+    **The span ends at the deploy:** the silence before the fix is part of
+    how often the line fires. And the rate is never faster than once per the
+    silence that preceded the fix, so the window is at least three times that
+    silence: a fix gets no credit for a silence the line had already shown
+    without it. Where three times it is longer than the longest window, the
+    case is too rare to judge.
+
+    **One episode** says nothing about how often the line fires, so it gets at
+    most the longest window's rate
+    (:data:`~embry0.services.healing.confirm.MIN_JUDGEABLE_RATE_PER_HOUR`); if
+    one episode over its span to the deploy is rarer still, it is too rare to
+    judge. So is a moved case none of whose earlier ids has a row: its live
+    row starts at the move, not at its line's first sighting.
+
+    Every bound only lowers the rate. Each row records at least one line per
+    tick, so episodes never outnumber lines, and the rate is never above the
+    rate from lines; where that had no rate (one instant, or a moved case with
+    no earlier row), the longest window, the new rate is at most that
+    window's. A lower rate makes a silent case wait longer or read as too rare
+    to judge, never healed sooner; a sighting since the deploy is decided
+    before the rate is read (:func:`~embry0.services.healing.confirm.judge`).
+    """
     rows = [*earlier, *([row] if row is not None else [])]
     if not rows:
-        return None
+        return PriorRate(None, None, 0, None)
     first = min(each.first_seen_at for each in rows)
     last = max(each.last_seen_at for each in rows)
-    if last <= first:
-        return None
-    # The deploy can only lengthen a span that is already positive.
-    span = float((max(deployed_at, last) - first).total_seconds())
-    return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
+    lines = sum(int(each.occurrence_count) for each in rows)
+    ticks = sum(max(int(each.ticks_seen), 1) for each in rows)
+    episodes = min(ticks, int((last - first) / EPISODE) + 1) if last > first else 1
+    span_hours = (max(deployed_at, last) - first).total_seconds() / 3600.0
+    line_rate = lines / span_hours if last > first and span_hours > 0 and not (rekeyed and not earlier) else None
+    if span_hours <= 0:
+        return PriorRate(MIN_JUDGEABLE_RATE_PER_HOUR, "one_episode", episodes, line_rate)
+    rate, basis = episodes / span_hours, "episodes"
+    silence_hours = (deployed_at - last).total_seconds() / 3600.0
+    if silence_hours > 0 and 1.0 / silence_hours < rate:
+        rate, basis = 1.0 / silence_hours, "silence_before_fix"
+    if (episodes <= 1 or (rekeyed and not earlier)) and rate > MIN_JUDGEABLE_RATE_PER_HOUR:
+        rate, basis = MIN_JUDGEABLE_RATE_PER_HOUR, "one_episode"
+    return PriorRate(rate, basis, episodes, line_rate)
 
 
 #: Held lines a verdict names by id; the rest are counted (``held_lines``).
@@ -533,7 +578,8 @@ class ConfirmHealedSweep:
         everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
+        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
+        prior_rate = prior.per_hour
         settled = _settled(case, stack.masks if stack is not None else ())
         plan = plan_verification(
             deployed_at=deployed_at,
@@ -565,6 +611,11 @@ class ConfirmHealedSweep:
         # was replaced is a genuinely new event.
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
+        # How the rate was reached (#838): the episodes it counted, the bound that set it, and the rate from lines
+        # alone for reference.
+        evidence["episodes"] = prior.episodes
+        evidence["rate_basis"] = prior.basis
+        evidence["line_rate_per_hour"] = round(prior.line_rate_per_hour, 4) if prior.line_rate_per_hour else None
         if earlier_ids:
             # The ids the case had before a rule change moved it: their sightings count, and their history sizes
             # the window with the live id's.

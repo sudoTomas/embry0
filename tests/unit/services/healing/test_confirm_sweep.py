@@ -40,7 +40,9 @@ def _case(**over: Any) -> dict[str, Any]:
     return base
 
 
-def _row(*, last_seen_at: datetime, occurrences: int = 400, span_hours: float = 48.0) -> SignatureRow:
+def _row(*, last_seen_at: datetime, occurrences: int = 400, span_hours: float = 48.0, ticks: int = 48) -> SignatureRow:
+    """A line's history: by default seen in each hourly tick of the two days up to ``last_seen_at`` (#838 counts
+    those ticks, not the lines)."""
     return SignatureRow(
         signature_id="sig1",
         repo="owner/repo",
@@ -48,7 +50,7 @@ def _row(*, last_seen_at: datetime, occurrences: int = 400, span_hours: float = 
         first_seen_at=last_seen_at - timedelta(hours=span_hours),
         last_seen_at=last_seen_at,
         occurrence_count=occurrences,
-        ticks_seen=40,
+        ticks_seen=ticks,
         last_window_count=7,
         services=["backend"],
         sample_lines=["a line"],
@@ -105,7 +107,7 @@ def _async(value):
 
 @pytest.mark.asyncio
 async def test_a_signature_silent_since_the_deploy_is_recorded_healed() -> None:
-    sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=7)))
+    sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)))
     tally = await sweep.run_once()
     assert tally["healed"] == 1
     assert service.verdicts[0][0] == "hc-1"
@@ -138,14 +140,15 @@ async def test_a_line_seen_at_one_moment_before_the_fix_has_no_rate(
 @pytest.mark.asyncio
 async def test_two_sightings_minutes_apart_days_before_the_fix_are_not_a_rate_of_minutes() -> None:
     """Seen twice, five minutes apart, three days before the fix, and not since. Two in three days is how often the
-    line fires, not twenty-four an hour: twenty minutes after the fix it is too early, not healed. The span the rate
-    is read over ends at the deploy, not at the last sighting (also for a case that never moved)."""
+    line fires, not twenty-four an hour. The span the rate is read over ends at the deploy, not at the last sighting
+    (also for a case that never moved). And the two are one episode (#838): once in three days is rarer than the
+    longest window can judge, so the case is inconclusive, never healed."""
     case = _case(deployed_at=NOW - timedelta(minutes=20), deploy_marker_at=NOW - timedelta(minutes=20))
-    row = _row(last_seen_at=NOW - timedelta(days=3), occurrences=2, span_hours=5 / 60)
+    row = _row(last_seen_at=NOW - timedelta(days=3), occurrences=2, span_hours=5 / 60, ticks=1)
     sweep, service = _sweep([case], row)
     tally = await sweep.run_once()
-    assert (tally["healed"], tally["too_early"], service.verdicts) == (0, 1, []), (
-        f"two sightings three days before the fix were read as a rate of minutes: {tally}, {service.verdicts}"
+    assert (tally["healed"], tally["inconclusive"]) == (0, 1), (
+        f"two sightings three days before the fix were read as a rate: {tally}, {service.verdicts}"
     )
 
 
@@ -181,7 +184,7 @@ async def test_the_marker_time_is_preferred_over_the_ledger_time() -> None:
     got round to recording it. Judging from the later one would shorten the
     observation window."""
     case = _case(deploy_marker_at=NOW - timedelta(hours=5), deployed_at=NOW - timedelta(minutes=1))
-    sweep, service = _sweep([case], _row(last_seen_at=NOW - timedelta(hours=7)))
+    sweep, service = _sweep([case], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)))
     tally = await sweep.run_once()
     assert tally["healed"] == 1, "the sweep used the ledger time and called the case too early"
 
@@ -193,7 +196,7 @@ async def test_the_marker_time_is_preferred_over_the_ledger_time() -> None:
 async def test_a_second_pass_over_unchanged_state_uses_the_same_event_key() -> None:
     """The ledger drops a repeated event_key whole, so the sweep is safe to
     run on a short interval."""
-    sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=7)))
+    sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)))
     await sweep.run_once()
     await sweep.run_once()
     assert len({key for _, _, key in service.verdicts}) == 1
@@ -203,7 +206,7 @@ async def test_a_second_pass_over_unchanged_state_uses_the_same_event_key() -> N
 async def test_the_event_key_changes_when_the_deploy_anchor_does() -> None:
     """record_deploy resets a verdict to pending when an earlier deploy turns
     up late; re-judging against the corrected anchor must be a new event."""
-    sweep_a, service_a = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=7)))
+    sweep_a, service_a = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)))
     await sweep_a.run_once()
     moved = _case(deploy_marker_at=NOW - timedelta(hours=9), deployed_at=NOW - timedelta(hours=9))
     sweep_b, service_b = _sweep([moved], _row(last_seen_at=NOW - timedelta(hours=10)))
@@ -215,7 +218,8 @@ async def test_the_event_key_changes_when_the_deploy_anchor_does() -> None:
 async def test_one_broken_case_does_not_stop_the_sweep() -> None:
     good = _case(id="hc-2")
     sweep, service = _sweep(
-        [_case(id="hc-bad", deploy_marker_at="not-a-date"), good], _row(last_seen_at=NOW - timedelta(hours=7))
+        [_case(id="hc-bad", deploy_marker_at="not-a-date"), good],
+        _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)),
     )
     tally = await sweep.run_once()
     assert tally["checked"] == 2
@@ -260,7 +264,7 @@ async def test_unreadable_cases_end_the_pass_quietly() -> None:
 @pytest.mark.asyncio
 async def test_the_verdict_is_commented_on_the_ticket() -> None:
     comments: list[tuple[str, str]] = []
-    sweep, _ = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=7)), comments=comments)
+    sweep, _ = _sweep([_case()], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)), comments=comments)
     await sweep.run_once()
     assert len(comments) == 1
     key, body = comments[0]
@@ -274,7 +278,7 @@ async def test_the_comment_states_elapsed_and_window_in_whole_minutes() -> None:
     deployed = NOW - timedelta(hours=5)
     case = _case(deployed_at=deployed, deploy_marker_at=deployed)
     comments: list[tuple[str, str]] = []
-    sweep, _ = _sweep([case], _row(last_seen_at=NOW - timedelta(hours=7)), comments=comments)
+    sweep, _ = _sweep([case], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)), comments=comments)
     await sweep.run_once()
     _key, body = comments[0]
     assert "Checked 300 minutes after the deploy (def456)" in body, body
@@ -286,7 +290,7 @@ async def test_the_comment_states_elapsed_and_window_in_whole_minutes() -> None:
 async def test_a_failed_comment_does_not_undo_the_verdict() -> None:
     """The ledger is the record; the comment is the courtesy."""
     repo = SimpleNamespace(awaiting_verdict=_async([_case()]))
-    signatures = SimpleNamespace(get=_async(_row(last_seen_at=NOW - timedelta(hours=7))))
+    signatures = SimpleNamespace(get=_async(_row(last_seen_at=NOW - timedelta(hours=5, minutes=10))))
     service = _Service()
 
     async def _boom(_key, _body):
@@ -307,7 +311,9 @@ async def test_a_failed_comment_does_not_undo_the_verdict() -> None:
 @pytest.mark.asyncio
 async def test_a_case_with_no_tracker_is_judged_without_a_comment() -> None:
     comments: list[tuple[str, str]] = []
-    sweep, service = _sweep([_case(tracker_key=None)], _row(last_seen_at=NOW - timedelta(hours=7)), comments=comments)
+    sweep, service = _sweep(
+        [_case(tracker_key=None)], _row(last_seen_at=NOW - timedelta(hours=5, minutes=10)), comments=comments
+    )
     tally = await sweep.run_once()
     assert tally["healed"] == 1
     assert not comments
