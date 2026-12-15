@@ -386,7 +386,9 @@ async def test_refusals_are_logged_at_most_once_a_minute_per_reason() -> None:
             for _ in range(200):
                 await c.post("/api/v1/teams/messages", json={}, headers=FORGED)
     refused = [e for e in logs if e["event"] == "teams_request_refused"]
-    assert [(e["reason"], e["status"]) for e in refused] == [("signature", 401), ("rate_limited", 429)], refused
+    assert [(e["reason"], e["status"]) for e in refused] == [("signature", 401), ("signature", 429)], (
+        f"one line per reason and status, a limited refusal under its own reason: {refused}"
+    )
     assert "authorization" not in str(logs).lower() and "a.b.c" not in str(logs)
 
 
@@ -436,3 +438,97 @@ async def test_a_key_outage_s_refusals_are_not_counted() -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         codes = [(await c.post("/api/v1/teams/messages", json={}, headers=_bearer())).status_code for _ in range(12)]
     assert codes == [503] * 12, f"a key outage's refusals filled the bucket: {codes}"
+
+
+async def test_a_cause_such_as_another_tenant_still_shows_while_the_limit_is_reached() -> None:
+    import structlog
+
+    app, _ = _limited_app(per_minute=5)
+    other_tenant = _activity(type="typing", channelData={"tenant": {"id": "99999999-2222-3333-4444-555555555555"}})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        for _ in range(10):
+            await c.post("/api/v1/teams/messages", json={}, headers=FORGED)
+        with structlog.testing.capture_logs() as logs:
+            answered = await c.post("/api/v1/teams/messages", json=other_tenant, headers=_bearer())
+    assert answered.status_code == 429
+    refused = [(e["reason"], e["status"]) for e in logs if e["event"] == "teams_request_refused"]
+    assert refused == [("tenant", 429)], f"the limited refusal is logged under its own reason: {refused}"
+
+
+async def test_the_api_s_own_limit_never_counts_the_route() -> None:
+    """The API's per-address limit (API_RATE_LIMIT_PER_MINUTE) would put Microsoft in one bucket with every request
+    behind the tunnel: the route is passed through to its own limits."""
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    config = Embry0Config(
+        _env_file=None,
+        auth_dev_mode=False,
+        webhook_dev_mode=False,
+        api_key="k" * 40,
+        api_rate_limit_per_minute=20,
+        webhook_rate_limit_per_minute=10_000,
+    )
+    app = create_app(config)
+    app.state.teams = _teams_runtime()
+    app.state.chat_conversations_repo = _Conversations()
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        forged = [(await c.post("/api/v1/teams/messages", json=typing, headers=FORGED)).status_code for _ in range(40)]
+        verified = [
+            (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code for _ in range(5)
+        ]
+    assert forged == [401] * 40, f"the API's limit of 20 a minute counted the route: {forged}"
+    assert verified == [200] * 5, f"verified deliveries after 40 refused requests: {verified}"
+
+
+async def test_a_database_outage_answers_503_without_a_read_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the configuration's store fails, requests are answered from the last good read for a while, then 503,
+    and the store is asked at most once every few seconds, however many requests come."""
+    import httpx
+
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    clock = [5000.0]
+    monkeypatch.setattr(teams("runtime"), "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0])}))
+
+    class Integration:
+        reads = 0
+        fail = False
+
+        async def get(self) -> dict[str, Any]:
+            Integration.reads += 1
+            if Integration.fail:
+                raise ConnectionError("the database is down")
+            return {"teams_app_id": botframework.APP_ID, "teams_tenant_id": botframework.TENANT}
+
+    def microsoft(request: httpx.Request) -> httpx.Response:
+        if "openidconfiguration" in str(request.url):
+            return httpx.Response(200, json={"jwks_uri": botframework.JWKS_URI})
+        public = botframework.key("teams-key").as_dict(private=False)
+        entry = {"kty": "RSA", "kid": "teams-key", "n": public["n"], "e": public["e"], "endorsements": ["msteams"]}
+        return httpx.Response(200, json={"keys": [entry]})
+
+    app = create_app(Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key="k" * 40))
+    app.state.teams = teams("runtime").build_teams(
+        integration=Integration(),
+        credentials=None,
+        secrets=None,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    app.state.chat_conversations_repo = _Conversations()
+    typing = _activity(type="typing")
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        assert (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code == 200
+        Integration.fail = True
+        clock[0] += 10
+        before = Integration.reads
+        stale = [(await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code for _ in range(5)]
+        assert stale == [200] * 5, f"the last good read serves while the store fails: {stale}"
+        clock[0] += 300
+        codes = [(await c.post("/api/v1/teams/messages", json={}, headers=FORGED)).status_code for _ in range(50)]
+        reads = Integration.reads - before
+    assert codes == [503] * 50, f"50 requests in a long outage were answered {sorted(set(codes))}, not 503"
+    assert reads <= 2, f"the failing store was read {reads} times for 55 requests, not once per few seconds"

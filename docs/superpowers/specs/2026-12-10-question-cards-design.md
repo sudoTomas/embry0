@@ -890,11 +890,13 @@ who holds a captured token can send activities of their own making for its lifet
 - Both are off unless configured.
 - The messaging endpoint checks a request's size and its token (rules 1 to 5) before it reads the body, so a token
   the Bot Framework did not sign costs a signature check: no body parsed, no database read (the app id and tenant
-  are read at most every 5 seconds).
+  are read at most every 5 seconds; when that read fails, the last good one serves for up to 5 minutes, then
+  requests get 503).
 - Its rate limit counts the requests it refuses, at most a minute's limit per address. Behind a tunnel every
   request seems to come from one address, so the limit cannot tell Microsoft from anyone else by address. Once a
   minute's limit was refused, any request that would be refused is answered 429 instead. A token the Bot Framework signed for this app and tenant passes every
-  check, so a verified delivery is never limited. Refusals are logged at most once a minute per reason.
+  check, so a verified delivery is never limited. Refusals are logged at most once a minute per reason and status,
+  a limited one under its own reason.
 
 **Volume:** the per-person ceiling and the breaker bound what a misbehaving loop can send.
 
@@ -908,7 +910,8 @@ These are seeded at zero per tier and channel at start-up, so each series exists
   `withdrawn`)
 - `embry0_cards_pending{tier}` and `embry0_cards_oldest_pending_seconds{tier}` (gauges)
 - `embry0_teams_inbound_rejected_total{reason}` (`no_token`, `signature`, `issuer`, `audience`, `expired`,
-  `service_url`, `endorsement`, `tenant`, `conversation`, `not_configured`, `keys_unavailable`): seeded with every
+  `service_url`, `endorsement`, `tenant`, `conversation`, `not_configured`, `keys_unavailable`,
+  `configuration_unavailable`): seeded with every
   reason the verifier gives, read from its `REASONS`, which a test holds equal to the reasons it raises
 - `embry0_teams_token_failures_total{scope}` (`connector`, `graph`)
 - `embry0_teams_installs_total{outcome}` (`installed`, `already`, `refused`, `no_event`, `config_fault`)

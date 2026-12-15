@@ -20,8 +20,9 @@ label a refusal is counted under):
     ``conversation``.
 
 A deployment with no app id or tenant configured refuses every request (403
-``not_configured``), and a request that arrives before any key could be read
-is refused with 503 ``keys_unavailable``.
+``not_configured``), a request that arrives before any key could be read is
+refused with 503 ``keys_unavailable``, and one that arrives while the
+configuration cannot be read with 503 ``configuration_unavailable``.
 
 Rules 1 to 5 need only the token: :meth:`BotFrameworkVerifier.authenticate`
 checks them before a caller reads the request's body, and
@@ -110,6 +111,7 @@ REASONS: Final = (
     "conversation",
     "not_configured",
     "keys_unavailable",
+    "configuration_unavailable",
 )
 
 #: Reads a JSON document from a URL: an HTTP GET in production, a fake in a test.
@@ -197,9 +199,17 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+#: The largest a timestamp claim may be, in seconds either side of 1970: past it (the year 33658) a value is no time.
+MAX_TIMESTAMP: Final = 10**12
+
+
 def _number(value: Any) -> float | None:
-    """A JSON number claim; None for a string, a boolean or anything else."""
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+    """A JSON number claim within :data:`MAX_TIMESTAMP` of 1970; None for a string, a boolean, a value too large to be
+    a time (bounded before it becomes a float: an int past 1e308 would not convert), or anything else."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    # The comparison also refuses NaN and infinity.
+    return float(value) if -MAX_TIMESTAMP <= value <= MAX_TIMESTAMP else None
 
 
 def _normal_url(url: Any) -> str:
@@ -239,8 +249,11 @@ class BotFrameworkVerifier:
         if scheme.lower() != "bearer" or not token.strip():
             raise Refused(401, "no_token", "no bearer token")
         token = token.strip()
-        app_id = (await self._app_id()).strip().lower()
-        tenant_id = (await self._tenant_id()).strip().lower()
+        try:
+            app_id = (await self._app_id()).strip().lower()
+            tenant_id = (await self._tenant_id()).strip().lower()
+        except Exception:  # noqa: BLE001 - the configuration's store failed: nothing can be verified
+            raise Refused(503, "configuration_unavailable", "the Teams configuration could not be read") from None
         if not app_id or not tenant_id:
             raise Refused(403, "not_configured", "the Teams app id and tenant are not configured")
 

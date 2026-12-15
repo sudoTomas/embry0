@@ -176,3 +176,57 @@ async def test_many_requests_read_the_configuration_once() -> None:
     for _ in range(100):
         await runtime.verifier.verify(f"Bearer {botframework.token(now=time.time())}", botframework.activity())
     assert len(reads) == 1, f"100 verified requests read the configuration {len(reads)} times"
+
+
+async def test_a_failing_store_serves_the_last_good_read_for_a_while_then_refuses() -> None:
+    clock = [1000.0]
+    reads: list[bool] = []
+    failing = [False]
+
+    class Integration:
+        async def get(self) -> dict[str, Any]:
+            reads.append(failing[0])
+            if failing[0]:
+                raise ConnectionError("the database is down")
+            return dict(CONFIG)
+
+    settings = teams("runtime").CachedSettings(Integration(), clock=lambda: clock[0])
+
+    async def read() -> str:
+        try:
+            return await settings.get("teams_app_id")
+        except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+            return f"raised {type(exc).__name__}"
+
+    assert await read() == botframework.APP_ID
+    failing[0] = True
+    clock[0] += 10
+    assert [await read() for _ in range(20)] == [botframework.APP_ID] * 20, "the last good read serves"
+    assert reads == [False, True], f"a failing store is asked once in a few seconds, not per request: {reads}"
+    clock[0] += teams("runtime").SETTINGS_SECONDS
+    assert await read() == botframework.APP_ID and reads == [False, True, True]
+    clock[0] = 1000.0 + 300
+    assert await read() == "raised SettingsUnavailable", "five minutes after the last good read, nothing is served"
+    failing[0] = False
+    clock[0] += teams("runtime").SETTINGS_SECONDS
+    assert await read() == botframework.APP_ID, "the store answering again is read again"
+
+
+async def test_with_no_good_read_a_failing_store_is_asked_once_per_window() -> None:
+    clock = [1000.0]
+    reads: list[int] = []
+
+    class Integration:
+        async def get(self) -> dict[str, Any]:
+            reads.append(1)
+            raise ConnectionError("the database is down")
+
+    settings = teams("runtime").CachedSettings(Integration(), clock=lambda: clock[0])
+    raised = []
+    for _ in range(50):
+        try:
+            await settings.get("teams_app_id")
+        except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+            raised.append(type(exc).__name__)
+    assert len(reads) == 1, f"50 requests read a failing store {len(reads)} times, not once"
+    assert set(raised) == {"SettingsUnavailable"}, raised

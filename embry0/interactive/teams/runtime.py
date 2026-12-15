@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+import structlog
 
 from embry0.interactive.teams.channel import TeamsChannel
 from embry0.interactive.teams.connector import ConnectorClient, TokenProvider
@@ -28,29 +29,61 @@ from embry0.interactive.teams.credential import BotCredential, resolve_bot_crede
 from embry0.interactive.teams.installer import GraphInstaller
 from embry0.interactive.teams.verifier import BotFrameworkVerifier, http_fetch
 
+logger = structlog.get_logger(__name__)
+
 #: How long a call to Microsoft may take, at most, before the client gives up on it.
 HTTP_TIMEOUT_SECONDS = 30.0
 #: How long the integration configuration read is kept: each request reads the app id and the tenant, and a change
-#: takes effect within this long.
+#: takes effect within this long. A read that failed is not tried again within it either.
 SETTINGS_SECONDS = 5.0
+#: How long the last configuration read serves while reading it again fails: past it, requests are refused (503).
+SETTINGS_STALE_SECONDS = 300.0
+
+
+class SettingsUnavailable(Exception):
+    """The integration configuration could not be read, and no read recent enough is held."""
 
 
 class CachedSettings:
-    """The integration configuration, read at most once every :data:`SETTINGS_SECONDS`, however many requests ask."""
+    """The integration configuration, read at most once every :data:`SETTINGS_SECONDS`, however many requests ask.
+
+    When a read fails (the database is down), the last good read keeps serving for up to
+    :data:`SETTINGS_STALE_SECONDS`, and the store is not asked again within :data:`SETTINGS_SECONDS`. With no good
+    read that recent, :class:`SettingsUnavailable` is raised, without a read per request.
+    """
 
     def __init__(self, integration: Any, *, clock: Callable[[], float] | None = None) -> None:
         self._integration = integration
         self._clock = clock or time.monotonic
         self._value: Mapping[str, Any] | None = None
         self._read_at = 0.0
+        self._failed_at: float | None = None
         self._lock = asyncio.Lock()
 
+    def _due(self) -> bool:
+        now = self._clock()
+        if self._failed_at is not None and now - self._failed_at < SETTINGS_SECONDS:
+            return False
+        return self._value is None or now - self._read_at >= SETTINGS_SECONDS
+
     async def get(self, key: str) -> str:
-        if self._value is None or self._clock() - self._read_at >= SETTINGS_SECONDS:
+        if self._due():
             async with self._lock:
-                if self._value is None or self._clock() - self._read_at >= SETTINGS_SECONDS:
-                    self._value = dict(await self._integration.get())
-                    self._read_at = self._clock()
+                if self._due():
+                    try:
+                        value = dict(await self._integration.get())
+                    except Exception as exc:  # noqa: BLE001 - any failure of the store
+                        self._failed_at = self._clock()
+                        logger.warning(
+                            "teams_configuration_unreadable",
+                            error=type(exc).__name__,
+                            serving_last=self._value is not None
+                            and self._clock() - self._read_at < SETTINGS_STALE_SECONDS,
+                        )
+                    else:
+                        self._value, self._read_at, self._failed_at = value, self._clock(), None
+        if self._value is None or self._clock() - self._read_at >= SETTINGS_STALE_SECONDS:
+            raise SettingsUnavailable("the integration configuration could not be read")
         return str(self._value.get(key) or "")
 
 

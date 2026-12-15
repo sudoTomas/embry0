@@ -114,8 +114,9 @@ class RefusalLimits:
 
 
 class RefusalLog:
-    """``teams_request_refused`` at most once every :data:`LOG_EVERY_SECONDS` per reason, with how many refusals of
-    that reason went unlogged since."""
+    """``teams_request_refused`` at most once every :data:`LOG_EVERY_SECONDS` per reason and status, with how many
+    refusals of that reason and status went unlogged since. A request refused while the limit is reached logs its own
+    reason with status 429, so a cause such as another tenant still shows during a flood."""
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
@@ -123,13 +124,14 @@ class RefusalLog:
         self._unlogged: dict[str, int] = {}
 
     def refused(self, reason: str, status: int) -> None:
+        key = f"{reason}:{status}"
         now = self._clock()
-        last = self._logged.get(reason)
+        last = self._logged.get(key)
         if last is not None and now - last < LOG_EVERY_SECONDS:
-            self._unlogged[reason] = self._unlogged.get(reason, 0) + 1
+            self._unlogged[key] = self._unlogged.get(key, 0) + 1
             return
-        self._logged[reason] = now
-        logger.warning("teams_request_refused", reason=reason, status=status, unlogged=self._unlogged.pop(reason, 0))
+        self._logged[key] = now
+        logger.warning("teams_request_refused", reason=reason, status=status, unlogged=self._unlogged.pop(key, 0))
 
 
 def _guards(request: Request) -> tuple[RefusalLimits, RefusalLog]:
@@ -156,7 +158,7 @@ async def teams_messages(request: Request) -> Response:
         if status < 500:
             limits.record(source)
         if full:
-            log.refused("rate_limited", 429)
+            log.refused(reason, 429)
             return JSONResponse({"error": "rate_limited"}, status_code=429, headers={"Retry-After": "60"})
         log.refused(reason, status)
         return JSONResponse({"error": reason}, status_code=status)
