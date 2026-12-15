@@ -73,32 +73,57 @@ READ_NOT_REGULAR = "not_regular"
 READ_TOO_LARGE = "too_large"
 _EXIT_REASON = {3: READ_LINK, 4: READ_MISSING, 5: READ_PERMISSION, 6: READ_NOT_REGULAR, 7: READ_TOO_LARGE}
 
-# Written as root (-I, cwd /). Makes the root-only drop directory, writes stdin
-# into a fresh O_EXCL|O_NOFOLLOW file inside it, and leaves it root-owned and
-# readable through its other bits (no chown: the sandbox has no CAP_CHOWN, and
-# a chowned file would be agent-writable). Its own umask, as sandbox_git's
-# config writer sets: every directory it makes has the mode it names, and
-# /run/embry0, if it makes it, the 0755 sandbox_git gives it, whatever umask
-# docker exec hands it.
+# Written as root (-I, cwd /). Its own umask, as sandbox_git's config writer
+# sets, so every mode below is exact whatever umask docker exec hands it.
+#
+# The drop root's parent (/run/embry0, 0755 as sandbox_git gives it) and the
+# drop root (0711) are made if missing. Either is refused (exit 3, stderr
+# "embry0-write-refused:") if it is a link, not a directory, or not the
+# writer's own, as sandbox_git's writer refuses them; otherwise it is given its
+# mode through the descriptor it was checked on, and everything below it is
+# reached through that descriptor, never by its path again.
+#
+# Stdin goes into a fresh O_EXCL|O_NOFOLLOW file in a fresh token directory,
+# root-owned and readable through its other bits (no chown: the sandbox has no
+# CAP_CHOWN, and a chowned file would be agent-writable). Its mode is capped at
+# 0755: never writable by group or other, never set-id or sticky.
 _WRITE = r"""
 import os, sys
 os.umask(0o022)
 drop_root, token, name, mode_s = sys.argv[1:5]
-mode = int(mode_s, 8) | 0o044
-os.makedirs(drop_root, mode=0o711, exist_ok=True)
-os.chmod(drop_root, 0o711)
-dropdir = os.path.join(drop_root, token)
-os.mkdir(dropdir, 0o711)  # fresh: a reused name (never, it is random) would raise
-path = os.path.join(dropdir, name)
+mode = (int(mode_s, 8) & 0o755) | 0o044
+me = os.geteuid()
+
+
+def own_dir(path, at, dir_mode, shown):
+    try:
+        os.mkdir(path, dir_mode, dir_fd=at)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+    except OSError as exc:
+        sys.stderr.write("embry0-write-refused: %s is a link or not a directory (%s)" % (shown, exc.strerror))
+        raise SystemExit(3)
+    if os.fstat(fd).st_uid != me:
+        sys.stderr.write("embry0-write-refused: %s is not the writer's own" % shown)
+        raise SystemExit(3)
+    os.fchmod(fd, dir_mode)
+    return fd
+
+
+parent, base = os.path.split(drop_root)
+drop = own_dir(base, own_dir(parent, None, 0o755, parent), 0o711, drop_root)
+os.mkdir(token, 0o711, dir_fd=drop)  # fresh: a reused name (never, it is random) would raise
 data = sys.stdin.buffer.read()
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+fd = os.open(os.path.join(token, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=drop)
 try:
     while data:
         data = data[os.write(fd, data):]
     os.fchmod(fd, mode)
 finally:
     os.close(fd)
-sys.stdout.write(path)
+sys.stdout.write(os.path.join(drop_root, token, name))
 """
 
 # Read as the agent (-I, cwd /). No final-link following; a FIFO/device returns
