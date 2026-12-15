@@ -98,6 +98,8 @@ _UPDATABLE = frozenset(
         "occurrence_count",
         "last_seen_at",
         "note",
+        "signature",
+        "signature_id",
         "tracked_at",
         "accepted_at",
         "pr_open_at",
@@ -143,6 +145,20 @@ _CAP_PREDICATE = """
 
 # How many times a case was sent back for another fix attempt (#451).
 _REOPENS = "(SELECT COUNT(*) FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'reopened')"
+# The signature ids a case was keyed on before a rule change moved it to its line's id now, each once, oldest first: what
+# confirm-healed reads the line's history from (the new id's own history starts at the move).
+_REKEYED_FROM = (
+    "ARRAY(SELECT f.sid FROM (SELECT e.detail ->> 'from_signature_id' AS sid, MIN(e.id) AS first"
+    " FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
+    " AND e.detail ->> 'from_signature_id' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
+)
+# The templates a case was keyed on before a move, each once, oldest first: confirm-healed reads the lines they fit
+# too, so a move to the wrong one of two lines cannot leave the other one's sightings unread.
+_REKEYED_SIGNATURES = (
+    "ARRAY(SELECT f.signature FROM (SELECT e.detail ->> 'from_signature' AS signature, MIN(e.id) AS first"
+    " FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
+    " AND e.detail ->> 'from_signature' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
+)
 
 # A watcher finding a human has not answered yet: _CAP_PREDICATE without its
 # age window and repo, with the stages inlined so it composes with list_page's
@@ -930,6 +946,52 @@ class HealingCasesRepository:
         )
         return {r["signature_id"] for r in rows}
 
+    async def open_cases_of(self, *, repo: str | None) -> list[dict[str, Any]]:
+        """Every case of ``repo`` short of ``closed``, whatever its age: the most recently seen first.
+
+        Each row carries what the watcher holds a new finding against: its
+        title, origin, stage and ticket, for the analysis briefing's list of
+        what is already reported, and its signature id and template, for the
+        signature dedupe when the rules that made the id have changed since.
+        No age bound and no limit, for the reason :meth:`find_by_signature`
+        has none: a draft nobody answered for a month still holds its fault.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT id, origin, stage, title, tracker, tracker_key, signature_id, signature,
+                   detected_at, last_seen_at
+              FROM healing_cases
+             WHERE stage = ANY($1::text[]) AND ($2::text IS NULL OR repo = $2)
+             ORDER BY COALESCE(last_seen_at, detected_at) DESC, created_at DESC, id DESC
+            """,
+            list(OPEN_STAGES),
+            repo,
+        )
+        return [dict(r) for r in rows]
+
+    async def closed_watcher_cases_with_signatures(self, *, repo: str | None, limit: int) -> list[dict[str, Any]]:
+        """The watcher's closed cases of ``repo`` that carry a signature template, the most recently closed first.
+
+        What a regression is linked back to when its line's signature id
+        changed since the case closed: a closed case is frozen and keeps the
+        id it had, so it is matched by its template instead. Bounded by
+        ``limit``: a regression of a case closed longer ago than that many
+        others is filed without the link, as it was before.
+        """
+        rows = await self._db.fetch(
+            """
+            SELECT id, origin, stage, signature_id, signature, closed_at
+              FROM healing_cases
+             WHERE stage = 'closed' AND origin = 'watcher' AND signature IS NOT NULL
+               AND ($1::text IS NULL OR repo = $1)
+             ORDER BY closed_at DESC NULLS LAST, created_at DESC, id DESC
+             LIMIT $2
+            """,
+            repo,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
     async def deferred_watcher_findings(self, *, repo: str | None = None) -> list[dict[str, Any]]:
         """Watcher findings that were detected while the draft cap was full and
         have no ticket yet (#283), oldest first.
@@ -969,10 +1031,11 @@ class HealingCasesRepository:
         """
         rows = await self._db.fetch(
             f"""
-            SELECT c.id, c.repo, c.title, c.signature_id, c.signature, c.signature_source, c.tracker, c.tracker_key,
+            SELECT c.id, c.repo, c.title, c.origin, c.signature_id, c.signature, c.signature_source, c.tracker, c.tracker_key,
                    c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at,
                    c.deploy_sha, c.deploy_marker_at, c.healed_verdict, c.occurrence_count,
-                   {_REOPENS} AS reopens
+                   {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from,
+                   {_REKEYED_SIGNATURES} AS rekeyed_signatures
               FROM healing_cases c
              WHERE c.healed_verdict = 'pending'
                AND {_FIX_DEPLOYED}

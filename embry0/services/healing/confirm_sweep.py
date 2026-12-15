@@ -33,7 +33,8 @@ case stays ``verified`` for a person to decide.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -41,6 +42,7 @@ import structlog
 
 from embry0.services.healing.confirm import Judgement, Readiness, judge, plan_verification
 from embry0.services.healing.lifecycle import Stage, Verdict
+from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
 from embry0.services.loop_schedule import seconds_until_next_run
 
 logger = structlog.get_logger(__name__)
@@ -71,6 +73,101 @@ class _Cases(Protocol):
 class _Signatures(Protocol):
     async def get(self, signature_id: str, *, repo: str | None = ...) -> Any: ...
 
+    async def lines_like(
+        self, *, templates: Sequence[str], heads: Sequence[str], since: datetime, repo: str | None = ...
+    ) -> list[Any]: ...
+
+
+def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> float | None:
+    """The rate the window is sized from: the line's sightings before the fix, over the time from the first of them
+    to the deploy.
+
+    The span ends at the deploy, not at the last sighting: the silence
+    before the fix is part of how often the line fires. Two sightings five
+    minutes apart three days before the deploy are two in three days, not
+    twenty-four an hour. For a re-keyed case every earlier id folds in, a
+    per-request id seen once included. A longer span lowers the rate, which
+    can make a silent case wait longer or read as too rare to judge, never
+    read as healed sooner; a sighting since the deploy is decided before the
+    rate is read (:func:`~embry0.services.healing.confirm.judge`).
+
+    No rate, so the longest window, when the history has no span of its
+    own: a line seen at one moment only (once, or counted many times at one
+    timestamp, as a tick whose lines carry none records them) says nothing
+    about how often it fires, and the time to the deploy would make one up.
+    Nor for a re-keyed case none of whose earlier ids has a row: its live
+    row starts at the move.
+    """
+    if rekeyed and not earlier:
+        return None
+    rows = [*earlier, *([row] if row is not None else [])]
+    if not rows:
+        return None
+    first = min(each.first_seen_at for each in rows)
+    last = max(each.last_seen_at for each in rows)
+    if last <= first:
+        return None
+    # The deploy can only lengthen a span that is already positive.
+    span = float((max(deployed_at, last) - first).total_seconds())
+    return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
+
+
+#: Held lines a verdict names by id; the rest are counted (``held_lines``).
+_HELD_IDS_KEPT = 50
+
+
+def _anchor(case: dict[str, Any]) -> datetime | None:
+    """The deploy a case is judged from.
+
+    deploy_marker_at is when the deploy was OBSERVED; deployed_at is when the
+    ledger recorded it. The marker is the truer anchor (it is the deploy
+    host's own timestamp), so prefer it and fall back.
+    """
+    anchor: datetime | None = case.get("deploy_marker_at") or case.get("deployed_at")
+    return anchor
+
+
+def _templates_of(case: dict[str, Any]) -> list[str]:
+    """Every log template a watcher case was keyed on: its stored one, then each it had before a move.
+
+    Nothing for another origin's case: its ``signature`` is not a log
+    template (an alert's is its rule's expression).
+    """
+    stored = case.get("signature")
+    if case.get("origin") != "watcher" or not stored:
+        return []
+    return list(dict.fromkeys([str(stored), *(str(each) for each in case.get("rekeyed_signatures") or () if each)]))
+
+
+def _settled(case: dict[str, Any], masks: SignatureMasks) -> bool:
+    """Whether a watcher case's signature id is still the one today's rules, the stack's masks among them, give its
+    line."""
+    stored = case.get("signature")
+    if case.get("origin") != "watcher" or not stored:
+        return True
+    return EarlierTemplate.read(str(stored), masks) is None
+
+
+@dataclass(frozen=True)
+class _StackLines:
+    """One repository's share of a sweep, read once for all its cases: the stack's own masks, and every line logged
+    since the earliest deploy among its watcher cases that one of their templates may fit (:meth:`held` decides)."""
+
+    masks: SignatureMasks
+    lines: list[Any]
+
+    def held(self, templates: Sequence[str], since: datetime, *, known: set[str]) -> list[Any]:
+        """The lines logged at or after ``since`` that one of ``templates`` fits under today's rules, other than
+        ``known`` ids."""
+        earlier = [EarlierTemplate.of(template, self.masks) for template in templates]
+        return [
+            line
+            for line in self.lines
+            if line.last_seen_at >= since
+            and line.signature_id not in known
+            and any(each.holds(line.template) for each in earlier)
+        ]
+
 
 class ConfirmHealedSweep:
     """Judge every case whose fix has shipped."""
@@ -85,6 +182,7 @@ class ConfirmHealedSweep:
         commenter: Any = None,
         metrics: Any = None,
         clock: Callable[[], datetime] | None = None,
+        signature_masks: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
         self._repo = cases_repo
         self._cases = cases_service
@@ -92,6 +190,10 @@ class ConfirmHealedSweep:
         self._config = config
         self._commenter = commenter
         self._metrics = metrics
+        # ``(repo) -> masks``: a stack's own signature masks as its row holds them now, None when it has no row
+        # (#172). The watcher made the lines' templates with them, so a case's template is matched to them with
+        # them too; without a reader (a test) there are none.
+        self._signature_masks = signature_masks
         # When a case is judged: the wall clock, or a test's fixed instant, so
         # a window is measured from the same now the test's times are.
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -128,10 +230,11 @@ class ConfirmHealedSweep:
             logger.warning("confirm_healed_cases_unreadable", exc_info=True)
             return tally
 
+        stacks = await self._read_stack_lines(cases)
         for case in cases:
             tally["checked"] += 1
             try:
-                outcome = await self._judge_case(case)
+                outcome = await self._judge_case(case, stacks)
             except Exception:
                 # One bad case must not cost the rest of the sweep its pass.
                 logger.warning("confirm_healed_case_failed", case_id=case.get("id"), exc_info=True)
@@ -188,27 +291,96 @@ class ConfirmHealedSweep:
             )
         return reopened
 
-    async def _judge_case(self, case: dict[str, Any]) -> str:
+    async def _read_stack_lines(self, cases: list[dict[str, Any]]) -> dict[str, _StackLines | None]:
+        """Each repository's masks and lines for this sweep, read once whatever the number of its cases.
+
+        Only for watcher cases with a deploy to judge from, and only the lines
+        one of their templates may fit (``lines_like``): ids, times and counts,
+        never samples. A repository whose masks or lines cannot be read maps
+        to None, and its watcher cases wait for the next sweep: matched without
+        its masks, or against no lines, a case whose lines fire would read as
+        silent.
+        """
+        waiting: dict[str, list[dict[str, Any]]] = {}
+        for case in cases:
+            if _templates_of(case) and _anchor(case) is not None:
+                waiting.setdefault(str(case.get("repo") or ""), []).append(case)
+        stacks: dict[str, _StackLines | None] = {}
+        for repo, of_repo in waiting.items():
+            try:
+                masks = await self._read_masks(repo)
+                templates = [
+                    EarlierTemplate.of(template, masks) for case in of_repo for template in _templates_of(case)
+                ]
+                lines = await self._signatures.lines_like(
+                    templates=[each.again for each in templates],
+                    heads=[head for each in templates if (head := each.long_head) is not None],
+                    since=min(anchor for case in of_repo if (anchor := _anchor(case)) is not None),
+                    repo=repo or None,
+                )
+            except Exception:
+                logger.warning("confirm_healed_lines_unreadable", repo=repo or None, exc_info=True)
+                stacks[repo] = None
+                continue
+            stacks[repo] = _StackLines(masks, list(lines))
+        return stacks
+
+    async def _read_masks(self, repo: str) -> SignatureMasks:
+        """The stack's own signature masks (#172), compiled, as the watcher reads them: none when it has no row.
+
+        A stored set that does not compile is none, with a warning, as it is
+        for the watcher (``watcher._compiled_masks``). One that cannot be read
+        raises: the caller waits rather than match without them.
+        """
+        if self._signature_masks is None:
+            return ()
+        stored = await self._signature_masks(repo)
+        try:
+            return compile_masks(stored or ())
+        except Exception:  # noqa: BLE001 - the watcher clusters with none too
+            logger.warning("confirm_healed_signature_masks_unusable", repo=repo or None, exc_info=True)
+            return ()
+
+    async def _judge_case(self, case: dict[str, Any], stacks: dict[str, _StackLines | None]) -> str:
         case_id = str(case["id"])
-        # deploy_marker_at is when the deploy was OBSERVED; deployed_at is when
-        # the ledger recorded it. The marker is the truer anchor — it is the
-        # deploy host's own timestamp — so prefer it and fall back.
-        deployed_at: datetime | None = case.get("deploy_marker_at") or case.get("deployed_at")
+        deployed_at = _anchor(case)
         if deployed_at is None:
             return "too_early"
 
         signature_id = case.get("signature_id")
-        row = None
-        if signature_id:
-            try:
-                row = await self._signatures.get(str(signature_id), repo=case.get("repo"))
-            except Exception:
-                # Unreadable is not the same as absent: the counter may be back
-                # next pass, so wait rather than record a verdict on nothing.
-                logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
-                return "too_early"
+        repo = case.get("repo")
+        templates = _templates_of(case)
+        stack = stacks.get(str(repo or "")) if templates else None
+        if templates and stack is None:
+            # Its masks or lines could not be read this sweep (logged once for the repository).
+            return "too_early"
+        earlier_ids = list(
+            dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
+        )
+        try:
+            row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
+            earlier = [
+                found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None
+            ]
+        except Exception:
+            # Unreadable is not the same as absent: the counter may be back
+            # next pass, so wait rather than record a verdict on nothing.
+            logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
+            return "too_early"
+        # Lines its templates fit (the one it has, and each it had before a move), under ids it was never moved to:
+        # a case whose template fits two lines stays where it is, and a move to the wrong one of them must not
+        # leave the other's sightings unread.
+        competing = (
+            stack.held(templates, deployed_at, known={str(signature_id), *earlier_ids}) if stack is not None else []
+        )
 
-        prior_rate = getattr(row, "rate_per_hour", None) if row is not None else None
+        # Any sighting since the deploy, under the case's id, an id it had before a re-key, or a line one of its
+        # templates fits, is not healed: whatever the rate, a sighting is never weighed away.
+        everything = [each for each in (row, *earlier, *competing) if each is not None]
+        seen = [each for each in everything if each.last_seen_at > deployed_at]
+        last_seen = max((each.last_seen_at for each in everything), default=None)
+        prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
+        settled = _settled(case, stack.masks if stack is not None else ())
         plan = plan_verification(
             deployed_at=deployed_at,
             now=self._clock(),
@@ -216,22 +388,21 @@ class ConfirmHealedSweep:
         )
         # A case with no signature can never be counted, so waiting out a
         # seven-day window would only delay the same answer. Say so now.
-        if plan.readiness is Readiness.TOO_EARLY and signature_id:
+        if plan.readiness is Readiness.TOO_EARLY and signature_id and not seen:
             logger.debug("confirm_healed_too_early", case_id=case_id, reason=plan.reason)
             return "too_early"
 
-        last_seen = getattr(row, "last_seen_at", None) if row is not None else None
-        seen_since = bool(last_seen and last_seen > deployed_at)
         judgement = judge(
             signature_id=str(signature_id) if signature_id else None,
-            repo=str(case.get("repo") or ""),
-            seen_since_deploy=seen_since,
-            occurrences_after_at_least=int(getattr(row, "last_window_count", 0) or 0),
+            repo=str(repo or ""),
+            seen_since_deploy=bool(seen),
+            occurrences_after_at_least=max((int(each.last_window_count or 0) for each in seen), default=0),
             prior_rate_per_hour=prior_rate,
             plan=plan,
             last_seen_at=last_seen,
             deployed_at=deployed_at,
             signature_source=case.get("signature_source"),
+            settled=settled,
         )
 
         # Keyed on the deploy anchor and the verdict, so a second sweep over
@@ -239,6 +410,17 @@ class ConfirmHealedSweep:
         # was replaced is a genuinely new event.
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
+        if earlier_ids:
+            # The ids the case had before a rule change moved it: their sightings count, and their history sizes
+            # the window with the live id's.
+            evidence["earlier_signature_ids"] = earlier_ids
+        if competing:
+            # Lines its templates fit, under ids it was never moved to (ambiguous, not moved yet, or the other line
+            # an earlier template fitted): the first of them and how many, as the ledger refuses evidence over 16 KiB
+            # and a template can fit a line per request.
+            held = sorted(each.signature_id for each in competing)
+            evidence["held_signature_ids"] = held[:_HELD_IDS_KEPT]
+            evidence["held_lines"] = len(held)
         retries_spent = False
         if judgement.verdict is Verdict.NOT_HEALED:
             # Stated in the verdict itself, so the ledger says why a case that

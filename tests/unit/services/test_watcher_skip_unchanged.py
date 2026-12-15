@@ -57,7 +57,10 @@ def _svc(mode: str, *, prior: dict[str, SignatureRow] | None = None, open_ids: s
         rows_for=AsyncMock(return_value=prior if prior is not None else {}),
         record_window=AsyncMock(return_value=0),
     )
-    svc._cases = MagicMock(open_signature_ids=AsyncMock(return_value=open_ids or set()))
+    svc._cases = MagicMock(
+        open_signature_ids=AsyncMock(return_value=open_ids or set()),
+        open_cases_of=AsyncMock(return_value=[]),
+    )
     svc._recorder = MagicMock()
     svc._watcher_settings = AsyncMock(return_value=_section(skip_unchanged_mode=mode))
     return svc

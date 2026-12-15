@@ -23,7 +23,13 @@ from typing import Any
 
 import structlog
 
-from embry0.services.log_signatures import LogCluster
+from embry0.services.log_signatures import (
+    CUT_HEAD_MIN_CHARS,
+    CUT_MARK,
+    CUT_TOKEN_CHARS,
+    WHITESPACE_CHARS,
+    LogCluster,
+)
 from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
@@ -71,6 +77,19 @@ class SignatureRow:
     def is_new_since(self, since: datetime) -> bool:
         """Was this signature first seen only within the current window?"""
         return self.first_seen_at >= since
+
+
+@dataclass(frozen=True)
+class SignatureLine:
+    """A stored signature's id, template, times and counts, without its samples and services
+    (:meth:`LogSignaturesRepository.lines_like`)."""
+
+    signature_id: str
+    template: str
+    first_seen_at: datetime
+    last_seen_at: datetime
+    occurrence_count: int
+    last_window_count: int
 
 
 class LogSignaturesRepository:
@@ -211,6 +230,78 @@ class LogSignaturesRepository:
             repo or "",
         )
         return _row(row) if row else None
+
+    async def lines_like(
+        self,
+        *,
+        templates: Sequence[str],
+        heads: Sequence[str],
+        since: datetime,
+        repo: str | None = None,
+    ) -> list[SignatureLine]:
+        """Every signature this repo logged at or after ``since`` whose template is one of ``templates`` or that one
+        of ``heads`` holds, the most recently seen first.
+
+        A head holds what :meth:`EarlierTemplate.holds
+        <embry0.services.log_signatures.EarlierTemplate.holds>` says it holds
+        (each head at least :data:`CUT_HEAD_MIN_CHARS` long, its
+        :attr:`~embry0.services.log_signatures.EarlierTemplate.long_head`): a
+        template that was not cut and opens with it; or a cut one whose head,
+        without the token the cut may have split, opens with it, or is at
+        least :data:`CUT_HEAD_MIN_CHARS` long and opens it. A cut template's
+        own head drops the token the cut may have split (:data:`CUT_TOKEN_CHARS`)
+        and then every whitespace character Python's ``rstrip`` drops
+        (:data:`WHITESPACE_CHARS`), as ``holds`` does. The database
+        decides, so the answer is whole however many other lines the repo
+        logged, and only lines a head holds cross the wire, however many open
+        the same way. Ids, templates, times and counts only: the samples are
+        most of a row, and neither reader looks at them. What the watcher
+        reads to tell whether a case's template fits one line of late or
+        several, and confirm-healed to tell whether a line a case's template
+        fits was seen since its deploy.
+        """
+        if not templates and not heads:
+            return []
+        rows = await self._db.fetch(
+            """
+            SELECT signature_id, template, first_seen_at, last_seen_at, occurrence_count, last_window_count
+              FROM log_signatures
+             WHERE repo = $1 AND last_seen_at >= $2
+               AND (template = ANY($3::text[])
+                    OR EXISTS (
+                        SELECT 1 FROM unnest($4::text[]) AS h(head)
+                         WHERE CASE
+                                 -- Every line a head holds opens with its first CUT_HEAD_MIN_CHARS characters: the
+                                 -- cheap test first, the cut template's own head only for what passes it.
+                                 WHEN NOT starts_with(template, left(h.head, $5)) THEN false
+                                 WHEN right(template, 1) <> $6 THEN starts_with(template, h.head)
+                                 ELSE (SELECT starts_with(c.cut_head, h.head)
+                                              OR (char_length(c.cut_head) >= $5 AND starts_with(h.head, c.cut_head))
+                                         FROM (SELECT rtrim(regexp_replace(left(template, -1), $7, ''), $8)
+                                                      AS cut_head) AS c)
+                               END))
+             ORDER BY last_seen_at DESC, signature_id
+            """,
+            repo or "",
+            since,
+            list(dict.fromkeys(templates)),
+            list(dict.fromkeys(heads)),
+            CUT_HEAD_MIN_CHARS,
+            CUT_MARK,
+            f"[{CUT_TOKEN_CHARS}]+$",
+            WHITESPACE_CHARS,
+        )
+        return [
+            SignatureLine(
+                signature_id=r["signature_id"],
+                template=r["template"],
+                first_seen_at=r["first_seen_at"],
+                last_seen_at=r["last_seen_at"],
+                occurrence_count=int(r["occurrence_count"]),
+                last_window_count=int(r["last_window_count"]),
+            )
+            for r in rows
+        ]
 
     async def known_ids(self, signature_ids: Sequence[str], *, repo: str | None = None) -> set[str]:
         """Which of these signatures has this repo seen before?

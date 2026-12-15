@@ -112,6 +112,43 @@ async def test_a_signature_silent_since_the_deploy_is_recorded_healed() -> None:
     assert str(service.verdicts[0][1]) == "healed"
 
 
+@pytest.mark.parametrize(
+    ("before", "count", "after"),
+    [
+        pytest.param(timedelta(minutes=30), 1, timedelta(hours=1, minutes=35), id="seen-once-30-min-before"),
+        pytest.param(timedelta(hours=2), 50, timedelta(minutes=20), id="fifty-at-one-moment-2-h-before"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_line_seen_at_one_moment_before_the_fix_has_no_rate(
+    before: timedelta, count: int, after: timedelta
+) -> None:
+    """Seen at one moment only before the fix: once, or counted many times at one timestamp, as a tick whose lines
+    carry none records them. That says nothing about how often the line fires, and the time to the deploy must not
+    make a rate up: the window is the longest, so shortly after the fix it is too early, not healed."""
+    deployed = NOW - after
+    case = _case(deployed_at=deployed, deploy_marker_at=deployed)
+    sweep, service = _sweep([case], _row(last_seen_at=deployed - before, occurrences=count, span_hours=0))
+    tally = await sweep.run_once()
+    assert (tally["healed"], tally["too_early"], service.verdicts) == (0, 1, []), (
+        f"{count} sighting(s) at one moment {before} before the fix were read as a rate: {tally}, {service.verdicts}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_sightings_minutes_apart_days_before_the_fix_are_not_a_rate_of_minutes() -> None:
+    """Seen twice, five minutes apart, three days before the fix, and not since. Two in three days is how often the
+    line fires, not twenty-four an hour: twenty minutes after the fix it is too early, not healed. The span the rate
+    is read over ends at the deploy, not at the last sighting (also for a case that never moved)."""
+    case = _case(deployed_at=NOW - timedelta(minutes=20), deploy_marker_at=NOW - timedelta(minutes=20))
+    row = _row(last_seen_at=NOW - timedelta(days=3), occurrences=2, span_hours=5 / 60)
+    sweep, service = _sweep([case], row)
+    tally = await sweep.run_once()
+    assert (tally["healed"], tally["too_early"], service.verdicts) == (0, 1, []), (
+        f"two sightings three days before the fix were read as a rate of minutes: {tally}, {service.verdicts}"
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_signature_seen_after_the_deploy_is_recorded_not_healed() -> None:
     sweep, service = _sweep([_case()], _row(last_seen_at=NOW - timedelta(minutes=30)))

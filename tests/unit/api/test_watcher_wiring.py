@@ -116,6 +116,36 @@ def test_confirm_healed_is_wired_with_the_signature_memory() -> None:
         assert required in passed, f"ConfirmHealedSweep is built without {required!r}"
 
 
+def test_confirm_healed_reads_each_stack_s_masks() -> None:
+    """The sweep matches a watcher case's template against the lines the watcher recorded with its stack's own
+    masks. Built without them, it matches with the built-in rules only: a line a mask folds never fits, its
+    sightings since the deploy go unread, and a case whose line still fires reads as healed."""
+    passed = {kw.arg: ast.unparse(kw.value) for kw in _confirm_sweep_call().keywords if kw.arg}
+    assert passed.get("signature_masks") == "_stack_signature_masks(app)", (
+        f"ConfirmHealedSweep must read each stack's masks as the watcher does, not {passed.get('signature_masks')!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_s_mask_reader_is_the_watcher_s_for_the_case_s_stack() -> None:
+    from types import SimpleNamespace
+
+    from embry0.services.watcher_stacks import WatcherStack
+
+    reader = getattr(app_module, "_stack_signature_masks", None)
+    assert reader is not None, "app.py has no mask reader for the confirm-healed sweep"
+    mask = {"pattern": r"\brec_[a-z0-9]{7}\b", "replacement": "<record>"}
+    rows = {"acme/widgets": WatcherStack(repo="acme/widgets", logql="{x=1}", settings={"signature_masks": [mask]})}
+
+    class Stacks:
+        async def get(self, repo: str) -> WatcherStack | None:
+            return rows.get(repo)
+
+    read = reader(SimpleNamespace(state=SimpleNamespace(watcher_stacks_repo=Stacks())))
+    assert await read("acme/widgets") == [mask], "the sweep did not read the case's stack's masks"
+    assert await read("acme/other") is None, "another stack's masks, or none, read as this one's"
+
+
 def test_the_filer_is_built_per_stack() -> None:
     """A watcher whose filer is None files nowhere and records an error every
     tick. Since #378 the filer follows the stack's own tracker, not the

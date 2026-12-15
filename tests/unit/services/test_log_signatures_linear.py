@@ -57,8 +57,13 @@ _THREAD_BEFORE = re.compile(_BEFORE[12][0])
 
 def _before(line: str) -> str:
     out = line
-    for pattern, replacement in _BEFORE_COMPILED:
+    for pattern, replacement in _BEFORE_COMPILED[:-1]:
         out = pattern.sub(replacement, out)
+    # Added after the rewrite, written for re as it stands, and run after every rule that folds part of a line:
+    # per-request correlation ids (none on a tree without the rule).
+    out = getattr(log_signatures, "_mask_correlation_ids", lambda text: text)(out)
+    pattern, replacement = _BEFORE_COMPILED[-1]
+    out = pattern.sub(replacement, out)
     out = out.strip()
     return out[:TEMPLATE_MAX_CHARS] + "…" if len(out) > TEMPLATE_MAX_CHARS else out
 
@@ -132,6 +137,8 @@ _WORDS = [
     "7f3a9c2e1b4d",
     "AAMkADAwMDBhYWFhLTExMTEt0123",
     "ORD7A000000042",
+    "checkout-lq3k9z2a-x81fp0ce",
+    "-x81fp0ce",
     "1532ms",
     "4.2MB",
     "-17",
@@ -286,6 +293,29 @@ def test_each_rewritten_rule_reads_a_line_of_200000_characters_at_once(rule: str
     apply: Callable[[str], str] = getattr(log_signatures, rule)
     measured = cost(same(lambda: apply(line)), [line])
     assert measured < RULES_COST, f"{rule} cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a-" * 100_000,  # one token start, then hyphens that each could begin a part
+        "a-a1b2c3d-" * 20_000,  # parts that each could be an id's, in one token
+        "a" * 200_000 + "-a1b2c3d-a1b2c3d",  # a name far longer than a name may be
+        "a" + "-a1b2c3d" * 25_000,  # a name, then far more parts than an id has
+        " a-a1b2c3d-a1b2c3d" * 11_000,  # an id at every token start
+        " a-<hex>-<n>ms" * 14_000,  # folded parts at every token start
+        "a-<n>" * 40_000,  # folded parts, one token
+        "_a-" * 66_000,  # starts that are not token starts
+    ],
+)
+def test_the_correlation_id_rule_reads_a_line_of_200000_characters_at_once(line: str) -> None:
+    """Tried only where a token starts, with every part bounded: linear, however the line is built."""
+    apply: Callable[[str], str] | None = getattr(log_signatures, "_mask_correlation_ids", None)
+    assert apply is not None, "log_signatures has no correlation id rule to measure"
+    measured = cost(same(lambda: apply(line)), [line])
+    assert measured < RULES_COST, (
+        f"the correlation id rule cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+    )
 
 
 def test_the_rules_bound_tells_a_rule_that_backtracks() -> None:

@@ -146,7 +146,25 @@ by default, or the stack's own (the deployment's to set).
 A finding is keyed on its log signature: the line with its variable parts
 masked (`embry0/services/log_signatures.py`). The built-in masks cover
 timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
-tokens, upper-case record numbers such as `ORD00000000001`, and numbers.
+tokens, upper-case record numbers such as `ORD00000000001`, numbers, thread
+names, and, last, per-request correlation ids such as
+`checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
+parts that are not a name's. Beside a run of hex or a leading number
+(`trace-<hex>-…`, `upload-<n>-…`) the other part is a name only as a word
+to say with no digit in it (`node-22-alpine`). Otherwise two parts are a
+name's when both read as names (a word with a number after it or inside
+it, a year, a version) and one of them is a word to say or a version
+number after it, or both are words with a number after them:
+`redis-cache01-primary`, `react-i18next-provider`, `node-c5xlarge-useast1`,
+`acme-invoices-2026q4`, `bcprov-jdk18on-1.78.jar` and `db-mssql19-sqlsrv1`
+keep their words, quoted or not, and a token the earlier masks folded
+keeps the template it had (`sess-<hex>-<hex>`, `order-<n>-<n>`). What a
+rule on one token cannot tell apart: about one base-36 clock-and-random id
+in twenty-four reads as a name and a word and is not masked; a random part
+beside a word (`payment-intent-<random>`) reads as a numbered name two
+times in five; and two numbered names side by side
+(`pg15primary-pg15replica`) read as an id. A stack whose ids are of these
+shapes adds a mask of its own for them.
 Each takes time linear in the line and reads its first 16,384 characters;
 a template keeps 320, so a longer line reads as its first 16,384 would.
 A record id in a format of the stack's own passes through them, so one
@@ -230,9 +248,54 @@ failed for record <record>: upstream timeout`.
   them each time it is repeated (`\w{6}` is about 9,400), an ASCII one a
   few: write `[A-Za-z0-9_]{64}`, not `\w{64}`, for a long id.
 - **A new or changed mask re-keys the lines it matches.** Their folded
-  signature is new to the signature memory, so the next tick reads it as new
-  and analyses it; the per-id signatures it replaces go quiet. A case
-  already open on one of those keeps its signature.
+  signature is new to the signature memory, so the next tick reads it as new;
+  the per-id signatures it replaces go quiet. A case already open on one of
+  those is moved to its line's new id on the first tick that sees the line:
+  its stored template, normalized again with today's masks, is the line's
+  template, so the watcher re-keys it (a `signature_rekeyed` event in its
+  history, naming the id it had). From then on the dedupe, `skip_unchanged`
+  and confirm-healed read the line's live id, and a proposal about it is a
+  recurrence on that case, not a new draft. Only a case whose template
+  today's masks change is re-keyed, and only to the one line it fits among
+  those logged in the last 30 days, when that line is in the window and its
+  own line is not among them: a template that fits two lines stays where it
+  is, however the windows that follow fall. The database matches the
+  template against all of those days' lines, however many others the stack
+  logged, and only on a tick whose window shows one of the case's lines. A
+  closed case keeps its id, and a regression of its line is still linked to
+  it by its template. The same holds when a built-in mask is added.
+- **What confirm-healed reads for a watcher case.** Any sighting since the
+  deploy is `not_healed`: under the case's id, under an id it had before a
+  re-key, or under a line that one of its templates fits, the one it has or
+  one it had before a move, matched with the stack's own masks as the
+  watcher made the lines. So a case left where it was because its template
+  fits two lines, or moved to one of two when the other was older than the
+  watcher's 30 days, is not healed while the other fires. A case whose
+  stored template today's rules would change (a built-in rule or a stack
+  mask added since it was opened), and that no line it fits shows since the
+  deploy, is `inconclusive`. A case's rate is its sightings before the fix
+  over the time from the first of them to the deploy, so the silence before
+  the fix counts: two sightings minutes apart, days before it, are not a
+  rate of minutes. A line seen at one moment only (once, or counted many
+  times at one timestamp) has no rate, and its window is the longest. A
+  re-keyed case counts every id it had, a per-request id seen once
+  included, so a line that fires weekly stays as rare as it is; with no row
+  for any id it had before the move, it has no rate and the window is the
+  longest. A stack whose masks or lines cannot be read waits
+  for the next sweep. The sweep reads each stack's lines once, without
+  their samples, and the database returns only the lines a template fits.
+  What it cannot see: a line that changed in a way none of the case's
+  templates fits, so that case's silence can still read as healed once its
+  window has passed. Two known ways: an id the rules leave unmasked, such as
+  a pod name a deploy renames (#833), and a stack mask removed or renamed
+  after the case opened, whose placeholder the case's template keeps while
+  no line has it any more (#835).
+
+The analysis is told what is already reported: every finding of the stack
+still open in the ledger, whatever its age (the most recently seen 50, the
+rest counted), then the titles filed in the proposal window. The tracker's
+own list of open tickets is its most recently updated, so a draft nobody
+touched for a while is not on it.
 
 ## What the analysis job carries
 

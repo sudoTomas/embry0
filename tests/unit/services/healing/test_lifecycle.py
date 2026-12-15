@@ -47,6 +47,7 @@ EXPECTED: dict[tuple[CaseEvent, bool, bool, bool], Row] = {
     (E.DEPLOYED, False, False, True): [(S.DETECTED, _N), (S.TRACKED, _N), (S.ACCEPTED, _N), (S.PR_OPEN, _N), (S.MERGED, _N), (S.DEPLOYED, _N), (S.VERIFIED, _N), _POST],
     (E.VERDICT_RECORDED, False, True, True): [(S.VERIFIED, _A), (S.VERIFIED, _A), (S.VERIFIED, _A), (S.VERIFIED, _A), (S.VERIFIED, _A), (S.VERIFIED, _A), (S.VERIFIED, _R), _POST],
     (E.RECURRENCE, False, True, True): [(S.DETECTED, _N), (S.TRACKED, _N), (S.ACCEPTED, _N), (S.PR_OPEN, _N), (S.MERGED, _N), (S.DEPLOYED, _N), (S.VERIFIED, _N), _POST],
+    (E.SIGNATURE_REKEYED, False, True, True): [(S.DETECTED, _N), (S.TRACKED, _N), (S.ACCEPTED, _N), (S.PR_OPEN, _N), (S.MERGED, _N), (S.DEPLOYED, _N), (S.VERIFIED, _N), _POST],
     (E.ABANDONED, False, True, True): [(S.DETECTED, _N), (S.TRACKED, _N), (S.CLOSED, _A), (S.PR_OPEN, _N), (S.MERGED, _N), (S.DEPLOYED, _N), (S.VERIFIED, _N), _POST],
     (E.REOPENED, False, True, True): [_X, (S.TRACKED, _R), _X, _X, _X, _X, (S.TRACKED, _A), _X],
     (E.CLOSED, False, True, True): [(S.CLOSED, _A)] * 7 + [(S.CLOSED, _R)],
@@ -65,7 +66,7 @@ def test_the_expectation_table_is_exhaustive() -> None:
     assert list(Stage) == _STAGES
     assert {event for event, *_ in EXPECTED} == set(CaseEvent)
     assert all(len(row) == len(_STAGES) for row in EXPECTED.values())
-    assert len(_PAIRS) == 120
+    assert len(_PAIRS) == 128
 
 
 @pytest.mark.parametrize(("stage", "event", "others", "anchors", "current"), _PAIRS)

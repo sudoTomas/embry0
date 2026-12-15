@@ -27,7 +27,7 @@ from typing import Any, cast
 import structlog
 
 from embry0.services.healing.lifecycle import Origin, ResolutionPath, Stage
-from embry0.services.healing.service import CaseResult, HealingCaseService, TrackerRef
+from embry0.services.healing.service import CaseResult, HealingCaseService, TrackerRef, WriteOutcome
 from embry0.storage.repo_renames import normalize_repo_url, repo_url_variants
 
 logger = structlog.get_logger(__name__)
@@ -212,6 +212,22 @@ class CaseRecorder:
             watcher_run_id=watcher_run_id,
         )
         return str(result["id"]) if result is not None else None
+
+    async def signature_rekeyed(self, case_id: str, *, signature_id: str, signature: str) -> bool:
+        """The case's line has another signature id under today's rules: the case follows it.
+
+        Keyed on the new id, so a tick that sees the line again writes nothing.
+        True only when the case was moved: False for a write that failed, a
+        redelivery, or a case already on that id.
+        """
+
+        async def write() -> CaseResult:
+            return await self._cases.rekey_signature(
+                case_id, signature_id=signature_id, signature=signature, event_key=f"signature-rekeyed:{signature_id}"
+            )
+
+        result = await self._guard("signature_rekeyed", write, case_id=case_id, signature_id=signature_id)
+        return result is not None and getattr(result, "outcome", None) == WriteOutcome.APPLIED
 
     async def draft_released(self, tracker: TrackerRef, *, state: str, repo: str | None = None) -> None:
         """Reconcile found the draft cancelled in the tracker: nobody will

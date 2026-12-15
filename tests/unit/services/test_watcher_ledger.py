@@ -63,6 +63,7 @@ def _service(
         count_open_unaccepted_watcher_cases=AsyncMock(return_value=ledger_open),
         open_unaccepted_watcher_tracker_keys=AsyncMock(return_value=ledger_keys or []),
         deferred_watcher_findings=AsyncMock(return_value=deferred or []),
+        open_cases_of=AsyncMock(return_value=[]),
     )
     recorder = MagicMock(
         finding_recorded=AsyncMock(return_value="hc-1"),
