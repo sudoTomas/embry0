@@ -394,6 +394,60 @@ class LogSignaturesRepository:
             for r in rows
         ]
 
+    async def similar_lines(
+        self, *, templates: Sequence[str], since: datetime, repo: str | None = None
+    ) -> dict[str, list[SignatureLine]]:
+        """For each of ``templates``, the lines this repo logged at or after ``since`` whose outline is its outline
+        (#833): lines that differ from it only in id-like tokens.
+
+        A template's outline writes every token that holds a digit or a
+        placeholder, and every hyphenated token ending in five characters of
+        Kubernetes' alphabet, as ``<*>`` (``embry0_signature_outline``,
+        migration 173). The database computes it for the stored lines (a
+        generated column, indexed) and for ``templates``, with the one
+        function. A template's own line is among its similar lines; the
+        caller leaves out what it already reads. Cut templates compare their
+        outlines whole, so a cut that falls elsewhere because a token before it
+        changed length is not similar. The signatures quiet windows fetched and
+        did not write (``watcher_quiet_sightings``, #841) are read too, each a
+        line seen once at its time.
+        """
+        if not templates:
+            return {}
+        rows = await self._db.fetch(
+            """
+            WITH wanted AS (
+                SELECT t AS wanted, embry0_signature_outline(t) AS outline FROM unnest($3::text[]) AS t
+            )
+            SELECT w.wanted, s.signature_id, s.template, s.first_seen_at, s.last_seen_at,
+                   s.occurrence_count, s.last_window_count
+              FROM wanted w
+              JOIN log_signatures s ON s.repo = $1 AND s.outline = w.outline AND s.last_seen_at >= $2
+            UNION ALL
+            SELECT w.wanted, q.signature_id, q.template, q.seen_at, q.seen_at, 1, 1
+              FROM wanted w
+              JOIN watcher_quiet_sightings q
+                ON q.repo = $1 AND q.seen_at >= $2 AND embry0_signature_outline(q.template) = w.outline
+             ORDER BY 1, 5 DESC, 2
+            """,
+            repo or "",
+            since,
+            list(dict.fromkeys(templates)),
+        )
+        found: dict[str, list[SignatureLine]] = {}
+        for r in rows:
+            found.setdefault(r["wanted"], []).append(
+                SignatureLine(
+                    signature_id=r["signature_id"],
+                    template=r["template"],
+                    first_seen_at=r["first_seen_at"],
+                    last_seen_at=r["last_seen_at"],
+                    occurrence_count=int(r["occurrence_count"]),
+                    last_window_count=int(r["last_window_count"]),
+                )
+            )
+        return found
+
     async def samples_of(self, signature_ids: Sequence[str], *, repo: str | None = None) -> dict[str, list[str]]:
         """The raw sample lines these signatures keep, each cut to :data:`RULES_LINE_MAX_CHARS`, by id (#835).
 

@@ -325,3 +325,25 @@ def test_the_rules_bound_tells_a_rule_that_backtracks() -> None:
     line = "a" * 16_384
     measured = cost(same(lambda: rule.sub("<email>", line)), [line], runs=1)
     assert measured > RULES_COST, f"a rule that backtracks cost {measured:.0f} passes of re, within the bound"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a-" * 100_000,  # one token start, then hyphens that each could begin a name's next word
+        "a-b" * 66_000,  # a name of words, never a hash and a suffix
+        "a" + "-bcdfg" * 33_000,  # suffix-shaped parts, one token, a name far longer than a name may be
+        " checkout-7d9f8c6b5-x2k4p" * 8_000,  # a pod name at every token start
+        " a-b-c-d-e-f-g-h-bcd" * 10_000,  # names that run to a hash and stop short of a suffix
+        "a-<hex>-" * 25_000,  # folded hashes, one token
+        "_a-" * 66_000,  # starts that are not token starts
+    ],
+)
+def test_the_pod_name_rule_reads_a_line_of_200000_characters_at_once(line: str) -> None:
+    """#833: tried only where a token starts, with the name, the hash and the suffix bounded: linear."""
+    apply: Callable[[str], str] | None = getattr(log_signatures, "_mask_pod_names", None)
+    assert apply is not None, "log_signatures has no pod name rule to measure"
+    measured = cost(same(lambda: apply(line)), [line])
+    assert measured < RULES_COST, (
+        f"the pod name rule cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+    )

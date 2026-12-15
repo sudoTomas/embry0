@@ -216,6 +216,7 @@ def judge(
     deployed_at: datetime | None = None,
     signature_source: str | None = None,
     settled: bool = True,
+    similar_since_deploy: bool = False,
 ) -> Judgement:
     """Healed, not healed, or inconclusive — with the counts behind it.
 
@@ -247,6 +248,12 @@ def judge(
     otherwise today (a mask removed, renamed or narrowed, #835), or none of
     its ids was ever recorded. Its silence then says nothing, and the verdict
     without a sighting is ``inconclusive``.
+
+    ``similar_since_deploy`` is True when a line that differs from the case's
+    only in id-like tokens was seen since the deploy (#833): a pod, or an id
+    the rules let through, renamed. It is not the case's line, so it is not
+    a sighting, but the case's silence is then not sure: the verdict without
+    a sighting is ``inconclusive``, never ``healed``.
 
     ``signature_source`` is how the watcher chose the signature (#657). A
     ``fallback`` signature is the window's loudest line, not one the case's
@@ -305,6 +312,12 @@ def judge(
             "since the deploy"
         )
         return Judgement(Verdict.INCONCLUSIVE, evidence, "the case's signature id is not its line's any more")
+    if similar_since_deploy:
+        evidence["reason"] = (
+            "a line that differs from the case's only in id-like tokens was seen since the deploy, so its silence "
+            "may be its line under another name"
+        )
+        return Judgement(Verdict.INCONCLUSIVE, evidence, "a line like the case's fired since the deploy")
     if plan.readiness is Readiness.UNJUDGEABLE:
         evidence["reason"] = plan.reason
         return Judgement(Verdict.INCONCLUSIVE, evidence, f"too rare to verify: {plan.reason}")

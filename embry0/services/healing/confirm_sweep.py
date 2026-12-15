@@ -85,6 +85,10 @@ class _Signatures(Protocol):
 
     async def samples_of(self, signature_ids: Sequence[str], *, repo: str | None = ...) -> dict[str, list[str]]: ...
 
+    async def similar_lines(
+        self, *, templates: Sequence[str], since: datetime, repo: str | None = ...
+    ) -> dict[str, list[Any]]: ...
+
     async def lines_like(
         self, *, templates: Sequence[str], heads: Sequence[str], since: datetime, repo: str | None = ...
     ) -> list[Any]: ...
@@ -350,8 +354,21 @@ class _StackLines:
     masks: SignatureMasks
     lines: list[Any]
     samples: dict[str, list[str]]
+    #: #833: for each of its cases' templates under today's rules, the lines logged since the earliest deploy that
+    #: differ from it only in id-like tokens (``LogSignaturesRepository.similar_lines``).
+    similar: dict[str, list[Any]] = field(default_factory=dict)
     #: Each case's :meth:`line_today`, by its id: read once a sweep.
     read: dict[str, tuple[LineToday | None, bool]] = field(default_factory=dict, compare=False, repr=False)
+
+    def similar_to(self, templates: Sequence[str], since: datetime, *, known: set[str]) -> list[Any]:
+        """The lines logged after ``since`` that differ from one of ``templates`` only in id-like tokens, other than
+        ``known`` ids, each once."""
+        found: dict[str, Any] = {}
+        for template in templates:
+            for line in self.similar.get(EarlierTemplate.of(template, self.masks).again, ()):
+                if line.last_seen_at > since and line.signature_id not in known:
+                    found.setdefault(line.signature_id, line)
+        return list(found.values())
 
     def line_today(self, case: dict[str, Any]) -> tuple[LineToday | None, bool]:
         """The case's line under today's rules, read from its raw samples, and whether any of its ids has a row.
@@ -545,11 +562,16 @@ class ConfirmHealedSweep:
                     since=min(anchor for case in of_repo if (anchor := _anchor(case)) is not None),
                     repo=repo or None,
                 )
+                similar = await self._signatures.similar_lines(
+                    templates=list(dict.fromkeys(each.again for each in templates)),
+                    since=min(anchor for case in of_repo if (anchor := _anchor(case)) is not None),
+                    repo=repo or None,
+                )
             except Exception:
                 logger.warning("confirm_healed_lines_unreadable", repo=repo or None, exc_info=True)
                 stacks[repo] = None
                 continue
-            stacks[repo] = _StackLines(masks, list(lines), samples, partial.read)
+            stacks[repo] = _StackLines(masks, list(lines), samples, dict(similar), partial.read)
         return stacks
 
     async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
@@ -655,6 +677,17 @@ class ConfirmHealedSweep:
         competing = (
             stack.held(templates, deployed_at, known={str(signature_id), *earlier_ids}) if stack is not None else []
         )
+        # #833: lines that differ from one of its templates only in id-like tokens, seen since the deploy: a pod or
+        # an id the rules let through, renamed. Not a sighting of its line, but its silence is then not sure.
+        similar = (
+            stack.similar_to(
+                templates,
+                deployed_at,
+                known={str(signature_id), *earlier_ids, *(each.signature_id for each in competing)},
+            )
+            if stack is not None
+            else []
+        )
 
         # #841: a quiet window's lines are never written to the memory; the sightings its ticks kept, under the
         # case's ids or a line one of its templates fits, count as the memory's would.
@@ -701,6 +734,7 @@ class ConfirmHealedSweep:
             deployed_at=deployed_at,
             signature_source=case.get("signature_source"),
             settled=settled,
+            similar_since_deploy=bool(similar),
         )
 
         # Keyed on the deploy anchor and the verdict, so a second sweep over
@@ -723,6 +757,11 @@ class ConfirmHealedSweep:
             # The ids the case had before a rule change moved it: their sightings count, and their history sizes
             # the window with the live id's.
             evidence["earlier_signature_ids"] = earlier_ids
+        if similar:
+            # Lines like its own, seen since the deploy (#833): the first of them and how many.
+            alike = sorted(each.signature_id for each in similar)
+            evidence["similar_signature_ids"] = alike[:_HELD_IDS_KEPT]
+            evidence["similar_lines"] = len(alike)
         if competing:
             # Lines its templates fit, under ids it was never moved to (ambiguous, not moved yet, or the other line
             # an earlier template fitted): the first of them and how many, as the ledger refuses evidence over 16 KiB

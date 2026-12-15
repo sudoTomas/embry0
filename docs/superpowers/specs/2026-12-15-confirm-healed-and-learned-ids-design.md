@@ -248,7 +248,7 @@ The one new write is a move. Its target is the template the case's own raw line 
 ### Limits
 
 - A rule change that narrows a mask so that the row's samples no longer give the case's template, while other lines still do, makes the case unsettled. It reads `inconclusive` where `healed` may have been right: the safe direction, and only after such a change.
-- **A mask narrowed so that the case's own samples still fit it** while its other ids no longer do is not seen: the samples give the stored template, so the case is settled, and the records that read raw now are not its lines. It reads `healed` once its window passes, as on `main`. Seeing it would need lines of the case other than its own samples.
+- **A mask narrowed so that the case's own samples still fit it** while its other ids no longer do is not seen: the samples give the stored template, so the case is settled, and the records that read raw now are not its lines. It reads `healed` once its window passes, as on `main`. Seeing it would need lines of the case other than its own samples. Section 4's similar lines see it where those ids hold a digit (the case's placeholder and their id outline alike), so silence there is `inconclusive`; ids with no digit remain this limit.
 - **A row that kept no samples** is judged on its stored template alone, as on `main`. Every production write keeps a sample, so only rows written by hand have none.
 - **A case moved on its line today reads `inconclusive` on silence for good**, a renamed placeholder's working fix included (above).
 
