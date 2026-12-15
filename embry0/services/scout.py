@@ -370,6 +370,12 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
         if all(set(cell_text(segment)) <= set("-: ") for segment in segments):
             continue
         row = _columns(header, _rejoin_code_spans(segments))
+        if not row.get("grade"):
+            # Stray backticks (a quoted ` alone) can join cells across a grade that the plain split reads; that grade
+            # stands when its own cell opens no code span.
+            plain = _columns(header, segments)
+            if plain.get("grade") and not _open_run(plain["grade"]):
+                row = plain
         if row.get("crack") and not row.get("grade"):
             logger.info("scout_ledger_row_ungraded", row=row.get("id", "")[:16], cells=len(segments))
         if row.get("crack"):
@@ -398,8 +404,9 @@ def _is_grade(cell: str) -> bool:
 
 
 def grade_of(cell: str) -> str:
-    """The grade word a grade cell gives, lower-cased; '' for a cell that gives none."""
-    found = _GRADE_WORD.match(cell or "")
+    """The grade word a grade cell gives, lower-cased; '' for a cell that gives none. Its bold and backticks are set
+    aside first, as :func:`_clean` sets them aside (`` `break` ``, ``**`Break`**``)."""
+    found = _GRADE_WORD.match(re.sub(r"\*\*|`", "", cell or ""))
     return found.group(1).lower() if found else ""
 
 
@@ -476,7 +483,7 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
     out: list[Lead] = []
     for row in parse_ledger(report):
         crack = _clean(row["crack"])
-        grade = grade_of(row["grade"]) or (_clean(row["grade"]).lower().split(" ")[0] if row["grade"] else "")
+        grade = grade_of(row["grade"])
         seal = _clean(row["seal"])
         evidence = _clean(row["evidence"])
         size = next((s for s in _SIZES if re.search(rf"\b{s}\b", seal.lower())), "medium")
