@@ -464,7 +464,7 @@ async def test_a_lifetime_of_any_size_is_kept_at_most_a_day() -> None:
     async def read() -> Any:
         return _credential()
 
-    for lifetime in (10**9, 10**400):
+    for lifetime in (10**9, 10**400, "999999999", 1e12):
         clock = [NOW]
         http = httpx.AsyncClient(transport=httpx.MockTransport(answer(lifetime)))
         tokens = teams("connector").TokenProvider(http, read, clock=lambda: clock[0])

@@ -136,7 +136,7 @@ def _lifetime(value: Any) -> float | None:
         return min(value, TOKEN_MAX_SECONDS) if math.isfinite(value) and value > 0 else None
     if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 9:
         seconds = float(value)
-        return seconds if seconds > 0 else None
+        return min(seconds, TOKEN_MAX_SECONDS) if seconds > 0 else None
     return None
 
 
