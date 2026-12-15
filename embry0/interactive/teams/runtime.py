@@ -41,6 +41,10 @@ SETTINGS_STALE_SECONDS = 300.0
 #: How long one read of the configuration may take before it counts as failed: a store that hangs (a pool with no
 #: free connection, a database that does not answer) holds no request up for longer.
 SETTINGS_READ_SECONDS = 2.0
+#: How long a read given up on holds back the next one while it is still finishing. Its connection may never answer
+#: (a half-open connection, which nothing in the pool times out), so past this another read is tried: at most one
+#: connection is held this way in each such span.
+SETTINGS_ABANDONED_SECONDS = 300.0
 
 
 class SettingsUnavailable(Exception):
@@ -59,8 +63,9 @@ class CachedSettings:
 
     A read that times out is cancelled and left to finish on its own: no request waits for it. A database
     connection's cancellation can itself wait for the server to answer (asyncpg returns a connection to its pool
-    only once the server acknowledges the cancel), so no new read starts until that one has finished, and at most
-    one connection is ever held by a read that hangs.
+    only once the server acknowledges the cancel), so no new read starts until that one has finished, or for
+    :data:`SETTINGS_ABANDONED_SECONDS` after it was given up on: a connection that never answers then holds back the
+    configuration that long, not for good, and at most one connection is held this way in each such span.
     """
 
     def __init__(self, integration: Any, *, clock: Callable[[], float] | None = None) -> None:
@@ -70,13 +75,18 @@ class CachedSettings:
         self._read_at = 0.0
         self._failed_at: float | None = None
         self._lock = asyncio.Lock()
-        #: A read given up on (it timed out, or its request was cancelled), which may still be finishing.
+        #: A read given up on (it timed out, or its request was cancelled), which may still be finishing, and when.
         self._abandoned: asyncio.Future[Mapping[str, Any]] | None = None
+        self._abandoned_at = 0.0
 
     def _due(self) -> bool:
-        if self._abandoned is not None and not self._abandoned.done():
-            return False
         now = self._clock()
+        if (
+            self._abandoned is not None
+            and not self._abandoned.done()
+            and now - self._abandoned_at < SETTINGS_ABANDONED_SECONDS
+        ):
+            return False
         if self._failed_at is not None and now - self._failed_at < SETTINGS_SECONDS:
             return False
         return self._value is None or now - self._read_at >= SETTINGS_SECONDS
@@ -120,9 +130,9 @@ class CachedSettings:
 
     def _abandon(self, reading: asyncio.Future[Mapping[str, Any]]) -> None:
         """Cancel ``reading`` without waiting for it, as its cancellation may wait on the server; no read starts
-        until it has finished."""
+        until it has finished, or for :data:`SETTINGS_ABANDONED_SECONDS`."""
         reading.cancel()
-        self._abandoned = reading
+        self._abandoned, self._abandoned_at = reading, self._clock()
 
     def _failed(self, error: str) -> None:
         self._failed_at = self._clock()
