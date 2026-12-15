@@ -455,3 +455,27 @@ async def test_the_request_goes_to_the_rebuilt_url_never_the_string_given(monkey
     await client.send(SERVICE_URL, CONVERSATION, {})
     (call,) = service.calls()
     assert str(call.url).startswith("https://smba.trafficmanager.net/rebuilt/v3/conversations/")
+
+
+async def test_a_lifetime_of_any_size_is_kept_at_most_a_day() -> None:
+    def answer(lifetime: Any) -> Any:
+        return lambda request: httpx.Response(200, json={"access_token": f"t{lifetime}"[:12], "expires_in": lifetime})
+
+    async def read() -> Any:
+        return _credential()
+
+    for lifetime in (10**9, 10**400):
+        clock = [NOW]
+        http = httpx.AsyncClient(transport=httpx.MockTransport(answer(lifetime)))
+        tokens = teams("connector").TokenProvider(http, read, clock=lambda: clock[0])
+        try:
+            first = await tokens.token("scope")
+        except OverflowError:
+            pytest.fail(f"a lifetime of {len(str(lifetime))} digits is a day, not an error")
+        day = teams("connector").TOKEN_MAX_SECONDS
+        assert day == 24 * 3600, "a token is kept at most a day"
+        clock[0] = NOW + day - 301
+        assert await tokens.token("scope") == first, "kept until five minutes before a day"
+        clock[0] = NOW + day - 299
+        tokens._tokens["scope"].value = "stale"
+        assert await tokens.token("scope") != "stale", "asked for again within five minutes of a day"
