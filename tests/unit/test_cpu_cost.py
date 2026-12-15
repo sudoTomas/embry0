@@ -42,22 +42,29 @@ def test_load_that_leaves_between_the_reference_and_the_work_is_not_read_as_chea
 ) -> None:
     """#666: every reading before the work's first call takes twice as long, as on a CPU shared with a busy loop
     that then stops. Read all at once before the work, the reference read the busy stretch and the work the quiet
-    one: one pass of the reference measured half a pass of itself. Read in turns, both have a quiet reading."""
+    one: one pass of the reference measured half a pass of itself. Read in turns, both have a quiet reading.
+
+    #834: the clock charges each pass the same time, so the load is the one simulated here and nothing else. On
+    the real clock, the load on a shared runner moves the two readings apart by as much as the simulated load
+    does: the measure read in turns fell to 0.65, and read all at once it rose to 0.95, so no bound between them
+    held."""
     from tests.fixtures import cpu_cost
 
-    real = cpu_cost.cpu_seconds
+    per_pass = 4e-3
     quiet: list[bool] = []
 
-    def loaded(work: Callable[[], object], *, times: int = 1) -> float:
-        return real(work, times=times) * (1 if quiet else 2)
+    def charged(work: Callable[[], object], *, times: int = 1) -> float:
+        for _ in range(times):
+            work()
+        return per_pass * times * (1 if quiet else 2)
 
-    def one_pass() -> None:
-        quiet.append(True)
-        REFERENCE.sub("<m>", TEXT)
-
-    monkeypatch.setattr(cpu_cost, "cpu_seconds", loaded)
-    measured = cost(same(one_pass), [TEXT], runs=RUNS)
-    assert measured > 0.75, f"load that left before the work measured one pass of the reference as {measured:.2f}"
+    monkeypatch.setattr(cpu_cost, "cpu_seconds", charged)
+    loaded = reference_seconds(["abc"])
+    assert loaded == pytest.approx(2 * per_pass, rel=1e-12), f"the load did not reach the reference: {loaded:.2e} s"
+    measured = cost(same(lambda: quiet.append(True)), ["abc"])
+    assert measured == pytest.approx(1.0, rel=1e-12), (
+        f"load that left before the work measured one pass of the reference as {measured:.2f}"
+    )
 
 
 def test_waiting_is_not_counted() -> None:
