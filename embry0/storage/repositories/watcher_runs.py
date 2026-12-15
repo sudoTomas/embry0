@@ -129,7 +129,17 @@ class WatcherRunsRepository:
         log_lines_truncated: bool = False,
         analysed_under_full_cap: bool = False,
         repo: str = "",
+        recorded_from: datetime | None = None,
+        recorded_to: datetime | None = None,
     ) -> str:
+        """One tick's row. ``recorded_from`` and ``recorded_to`` bound the time whose lines the tick wrote to the
+        signature memory (#841), both or neither: what confirm-healed counts as observed."""
+        if (recorded_from is None) != (recorded_to is None) or (
+            recorded_from is not None and recorded_to is not None and recorded_to <= recorded_from
+        ):
+            # Not raised: this is the tick's last write (#347). A span that cannot be one claims nothing.
+            logger.error("watcher_run_recorded_span_invalid", recorded_from=recorded_from, recorded_to=recorded_to)
+            recorded_from = recorded_to = None
         if action not in WATCHER_ACTIONS:
             # #347: this is the tick's LAST write, after the logs were fetched
             # and the analysis paid for. Raising here lost the whole row, so an
@@ -147,9 +157,10 @@ class WatcherRunsRepository:
                 id, window_start, window_end, log_lines, action, detail,
                 job_id, fingerprint, tracker, tracker_key, tracker_url, rationale,
                 briefing_failures, retried_job_id, analysis_cost_usd,
-                unanalysed_seconds, log_lines_truncated, analysed_under_full_cap, repo
+                unanalysed_seconds, log_lines_truncated, analysed_under_full_cap, repo,
+                recorded_from, recorded_to
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
             """,
             run_id,
             window_start,
@@ -170,9 +181,40 @@ class WatcherRunsRepository:
             log_lines_truncated,
             analysed_under_full_cap,
             repo,
+            recorded_from,
+            recorded_to,
         )
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
+
+    async def recorded_spans(self, *, repo: str, since: datetime, until: datetime) -> list[tuple[datetime, datetime]]:
+        """The time between ``since`` and ``until`` whose lines the stack's ticks wrote to the signature memory
+        (#841), as separate spans, earliest first.
+
+        The database merges the ticks' spans, which overlap when a tick
+        re-reads a window it did not move past, so a span appears once
+        however many ticks covered it. A gap is time no tick recorded: before
+        the next tick, a window clamped to the look-back, the part of a window
+        Loki cut at the line cap. Exactly one stack's: ``repo`` as its ticks
+        store it.
+        """
+        if until <= since:
+            return []
+        rows = await self._db.fetch(
+            """
+            SELECT lower(span) AS start, upper(span) AS stop
+              FROM unnest((
+                   SELECT range_agg(tstzrange(recorded_from, recorded_to))
+                     FROM watcher_runs
+                    WHERE repo = $1 AND recorded_to > $2 AND recorded_from < $3
+                   ) * tstzmultirange(tstzrange($2, $3))) AS span
+             ORDER BY 1
+            """,
+            repo,
+            since,
+            until,
+        )
+        return [(row["start"], row["stop"]) for row in rows]
 
     async def list_recent(
         self, limit: int = 50, repo: str | None = None, repos: Sequence[str] | None = None

@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import structlog
@@ -115,6 +115,21 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
 #: Held lines a verdict names by id; the rest are counted (``held_lines``).
 _HELD_IDS_KEPT = 50
 
+#: ``(repo=, since=, until=) -> spans``: the time a stack's watcher wrote to the signature memory (#841).
+RecordedSpans = Callable[..., Awaitable[Sequence[tuple[datetime, datetime]]]]
+
+
+def recorded_within(spans: Sequence[tuple[datetime, datetime]], since: datetime, until: datetime) -> timedelta:
+    """How much of ``since`` to ``until`` the spans cover, each span counted once however they overlap."""
+    total = timedelta(0)
+    reached = since
+    for start, stop in sorted(spans):
+        start, stop = max(start, reached), min(stop, until)
+        if stop > start:
+            total += stop - start
+            reached = stop
+    return total
+
 
 def _anchor(case: dict[str, Any]) -> datetime | None:
     """The deploy a case is judged from.
@@ -183,6 +198,7 @@ class ConfirmHealedSweep:
         metrics: Any = None,
         clock: Callable[[], datetime] | None = None,
         signature_masks: Callable[[str], Awaitable[Any]] | None = None,
+        recorded_spans: RecordedSpans | None = None,
     ) -> None:
         self._repo = cases_repo
         self._cases = cases_service
@@ -194,6 +210,11 @@ class ConfirmHealedSweep:
         # (#172). The watcher made the lines' templates with them, so a case's template is matched to them with
         # them too; without a reader (a test) there are none.
         self._signature_masks = signature_masks
+        # #841: ``(repo=, since=, until=) -> spans``, the time each stack's watcher wrote to the signature memory
+        # (``WatcherRunsRepository.recorded_spans``). A case's silence counts only over that time: the memory runs
+        # behind the clock by up to a tick, and has gaps. Without a reader (a test) all the time since the deploy
+        # counts, as before.
+        self._recorded_spans = recorded_spans
         # When a case is judged: the wall clock, or a test's fixed instant, so
         # a window is measured from the same now the test's times are.
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -231,10 +252,11 @@ class ConfirmHealedSweep:
             return tally
 
         stacks = await self._read_stack_lines(cases)
+        recorded = await self._read_recorded(cases)
         for case in cases:
             tally["checked"] += 1
             try:
-                outcome = await self._judge_case(case, stacks)
+                outcome = await self._judge_case(case, stacks, recorded)
             except Exception:
                 # One bad case must not cost the rest of the sweep its pass.
                 logger.warning("confirm_healed_case_failed", case_id=case.get("id"), exc_info=True)
@@ -325,6 +347,32 @@ class ConfirmHealedSweep:
             stacks[repo] = _StackLines(masks, list(lines))
         return stacks
 
+    async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, list[tuple[datetime, datetime]] | None]:
+        """Each stack's recorded time since the earliest deploy among its cases that carry a signature id, read once.
+
+        A stack whose recorded time cannot be read maps to None, and its cases
+        wait for the next sweep: read as all observed, a case whose window the
+        watcher has not recorded would be judged on time nobody looked at.
+        Empty when there is no reader.
+        """
+        if self._recorded_spans is None:
+            return {}
+        since: dict[str, datetime] = {}
+        for case in cases:
+            anchor = _anchor(case)
+            if case.get("signature_id") and anchor is not None:
+                repo = str(case.get("repo") or "")
+                since[repo] = min(anchor, since.get(repo, anchor))
+        now = self._clock()
+        found: dict[str, list[tuple[datetime, datetime]] | None] = {}
+        for repo, earliest in since.items():
+            try:
+                found[repo] = list(await self._recorded_spans(repo=repo, since=earliest, until=now))
+            except Exception:
+                logger.warning("confirm_healed_recorded_time_unreadable", repo=repo or None, exc_info=True)
+                found[repo] = None
+        return found
+
     async def _read_masks(self, repo: str) -> SignatureMasks:
         """The stack's own signature masks (#172), compiled, as the watcher reads them: none when it has no row.
 
@@ -341,11 +389,24 @@ class ConfirmHealedSweep:
             logger.warning("confirm_healed_signature_masks_unusable", repo=repo or None, exc_info=True)
             return ()
 
-    async def _judge_case(self, case: dict[str, Any], stacks: dict[str, _StackLines | None]) -> str:
+    async def _judge_case(
+        self,
+        case: dict[str, Any],
+        stacks: dict[str, _StackLines | None],
+        recorded: dict[str, list[tuple[datetime, datetime]] | None] | None = None,
+    ) -> str:
         case_id = str(case["id"])
         deployed_at = _anchor(case)
         if deployed_at is None:
             return "too_early"
+        now = self._clock()
+        observed: timedelta | None = None
+        if self._recorded_spans is not None and case.get("signature_id"):
+            spans = (recorded or {}).get(str(case.get("repo") or ""))
+            if spans is None:
+                # Its stack's recorded time could not be read this sweep (logged once for the stack).
+                return "too_early"
+            observed = recorded_within(spans, deployed_at, now)
 
         signature_id = case.get("signature_id")
         repo = case.get("repo")
@@ -383,8 +444,9 @@ class ConfirmHealedSweep:
         settled = _settled(case, stack.masks if stack is not None else ())
         plan = plan_verification(
             deployed_at=deployed_at,
-            now=self._clock(),
+            now=now,
             prior_rate_per_hour=prior_rate,
+            observed=observed,
         )
         # A case with no signature can never be counted, so waiting out a
         # seven-day window would only delay the same answer. Say so now.
@@ -477,7 +539,8 @@ class ConfirmHealedSweep:
         body = (
             f"**{heading}** — {judgement.summary}\n\n"
             f"Checked {_evidence_minutes(judgement.evidence, 'elapsed_s')} minutes after the deploy"
-            f" ({case.get('deploy_sha') or 'unknown sha'}), against a window of"
+            f" ({case.get('deploy_sha') or 'unknown sha'}), {_evidence_minutes(judgement.evidence, 'observed_s')}"
+            " of them recorded by the watcher, against a window of"
             f" {_evidence_minutes(judgement.evidence, 'window_s')} minutes sized to the signature's"
             f" own prior rate.\n\n"
             + (

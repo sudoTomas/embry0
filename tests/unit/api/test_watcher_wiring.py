@@ -126,6 +126,16 @@ def test_confirm_healed_reads_each_stack_s_masks() -> None:
     )
 
 
+def test_confirm_healed_counts_only_the_time_the_watcher_recorded() -> None:
+    """#841: the sweep reads a case's silence from the signature memory, which runs behind the clock by up to a
+    tick and has gaps. Built without the watcher's recorded time, it counts every minute since the deploy as
+    observed, and a case whose line fires in time no tick has recorded yet reads as healed."""
+    passed = {kw.arg: ast.unparse(kw.value) for kw in _confirm_sweep_call().keywords if kw.arg}
+    assert passed.get("recorded_spans") == "app.state.watcher_runs_repo.recorded_spans", (
+        f"ConfirmHealedSweep must read the time each stack's watcher recorded, not {passed.get('recorded_spans')!r}"
+    )
+
+
 @pytest.mark.asyncio
 async def test_the_sweep_s_mask_reader_is_the_watcher_s_for_the_case_s_stack() -> None:
     from types import SimpleNamespace

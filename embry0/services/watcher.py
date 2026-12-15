@@ -631,6 +631,9 @@ class WatcherService:
         self._masks: SignatureMasks = _compiled_masks(
             getattr(config, "watcher_signature_masks", ()), stack=str(getattr(config, "watcher_repo", "") or "")
         )
+        # #841: where the last fetch's lines start when Loki cut it at the line cap (its oldest line), None when it
+        # did not. A cut window's older lines are never fetched, so only the time after the cut is recorded.
+        self._fetch_cut_at: datetime | None = None
         self._local_first_model = local_first_model
         self._auto_acceptor = auto_acceptor
         self._credential_resolver = credential_resolver
@@ -837,6 +840,7 @@ class WatcherService:
         into the line, so the service never lands in a signature template where
         a replica number would fragment it.
         """
+        self._fetch_cut_at = None
         params = {
             "query": self._config.watcher_logql,
             "start": str(int(start.timestamp() * 1e9)),
@@ -855,9 +859,11 @@ class WatcherService:
 
         entries: list[tuple[str, LogEntry]] = []  # (raw ns ts, entry)
         dropped = 0
+        fetched: list[datetime | None] = []  # every line Loki returned, noise included: where its cut fell
         for stream in (body.get("data") or {}).get("result") or []:
             container = (stream.get("stream") or {}).get("container_name", "?")
             for ts, line in stream.get("values") or []:
+                fetched.append(_loki_ts(ts))
                 stripped = line.strip()
                 # #368: a DEBUG/INFO/TRACE line that matched only because its
                 # body contains the word "error" must not reach the prompt.
@@ -875,7 +881,26 @@ class WatcherService:
         # Sort on the RAW nanosecond string, as before: it sorts identically to
         # the parsed value and cannot be thrown off by an unparseable stamp.
         entries.sort(key=lambda e: e[0], reverse=True)
+        # #841: Loki returns the newest ``limit`` lines of the window, so a full answer leaves out its oldest lines,
+        # and the next window starts where this one ends: they are never fetched. A stamp that cannot be read
+        # cannot place the cut, so then nothing of the window counts as recorded.
+        if len(fetched) >= self._config.watcher_max_log_lines:
+            self._fetch_cut_at = end if any(at is None for at in fetched) else min(at for at in fetched if at)
         return [entry for _, entry in entries[: self._config.watcher_max_log_lines]]
+
+    def _recorded_from(self, entries: Sequence[LogEntry], window_start: datetime, window_end: datetime) -> datetime:
+        """Where this window's lines are all in hand (#841): its start, or where Loki cut it at the line cap.
+
+        The fetch notes the cut (:attr:`_fetch_cut_at`). A window of as many
+        lines as the cap whose fetch noted none (a source other than Loki) is
+        read as cut at its oldest line, and one with a line it cannot place in
+        time as holding nothing: ``window_end``, an empty span.
+        """
+        cut = self._fetch_cut_at
+        if cut is None and len(entries) >= self._config.watcher_max_log_lines:
+            stamps = [entry.timestamp for entry in entries]
+            cut = window_end if any(at is None for at in stamps) else min(at for at in stamps if at is not None)
+        return window_start if cut is None else min(max(cut, window_start), window_end)
 
     # ---- log-signature clustering (#289, SH-P3.1) --------------------------
 
@@ -1138,13 +1163,15 @@ class WatcherService:
         *,
         window_start: datetime,
         masks: SignatureMasks,
-    ) -> tuple[list[LogCluster], WindowDelta | None]:
+    ) -> tuple[list[LogCluster], WindowDelta | None, bool]:
         """Cluster the window, persist it, and classify what changed.
 
-        Returns the ranked clusters (empty when clustering is off) and the
+        Returns the ranked clusters (empty when clustering is off), the
         per-signature delta (``None`` when there is no durable memory to
-        compare against). The caller decides whether the clusters reach the
-        prompt and whether the delta decides anything.
+        compare against), and whether the window's lines are now all in the
+        signature memory (#841): false when clustering is off, there is no
+        memory, or clustering or the write failed. The caller decides whether
+        the clusters reach the prompt and whether the delta decides anything.
 
         Every failure here is swallowed: clustering is an observation, and a
         broken observation must never cost a tick its analysis — the one paid
@@ -1152,18 +1179,22 @@ class WatcherService:
         rather than refusing to work. ``masks`` are the stack's own
         (:meth:`_read_signature_masks`).
         """
-        if self._clustering_mode() == "off" or not entries:
-            return [], None
+        if self._clustering_mode() == "off":
+            return [], None, False
+        if not entries:
+            # Nothing logged: the memory holds the whole window, as far as there is one.
+            return [], None, self._signatures is not None
         try:
             clusters = cluster_entries(entries, masks=masks)
         except Exception:
             logger.warning("log_clustering_failed", exc_info=True)
-            return [], None
+            return [], None, False
 
         stats = cluster_stats(clusters)
         repo = self._repo or None
         new_ids: set[str] = set()
         delta: WindowDelta | None = None
+        recorded = False
         if self._signatures is not None:
             try:
                 # Ask BEFORE writing, or this window's own insert makes every
@@ -1197,6 +1228,7 @@ class WatcherService:
                     await self._signatures.record_window(
                         cluster_entries(fresh, masks=masks), repo=repo, observed_at=window_start
                     )
+                recorded = True
             except Exception:
                 logger.warning("log_signatures_persist_failed", exc_info=True)
                 delta = None
@@ -1219,7 +1251,7 @@ class WatcherService:
             top_count=top.count if top else 0,
             top_share=round(top.count / stats["lines"], 3) if top and stats["lines"] else 0.0,
         )
-        return clusters, delta
+        return clusters, delta, recorded
 
     # ---- briefing context (RAV-1106/1138/1139) ----------------------------
 
@@ -2135,7 +2167,9 @@ class WatcherService:
                 open_proposals += int(filed_deferred)
                 cap_full = open_proposals >= max_open
 
+                self._fetch_cut_at = None  # a window source other than the fetch below notes no cut
                 entries = await self._fetch_log_entries(window_start, window_end)
+                recorded_from = self._recorded_from(entries, window_start, window_end)
                 # #378 recursion guard: a stack whose logs include embry0's
                 # own sees this watcher's tick failures. They never reach the
                 # count, the signature memory or the prompt — a watcher that
@@ -2169,7 +2203,14 @@ class WatcherService:
                 # #172: the stack's own masks, read once for the tick; the
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
-                clusters, delta = await self._record_log_signatures(entries, window_start=window_start, masks=masks)
+                clusters, delta, recorded = await self._record_log_signatures(
+                    entries, window_start=window_start, masks=masks
+                )
+                if recorded and recorded_from < window_end:
+                    # #841: the time whose lines the signature memory now holds, on every row this tick writes.
+                    # Confirm-healed counts only this time as observed after a deploy.
+                    tick_fields["recorded_from"] = recorded_from
+                    tick_fields["recorded_to"] = window_end
                 # Before anything reads a case by its signature id this tick.
                 await self._rekey_held_cases(clusters, masks)
 

@@ -5487,6 +5487,24 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_leads_state_lower_repo_kind ON leads (state, lower(repo), kind);
         """,
     ),
+    (
+        170,
+        "watcher_runs.recorded_from/recorded_to: the time whose lines a tick wrote to the signature memory (#841)",
+        # #841: confirm-healed measured a case's silence from the deploy to its
+        # own clock, while the signature memory is only as fresh as the last
+        # window a tick recorded: up to an hour behind, and with gaps where a
+        # window was clamped to the look-back or cut at the line cap. A tick
+        # that writes its window's lines now says which time that covers, and
+        # confirm-healed counts only that time as observed. NULL on a tick that
+        # recorded nothing (quiet, clustering off, a failed write) and on every
+        # row older than this migration: no time before it counts as recorded.
+        """
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_from TIMESTAMPTZ;
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_to TIMESTAMPTZ;
+        CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_recorded
+            ON watcher_runs (repo, recorded_to) WHERE recorded_to IS NOT NULL;
+        """,
+    ),
 ]
 
 

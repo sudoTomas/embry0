@@ -297,6 +297,40 @@ rest counted), then the titles filed in the proposal window. The tracker's
 own list of open tickets is its most recently updated, so a draft nobody
 touched for a while is not on it.
 
+
+## What confirm-healed counts as observed
+
+Confirm-healed reads a case's silence from the signature memory
+(`log_signatures`), which a tick fills with the lines of its window. So a
+silence counts only over time a tick recorded, not over all the time since
+the deploy (#841):
+
+- **A tick says which time it recorded.** A tick that wrote its window's
+  lines to the signature memory stores that span on its run row
+  (`watcher_runs.recorded_from`, `recorded_to`): its window, or, when Loki
+  answered with as many lines as `watcher_max_log_lines` and so left out the
+  window's oldest ones, the part from its oldest returned line on. A tick that
+  recorded nothing stores no span: a quiet tick (fewer lines than
+  `watcher_min_log_lines`, read again next tick), a tick with
+  `log_clustering_mode` off, a write that failed.
+- **A case's window is recorded time.** The sweep reads each stack's spans
+  once per sweep and measures, for each case with a signature, how much of the
+  time since its deploy they cover. The window sized from the line's rate
+  must pass in that time. Until then the case waits: up to a tick behind the
+  clock, longer across a gap (a window clamped to `watcher_max_lookback_seconds`,
+  a window cut at the line cap, the watcher stopped).
+- **A case whose window is not recorded within eight days of its deploy is
+  `inconclusive`**, the longest window and a day, so a stack whose watcher
+  stopped holds no case pending for good and calls none healed. A sighting
+  since the deploy is `not_healed` whatever was recorded.
+- **The verdict says how much was recorded.** Its evidence carries
+  `observed_s` beside `elapsed_s`, and the ticket comment both.
+- **Before this change no tick stored a span,** so a case deployed before it
+  counts only the time recorded after it, and waits or reads `inconclusive`
+  rather than being judged on time that cannot be told apart from a gap.
+- **What it still cannot see:** a line Loki takes in after the tick that read
+  its window (late ingestion). The next window starts where that one ended, so
+  the line is never recorded.
 ## What the analysis job carries
 
 Since #378 an analysis job carries its stack's `repo` (before, `NULL`). That
