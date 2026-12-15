@@ -27,6 +27,9 @@ BEFORE = {
     "skip_unchanged_mode": "shadow",
     "skip_known_hours": 24,
 }
+#: Keys added to the section later, never variables: whether and how a stack learns which of its correlation-id
+#: tokens are ids (#832), and their defaults. In shadow by default, so nothing written changes no template.
+LEARNED = {"learned_ids": "shadow", "learned_ids_min_values": 3, "learned_ids_min_ticks": 3}
 #: The variable each key was before the section.
 VARIABLES = {
     "auto_accept": "WATCHER_AUTO_ACCEPT",
@@ -62,7 +65,7 @@ def _read(data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def test_nothing_written_runs_the_watcher_as_the_variables_defaults_did() -> None:
-    assert _section().defaults().model_dump(mode="json") == BEFORE, (
+    assert _section().defaults().model_dump(mode="json") == {**BEFORE, **LEARNED}, (
         "a deployment that writes nothing must auto-accept nothing, hold a clean signature 24 hours and skip an "
         "unchanged window in shadow only, as before"
     )
@@ -89,7 +92,20 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         "auto_accept_max_per_day": 5,
         "skip_unchanged_mode": "on",
         "skip_known_hours": 0,
+        **LEARNED,
     }, "each key reads as written, the severity and the mode without regard to case"
+
+
+def test_the_learned_ids_keys_read_as_an_operator_writes_them() -> None:
+    assert set(LEARNED) <= set(_section().fields), "the watcher section has no keys for learning a stack's ids (#832)"
+    text = 'watcher:\n  learned_ids: "ON"\n  learned_ids_min_values: 5\n  learned_ids_min_ticks: 1\n'
+    stored = check(CATALOG, load_yaml(text), stored={}).data
+    read = _read(stored) or {}
+    assert {key: read.get(key) for key in LEARNED} == {
+        "learned_ids": "on",
+        "learned_ids_min_values": 5,
+        "learned_ids_min_ticks": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -108,6 +124,12 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ({"skip_known_hours": 1.5}, "skip_known_hours"),
         ({"skip_unchanged_mode": "maybe"}, "skip_unchanged_mode"),
         ({"skip_unchanged_mode": True}, "skip_unchanged_mode"),  # a bare on, as YAML reads it
+        ({"learned_ids": "always"}, "learned_ids"),
+        ({"learned_ids": True}, "learned_ids"),
+        ({"learned_ids_min_values": 1}, "learned_ids_min_values"),
+        ({"learned_ids_min_values": 51}, "learned_ids_min_values"),
+        ({"learned_ids_min_ticks": 0}, "learned_ids_min_ticks"),
+        ({"learned_ids_min_ticks": 1001}, "learned_ids_min_ticks"),
     ],
 )
 def test_a_value_out_of_bounds_is_refused_naming_its_key_not_the_value(values: dict[str, Any], key: str) -> None:
@@ -134,4 +156,6 @@ def test_each_variable_no_longer_read_names_the_key_that_holds_what_it_set() -> 
     assert {key: MOVED_TO_DOCUMENTS.get(name) for key, name in VARIABLES.items()} == {
         key: f"the settings document's watcher.{key}" for key in VARIABLES
     }, "the seven WATCHER_* policy variables no longer read name the key that holds what each set"
-    assert set(VARIABLES) == set(_section().fields), "every key of the section was one of the seven variables"
+    assert set(VARIABLES) == set(_section().fields) - set(LEARNED), (
+        "every key of the section but the learned-ids ones was one of the seven variables"
+    )

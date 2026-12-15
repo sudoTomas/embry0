@@ -62,6 +62,7 @@ from embry0.services.log_levels import is_noise_line
 from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, services_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
+    LearnedIds,
     LineToday,
     LogCluster,
     LogEntry,
@@ -70,10 +71,13 @@ from embry0.services.log_signatures import (
     cluster_stats,
     compile_masks,
     format_cluster_table,
+    learned_of,
     line_today,
     normalize_line,
+    observe,
     signature_id,
     storable,
+    with_learned,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -468,6 +472,11 @@ def _fresh_entries(entries: Sequence[LogEntry], prior: dict[str, Any], masks: Si
     return fresh
 
 
+def _templates_made(entries: Sequence[LogEntry], masks: SignatureMasks) -> list[str]:
+    """The template each entry's line gets under ``masks``, in order: what a stack in shadow compares (#832)."""
+    return [normalize_line(entry.line, masks) for entry in entries]
+
+
 def _compiled_masks(stored: Any, *, stack: str) -> SignatureMasks:
     """A stack's stored signature masks, compiled; none, with a warning, when they cannot be.
 
@@ -593,6 +602,9 @@ class WatcherService:
         # in which case clustering still runs for the shadow comparison but
         # nothing is persisted and no signature can be called "new".
         signatures_repo: Any = None,
+        # #832: what the stack learned of its correlation-id tokens (``SignaturePartsRepository``). None: nothing is
+        # learned, and every token is judged by its shape, whatever the stack's ``learned_ids`` says.
+        parts_repo: Any = None,
         # Spec 2026-09-29 §3.1: the forge reads resolve through the registry;
         # None keeps the pre-registry env lookup.
         credential_resolver: Any = None,
@@ -673,6 +685,11 @@ class WatcherService:
         self._webhook_notifier = webhook_notifier
         self._patterns = patterns_repo
         self._signatures = signatures_repo
+        self._parts = parts_repo
+        # #832: the stack's learned decisions as last read, and when the latest of them was made: each tick reads
+        # only the ones made since, as a decision only moves forward.
+        self._learned: dict[str, dict[int, str]] = {}
+        self._learned_since: datetime | None = None
         self._cases = cases_repo
         self._recorder = case_recorder
         self._deploy_sync = deploy_sync
@@ -1165,7 +1182,14 @@ class WatcherService:
         missing = [each for each in wanted if each not in self._samples]
         if missing:
             self._samples.update(await self._signatures.samples_of(missing, repo=self._repo or None))
-        rules = tuple((pattern.pattern, replacement) for pattern, replacement in masks)
+        # #832: on a stack that applies what it learned, the masks carry its decisions, which read a line too.
+        learned = learned_of(masks)
+        rules = (
+            tuple((pattern.pattern, replacement) for pattern, replacement in masks),
+            None
+            if learned is None
+            else tuple(sorted((frame, tuple(sorted(places.items()))) for frame, places in learned.decisions.items())),
+        )
         if rules != self._read_under:
             self._read_today, self._read_under = {}, rules
         looked: set[str] = set()
@@ -1294,6 +1318,62 @@ class WatcherService:
         if accepted:
             logger.info("watcher_auto_accepted", stack=self._repo, accepted=accepted)
 
+    async def _learn_ids(
+        self, entries: Sequence[LogEntry], masks: SignatureMasks, settings: WatcherSettings
+    ) -> SignatureMasks:
+        """Fold this window's fresh lines into what the stack learned of its correlation-id tokens (#832), and return
+        the masks its signatures are made with this tick.
+
+        Fresh lines are those after the end of the last window the stack's
+        ticks read and recorded (#841), so a window read again (a skipped tick
+        does not move it on) is not counted twice and cannot make a part look
+        seen in more ticks than it was. ``off`` learns nothing and changes nothing.
+        ``shadow`` learns and logs how many of the window's lines its
+        decisions would give another template, applying none. ``on`` returns
+        the masks carrying the decisions, read after this window's lines were
+        folded in, so a part this window decides is decided for it too.
+        Learning is best effort: a store that cannot be read or written costs
+        no tick, and keeps the decisions last read.
+        """
+        mode = settings.learned_ids
+        if mode == "off" or self._parts is None or not entries:
+            return masks
+        try:
+            since = await self._runs.read_through(repo=self._repo)
+            seen: dict[tuple[str, int], tuple[int, set[str]]] = {}
+            for entry in entries:
+                if since is not None and entry.timestamp is not None and entry.timestamp <= since:
+                    continue
+                for frame, place, value in observe(entry.line, masks):
+                    lines, values = seen.get((frame, place), (0, set()))
+                    values.add(value)
+                    seen[(frame, place)] = (lines + 1, values)
+            await self._parts.observe(
+                seen,
+                repo=self._repo or None,
+                at=self._now(),
+                min_values=settings.learned_ids_min_values,
+                min_ticks=settings.learned_ids_min_ticks,
+            )
+            await self._read_decisions()
+        except Exception:
+            logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
+        learned = with_learned(masks, self._learned_ids())
+        if mode == "on":
+            return learned
+        now_made = _templates_made(entries, masks)
+        would_make = _templates_made(entries, learned)
+        changed = [after for before, after in zip(now_made, would_make, strict=True) if before != after]
+        logger.info(
+            "watcher_learned_ids_shadow",
+            stack=self._repo,
+            lines=len(entries),
+            would_change=len(changed),
+            would_mask=sum(1 for after in changed if "<id>" in after),
+            decided_frames=len(self._learned),
+        )
+        return masks
+
     async def _read_signature_masks(self) -> SignatureMasks:
         """The stack's own signature masks for this tick (#172), read from its row.
 
@@ -1313,15 +1393,40 @@ class WatcherService:
             self._masks = _compiled_masks(stored, stack=self._repo)
         return self._masks
 
-    async def _quiet_sightings(self, entries: Sequence[LogEntry], window_end: datetime) -> list[QuietSighting]:
+    async def _learned_masks(self, masks: SignatureMasks, settings: WatcherSettings) -> SignatureMasks:
+        """The stack's masks carrying what it learned of its correlation-id tokens (#832), on a stack that applies it
+        (``on``); as they are otherwise. Reads the decisions made since the last read, learning nothing: a quiet
+        window is read again, so its lines are not fresh. Best effort, as learning is."""
+        if settings.learned_ids != "on" or self._parts is None:
+            return masks
+        try:
+            await self._read_decisions()
+        except Exception:
+            logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
+        return with_learned(masks, self._learned_ids())
+
+    async def _read_decisions(self) -> None:
+        """Fold in the decisions the stack's store made since the last read (#832)."""
+        assert self._parts is not None
+        found, self._learned_since = await self._parts.decisions(repo=self._repo or None, since=self._learned_since)
+        for frame, places in found.items():
+            self._learned.setdefault(frame, {}).update(places)
+
+    def _learned_ids(self) -> LearnedIds:
+        return LearnedIds({frame: dict(places) for frame, places in self._learned.items()})
+
+    async def _quiet_sightings(
+        self, entries: Sequence[LogEntry], window_end: datetime, settings: WatcherSettings
+    ) -> list[QuietSighting]:
         """A quiet window's signatures, each at its last line (#841): what it fetched and will not write.
 
-        Made with the stack's masks, as the memory would have them. A line
-        whose time cannot be read is taken as seen at the window's end, the
-        latest it can be. Clustering that fails keeps nothing, as it records
-        nothing for a window that fills.
+        Made with the stack's masks, and on a stack that applies them the ids
+        it learned (#832), as the memory would have them. A line whose time
+        cannot be read is taken as seen at the window's end, the latest it can
+        be. Clustering that fails keeps nothing, as it records nothing for a
+        window that fills.
         """
-        masks = await self._read_signature_masks()
+        masks = await self._learned_masks(await self._read_signature_masks(), settings)
         try:
             clusters = cluster_entries(entries, masks=masks)
         except Exception:
@@ -2389,7 +2494,7 @@ class WatcherService:
                         # look-back unwritten. Its signatures are kept apart from the memory, so confirm-healed
                         # sees a case's line that fired in it, while the time around it is claimed as live. Lines
                         # it could not turn into signatures are lines it cannot keep: the run says so.
-                        sightings = await self._quiet_sightings(entries, window_end)
+                        sightings = await self._quiet_sightings(entries, window_end, settings)
                         tick_fields["quiet_sightings"] = sightings
                         tick_fields["lines_unrecorded"] = not sightings
                     return await record("skipped_quiet", log_lines=len(lines))
@@ -2412,6 +2517,9 @@ class WatcherService:
                 # #172: the stack's own masks, read once for the tick; the
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
+                # #832: learn from this window's fresh lines; on a stack that applies what it learned, every signature
+                # this tick makes carries the decisions with its masks.
+                masks = await self._learn_ids(entries, masks, settings)
                 clusters, delta, recorded = await self._record_log_signatures(
                     entries, window_start=window_start, masks=masks, recorded_from=recorded_from, window_end=window_end
                 )

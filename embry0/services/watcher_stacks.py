@@ -93,6 +93,9 @@ DEPLOYMENT_SETTINGS: frozenset[str] = frozenset(
         "auto_accept_max_per_day",
         "skip_known_hours",
         "skip_unchanged_mode",
+        "learned_ids",
+        "learned_ids_min_values",
+        "learned_ids_min_ticks",
     }
 )
 

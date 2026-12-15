@@ -372,6 +372,47 @@ own list of open tickets is its most recently updated, so a draft nobody
 touched for a while is not on it.
 
 
+## Learned ids
+
+The correlation-id mask judges a `<name>-<part>-<part>` token by its
+characters. Some generated ids read as names to it (a random part beside a
+word, `payment-intent-w02707bq`), so each occurrence is a signature of its
+own, and some twin names read as one id (`node-c5xlarge-useast1a` and
+`node-m5xlarge-uswest2b`), so two problems share a signature. A stack can
+learn instead which of those tokens vary between lines that are otherwise
+the same (#832):
+
+- **What it reads.** For each fresh line of a tick (one after the end of
+  the last window the stack's ticks read and recorded, so a window read
+  again is not counted again), its frame: the line under the stack's masks and the built-in
+  rules, with each correlation-id token left out. For each token, its place
+  in the frame and a hash of its value; never the value
+  (`signature_parts`, migration 174).
+- **What it decides.** A place that shows `learned_ids_min_values` (3)
+  distinct values is an id: its token is written `<name>-<id>` whatever its
+  characters. One seen in `learned_ids_min_ticks` (3) ticks with fewer is a
+  name: kept whole. A name that later shows enough values becomes an id; an
+  id stays one. A token with no decision is judged by its characters, as
+  before, so a line seen once is templated exactly as it was.
+- **`learned_ids`**, a key of the watcher section that a stack may set in its
+  own row, like every key of that section: `off` learns nothing; `shadow`,
+  the default, learns and logs each tick how many lines its decisions would
+  give another template (`watcher_learned_ids_shadow`, with `would_change`
+  and `would_mask`), applying none; `on` applies them in every signature the
+  stack's lines make: clustering, the signature memory, the attribution of a
+  finding, the move of a case, and the confirm-healed sweep.
+- **What turning it on does to open cases.** A token learned to be an id
+  folds into the `<name>-<id>` its other values already had, so the line
+  lands on a signature that exists, and an open case on the escaped template
+  moves to it as on any mask added. Twins learned to be names split: the
+  case's own raw line, read under the decisions, moves the case to its twin's
+  line (see *A case's line today* above), and the other twin's line is a
+  similar line, so the case is not read as healed while either fires. Each
+  split line is new to the signature memory, so one analysis is paid for it.
+- **Lines longer than a template** (320 characters) may get a frame their
+  stored template does not have; a decision does not reach those stored
+  templates, and the case's raw line is what follows them.
+
 ## What confirm-healed counts as observed
 
 Confirm-healed reads a case's silence from the signature memory

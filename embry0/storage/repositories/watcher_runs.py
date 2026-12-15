@@ -280,6 +280,16 @@ class WatcherRunsRepository:
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
 
+    async def read_through(self, *, repo: str | None) -> datetime | None:
+        """The end of the latest window a tick of this stack read and recorded (#841): a line a later window holds
+        beyond it is new. The window's end, not its recorded span's: the span stops short of it (the margin for
+        lines that reach Loki late), while the tick read every line up to it."""
+        row = await self._db.fetchrow(
+            "SELECT MAX(window_end) AS through FROM watcher_runs WHERE repo = $1 AND recorded_to IS NOT NULL",
+            repo or "",
+        )
+        return row["through"] if row else None
+
     async def _insert_many(self, statement: str, rows: list[tuple[Any, ...]]) -> None:
         """All of ``rows`` or none, apart from the run row they belong to."""
         async with self._db.transaction() as conn:

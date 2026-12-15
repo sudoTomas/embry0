@@ -5629,6 +5629,35 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_log_signatures_repo_outline ON log_signatures (repo, outline, last_seen_at);
         """,
     ),
+    (
+        174,
+        "signature_parts: what each stack learned of whether a correlation-id token is an id or a name (#832)",
+        # #832: the correlation-id rule told an id from a name by its
+        # characters alone, which escaped some generated ids and folded some
+        # twin names. A stack now learns from its own lines: for each frame (a
+        # line with its correlation-id tokens left out) and each token's place
+        # in it, how many lines and ticks showed it and up to K hashes of its
+        # values, never a value itself. K distinct values make it an id; enough
+        # ticks with fewer, a name. A decision only moves forward (none, name,
+        # id). Empty at first, so no template changes when this lands.
+        """
+        CREATE TABLE IF NOT EXISTS signature_parts (
+            repo          TEXT NOT NULL DEFAULT '',
+            frame_id      TEXT NOT NULL,
+            part          INTEGER NOT NULL,
+            lines         BIGINT NOT NULL DEFAULT 0,
+            ticks         INTEGER NOT NULL DEFAULT 0,
+            value_ids     TEXT[] NOT NULL DEFAULT '{}',
+            decision      TEXT CHECK (decision IN ('variable', 'name')),
+            first_seen_at TIMESTAMPTZ NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            decided_at    TIMESTAMPTZ,
+            PRIMARY KEY (repo, frame_id, part)
+        );
+        CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_decided
+            ON signature_parts (repo, decided_at) WHERE decision IS NOT NULL;
+        """,
+    ),
 ]
 
 
