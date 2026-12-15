@@ -263,6 +263,66 @@ def test_a_row_shorter_than_its_header_is_kept_with_its_missing_cells_empty() ->
     )
 
 
+LEDGER_GRADES_WITH_NOTES = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Admin route skips auth | api/admin.py:12 | Break - any user can delete | Add the guard (small) |
+| K-02 | Export skips the role check | api/export.py:8 | **Break** — confirmed | Check the role (small) |
+| K-03 | A label is misspelt | ui/label.tsx:3 | hairline - cosmetic | Fix the label (small) |
+| K-04 | Upload trusts its size header | api/upload.py:40 | Break. | Measure it (small) |
+| K-05 | Reset link never expires | api/reset.py:9 | __Break__ | Expire it (small) |
+| K-06 | Retry loop never ends | jobs/retry.py:7 | Break(likely) | Cap it (small) |
+| K-07 | Root shell visible | ps aux | grep sshd at deploy/run.sh:4 | Fracture: on every host | Drop it (small) |
+| K-08 | A cache key ignores the user | api/cache.py:5 | hairline | Break: key it by user (small) |
+"""
+
+
+def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
+    """Review of #802: a grade cell with a note outside brackets lost its grade (medium where main had high), and
+    ``Break.``, ``__Break__`` and ``Break(likely)`` were medium. A cell starting with a grade word and a note after a
+    dash, colon or comma is a grade, in reach of the grade column only, so a seal starting "Break:" never is."""
+    severity = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", LEDGER_GRADES_WITH_NOTES)}
+    assert severity == {
+        "Admin route skips auth": "high",
+        "Export skips the role check": "high",
+        "A label is misspelt": "low",
+        "Upload trusts its size header": "high",
+        "Reset link never expires": "high",
+        "Retry loop never ends": "high",
+        "Root shell visible": "medium",
+        "A cache key ignores the user": "low",
+    }, f"a grade with a note after it, bold or with a stop keeps its grade: {severity}"
+    rows = {row["id"]: row for row in parse_ledger(LEDGER_GRADES_WITH_NOTES)}
+    assert rows["K-07"]["evidence"] == "ps aux | grep sshd at deploy/run.sh:4", rows["K-07"]
+    assert rows["K-08"]["seal"] == "Break: key it by user (small)", rows["K-08"]
+
+
+def test_a_seal_starting_like_a_grade_never_becomes_the_grade() -> None:
+    """A grade with a note is looked for only where the grade column can be, leaving the seal its cell; where two
+    cells could be it, the grade column's own is the grade."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A cache key ignores the user | api/cache.py:5 | maybe | Break: key it by user (small) |
+| K-02 | Admin route skips auth | api/admin.py:12 | Break - any user | Break: add the guard (small) | a note |
+"""
+    read = {row["id"]: (row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("", "Break: key it by user (small)"),
+        "K-02": ("Break - any user", "Break: add the guard (small)"),
+    }, f"the seal keeps its cell and the grade column's note-carrying grade is the grade: {read}"
+    severity = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert severity == {"A cache key ignores the user": "medium", "Admin route skips auth": "high"}, severity
+
+
+def test_a_header_in_bold_is_still_the_ledger_s_header() -> None:
+    ledger = """| ID | **Crack** | Evidence | **Grade** | __Seal__ |
+|---|---|---|---|---|
+| K-01 | A failed upload is reported as saved | api/upload.py:40 | fracture | Return the error (small) |
+"""
+    assert [(r["crack"], r["grade"], r["seal"]) for r in parse_ledger(ledger)] == [
+        ("A failed upload is reported as saved", "fracture", "Return the error (small)")
+    ], "a bold header names the same columns"
+
+
 def test_a_row_closed_with_two_pipes_is_read_as_github_reads_it() -> None:
     """GitHub leaves out an empty cell past the last column: a row ending in || is an ordinary row."""
     rows = parse_ledger(
