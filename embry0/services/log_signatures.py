@@ -525,7 +525,7 @@ class EarlierTemplate:
     @classmethod
     def of(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate:
         """``stored`` under today's rules, whether or not they change it: what confirm-healed asks which of today's
-        lines a case holds, so that none of them seen since its deploy reads as healed."""
+        lines a case holds, so that a sighting of any of them since its deploy reads as not healed."""
         head = None
         if stored.endswith(_CUT):
             head = normalize_line(_without_cut_token(stored[: -len(_CUT)]), masks)
@@ -567,6 +567,20 @@ class EarlierTemplate:
             return _opens(self.head, template)
         shorter, longer = sorted((self.head, new_head), key=len)
         return _opens(shorter, longer)
+
+    @property
+    def opening(self) -> str | None:
+        """What every template this one holds opens with, ``again`` aside: the first :data:`CUT_HEAD_MIN_CHARS`
+        characters of its head; None when it holds ``again`` alone.
+
+        Whichever head decides a match is at least that long and opens the
+        template it holds, and the other head opens with it (:meth:`holds`), so
+        a store can narrow its rows to ``again`` and this opening, all of
+        them, and leave the decision to :meth:`holds`.
+        """
+        if self.head is None or len(self.head) < CUT_HEAD_MIN_CHARS:
+            return None
+        return self.head[:CUT_HEAD_MIN_CHARS]
 
 
 def _opens(head: str, text: str) -> bool:

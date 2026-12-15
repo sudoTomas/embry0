@@ -259,18 +259,29 @@ failed for record <record>: upstream timeout`.
   today's masks change is re-keyed, and only to the one line it fits among
   those logged in the last 30 days, when that line is in the window and its
   own line is not among them: a template that fits two lines stays where it
-  is, however the windows that follow fall. A closed case keeps its id, and
-  a regression of its line is still linked to it by its template. The same
-  holds when a built-in mask is added.
-- **Confirm-healed never reads silence it cannot trust as healed.** Any
-  sighting since the deploy is `not_healed`: under the case's id, under an id
-  it had before a re-key, or under a line its template fits (the lines of a
-  case left where it was). A case whose id today's masks no longer give its
-  line, and that nothing fits since the deploy, is `inconclusive`. A
-  re-keyed case's rate counts its earlier ids only where they have a span of
-  their own (a per-request id seen once has none), and a history shorter
-  than an hour gives no rate: the window is then the longest, not a
-  burst's.
+  is, however the windows that follow fall. The database matches the
+  template against all of those days' lines, however many others the stack
+  logged, and only on a tick whose window shows one of the case's lines. A
+  closed case keeps its id, and a regression of its line is still linked to
+  it by its template. The same holds when a built-in mask is added.
+- **What confirm-healed reads for a watcher case.** Any sighting since the
+  deploy is `not_healed`: under the case's id, under an id it had before a
+  re-key, or under a line that one of its templates fits, the one it has or
+  one it had before a move, matched with the stack's own masks as the
+  watcher made the lines. So a case left where it was because its template
+  fits two lines, or moved to one of two when the other was older than the
+  watcher's 30 days, is not healed while the other fires. A case whose id
+  today's rules (the stack's masks among them) no longer give its line, and
+  that no line it fits shows since the deploy, is `inconclusive`. A
+  re-keyed case's rate counts every id it had, a per-request id seen once
+  included, so a line that fires weekly stays as rare as it is; with no row
+  for any id it had before the move, it has no rate and the window is the
+  longest. A stack whose masks or lines cannot be read waits for the next
+  sweep. The sweep reads each stack's lines once, without their samples.
+  What it cannot see: a line that changed in a way none of the case's
+  templates fits (an id the rules leave unmasked, such as a pod name a
+  deploy renames, makes it another line, #833), so that case's silence can
+  still read as healed once its window has passed.
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

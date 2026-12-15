@@ -974,21 +974,34 @@ class WatcherService:
         :data:`_REKEY_MEMORY_DAYS` days, that line is in this window, and its
         own line is not among them: a template that fits two lines stays put
         however the windows that follow fall, so none of them can flip it.
+        The memory is read only for a case one of whose lines this window
+        shows, and the database matches it (``lines_like``), so it is every
+        such line of those days, however many others the stack logged.
         Best effort: a ledger that cannot be read or written costs no tick.
         """
         if not clusters or not self._ledger_on():
             return
         try:
-            candidates = _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+            window = {cluster.signature_id: cluster.template for cluster in clusters}
+            candidates = [
+                (case, earlier)
+                for case, earlier in _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+                # A case none of whose lines this window shows cannot move this tick: nothing is read for it.
+                if any(earlier.holds(template) for template in window.values())
+            ]
             if not candidates:
                 return
-            window = {cluster.signature_id: cluster.template for cluster in clusters}
             # The lines of late, not this window's alone: a case whose template fits two lines must not follow
             # whichever of them a window happens to show (the watcher's memory of them is log_signatures).
             lines = dict(window)
             if self._signatures is not None:
                 since = self._now() - timedelta(days=_REKEY_MEMORY_DAYS)
-                for row in await self._signatures.seen_since(since, repo=self._repo or None):
+                for row in await self._signatures.lines_like(
+                    templates=[earlier.again for _, earlier in candidates],
+                    openings=[opening for _, earlier in candidates if (opening := earlier.opening) is not None],
+                    since=since,
+                    repo=self._repo or None,
+                ):
                     lines.setdefault(row.signature_id, row.template)
             for case, earlier in candidates:
                 holding = sorted(signature for signature, template in lines.items() if earlier.holds(template))

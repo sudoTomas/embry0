@@ -704,6 +704,21 @@ def _watcher_signature_masks(app: FastAPI, repo: str) -> Any:
     return read
 
 
+def _stack_signature_masks(app: FastAPI) -> Any:
+    """``(repo) -> masks``: :func:`_watcher_signature_masks` for any stack, by its repo.
+
+    The confirm-healed sweep judges the cases of every stack, and matches a
+    case's template against the lines its watcher recorded: with the masks
+    the watcher made them with, or a line they fold reads as silent.
+    """
+
+    async def read(repo: str) -> list[dict[str, str]] | None:
+        result: list[dict[str, str]] | None = await _watcher_signature_masks(app, repo)()
+        return result
+
+    return read
+
+
 def _watcher_slop_policy(app: FastAPI, repo: str) -> Any:
     """``() -> policy``: the settings document's ``slop_policy`` as the stack's repository reads it now (#169).
 
@@ -2493,6 +2508,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             config=config,
             commenter=linear_commenter(linear_sync, team_id) if linear_sync is not None and team_id else None,
             metrics=loop_metrics,
+            signature_masks=_stack_signature_masks(app),
         )
         if app.state.confirm_healed.enabled:
             confirm_task = asyncio.create_task(app.state.confirm_healed.start())

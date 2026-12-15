@@ -73,6 +73,19 @@ class SignatureRow:
         return self.first_seen_at >= since
 
 
+@dataclass(frozen=True)
+class SignatureLine:
+    """A stored signature's id, template, times and counts, without its samples and services
+    (:meth:`LogSignaturesRepository.lines_like`)."""
+
+    signature_id: str
+    template: str
+    first_seen_at: datetime
+    last_seen_at: datetime
+    occurrence_count: int
+    last_window_count: int
+
+
 class LogSignaturesRepository:
     """Upsert/read operations for the ``log_signatures`` table."""
 
@@ -212,20 +225,52 @@ class LogSignaturesRepository:
         )
         return _row(row) if row else None
 
-    async def seen_since(self, since: datetime, *, repo: str | None = None, limit: int = 5000) -> list[SignatureRow]:
-        """The signatures this repo logged at or after ``since``, the most recently seen first, at most ``limit``.
+    async def lines_like(
+        self,
+        *,
+        templates: Sequence[str],
+        openings: Sequence[str],
+        since: datetime,
+        repo: str | None = None,
+    ) -> list[SignatureLine]:
+        """Every signature this repo logged at or after ``since`` whose template is one of ``templates`` or opens with
+        one of ``openings``, the most recently seen first.
 
-        What the watcher reads to tell whether a case's template fits one line
-        of late or several, and confirm-healed to tell whether a line a case's
-        template fits was seen since its deploy.
+        The database does the matching, so the answer is whole however many
+        other lines the repo logged: what the watcher reads to tell whether a
+        case's template fits one line of late or several, and confirm-healed
+        to tell whether a line a case's template fits was seen since its
+        deploy (:attr:`~embry0.services.log_signatures.EarlierTemplate.opening`
+        says what to ask for). Ids, templates, times and counts only: the
+        samples are most of a row, and neither reader looks at them.
         """
+        if not templates and not openings:
+            return []
         rows = await self._db.fetch(
-            "SELECT * FROM log_signatures WHERE repo = $1 AND last_seen_at >= $2 ORDER BY last_seen_at DESC LIMIT $3",
+            """
+            SELECT signature_id, template, first_seen_at, last_seen_at, occurrence_count, last_window_count
+              FROM log_signatures
+             WHERE repo = $1 AND last_seen_at >= $2
+               AND (template = ANY($3::text[])
+                    OR EXISTS (SELECT 1 FROM unnest($4::text[]) AS o(opening) WHERE starts_with(template, o.opening)))
+             ORDER BY last_seen_at DESC, signature_id
+            """,
             repo or "",
             since,
-            limit,
+            list(dict.fromkeys(templates)),
+            list(dict.fromkeys(openings)),
         )
-        return [_row(r) for r in rows]
+        return [
+            SignatureLine(
+                signature_id=r["signature_id"],
+                template=r["template"],
+                first_seen_at=r["first_seen_at"],
+                last_seen_at=r["last_seen_at"],
+                occurrence_count=int(r["occurrence_count"]),
+                last_window_count=int(r["last_window_count"]),
+            )
+            for r in rows
+        ]
 
     async def known_ids(self, signature_ids: Sequence[str], *, repo: str | None = None) -> set[str]:
         """Which of these signatures has this repo seen before?

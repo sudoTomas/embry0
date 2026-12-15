@@ -773,8 +773,10 @@ class HealingCaseService:
         the old id gone quiet as healed. The watcher calls this when a window's
         template is the case's stored one under today's rules
         (:func:`~embry0.services.log_signatures.same_signature`). The case's
-        stage does not move; the history row keeps the id it had
-        (``from_signature_id``). A closed case is frozen and keeps its id.
+        stage does not move; the history row keeps the id and the template it
+        had (``from_signature_id``, ``from_signature``), which confirm-healed
+        reads the case's earlier lines by. A closed case is frozen and keeps
+        its id.
         """
         if len(signature) > MAX_SIGNATURE:
             raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
@@ -789,7 +791,7 @@ class HealingCaseService:
                 CaseEvent.SIGNATURE_REKEYED,
                 {"signature_id": signature_id, "signature": signature},
                 at,
-                detail={"from_signature_id": case.row["signature_id"]},
+                detail={"from_signature_id": case.row["signature_id"], "from_signature": case.row["signature"]},
                 delivery=delivery,
             )
 

@@ -152,6 +152,13 @@ _REKEYED_FROM = (
     " FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
     " AND e.detail ->> 'from_signature_id' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
 )
+# The templates a case was keyed on before a move, each once, oldest first: confirm-healed reads the lines they fit
+# too, so a move to the wrong one of two lines cannot leave the other one's sightings unread.
+_REKEYED_SIGNATURES = (
+    "ARRAY(SELECT f.signature FROM (SELECT e.detail ->> 'from_signature' AS signature, MIN(e.id) AS first"
+    " FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
+    " AND e.detail ->> 'from_signature' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
+)
 
 # A watcher finding a human has not answered yet: _CAP_PREDICATE without its
 # age window and repo, with the stages inlined so it composes with list_page's
@@ -1027,7 +1034,8 @@ class HealingCasesRepository:
             SELECT c.id, c.repo, c.title, c.origin, c.signature_id, c.signature, c.signature_source, c.tracker, c.tracker_key,
                    c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at,
                    c.deploy_sha, c.deploy_marker_at, c.healed_verdict, c.occurrence_count,
-                   {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from
+                   {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from,
+                   {_REKEYED_SIGNATURES} AS rekeyed_signatures
               FROM healing_cases c
              WHERE c.healed_verdict = 'pending'
                AND {_FIX_DEPLOYED}
