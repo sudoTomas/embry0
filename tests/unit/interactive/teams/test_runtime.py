@@ -4,6 +4,7 @@ construct happily without it, so it is pinned here."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -230,3 +231,182 @@ async def test_with_no_good_read_a_failing_store_is_asked_once_per_window() -> N
             raised.append(type(exc).__name__)
     assert len(reads) == 1, f"50 requests read a failing store {len(reads)} times, not once"
     assert set(raised) == {"SettingsUnavailable"}, raised
+
+
+class _Hangs:
+    """A store that answers once, then hangs (a pool with no free connection, a database that does not answer) until
+    released."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+        self.hang = False
+        self.release = asyncio.Event()
+
+    async def get(self) -> dict[str, Any]:
+        self.reads += 1
+        if self.hang:
+            await self.release.wait()
+        return dict(CONFIG)
+
+
+async def test_a_read_that_hangs_holds_up_no_request_while_a_held_read_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.3, raising=False)
+    clock = [1000.0]
+    store = _Hangs()
+    settings = runtime.CachedSettings(store, clock=lambda: clock[0])
+    assert await settings.get("teams_app_id") == botframework.APP_ID
+    store.hang = True
+    clock[0] += 10  # a read is due; the held one is 10 s old, well within five minutes
+    reading = asyncio.ensure_future(settings.get("teams_app_id"))
+    await asyncio.sleep(0.01)
+    try:
+        others = await asyncio.wait_for(asyncio.gather(*(settings.get("teams_app_id") for _ in range(50))), 0.15)
+    except TimeoutError:
+        others = []
+    assert others == [botframework.APP_ID] * 50, "requests arriving during a hanging read are served the held read"
+    try:
+        first = await asyncio.wait_for(reading, 2.0)
+    except TimeoutError:
+        first = "still waiting after 2 s"
+    assert first == botframework.APP_ID, f"the request that started the read is answered when it times out: {first}"
+    assert store.reads == 2, f"one read hung, and no request started another: {store.reads}"
+    store.release.set()
+
+
+async def test_a_read_that_hangs_with_nothing_held_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.3, raising=False)
+    store = _Hangs()
+    store.hang = True
+    settings = runtime.CachedSettings(store, clock=lambda: 1000.0)
+
+    async def outcome() -> str:
+        try:
+            return await settings.get("teams_app_id")
+        except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+            return type(exc).__name__
+
+    try:
+        results = await asyncio.wait_for(asyncio.gather(*(outcome() for _ in range(20))), 2.0)
+    except TimeoutError:
+        results = ["still waiting after 2 s"]
+    assert results == ["SettingsUnavailable"] * 20, f"a hanging read with nothing held: {sorted(set(results))}"
+    assert store.reads == 1, f"20 requests started {store.reads} reads of a hanging store"
+    store.release.set()
+
+
+class _HangsLikeAsyncpg(_Hangs):
+    """A store whose cancellation itself waits for the server, as asyncpg's does: a cancelled query's connection goes
+    back to its pool (``Pool.release``, shielded, with no timeout) only once the server acknowledges the cancel."""
+
+    cancelled = 0
+
+    async def get(self) -> dict[str, Any]:
+        self.reads += 1
+        if self.hang:
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+            finally:
+                await asyncio.shield(self.release.wait())
+        return dict(CONFIG)
+
+
+async def _within(awaitable: Any, seconds: float) -> Any:
+    """What ``awaitable`` gives, the name of what it raises, or that it was still waiting after ``seconds``."""
+    try:
+        return await asyncio.wait_for(awaitable, seconds)
+    except TimeoutError:
+        return f"still waiting after {seconds} s"
+    except Exception as exc:  # noqa: BLE001 - what the test reads is which exception
+        return type(exc).__name__
+
+
+async def test_a_read_whose_cancellation_waits_on_the_server_holds_up_no_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request that started a hanging read is answered when it times out, though cancelling the read waits on the
+    server; past five minutes requests are refused at once; and no second read starts while that one is unfinished, so
+    at most one connection is ever stuck."""
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.3, raising=False)
+    clock = [1000.0]
+    store = _HangsLikeAsyncpg()
+    settings = runtime.CachedSettings(store, clock=lambda: clock[0])
+    assert await settings.get("teams_app_id") == botframework.APP_ID
+    store.hang = True
+    clock[0] += 10
+    try:
+        first = await _within(settings.get("teams_app_id"), 2.0)
+        assert first == botframework.APP_ID, f"the request that started the read: {first}"
+        clock[0] += 300  # the held read is past five minutes, the failure's spacing long over
+        late = await asyncio.gather(*(_within(settings.get("teams_app_id"), 2.0) for _ in range(20)))
+        assert late == ["SettingsUnavailable"] * 20, f"past five minutes, while the read is unfinished: {set(late)}"
+        assert store.reads == 2, f"a read started while the stuck one was unfinished: {store.reads} reads"
+        assert store.cancelled == 1, "the read that timed out is cancelled, not left running"
+    finally:
+        store.hang = False
+        store.release.set()  # a read left hanging would hold up the event loop's teardown
+    await asyncio.sleep(0.05)
+    assert await settings.get("teams_app_id") == botframework.APP_ID, "once it finishes, the next read runs"
+    assert store.reads == 3
+
+
+async def test_with_nothing_held_requests_wait_for_the_read_in_progress() -> None:
+    """A request arriving during a read waits for it when no read is held: it is not refused while the read that
+    would serve it is about to finish."""
+
+    class Slow:
+        reads = 0
+
+        async def get(self) -> dict[str, Any]:
+            Slow.reads += 1
+            await asyncio.sleep(0.05)
+            return dict(CONFIG)
+
+    settings = teams("runtime").CachedSettings(Slow(), clock=lambda: 1000.0)
+    results = await asyncio.gather(*(_within(settings.get("teams_app_id"), 2.0) for _ in range(20)))
+    assert results == [botframework.APP_ID] * 20, f"requests during the first read: {sorted(set(results))}"
+    assert Slow.reads == 1
+
+
+async def test_a_cancelled_read_counts_as_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read cancelled with its request is spaced like a failed one: the next request does not read at once."""
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 5.0, raising=False)
+    store = _Hangs()
+    store.hang = True
+    settings = runtime.CachedSettings(store, clock=lambda: 1000.0)
+    try:
+        for _ in range(5):
+            request = asyncio.ensure_future(settings.get("teams_app_id"))
+            await asyncio.sleep(0.02)
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await asyncio.sleep(0)
+        assert store.reads == 1, f"5 cancelled requests started {store.reads} reads within the failure spacing"
+    finally:
+        store.release.set()
+
+
+async def test_a_read_cancelled_with_its_request_is_cancelled_and_holds_back_the_next() -> None:
+    """The request that started a read is cancelled: the read is cancelled too, and while its cancellation waits on
+    the server no other read starts, however long after."""
+    clock = [1000.0]
+    store = _HangsLikeAsyncpg()
+    store.hang = True
+    settings = teams("runtime").CachedSettings(store, clock=lambda: clock[0])
+    try:
+        request = asyncio.ensure_future(settings.get("teams_app_id"))
+        await asyncio.sleep(0.02)
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        assert store.cancelled == 1, "the read is cancelled with the request that started it"
+        clock[0] += 60  # well past the failure's spacing
+        later = await _within(settings.get("teams_app_id"), 1.0)
+        assert (later, store.reads) == ("SettingsUnavailable", 1), f"while the cancelled read is unfinished: {later}"
+    finally:
+        store.release.set()

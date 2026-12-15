@@ -171,8 +171,15 @@ async def teams_messages(request: Request) -> Response:
         authenticated = await teams.verifier.authenticate(authorization)
     except Refused as refused:
         return refuse(refused.status, refused.reason)
+    body = await request.body()
     try:
-        activity: Any = json.loads(await request.body())
+        # The body may arrive long after the token was checked: its configuration and time rules are checked again,
+        # so a request is never taken on a configuration older than the cache serves, or with a token now expired.
+        authenticated = await teams.verifier.recheck(authenticated)
+    except Refused as refused:
+        return refuse(refused.status, refused.reason)
+    try:
+        activity: Any = json.loads(body)
     except (ValueError, RecursionError):
         # RecursionError: a body nested deeper than the parser's stack, as webhook_ingress.parse_webhook_body reads it.
         return refuse(400, "invalid_json")

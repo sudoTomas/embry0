@@ -532,3 +532,183 @@ async def test_a_database_outage_answers_503_without_a_read_per_request(monkeypa
         reads = Integration.reads - before
     assert codes == [503] * 50, f"50 requests in a long outage were answered {sorted(set(codes))}, not 503"
     assert reads <= 2, f"the failing store was read {reads} times for 55 requests, not once per few seconds"
+
+
+async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that hangs instead of failing, and whose cancellation waits for the server as asyncpg's does: requests
+    arriving meanwhile are answered from the held read, forged ones refused and verified ones taken, the request that
+    started the read is answered when it times out, and once the held read is past five minutes every request is
+    answered 503 at once."""
+    import asyncio
+
+    import httpx
+
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+
+    runtime = teams("runtime")
+    clock = [5000.0]
+    monkeypatch.setattr(runtime, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0])}))
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.5, raising=False)
+    release = asyncio.Event()
+
+    class Integration:
+        hang = False
+
+        async def get(self) -> dict[str, Any]:
+            if Integration.hang:
+                try:
+                    await release.wait()
+                finally:
+                    await asyncio.shield(release.wait())  # the connection goes back once the server answers
+            return {"teams_app_id": botframework.APP_ID, "teams_tenant_id": botframework.TENANT}
+
+    def microsoft(request: httpx.Request) -> httpx.Response:
+        if "openidconfiguration" in str(request.url):
+            return httpx.Response(200, json={"jwks_uri": botframework.JWKS_URI})
+        public = botframework.key("teams-key").as_dict(private=False)
+        entry = {"kty": "RSA", "kid": "teams-key", "n": public["n"], "e": public["e"], "endorsements": ["msteams"]}
+        return httpx.Response(200, json={"keys": [entry]})
+
+    app = create_app(Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key="k" * 40))
+    app.state.teams = runtime.build_teams(
+        integration=Integration(),
+        credentials=None,
+        secrets=None,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    app.state.chat_conversations_repo = _Conversations()
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as c:
+        assert (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code == 200
+        Integration.hang = True
+        clock[0] += 10
+
+        async def answered(body: Any, headers: dict[str, str]) -> str:
+            try:
+                return str(
+                    (
+                        await asyncio.wait_for(c.post("/api/v1/teams/messages", json=body, headers=headers), 2.0)
+                    ).status_code
+                )
+            except TimeoutError:
+                return "still waiting after 2 s"
+
+        try:
+            codes = await asyncio.gather(
+                *(answered({}, FORGED) for _ in range(50)), *(answered(typing, _bearer()) for _ in range(5))
+            )
+            clock[0] += 300
+            late = await asyncio.gather(
+                *(answered({}, FORGED) for _ in range(20)), *(answered(typing, _bearer()) for _ in range(5))
+            )
+        finally:
+            release.set()  # a read left hanging would hold up the event loop's teardown
+    assert sorted(codes) == sorted(["401"] * 50 + ["200"] * 5), f"while a read hangs: {sorted(set(codes))}"
+    assert late == ["503"] * 25, f"past five minutes, while the read still hangs: {sorted(set(late))}"
+
+
+class _Settings:
+    """The configuration as the route's verifier reads it, changed or made unreadable while a body is on its way."""
+
+    def __init__(self) -> None:
+        self.values = {"app_id": botframework.APP_ID, "tenant_id": botframework.TENANT}
+        self.down = False
+
+    def reader(self, key: str) -> Any:
+        async def read() -> str:
+            if self.down:
+                raise teams("runtime").SettingsUnavailable("the integration configuration could not be read")
+            return self.values[key]
+
+        return read
+
+
+async def _post_slowly(app: FastAPI, body: bytes, headers: dict[str, str], meanwhile: Any) -> tuple[int, Any]:
+    """POST ``body`` straight to the ASGI app, running ``meanwhile`` before the body arrives: the token is checked
+    first, and the body comes after it. The status and the JSON answered."""
+    import asyncio
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/teams/messages",
+        "raw_path": b"/api/v1/teams/messages",
+        "query_string": b"",
+        "root_path": "",
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 50000),
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+            *((k.lower().encode(), v.encode()) for k, v in headers.items()),
+        ],
+    }
+    delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            meanwhile()
+            return {"type": "http.request", "body": body, "more_body": False}
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await app(scope, receive, send)
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    answer = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, json.loads(answer) if answer else None
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("nothing changed", (200, None)),
+        ("the tenant changed", (403, {"error": "tenant"})),
+        ("the app id changed", (401, {"error": "audience"})),
+        ("no configuration readable within five minutes", (503, {"error": "configuration_unavailable"})),
+        ("the token expired", (401, {"error": "expired"})),
+    ],
+    ids=["unchanged", "tenant", "app-id", "unreadable", "expired"],
+)
+async def test_the_token_s_configuration_and_time_hold_when_the_body_arrives(
+    change: str, expected: tuple[int, Any]
+) -> None:
+    """The body is read after the token is checked, with no deadline of its own: what changed meanwhile, the
+    configuration (another tenant or app, or no readable configuration past the cache's five minutes) or the time
+    (the token expired), refuses the request as it would have before the body was read."""
+    clock = [botframework.NOW]
+    settings = _Settings()
+    verifier = teams("verifier").BotFrameworkVerifier(
+        fetch=botframework.Endpoint({"teams-key": ["msteams"]}),
+        app_id=settings.reader("app_id"),
+        tenant_id=settings.reader("tenant_id"),
+        clock=lambda: clock[0],
+    )
+    app = _router_app(_Conversations())
+    app.state.teams = SimpleNamespace(verifier=verifier, channel=teams("channel").TeamsChannel(connector=None))
+
+    def meanwhile() -> None:
+        if change == "the tenant changed":
+            settings.values["tenant_id"] = "99999999-2222-3333-4444-555555555555"
+        elif change == "the app id changed":
+            settings.values["app_id"] = "99999999-0000-1111-2222-333344445555"
+        elif change.startswith("no configuration"):
+            settings.down = True
+        elif change == "the token expired":
+            clock[0] += 2 * 3600
+
+    body = json.dumps(_activity(type="typing")).encode()
+    headers = {"Authorization": f"Bearer {botframework.token(now=botframework.NOW)}"}
+    answered = await _post_slowly(app, body, headers, meanwhile)
+    assert answered == expected, f"with {change} while the body was on its way: {answered}"

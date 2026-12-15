@@ -38,6 +38,9 @@ HTTP_TIMEOUT_SECONDS = 30.0
 SETTINGS_SECONDS = 5.0
 #: How long the last configuration read serves while reading it again fails: past it, requests are refused (503).
 SETTINGS_STALE_SECONDS = 300.0
+#: How long one read of the configuration may take before it counts as failed: a store that hangs (a pool with no
+#: free connection, a database that does not answer) holds no request up for longer.
+SETTINGS_READ_SECONDS = 2.0
 
 
 class SettingsUnavailable(Exception):
@@ -47,9 +50,17 @@ class SettingsUnavailable(Exception):
 class CachedSettings:
     """The integration configuration, read at most once every :data:`SETTINGS_SECONDS`, however many requests ask.
 
-    When a read fails (the database is down), the last good read keeps serving for up to
-    :data:`SETTINGS_STALE_SECONDS`, and the store is not asked again within :data:`SETTINGS_SECONDS`. With no good
-    read that recent, :class:`SettingsUnavailable` is raised, without a read per request.
+    One read runs at a time, given at most :data:`SETTINGS_READ_SECONDS`. The request that starts it waits for it;
+    a request that arrives while it runs uses the last good read when one serves, as the verifier's key cache does,
+    and waits for it only when none does. When a read fails or times out (the database is down or hangs), the last
+    good read keeps serving for up to :data:`SETTINGS_STALE_SECONDS`, and the store is not asked again within
+    :data:`SETTINGS_SECONDS`. With no good read that recent, :class:`SettingsUnavailable` is raised, without a read
+    per request.
+
+    A read that times out is cancelled and left to finish on its own: no request waits for it. A database
+    connection's cancellation can itself wait for the server to answer (asyncpg returns a connection to its pool
+    only once the server acknowledges the cancel), so no new read starts until that one has finished, and at most
+    one connection is ever held by a read that hangs.
     """
 
     def __init__(self, integration: Any, *, clock: Callable[[], float] | None = None) -> None:
@@ -59,32 +70,69 @@ class CachedSettings:
         self._read_at = 0.0
         self._failed_at: float | None = None
         self._lock = asyncio.Lock()
+        #: A read given up on (it timed out, or its request was cancelled), which may still be finishing.
+        self._abandoned: asyncio.Future[Mapping[str, Any]] | None = None
 
     def _due(self) -> bool:
+        if self._abandoned is not None and not self._abandoned.done():
+            return False
         now = self._clock()
         if self._failed_at is not None and now - self._failed_at < SETTINGS_SECONDS:
             return False
         return self._value is None or now - self._read_at >= SETTINGS_SECONDS
 
+    def _serves(self) -> bool:
+        """Whether the last good read may still serve: it exists and is at most :data:`SETTINGS_STALE_SECONDS`
+        old."""
+        return self._value is not None and self._clock() - self._read_at < SETTINGS_STALE_SECONDS
+
     async def get(self, key: str) -> str:
-        if self._due():
+        if self._due() and not (self._lock.locked() and self._serves()):
             async with self._lock:
                 if self._due():
-                    try:
-                        value = dict(await self._integration.get())
-                    except Exception as exc:  # noqa: BLE001 - any failure of the store
-                        self._failed_at = self._clock()
-                        logger.warning(
-                            "teams_configuration_unreadable",
-                            error=type(exc).__name__,
-                            serving_last=self._value is not None
-                            and self._clock() - self._read_at < SETTINGS_STALE_SECONDS,
-                        )
-                    else:
-                        self._value, self._read_at, self._failed_at = value, self._clock(), None
-        if self._value is None or self._clock() - self._read_at >= SETTINGS_STALE_SECONDS:
+                    await self._read()
+        value = self._value
+        if value is None or not self._serves():
             raise SettingsUnavailable("the integration configuration could not be read")
-        return str(self._value.get(key) or "")
+        return str(value.get(key) or "")
+
+    async def _read(self) -> None:
+        reading = asyncio.ensure_future(self._integration.get())
+        reading.add_done_callback(_settle)
+        try:
+            await asyncio.wait({reading}, timeout=SETTINGS_READ_SECONDS)
+        except asyncio.CancelledError:
+            # The request was cancelled: the read is too, and counts as failed, so the next request does not start
+            # another at once.
+            self._abandon(reading)
+            self._failed("CancelledError")
+            raise
+        if not reading.done():
+            self._abandon(reading)
+            self._failed("TimeoutError")
+            return
+        try:
+            value = dict(reading.result())
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - any failure of the store
+            self._failed(type(exc).__name__)
+        else:
+            self._value, self._read_at, self._failed_at = value, self._clock(), None
+
+    def _abandon(self, reading: asyncio.Future[Mapping[str, Any]]) -> None:
+        """Cancel ``reading`` without waiting for it, as its cancellation may wait on the server; no read starts
+        until it has finished."""
+        reading.cancel()
+        self._abandoned = reading
+
+    def _failed(self, error: str) -> None:
+        self._failed_at = self._clock()
+        logger.warning("teams_configuration_unreadable", error=error, serving_last=self._serves())
+
+
+def _settle(reading: asyncio.Future[Any]) -> None:
+    """Take a finished read's outcome, so one given up on does not leave an exception nobody retrieved."""
+    if not reading.cancelled():
+        reading.exception()
 
 
 @dataclass
