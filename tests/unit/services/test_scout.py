@@ -313,6 +313,53 @@ def test_a_seal_starting_like_a_grade_never_becomes_the_grade() -> None:
     assert severity == {"A cache key ignores the user": "medium", "Admin route skips auth": "high"}, severity
 
 
+def test_a_pipe_outside_a_code_span_joins_the_evidence_back_together() -> None:
+    """The cells left over between the crack and the grade are the evidence a pipe split: they are joined back,
+    pipe and all, so its path is still found."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Root shell visible | ps aux | grep sshd at deploy/run.sh:4 | break | Drop it (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["crack"], row["evidence"]) == ("Root shell visible", "ps aux | grep sshd at deploy/run.sh:4"), row
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert (lead.severity, lead.paths) == ("high", ("deploy/run.sh",)), (lead.severity, lead.paths)
+
+
+def test_a_backtick_nothing_closes_joins_no_cells() -> None:
+    """A stray backtick opens a code span that never closes: its cell is left as it is, never joined to the next
+    one, and never across a grade to a backtick in the seal."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The ` key is unquoted | cfg/app.py:3 | break | Quote the ` key (small) |
+| K-02 | The ` name is unquoted | cfg/app.py:9 | hairline | Quote it (small) |
+"""
+    read = {row["id"]: (row["crack"], row["evidence"], row["grade"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("The ` key is unquoted", "cfg/app.py:3", "break"),
+        "K-02": ("The ` name is unquoted", "cfg/app.py:9", "hairline"),
+    }, read
+
+
+def test_a_row_ending_in_an_escaped_pipe_keeps_its_last_cell() -> None:
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Logs are lost | run.sh:9 | hairline | Pipe them into tee \\|
+"""
+    (row,) = parse_ledger(ledger)
+    assert row["seal"] == "Pipe them into tee |", f"an escaped pipe is the cell's own: {row}"
+
+
+def test_a_row_with_two_cells_reading_as_a_grade_is_read_as_github_reads_it() -> None:
+    """Which cell is the grade is told only when one cell alone reads as one; a crack that is a grade word is not."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Fracture | api/x.py:1 | hairline | Fix (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["crack"], row["grade"]) == ("Fracture", "hairline"), row
+
+
 def test_a_header_in_bold_is_still_the_ledger_s_header() -> None:
     ledger = """| ID | **Crack** | Evidence | **Grade** | __Seal__ |
 |---|---|---|---|---|
