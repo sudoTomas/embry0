@@ -94,10 +94,25 @@ async def test_the_states_scout_leads_names_are_every_state_the_table_allows(db_
         plan = "\n".join(
             r[0]
             for r in await conn.fetch(
-                "EXPLAIN SELECT id FROM leads WHERE state = ANY($1::text[]) AND repo = $2 AND kind = $3",
+                "EXPLAIN SELECT id FROM leads WHERE state = ANY($1::text[]) AND lower(repo) = lower($2) AND kind = $3",
                 list(LEAD_STATES),
                 "acme/web",
                 "crack",
             )
         )
     assert "idx_leads_state_repo_kind" in plan, plan
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_scout_leads_finds_a_repository_s_leads_however_its_name_is_cased(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A lead's id lowercases its repository, so a run that spells the repository otherwise collides with the stored
+    lead on insert: unless the lookup finds that lead too, the finding adds nothing and records no repeat."""
+    repo = LeadsRepository(db_with_migrations)
+    assert await repo.add([_scout("a.py", anchor="a.py")], now=T0) == 1
+    found = await repo.scout_leads("Acme/Web", "crack", "kintsugi-trace", ["a.py"])
+    assert [row["title"] for row in found] == ["a crack in a.py"], (
+        f"the stored lead is a candidate in any case: {found}"
+    )

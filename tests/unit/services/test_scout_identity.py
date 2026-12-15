@@ -10,6 +10,7 @@ from embry0.services.scout_identity import (
     Known,
     Place,
     claim_of,
+    crack_key,
     diff_fingerprint,
     path_of,
     repeats,
@@ -188,3 +189,26 @@ def test_a_crack_s_title_is_what_the_scout_writes() -> None:
     ledger = f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n| K-01 | {crack} | `a.py:1` | break | Fix |\n"
     (lead,) = crack_leads("acme/a", "", "job-1", ledger)
     assert title_of(lead.data["crack"]) == lead.title, "a stored title is compared as the scout wrote it"
+
+
+def test_one_place_is_lines_at_most_three_apart() -> None:
+    """Pinned in lines, not in the constant: wider absorbs more claims about nearby code without asking."""
+    assert same_place(Place("web/api.ts", 40), Place("web/api.ts", 43))
+    assert not same_place(Place("web/api.ts", 40), Place("web/api.ts", 44)), "four lines apart are two places"
+    assert same_place(Place("web/api.ts", 40, 42), Place("web/api.ts", 45))
+    assert not same_place(Place("web/api.ts", 40, 42), Place("web/api.ts", 46))
+
+
+def test_a_crack_s_key_holds_its_code_as_written_and_an_unread_grade_s_whole_row() -> None:
+    at = [Place("api/users.ts", 12)]
+    assert crack_key("", at, "break", "Reading `user.name` throws") != crack_key(
+        "", at, "break", "Reading `user?.name` throws"
+    ), "every mark of quoted code counts"
+    assert crack_key("", at, "break", "`x == '0'` is false") != crack_key("", at, "break", "`x == 0` is false")
+    assert crack_key("", at, "break", "`getUser` waits") != crack_key("", at, "break", "`getuser` waits")
+    assert crack_key("", at, "break", "A claim", "one|break|seal") == crack_key("", at, "break", "A claim", "two"), (
+        "a graded crack is keyed by its claim, not the rest of its row"
+    )
+    assert crack_key("", at, "'admin'", "The `role", "a|b") != crack_key("", at, "'admin'", "The `role", "c|d"), (
+        "two misread rows that read alike are two leads"
+    )

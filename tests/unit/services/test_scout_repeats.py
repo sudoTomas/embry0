@@ -443,8 +443,14 @@ def test_a_weed_s_indentation_and_its_words_count_but_runs_of_spacing_do_not() -
             "| K-01 | The `user || guest` fallback lets anonymous calls through | `api/auth.ts:41` | break | Drop it (small) |",
             "| K-01 | The `user || token` check logs the raw token | `api/auth.ts:42` | break | Redact it (small) |",
         ),
+        (
+            # Two rows that a parser splitting at every pipe reads alike to the second pipe: the same cut crack and
+            # the same words where the grade belongs, so the same key unless the key holds the whole row.
+            "| K-01 | The `role || 'admin'` default grants admin to everyone | `api/auth.ts:41` | break | Drop it (small) |",
+            "| K-01 | The `role || 'admin'` fallback hides a failed sync | `billing/sync.ts:90` | hairline | Log it (small) |",
+        ),
     ],
-    ids=["unknown-grade", "pipe-in-crack"],
+    ids=["unknown-grade", "pipe-in-crack", "same-misread-start"],
 )
 async def test_a_crack_whose_grade_cannot_be_read_neither_repeats_nor_is_repeated(
     db_with_migrations: Any, first: str, second: str
@@ -501,3 +507,21 @@ async def test_a_lead_stored_with_only_its_title_is_compared_by_the_title_the_fi
     assert await _harvest(loop, runs, jobs, "job-1", found) == 1, "only the claim that may differ past the cut is new"
     assert (await store.get(short.id))["last_seen"] == clock[0], "the declined crack found again is its repeat"
     assert (await store.get(cut.id))["last_seen"] == T0, "a title that may have been cut is not compared"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("`getUser` is never awaited", "`getuser` is never awaited"),
+        ("Reading `user.name` throws for guests", "Reading `user?.name` throws for guests"),
+        ("`x == '0'` is never true for a count", "`x == 0` is never true for a count"),
+    ],
+    ids=["code-case", "optional-chaining", "quoted-zero"],
+)
+async def test_another_piece_of_code_at_the_same_line_is_a_new_lead(
+    db_with_migrations: Any, first: str, second: str
+) -> None:
+    """Review of #803: a lead's key dropped backticks and the marks inside code, so two claims about different code
+    at one line shared a key and the second was taken for the first, declined."""
+    added, _ = await _two_runs(db_with_migrations, _row(first, "`api/users.ts:12`"), _row(second, "`api/users.ts:12`"))
+    assert added == 1, f"{second!r} at the declined {first!r}'s line is a new lead"

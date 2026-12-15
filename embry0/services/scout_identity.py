@@ -6,11 +6,15 @@ DELETE route does not check the session", "the PATCH route does not check the se
 worse crack beside a stored one. So a repeat is told only where nothing a run found can be lost:
 
 - a **crack** repeats a stored one when it makes the same claim, word for word once the case of its prose,
-  punctuation and spacing are set aside (numbers, signs, operators, negations and the case of quoted code count; any
-  script's letters count), at the same primary place (the same path in the same area, lines at
+  punctuation and spacing are set aside (numbers, signs, operators, negations and quoted code as written, its case and
+  every mark, count; any script's letters count), at the same primary place (the same path in the same area, lines at
   most :data:`NEAR_LINES` apart, or neither citing a line), graded no worse, both graded one of :data:`GRADES`,
   found by another job. A lead that expired is repeated only by its own id;
 - a **weed** repeats a stored one when its diff makes the same changes to the same files.
+
+The line tolerance has a cost: a claim general enough to be true of two calls
+three lines apart ("the result of ``fetch`` is not checked") is taken for the stored lead, recorded on it and not
+asked again.
 
 Everything else is a new lead. A crack reworded, moved, or cited at another line comes back as a new lead, not as a
 lost one, until a reader of the code (the scout v2 spec's verify step) can tell; the expiry (#798) bounds how long
@@ -32,7 +36,8 @@ from embry0.services.leads import Lead, by_severity, severity_rank
 from embry0.storage.database import read_jsonb_text
 
 #: How many lines apart two citations of one file may be and still be one place: a model cites the line a statement
-#: starts on in one run and a line of its body in the next.
+#: starts on in one run and a line of its body in the next. Wider, and more claims about nearby code are taken for
+#: one another; narrower, and a crack cited a few lines off comes back as a new lead.
 NEAR_LINES = 3
 #: A line a unified diff's header gives a file by: ``diff --git a/<old> b/<new>``.
 _DIFF_GIT = re.compile(r"^diff --git a/(\S+) b/(\S+)")
@@ -97,6 +102,9 @@ def same_place(a: Place | None, b: Place | None) -> bool:
 #: A claim's tokens: words of any script, and the signs and operators a claim about code turns on (``!=`` and ``==``,
 #: ``<=`` and ``<``, ``-1`` and ``1``, ``!token``); a sentence's own ``!`` is punctuation.
 _CLAIM_TOKEN = re.compile(r"\w+|[!=<>]=|&&|\|\||->|=>|!(?=[\w(])|[-+*/%<>=^~&|]")
+#: A quoted piece of code's tokens: its names as written and every mark on its own, so ``getUser`` and ``getuser``,
+#: ``user.name`` and ``user?.name``, ``x == '0'`` and ``x == 0`` are each two pieces of code.
+_CODE_TOKEN = re.compile(r"\w+|[^\w\s]")
 #: An inline code span in a claim, whose words keep their case: ``getUser`` and ``getuser`` are two names.
 _CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 
@@ -119,18 +127,23 @@ def claim_of(text: str) -> str:
     at = 0
     for code in _CODE_SPAN.finditer(text or ""):
         tokens += _CLAIM_TOKEN.findall(text[at : code.start()].casefold())
-        tokens += _CLAIM_TOKEN.findall(code.group(2))
+        tokens += _CODE_TOKEN.findall(code.group(2))
         at = code.end()
     tokens += _CLAIM_TOKEN.findall((text or "")[at:].casefold())
     return " ".join(tokens)
 
 
-def crack_key(area: str, found: Sequence[Place], grade: str, crack: str) -> str:
-    """What a new crack is stored by: its area, its primary place, its grade and its claim, so two claims at one line,
-    or one claim graded two ways, are two leads."""
+def crack_key(area: str, found: Sequence[Place], grade: str, crack: str, rest: str = "") -> str:
+    """What a new crack is stored by: its area, its primary place, its grade and its claim (of ``crack`` as the ledger
+    wrote it, code spans and all), so two claims at one line, or one claim graded two ways, are two leads.
+
+    A crack graded nothing of :data:`GRADES` had its row misread or its grade left out, and two such rows can read
+    alike while saying different things, so its key also holds ``rest``, the row's other cells: only the same row
+    again has its key."""
     where = primary(found)
     place = f"{path_of(where.path)}:{where.first if where.first is not None else ''}" if where else ":"
-    digest = hashlib.sha256(claim_of(crack).encode()).hexdigest()[:10]
+    said = claim_of(crack) if grade in GRADES else f"{claim_of(crack)}\n{rest}"
+    digest = hashlib.sha256(said.encode()).hexdigest()[:10]
     return f"{area}:{place}:{grade}:{digest}"
 
 

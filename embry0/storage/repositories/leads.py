@@ -171,7 +171,9 @@ class LeadsRepository:
         ``anchors``, and every one stored before anchors were kept, which the scout reads once and writes back
         (:meth:`annotate`). Only what the comparison reads: never the details a person reads.
 
-        It names every state the table allows (:data:`LEAD_STATES`), so the (state, repo, kind) index finds them."""
+        It names every state the table allows (:data:`LEAD_STATES`), so the (state, repo, kind) index finds them. The
+        repository is matched in any case, as a lead's id matches it: a run spelling it otherwise must still find
+        what an insert would collide with, or its finding would add nothing and record no repeat."""
         rows = await self._db.fetch(
             """
             SELECT id, kind, source_key, title, severity, first_seen, area, state,
@@ -182,7 +184,7 @@ class LeadsRepository:
                    CASE WHEN data ? 'fingerprint' THEN NULL ELSE data->>'pull' END AS pull,
                    EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id) AS decided
             FROM leads
-            WHERE state = ANY($1::text[]) AND repo = $2 AND kind = $3 AND data->>'template' = $4
+            WHERE state = ANY($1::text[]) AND lower(repo) = lower($2) AND kind = $3 AND data->>'template' = $4
               AND (data->>'anchor' = ANY($5::text[]) OR NOT data ? 'anchor')
             ORDER BY first_seen, id
             """,

@@ -302,7 +302,9 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
             Lead(
                 kind="crack",
                 repo=repo,
-                source_key=crack_key(area, cited, grade, crack),
+                source_key=crack_key(
+                    area, cited, grade, row["crack"], "|".join((row["evidence"], row["grade"], row["seal"]))
+                ),
                 title=crack[:200],
                 summary=f"A {grade or 'graded'} crack the scout found in {repo.split('/', 1)[-1]}: {crack}"[:1000],
                 details="\n".join(
