@@ -22,6 +22,13 @@ const NEXT: Record<ContextAuditReason, { label: string; tone: BadgeTone; title: 
   aged: { label: "Due: interval passed", tone: "warning", title: "The interval passed and the branch moved since" },
   live: { label: "Running", tone: "info", title: "An audit of this repository is pending or running" },
   current: { label: "Up to date", tone: "neutral", title: "Audited since its instruction files last changed" },
+  held: {
+    label: "Waiting after a failure",
+    tone: "neutral",
+    title:
+      "Its instruction files changed, but its last audit failed: the schedule starts it again once " +
+      "context_audit.failure_retry_hours have passed, or the interval when the audit's own run fell short",
+  },
   off: { label: "Schedule off", tone: "neutral", title: "The schedule is off: audits start only by hand" },
 };
 

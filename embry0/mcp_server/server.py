@@ -1209,7 +1209,9 @@ async def context_audit_status(owner: str, refresh: bool = False) -> dict[str, A
     context-audit job (job_id, status, created_at, finished_at, total_cost_usd, error_code, and for
     one that finished its work, completed or its pull request merged or closed since, stale and
     files_read, the counts its report starts with), whether the schedule
-    would start one now (due) and why (reason: first, changed, aged, live, current or off), and its own
+    would start one now (due) and why (reason: first, changed, aged, live, current, off, or held: its
+    files changed but its newest audit failed, and context_audit.failure_retry_hours, or the full
+    interval when the audit's own run fell short, has not passed since that audit started), and its own
     days, its repository's layer included. unread lists the repositories the forge did not answer
     for, with why; deferred, those not read while the organization's credential is down to
     context_audit.rate_reserve_percent of its rate limit. Each repository's last reading
@@ -1235,8 +1237,9 @@ async def context_audit_run(
     needs repo. With the schedule off no interval applies: due is no audit yet, or changed files.
     Never while a context-audit job of the repository is live, force or not. Each job's hard cap is
     the settings document's budget.context_audit_job_usd as the organization reads it. Returns started (repo, job_id, reason) and
-    skipped (repo, reason: live, current, limit, refused, gated, unread or no_instruction_files, and
-    detail; gated means the budget gate refused, no job was written and the repository stays due);
+    skipped (repo, reason: live, current, held, limit, refused, gated, unread or no_instruction_files,
+    and detail; gated means the budget gate refused, no job was written and the repository stays due;
+    held, that its newest audit failed too recently, which force with repo starts anyway);
     follow a job with job_wait and job_deliverables. Use this rather than
     job_create(pipeline_template="context-audit"): that job records no fingerprint, so the schedule
     cannot compare a later change with it. Needs an operate-scope key, and a key limited to some

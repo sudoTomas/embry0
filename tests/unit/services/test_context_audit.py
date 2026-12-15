@@ -390,7 +390,8 @@ def done(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> At
 
 
 def tried(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> Attempt:
-    """A failed, cancelled or refused attempt: no finish time counts."""
+    """An attempt that did not finish its work: no finish time counts. Not marked failed, it reads as a start
+    refused before a job existed; a failed job's wait after a change is test_context_audit_failure_hold's."""
     return Attempt(started_at=T0 - timedelta(days=days_ago), fingerprint=fp, head_sha=head)
 
 
@@ -422,7 +423,7 @@ def tried(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> A
 )
 # Each case names the reading it is read against by its fingerprint and head (ctx), built when the test runs.
 def test_due_reason(newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str) -> None:
-    assert due_reason(newest, ctx(**current), days=days, now=T0, live=live) == reason
+    assert due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live) == reason
 
 
 @pytest.mark.parametrize(
@@ -442,7 +443,10 @@ def test_due_reason(newest: Attempt | None, current: dict[str, str], days: int |
 def test_due_reason_by_hand(
     newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str
 ) -> None:
-    assert due_reason(newest, ctx(**current), days=days, now=T0, live=live, by_hand=True) == reason
+    assert (
+        due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live, by_hand=True)
+        == reason
+    )
 
 
 def test_an_attempt_reads_the_job_row_it_came_from() -> None:
@@ -453,8 +457,10 @@ def test_an_attempt_reads_the_job_row_it_came_from() -> None:
         "pipeline_config": {"context_fingerprint": FP, "head_sha": HEAD, "max_budget_usd": 2.0},
     }
     assert Attempt.from_job(row) == Attempt(T0 - timedelta(hours=1), T0, FP, HEAD)
-    failed = {**row, "status": "failed"}
-    assert Attempt.from_job(failed) == Attempt(T0 - timedelta(hours=1), None, FP, HEAD), "only a completion finishes"
+    failed = {**row, "status": "failed", "error_code": "ERR_UPSTREAM_HTTP"}
+    assert Attempt.from_job(failed) == Attempt(
+        T0 - timedelta(hours=1), None, FP, HEAD, failed=True, error_code="ERR_UPSTREAM_HTTP"
+    ), "only a completion finishes"
     bare = {"status": "running", "created_at": T0, "pipeline_config": None}
     assert Attempt.from_job(bare) == Attempt(T0)
     assert Attempt.from_job({"status": "pending"}) is None

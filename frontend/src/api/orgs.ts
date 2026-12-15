@@ -299,8 +299,11 @@ export async function installOrganizationWebhook(owner: string): Promise<OrgWebh
   return data;
 }
 
-/** Why the context audit would start a repository's audit now (`first`, `changed`, `aged`), or why not. */
-export type ContextAuditReason = "first" | "changed" | "aged" | "live" | "current" | "off";
+/**
+ * Why the context audit would start a repository's audit now (`first`, `changed`, `aged`), or why not. `held`:
+ * its files changed, but its newest audit failed and the wait after that failure is not over.
+ */
+export type ContextAuditReason = "first" | "changed" | "aged" | "live" | "current" | "held" | "off";
 
 /** A repository's newest context-audit job, with what its report counted. */
 export interface ContextAuditJob {

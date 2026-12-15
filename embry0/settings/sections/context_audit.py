@@ -11,6 +11,7 @@ An operator writes it the way they would say it::
         - "**/CONVENTIONS.md"
         - ".roo/rules/**/*.md"
       exclude_dirs: [node_modules, vendor, dist]
+      failure_retry_hours: 6   # a change after a failed audit waits this long
       check_minutes: 60
       read_concurrency: 4
       rate_reserve_percent: 20
@@ -25,7 +26,10 @@ as they may ``files`` and ``exclude_dirs``, a repository's own conventions;
 a layer replaces the list it inherits whole. The schedule selects and fingerprints a
 repository's files with them, and each audit's task lists the same files
 with git (:mod:`embry0.services.context_audit_command`), so both read the
-rules the repository resolves at that moment. How often the schedule looks,
+rules the repository resolves at that moment. ``failure_retry_hours`` is how
+long a change to the files waits after an audit that failed, so files edited
+again and again do not start a paid audit on every wake while a failure
+repeats; a layer may set it beside ``days``. How often the schedule looks,
 how many repositories it reads at once and the forge calls it leaves to
 the jobs pace the forge calls every organization's audits make together,
 so they are the deployment's alone.
@@ -63,6 +67,9 @@ CHECK_MINUTES_MIN: Final = 15
 #: The bounds of ``days``, as the organization setting it replaced took them.
 DAYS_MIN: Final = 1
 DAYS_MAX: Final = 365
+
+#: The most ``failure_retry_hours`` takes: the longest interval, past which it never holds anyway.
+FAILURE_RETRY_HOURS_MAX: Final = DAYS_MAX * 24
 
 #: A glob as the section stores it; :func:`check_glob` checks the rest.
 Glob = Annotated[str, StringConstraints(max_length=MAX_GLOB_LENGTH)]
@@ -111,6 +118,23 @@ class ContextAuditSettings(SectionModel):
             "and generated trees, whose instruction files belong to another project. null reads the built-in "
             f"list ({', '.join(f'`{name}`' for name in sorted(SKIPPED_DIRS))}); a list replaces it whole, and "
             "[] searches every directory."
+        ),
+    )
+    # A change to the files is due at once after an audit that did its work. After
+    # one that failed, a repository whose files were edited again and again was
+    # started on every wake, each start failing as the one before (#818).
+    failure_retry_hours: float = Field(
+        default=6.0,
+        ge=0,
+        le=FAILURE_RETRY_HOURS_MAX,
+        description=(
+            "How long after a repository's newest audit started, when that audit failed for a cause outside its "
+            "own run (an upstream or sandbox error, a restart, a cancel, a provider's limit), a change to the "
+            "instruction files waits before it makes the repository due again; never longer than days. An audit "
+            "whose own run fell short (its turn cap or time, its budget, an unusable report) is not started again "
+            "until days have passed, changed files or not: the same run falls short the same way. 0: a change is "
+            "due at once after such a failure. A run by hand reads it too, and starts a held repository when it "
+            "names it with force."
         ),
     )
     # A wake reads the forge: one commit listing per repository, and its tree
@@ -214,17 +238,18 @@ CONTEXT_AUDIT = Section(
     name="context_audit",
     model=ContextAuditSettings,
     summary=(
-        "Which files the context audit reads in a repository, how often its schedule looks, and how many "
-        "repositories it reads at once."
+        "Which files the context audit reads in a repository, how often its schedule looks, how many "
+        "repositories it reads at once, and how long a change waits after a failed audit."
     ),
     # Whether a repository is audited, how often and with a pull request,
-    # and which files steer an agent there are its owner's choices: an
-    # organization may set them for its repositories and a repository for
-    # itself (one taken out with days: false, one audited more often). How
-    # often the schedule looks, how many repositories it reads at once and
-    # what it leaves of a credential's rate limit bound the forge calls every
-    # organization's audits make together, so they stay the deployment's. No
-    # env: no key was ever a variable.
-    org_keys=frozenset({"days", "open_prs", "files", "exclude_dirs"}),
-    repo_keys=frozenset({"days", "open_prs", "files", "exclude_dirs"}),
+    # how long a change waits after a failed audit, and which files steer an
+    # agent there are its owner's choices: an organization may set them for
+    # its repositories and a repository for itself (one taken out with
+    # days: false, one audited more often). How often the schedule looks,
+    # how many repositories it reads at once and what it leaves of a
+    # credential's rate limit bound the forge calls every organization's
+    # audits make together, so they stay the deployment's. No env: no key
+    # was ever a variable.
+    org_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}),
+    repo_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}),
 )

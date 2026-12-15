@@ -294,6 +294,8 @@ async def test_without_a_store_or_with_one_that_fails_a_job_runs_on_the_defaults
             "open_prs": False,
             "files": None,
             "exclude_dirs": None,
+            # #818: how long a change waits after a failed audit; new, so its default is the section's own.
+            "failure_retry_hours": 6.0,
             "check_minutes": 15,
             "read_concurrency": 8,
             "rate_reserve_percent": 20,

@@ -145,6 +145,20 @@ describe("ContextAuditTable", () => {
     );
   });
 
+  it("says a repository whose files changed after a failed audit waits, rather than failing to render it (#818)", () => {
+    renderTable(
+      survey([
+        row("acme/web", {
+          newest_job: job({ status: "failed", error_code: "ERR_UPSTREAM_HTTP", stale: null }),
+          reason: "held",
+        }),
+      ]),
+    );
+    const next = within(rows()[0]).getByTestId("context-audit-next");
+    expect(next).toHaveTextContent("Waiting after a failure");
+    expect(next.querySelector("[title]")?.getAttribute("title")).toContain("context_audit.failure_retry_hours");
+  });
+
   it("links the pull request an audit opened from its fixes", () => {
     renderTable(survey([row("acme/web", { newest_job: job({ pr_url: "https://github.com/acme/web/pull/12" }) }), row("acme/api")]));
     const links = screen.getAllByTestId("context-audit-pr");

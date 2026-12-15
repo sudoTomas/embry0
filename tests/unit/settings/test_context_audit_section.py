@@ -78,6 +78,7 @@ def test_nothing_written_reads_the_built_in_files_every_15_minutes_8_repositorie
         "open_prs": False,
         "files": None,
         "exclude_dirs": None,
+        "failure_retry_hours": 6.0,
         "check_minutes": 15,
         "read_concurrency": 8,
         "rate_reserve_percent": 20,
@@ -281,10 +282,9 @@ def test_git_lists_exactly_the_files_the_schedule_selects_for_any_rules_the_sect
 
 def test_the_files_are_a_repository_s_and_the_cadence_the_deployment_s() -> None:
     section = _section()
-    assert section.settable("organization") == {"days", "open_prs", "files", "exclude_dirs"}
-    assert section.settable("repository") == {"days", "open_prs", "files", "exclude_dirs"}, (
-        "repositories differ: each may name its own"
-    )
+    owners = {"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}
+    assert section.settable("organization") == owners
+    assert section.settable("repository") == owners, "repositories differ: each may name its own"
     assert {"check_minutes", "read_concurrency"} <= section.settable("deployment")
 
 
@@ -317,6 +317,40 @@ def test_a_repository_s_null_reads_the_built_in_list_under_an_organization_that_
     )
     assert _rules(snapshot.get(_section(), repo=WIDGETS)) == _built_in(), "files: null in a layer is the built-in list"
     assert _rules(snapshot.get(_section(), repo=GIZMOS)).globs == ("**/CONVENTIONS.md",)
+
+
+@pytest.mark.parametrize(
+    ("hours", "accepted"),
+    [(0, True), (0.5, True), (6, True), (8760, True), (-1, False), (8761, False), (None, False), ("6h", False)],
+)
+def test_the_wait_after_a_failed_audit_is_hours_from_none_to_a_year(hours: Any, accepted: bool) -> None:
+    raw = {"failure_retry_hours": hours}
+    if accepted:
+        try:
+            model = _section().validate(raw)
+        except SectionRefused as refused:
+            pytest.fail(f"{raw} was refused: {refused.errors}")
+        assert model.model_dump().get("failure_retry_hours") == hours, f"{raw} read as {model.model_dump()}"
+    else:
+        assert [str(e["loc"][0]) for e in _refusal(raw)] == ["failure_retry_hours"], f"{raw} must be refused"
+
+
+def test_the_wait_after_a_failed_audit_is_an_organization_s_and_a_repository_s_own() -> None:
+    snapshot = _snapshot(
+        {
+            "deployment": {"failure_retry_hours": 12},
+            "organization:acme": {"failure_retry_hours": 1},
+            f"repository:{WIDGETS}": {"failure_retry_hours": 0},
+        }
+    )
+
+    def read(repo: str) -> Any:
+        return snapshot.get(_section(), repo=repo).model_dump().get("failure_retry_hours")
+
+    assert (read(WIDGETS), read(GIZMOS), read(GADGETS)) == (0, 1, 12), (
+        "a repository's own wait wins, its organization's reaches the rest of its repositories, another reads the "
+        "deployment's"
+    )
 
 
 def test_an_organization_s_cadence_is_not_read() -> None:

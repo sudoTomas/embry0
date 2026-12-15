@@ -265,7 +265,8 @@ budget:
   # continue_default_extra_usd: null
 
 # Which files the context audit reads in a repository, how often its schedule
-# looks, and how many repositories it reads at once.
+# looks, how many repositories it reads at once, and how long a change waits
+# after a failed audit.
 context_audit:
   # Days between a repository's scheduled audits: the schedule audits it when
   # its instruction files change, and again this many days after its newest
@@ -301,6 +302,17 @@ context_audit:
   # `dist`, `node_modules`, `vendor`, `venv`); a list replaces it whole, and
   # [] searches every directory.
   # exclude_dirs: null
+
+  # How long after a repository's newest audit started, when that audit failed
+  # for a cause outside its own run (an upstream or sandbox error, a restart,
+  # a cancel, a provider's limit), a change to the instruction files waits
+  # before it makes the repository due again; never longer than days. An audit
+  # whose own run fell short (its turn cap or time, its budget, an unusable
+  # report) is not started again until days have passed, changed files or not:
+  # the same run falls short the same way. 0: a change is due at once after
+  # such a failure. A run by hand reads it too, and starts a held repository
+  # when it names it with force.
+  # failure_retry_hours: 6.0
 
   # Minutes between two looks of the schedule at the repositories of every
   # organization it audits: one commit read per repository, and its tree when

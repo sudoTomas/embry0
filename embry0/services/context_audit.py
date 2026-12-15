@@ -50,7 +50,10 @@ newest job counts whatever became of it, a failed one included, and so does
 a start refused before any job existed (the template missing, the executor
 down): the loop keeps the time of each repository's last refusal. Either way
 a repository whose files did not change is tried again one interval later,
-not on every tick. The refusals live in the process, so a restart tries such
+not on every tick. A change to the files after a failed job waits too
+(:func:`due_reason`, ``context_audit.failure_retry_hours``, #818), so files
+edited on every wake do not start a paid audit on every wake while the
+failure repeats. The refusals live in the process, so a restart tries such
 a repository once more. A finding's fix job, which an owner starts from the
 findings feed, is no audit and anchors nothing, though it holds its
 repository while it runs (:data:`FIX_ACTOR`).
@@ -79,6 +82,7 @@ import structlog
 
 from embry0.audit.helpers import emit_audit
 from embry0.orchestration import dispatch_actors
+from embry0.safety.error_codes import FailureCategory, category_for_code
 from embry0.services.context_audit_command import with_command
 from embry0.services.instruction_files import FileRules
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -92,7 +96,7 @@ from embry0.settings.sections.context_audit import (
     file_rules,
 )
 from embry0.storage.repositories import audit_jobs
-from embry0.storage.schemas import FINISHED_WELL_STATUSES
+from embry0.storage.schemas import FINISHED_WELL_STATUSES, JobStatus
 
 if TYPE_CHECKING:
     from embry0.settings.sections.budget import BudgetSettings
@@ -140,11 +144,23 @@ CHANGED = "changed"
 AGED = "aged"
 #: None of these.
 CURRENT = "current"
+#: The files differ from those the newest audit recorded, but that audit failed, and the wait after its
+#: failure is not over (:func:`due_reason`).
+HELD = "held"
 #: The organization's setting is off.
 OFF = "off"
 DUE_REASONS = frozenset({FIRST, CHANGED, AGED})
 
-# Why a start by hand passed a repository over, besides LIVE and CURRENT, and
+#: The statuses of an audit that ended without doing its work. ``skipped`` is not one: such a job saw another's
+#: open pull request cover its work, which is no failure.
+FAILED_STATUSES: Final = frozenset({JobStatus.FAILED, JobStatus.CANCELLED, JobStatus.EXPIRED, JobStatus.PARTIAL})
+#: The failure categories of an audit whose own run fell short: its turn cap or its time, its budget, a report it
+#: could not finish. The same run on the same repository falls short the same way, so after one a change to the
+#: files waits a full interval. Every other failure (an upstream or sandbox error, a restart, a cancel, a provider's
+#: limit, an unknown code) waits ``context_audit.failure_retry_hours``.
+RUN_FAILURE_CATEGORIES: Final = frozenset({FailureCategory.AGENT, FailureCategory.BUDGET, FailureCategory.VERIFICATION})
+
+# Why a start by hand passed a repository over, besides LIVE, CURRENT and HELD, and
 # the reason it gives a job it started although the due rule said current.
 #: Past the run's limit.
 LIMIT = "limit"
@@ -157,7 +173,7 @@ GATED = "gated"
 UNREAD = "unread"
 #: The default branch holds no instruction file, or no commit.
 NO_FILES = "no_instruction_files"
-#: Started with ``force`` while the due rule said current.
+#: Started with ``force`` while the due rule said current, or held after a failure.
 FORCED = "forced"
 #: Not read, or read for free and not started: its organization's credential is down to
 #: ``context_audit.rate_reserve_percent`` of its limit.
@@ -192,6 +208,11 @@ class Attempt:
     finished_at: datetime | None = None
     fingerprint: str | None = None
     head_sha: str | None = None
+    #: Whether the job ended without doing its work (:data:`FAILED_STATUSES`). False for a job that finished
+    #: well, is still live or was skipped, and for a start refused before a job existed: that cost nothing.
+    failed: bool = False
+    #: The job's ``error_code``, which says whether its own run fell short (:data:`RUN_FAILURE_CATEGORIES`).
+    error_code: str | None = None
 
     @classmethod
     def from_job(cls, row: Mapping[str, Any]) -> Attempt | None:
@@ -202,12 +223,31 @@ class Attempt:
         config = row.get("pipeline_config")
         config = config if isinstance(config, Mapping) else {}
         recorded = {key: value if isinstance(value, str) and value else None for key, value in config.items()}
+        code = row.get("error_code")
         return cls(
             started_at=started,
             finished_at=_when(row.get("finished_at")) if row.get("status") in FINISHED_WELL_STATUSES else None,
             fingerprint=recorded.get("context_fingerprint"),
             head_sha=recorded.get("head_sha"),
+            failed=row.get("status") in FAILED_STATUSES,
+            error_code=code if isinstance(code, str) and code else None,
         )
+
+    def retry_wait(self, *, days: int | None, failure_retry_hours: float) -> timedelta | None:
+        """How long after this failed attempt started a change to the files waits before it makes the repository
+        due again.
+
+        After one whose own run fell short (:data:`RUN_FAILURE_CATEGORIES`),
+        ``days``: None with no interval (a run by hand while the schedule is
+        off), which holds the repository until a person names it with
+        ``force``. After any other failure, ``failure_retry_hours``, never
+        longer than ``days``.
+        """
+        interval = timedelta(days=days) if days is not None else None
+        if category_for_code(self.error_code) in RUN_FAILURE_CATEGORIES:
+            return interval
+        wait = timedelta(hours=failure_retry_hours)
+        return wait if interval is None else min(wait, interval)
 
 
 def _when(value: Any) -> datetime | None:
@@ -264,6 +304,7 @@ def due_reason(
     current: RepoContext,
     *,
     days: int | None,
+    failure_retry_hours: float,
     now: datetime,
     live: bool = False,
     by_hand: bool = False,
@@ -274,8 +315,9 @@ def due_reason(
     context-audit job of it has not finished; :data:`FIRST` with no audit
     yet; :data:`CHANGED` when the files differ from those the newest audit
     recorded (one that recorded none, such as a job started without the
-    schedule's start, is not compared); :data:`AGED` when the newest audit
-    is ``days`` old and the branch head moved since; else :data:`CURRENT`.
+    schedule's start, is not compared), or :data:`HELD` while that audit
+    failed less than its wait ago; :data:`AGED` when the newest audit is
+    ``days`` old and the branch head moved since; else :data:`CURRENT`.
     The age is read as
     :func:`~embry0.services.loop_schedule.seconds_until_next_run` reads its
     anchors: an audit that finished its work (completed, its pull request
@@ -284,10 +326,19 @@ def due_reason(
     waits a full interval like a success. A job the budget gate refused is
     never ``newest``: it did no work.
 
+    A change to the files is due at once after an audit that did its work,
+    and after a start refused before a job existed. After a failed audit it
+    waits :meth:`Attempt.retry_wait` from that audit's start (#818): a full
+    interval when the audit's own run fell short, its turn cap or its
+    budget, since the same run falls short the same way;
+    ``failure_retry_hours``, at most the interval, after any other failure.
+    Without it, files edited on every wake started an audit on every wake,
+    each failing as the one before.
+
     ``by_hand`` is the rule a start by hand reads: the setting being off is
     not :data:`OFF`, and with no interval nothing is :data:`AGED`, so a
     repository whose files the newest audit recorded is current however old
-    that audit is.
+    that audit is, and one whose own run fell short is held however old.
     """
     if days is None and not by_hand:
         return OFF
@@ -296,6 +347,10 @@ def due_reason(
     if newest is None:
         return FIRST
     if newest.fingerprint is not None and newest.fingerprint != current.fingerprint:
+        if newest.failed:
+            hold = newest.retry_wait(days=days, failure_retry_hours=failure_retry_hours)
+            if hold is None or now - newest.started_at < hold:
+                return HELD
         return CHANGED
     if days is None:
         return CURRENT
@@ -818,6 +873,10 @@ class TickSettings:
         """Whether an audit of ``repo`` opens a pull request from the patch it checked."""
         return self.resolved(org, repo).open_prs
 
+    def failure_retry_hours(self, org: Organization, repo: str) -> float:
+        """How long a change to ``repo``'s files waits after an audit that failed outside its own run."""
+        return self.resolved(org, repo).failure_retry_hours
+
     @property
     def deployment(self) -> ContextAuditSettings:
         """The deployment's values: the keys only it may set."""
@@ -1126,7 +1185,15 @@ class ContextAuditLoop:
             attempt = _newer(Attempt.from_job(job) if job else None, refused)
             live = repo in live_repos
             repo_days = settings.days(org, repo)
-            reason = due_reason(attempt, context, days=repo_days, now=now, live=live, by_hand=by_hand)
+            reason = due_reason(
+                attempt,
+                context,
+                days=repo_days,
+                failure_retry_hours=settings.failure_retry_hours(org, repo),
+                now=now,
+                live=live,
+                by_hand=by_hand,
+            )
             states.append(RepoState(context, job, refused.started_at if refused else None, reason, days=repo_days))
         return Survey(
             org.owner,
@@ -1331,14 +1398,16 @@ class ContextAuditLoop:
         owner's ``context_audit_max_jobs_per_tick`` when None. With ``repo``, that one when
         it is due, or when ``force`` is true whatever the due rule says. Due
         is :func:`due_reason` with ``by_hand``: the setting may be off, and
-        then no interval applies. Never while a context-audit job of the
-        repository is live, ``force`` or not. Each start is :meth:`_start`, the
-        tick's own, so each job records the fingerprint and head the schedule
-        anchors on, and a refused start is remembered as the tick remembers
-        its own. A start the budget gate refuses is :data:`GATED`, and so is
-        every repository the run would have started after it; none of them
-        counts as an attempt. Each job gets the owner's ``context_audit_job_usd``,
-        and ``run_with``, the model and key the person chose, when given.
+        then no interval applies. A repository :data:`HELD` after a failed
+        audit is passed over as a current one is. Never while a
+        context-audit job of the repository is live, ``force`` or not. Each
+        start is :meth:`_start`, the tick's own, so each job records the
+        fingerprint and head the schedule anchors on, and a refused start is
+        remembered as the tick remembers its own. A start the budget gate
+        refuses is :data:`GATED`, and so is every repository the run would
+        have started after it; none of them counts as an attempt. Each job
+        gets the owner's ``context_audit_job_usd``, and ``run_with``, the
+        model and key the person chose, when given.
 
         Raises :class:`UnsupportedForge` as :meth:`survey` does, what
         ``client_for`` raises, :class:`UnknownRepository` for a ``repo`` that
@@ -1366,7 +1435,7 @@ class ContextAuditLoop:
             name, reason = state.context.repo, state.reason
             if name in survey.deferred:
                 continue  # its last reading is not started on: listed below with the deferred ones
-            if reason == LIVE or (reason == CURRENT and not force):
+            if reason == LIVE or (reason in (CURRENT, HELD) and not force):
                 skipped.append(Skipped(name, reason))
                 continue
             if low:
@@ -1412,7 +1481,7 @@ class ContextAuditLoop:
             if job_id is None:
                 skipped.append(Skipped(name, LIVE))
                 continue
-            started.append(Started(name, job_id, FORCED if reason == CURRENT else reason))
+            started.append(Started(name, job_id, FORCED if reason in (CURRENT, HELD) else reason))
             logger.info(
                 "context_audit_started",
                 repo=name,
