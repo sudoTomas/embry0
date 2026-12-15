@@ -89,19 +89,26 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     per-request id seen once included. A longer span lowers the rate, which
     can make a silent case wait longer or read as too rare to judge, never
     read as healed sooner; a sighting since the deploy is decided before the
-    rate is read (:func:`~embry0.services.healing.confirm.judge`). A re-keyed
-    case none of whose earlier ids has a row has no rate: its live row starts
-    at the move, so the window is the longest.
+    rate is read (:func:`~embry0.services.healing.confirm.judge`).
+
+    No rate, so the longest window, when the history has no span of its
+    own: a line seen at one moment only (once, or counted many times at one
+    timestamp, as a tick whose lines carry none records them) says nothing
+    about how often it fires, and the time to the deploy would make one up.
+    Nor for a re-keyed case none of whose earlier ids has a row: its live
+    row starts at the move.
     """
     if rekeyed and not earlier:
         return None
     rows = [*earlier, *([row] if row is not None else [])]
     if not rows:
         return None
-    end = max(deployed_at, *(each.last_seen_at for each in rows))
-    span = float((end - min(each.first_seen_at for each in rows)).total_seconds())
-    if span <= 0:
+    first = min(each.first_seen_at for each in rows)
+    last = max(each.last_seen_at for each in rows)
+    if last <= first:
         return None
+    # The deploy can only lengthen a span that is already positive.
+    span = float((max(deployed_at, last) - first).total_seconds())
     return float(sum(int(each.occurrence_count) for each in rows)) * 3600.0 / span
 
 

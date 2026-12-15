@@ -581,6 +581,17 @@ def test_a_store_is_asked_for_a_head_only_when_it_can_decide_a_match():
     assert long_head == head, f"a head of half a template asked the store for {long_head!r}, not the head"
 
 
+def test_the_whitespace_a_cut_head_loses_is_every_character_python_strips():
+    """The store strips this set before a cut template's head, and ``holds`` strips what ``str.rstrip`` strips: the
+    same set, or the database misses a line ``holds`` keeps when a tab or a no-break space stands before the cut."""
+    import sys
+
+    stripped = "".join(char for char in map(chr, range(sys.maxunicode + 1)) if char.isspace())
+    assert getattr(log_signatures, "WHITESPACE_CHARS", None) == stripped, (
+        "the whitespace a cut head loses is not the set str.rstrip strips"
+    )
+
+
 def test_blank_and_non_string_lines_are_safe():
     assert normalize_line("") == ""
     assert normalize_line("   \t ") == ""

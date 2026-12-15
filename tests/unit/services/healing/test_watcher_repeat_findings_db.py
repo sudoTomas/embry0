@@ -1246,6 +1246,7 @@ async def test_the_store_returns_exactly_the_lines_a_head_holds(db_with_migratio
     corpus += [head.replace(char, "X", 1) + " and the rest" for char in ("%", "_", "\\", "🚀", "ï")]
     corpus += [head[:k] + " ab-c_d9…" for k in range(floor - 5, len(head) + 1, 7)]
     corpus += [head[:k] + "-x9…" for k in range(floor - 5, len(head) + 1, 7)]
+    corpus += [head[:k] + space + "tok…" for k in (floor + 10, floor + 40) for space in "\t\n\xa0\u3000\x1f"]
     corpus += [head[:100] + " " + "tok" * 80 + "…"]
     corpus = list(dict.fromkeys(corpus))
     for i, template in enumerate(corpus):
@@ -1266,4 +1267,25 @@ async def test_the_store_returns_exactly_the_lines_a_head_holds(db_with_migratio
     assert got == expected, (
         f"the store and holds disagree: returned but not held {sorted(got - expected)[:3]}, held but not returned "
         f"{sorted(expected - got)[:3]}"
+    )
+
+
+async def test_a_line_seen_once_before_the_fix_is_not_healed_hours_after_it(db_with_migrations: DatabasePool) -> None:
+    """A case that never moved, on a line a watcher tick saw once, two hours before the fix. One sighting says
+    nothing about how often the line fires: six hours after the fix it is too early, not healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    line = "WARN c.e.c.InventoryClient : stock reservation expired before the order was confirmed"
+    stored = normalize_line(line)
+    case_id = await _open_draft(db, title="Reservations expire", key="ENG-41", days_ago=1, signature=stored)
+    sighting = now - timedelta(hours=8, minutes=5)
+    await _tick(db, [line, *_UNRELATED], base=sighting)
+    row = await LogSignaturesRepository(db).get(signature_id(stored), repo=REPO)
+    assert row is not None and row.occurrence_count == 1 and row.span_seconds == 0, f"the fixture: {row}"
+    await _deployed_at(db, case_id, sighting + timedelta(hours=2))
+
+    tally = await _sweep(db)
+    verdict = await _verdict(db, case_id)
+    assert tally["healed"] == 0 and verdict == "pending", (
+        f"a line seen once, two hours before the fix, was judged {verdict!r} six hours after it: {tally}"
     )

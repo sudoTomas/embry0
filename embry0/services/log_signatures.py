@@ -464,6 +464,14 @@ CUT_MARK = "…"
 #: is one token, so its parts go with it). Hyphen last, so the set reads the same as a regex bracket expression.
 CUT_TOKEN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
 
+#: Every character :meth:`str.isspace` calls whitespace, which :meth:`str.rstrip` strips when given nothing: what a
+#: cut template's head loses at its end, here and in the store (``LogSignaturesRepository.lines_like``). The
+#: normalizer leaves only single spaces in a template, but the two must not depend on that.
+WHITESPACE_CHARS = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008"
+    "\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
 #: The least of a cut template's head that may decide it is a line's: half a template. A head the rules
 #: shrank below this says too little about its line to match one on.
 CUT_HEAD_MIN_CHARS = TEMPLATE_MAX_CHARS // 2
@@ -481,7 +489,7 @@ def _cut_head(template: str) -> str | None:
     """A cut template up to the token its cut may have split; None for a template that was not cut."""
     if not template.endswith(CUT_MARK):
         return None
-    return _without_cut_token(template[: -len(CUT_MARK)]).rstrip()
+    return _without_cut_token(template[: -len(CUT_MARK)]).rstrip(WHITESPACE_CHARS)
 
 
 #: A cut that fell inside a correlation id's last part: the name, a whole first part, and the start of the last.

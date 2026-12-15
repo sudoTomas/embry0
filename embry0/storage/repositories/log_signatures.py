@@ -23,7 +23,13 @@ from typing import Any
 
 import structlog
 
-from embry0.services.log_signatures import CUT_HEAD_MIN_CHARS, CUT_MARK, CUT_TOKEN_CHARS, LogCluster
+from embry0.services.log_signatures import (
+    CUT_HEAD_MIN_CHARS,
+    CUT_MARK,
+    CUT_TOKEN_CHARS,
+    WHITESPACE_CHARS,
+    LogCluster,
+)
 from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
@@ -242,7 +248,10 @@ class LogSignaturesRepository:
         :attr:`~embry0.services.log_signatures.EarlierTemplate.long_head`): a
         template that was not cut and opens with it; or a cut one whose head,
         without the token the cut may have split, opens with it, or is at
-        least :data:`CUT_HEAD_MIN_CHARS` long and opens it. The database
+        least :data:`CUT_HEAD_MIN_CHARS` long and opens it. A cut template's
+        own head drops the token the cut may have split (:data:`CUT_TOKEN_CHARS`)
+        and then every whitespace character Python's ``rstrip`` drops
+        (:data:`WHITESPACE_CHARS`), as ``holds`` does. The database
         decides, so the answer is whole however many other lines the repo
         logged, and only lines a head holds cross the wire, however many open
         the same way. Ids, templates, times and counts only: the samples are
@@ -268,7 +277,7 @@ class LogSignaturesRepository:
                                  WHEN right(template, 1) <> $6 THEN starts_with(template, h.head)
                                  ELSE (SELECT starts_with(c.cut_head, h.head)
                                               OR (char_length(c.cut_head) >= $5 AND starts_with(h.head, c.cut_head))
-                                         FROM (SELECT rtrim(regexp_replace(left(template, -1), $7, ''), ' ')
+                                         FROM (SELECT rtrim(regexp_replace(left(template, -1), $7, ''), $8)
                                                       AS cut_head) AS c)
                                END))
              ORDER BY last_seen_at DESC, signature_id
@@ -280,6 +289,7 @@ class LogSignaturesRepository:
             CUT_HEAD_MIN_CHARS,
             CUT_MARK,
             f"[{CUT_TOKEN_CHARS}]+$",
+            WHITESPACE_CHARS,
         )
         return [
             SignatureLine(

@@ -276,10 +276,12 @@ failed for record <record>: upstream timeout`.
   deploy, is `inconclusive`. A case's rate is its sightings before the fix
   over the time from the first of them to the deploy, so the silence before
   the fix counts: two sightings minutes apart, days before it, are not a
-  rate of minutes. A re-keyed case counts every id it had, a per-request id
-  seen once included, so a line that fires weekly stays as rare as it is;
-  with no row for any id it had before the move, it has no rate and the
-  window is the longest. A stack whose masks or lines cannot be read waits
+  rate of minutes. A line seen at one moment only (once, or counted many
+  times at one timestamp) has no rate, and its window is the longest. A
+  re-keyed case counts every id it had, a per-request id seen once
+  included, so a line that fires weekly stays as rare as it is; with no row
+  for any id it had before the move, it has no rate and the window is the
+  longest. A stack whose masks or lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.
   What it cannot see: a line that changed in a way none of the case's
