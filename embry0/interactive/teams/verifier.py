@@ -23,6 +23,11 @@ A deployment with no app id or tenant configured refuses every request (403
 ``not_configured``), and a request that arrives before any key could be read
 is refused with 503 ``keys_unavailable``.
 
+Rules 1 to 5 need only the token: :meth:`BotFrameworkVerifier.authenticate`
+checks them before a caller reads the request's body, and
+:meth:`BotFrameworkVerifier.check_activity` then checks 6 to 10 against the
+activity. :meth:`BotFrameworkVerifier.verify` is both.
+
 **The keys** are read from the metadata's ``jwks_uri``, one read at a time
 (concurrent requests wait for that read or use the keys already held), and
 again for a key id the set lacks, at most once a minute, and every 24 hours.
@@ -162,6 +167,16 @@ def conversation_id_allowed(conversation_id: Any) -> bool:
 
 
 @dataclass(frozen=True)
+class Authenticated:
+    """A token the Bot Framework signed for this bot, read before its activity: its claims, the endorsements of the key
+    that signed it, and the tenant configured when it was read."""
+
+    claims: Mapping[str, Any]
+    endorsements: frozenset[str]
+    tenant_id: str
+
+
+@dataclass(frozen=True)
 class _KeySet:
     keys: Mapping[str, RSAKey]
     endorsements: Mapping[str, frozenset[str]]
@@ -214,7 +229,12 @@ class BotFrameworkVerifier:
 
     async def verify(self, authorization: str | None, activity: Mapping[str, Any]) -> VerifiedRequest:
         """``activity`` with the token's claims, once every rule holds; :class:`Refused` naming the first that does
-        not."""
+        not: :meth:`authenticate`, then :meth:`check_activity`."""
+        return self.check_activity(await self.authenticate(authorization), activity)
+
+    async def authenticate(self, authorization: str | None) -> Authenticated:
+        """The token's rules (1 to 5), which need neither the activity nor its body: a caller checks them before it
+        reads the body, so a request without a token the Bot Framework signed costs no more than this."""
         scheme, _, token = (authorization or "").partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
             raise Refused(401, "no_token", "no bearer token")
@@ -253,16 +273,21 @@ class BotFrameworkVerifier:
             not_before = _number(claims.get("nbf"))
             if not_before is None or now < not_before - CLOCK_SKEW_SECONDS:
                 raise Refused(401, "expired", "the token is not valid yet")
+        return Authenticated(claims=claims, endorsements=keys.endorsements.get(kid, frozenset()), tenant_id=tenant_id)
+
+    def check_activity(self, authenticated: Authenticated, activity: Mapping[str, Any]) -> VerifiedRequest:
+        """The activity's rules (6 to 10), for a token :meth:`authenticate` took."""
+        claims = authenticated.claims
         service_url = activity.get("serviceUrl")
         claimed = claims.get("serviceurl", claims.get("serviceUrl"))
         if not isinstance(service_url, str) or not service_url or _normal_url(claimed) != _normal_url(service_url):
             raise Refused(401, "service_url", "the token's serviceUrl is not the activity's")
 
         channel = activity.get("channelId")
-        if channel != TEAMS_CHANNEL or channel not in keys.endorsements.get(kid, frozenset()):
+        if channel != TEAMS_CHANNEL or channel not in authenticated.endorsements:
             raise Refused(403, "endorsement", "the signing key is not endorsed for Teams")
         tenant = _mapping(_mapping(activity.get("channelData")).get("tenant"))
-        if str(tenant.get("id") or "").strip().lower() != tenant_id:
+        if str(tenant.get("id") or "").strip().lower() != authenticated.tenant_id:
             raise Refused(403, "tenant", "the activity is not from this tenant")
         if not service_url_allowed(service_url):
             raise Refused(403, "service_url", "the activity's serviceUrl is not a Bot Framework service URL")

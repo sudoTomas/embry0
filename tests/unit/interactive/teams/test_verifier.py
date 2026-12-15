@@ -489,3 +489,24 @@ def test_a_service_url_is_at_most_512_characters() -> None:
     assert len(near) <= 512 and teams("verifier").bot_framework_url(near) is not None
     over = "https://smba.trafficmanager.net" + ("/" + "a" * 63) * 8
     assert len(over) > 512 and teams("verifier").bot_framework_url(over) is None
+
+
+# The token is checked before the activity is read (question cards step 2 review).
+
+
+async def test_the_token_is_checked_without_the_activity() -> None:
+    verifier = _verifier(_Endpoint({"teams-key": ["msteams"]}), [NOW])
+    authenticate = getattr(verifier, "authenticate", None)
+    check_activity = getattr(verifier, "check_activity", None)
+    assert authenticate is not None and check_activity is not None, (
+        "the token's rules are checked apart from the activity's, so the body is read only for a signed token"
+    )
+    authenticated = await authenticate(f"Bearer {_token()}")
+    assert authenticated.claims["aud"] == APP_ID and authenticated.endorsements == frozenset({"msteams"})
+    assert check_activity(authenticated, _activity()).claims["aud"] == APP_ID
+    with pytest.raises(teams("verifier").Refused) as refused:
+        check_activity(authenticated, _activity(channelData={"tenant": {"id": "99999999-2222-3333-4444-555555555555"}}))
+    assert refused.value.reason == "tenant"
+    with pytest.raises(teams("verifier").Refused) as refused:
+        await authenticate(f"Bearer {_token(kid='stranger')}")
+    assert refused.value.reason == "signature"

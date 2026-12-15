@@ -10,6 +10,7 @@ Framework's keys.
 from __future__ import annotations
 
 import importlib
+import json
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -208,7 +209,9 @@ def test_the_middleware_knows_the_route() -> None:
         "the exemption is the route alone, not every path under /api/v1/teams/"
     )
     assert path in body_size.PROTECTED_PATHS, "the body cap does not cover the route"
-    assert path in getattr(rate_limit, "_TEAMS_PREFIXES", ()), "the rate limit gives the route no bucket of its own"
+    assert path in getattr(rate_limit, "_TEAMS_PREFIXES", ()), (
+        "the API's per-address limit passes the route through to its own limits"
+    )
 
 
 async def test_a_body_nested_too_deep_to_read_is_a_bad_request() -> None:
@@ -222,7 +225,7 @@ async def test_a_body_nested_too_deep_to_read_is_a_bad_request() -> None:
         response = await c.post(
             "/api/v1/teams/messages",
             content=b"[" * 200_000 + b"]" * 200_000,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **_bearer()},
         )
     assert response.status_code == 400, f"a body nested too deep is a bad request: {response.status_code}"
     assert response.json() == {"error": "invalid_json"}
@@ -246,23 +249,145 @@ def _limited_app(per_minute: int) -> tuple[FastAPI, _Conversations]:
     return app, conversations
 
 
+FORGED = {"Authorization": "Bearer a.b.c"}
+
+
 async def test_a_verified_delivery_is_never_limited_by_refused_requests() -> None:
     """Behind a tunnel every request shares one address. Refused requests fill the bot's bucket; once it is full, a
-    request without a token is refused before verification, but a verified delivery still goes through."""
+    request without a token is refused before anything is checked, but a verified delivery still goes through."""
     app, conversations = _limited_app(per_minute=10)
     typing = _activity(type="typing")
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         junk = [(await c.post("/api/v1/teams/messages", json=typing)).status_code for _ in range(15)]
         assert junk == [401] * 10 + [429] * 5, junk
-        bad = [
-            (await c.post("/api/v1/teams/messages", json=typing, headers={"Authorization": "Bearer x.y.z"})).status_code
-            for _ in range(5)
-        ]
-        assert bad == [401] * 5, "a request with a token is always verified, never refused for the bucket"
         verified = [
             (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code for _ in range(20)
         ]
         assert verified == [200] * 20, "verified deliveries go through a full bucket, and are never counted"
+
+
+async def test_a_flood_of_forged_tokens_is_limited_while_verified_deliveries_pass() -> None:
+    """A token the Bot Framework did not sign is counted and, once a minute's worth is, refused with 429. A token it
+    signed never fails that check, so verified deliveries still go through the full bucket."""
+    app, _ = _limited_app(per_minute=10)
+    typing = _activity(type="typing")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        forged = [(await c.post("/api/v1/teams/messages", json=typing, headers=FORGED)).status_code for _ in range(30)]
+        verified = [
+            (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code for _ in range(10)
+        ]
+        lowercase = {"Authorization": "bearer " + _bearer()["Authorization"].split(" ", 1)[1]}
+        also = (await c.post("/api/v1/teams/messages", json=typing, headers=lowercase)).status_code
+    assert forged == [401] * 10 + [429] * 20, f"forged tokens past the limit are refused with 429: {forged}"
+    assert verified == [200] * 10 and also == 200, "verified deliveries still pass the full bucket"
+
+
+async def test_a_forged_token_is_refused_before_the_body_is_parsed_or_the_database_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The token is checked first, with no body and no database: the configuration is read once for many requests."""
+    import httpx
+
+    from embry0.api.app import create_app
+    from embry0.config import Embry0Config
+    from tests.unit.interactive.teams import keys
+
+    route = _route()
+    parsed: list[int] = []
+    real_loads = route.json.loads
+
+    def spy(raw: Any, *args: Any, **kwargs: Any) -> Any:
+        if len(raw) > 100_000:  # the body; the token's header and Microsoft's documents are far smaller
+            parsed.append(len(raw))
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(route.json, "loads", spy)
+
+    class Integration:
+        reads = 0
+
+        async def get(self) -> dict[str, Any]:
+            Integration.reads += 1
+            return {"teams_app_id": botframework.APP_ID, "teams_tenant_id": botframework.TENANT}
+
+    def microsoft(request: httpx.Request) -> httpx.Response:
+        if "openidconfiguration" in str(request.url):
+            return httpx.Response(200, json={"jwks_uri": botframework.JWKS_URI})
+        public = botframework.key("teams-key").as_dict(private=False)
+        entry = {"kty": "RSA", "kid": "teams-key", "n": public["n"], "e": public["e"], "endorsements": ["msteams"]}
+        return httpx.Response(200, json={"keys": [entry]})
+
+    from types import SimpleNamespace as Frozen
+
+    monkeypatch.setattr(teams("runtime"), "time", Frozen(monotonic=lambda: 1000.0), raising=False)
+    runtime = teams("runtime").build_teams(
+        integration=Integration(),
+        credentials=None,
+        secrets=None,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    app = create_app(
+        Embry0Config(_env_file=None, auth_dev_mode=False, webhook_dev_mode=False, api_key=keys.client_secret())
+    )
+    app.state.teams = runtime
+    app.state.chat_conversations_repo = _Conversations()
+    big = json.dumps({"a": [{}] * 150_000}).encode()
+    forged_token = botframework.token(now=time.time(), kid="stranger")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        for headers in (FORGED, {"Authorization": f"Bearer {forged_token}"}):
+            for _ in range(20):
+                await c.post(
+                    "/api/v1/teams/messages", content=big, headers={**headers, "Content-Type": "application/json"}
+                )
+    assert parsed == [], f"a forged token's body was parsed ({len(parsed)} times)"
+    assert Integration.reads == 1, f"40 forged requests read the configuration {Integration.reads} times, not once"
+
+
+async def test_refusals_are_kept_in_a_bounded_store() -> None:
+    """However many refused requests come, each address keeps at most a minute's limit of them."""
+    route = _route()
+    limits_class = getattr(route, "RefusalLimits", None)
+    assert limits_class is not None, "refused requests are counted in a bounded store (RefusalLimits)"
+    clock = [1000.0]
+    limits = limits_class(120, clock=lambda: clock[0])
+    for _ in range(10):
+        for _ in range(2000):
+            limits.record("127.0.0.1")
+        clock[0] += 61
+    assert limits.stored() <= 120, f"{limits.stored()} refusals kept for one address"
+    assert not limits.full("127.0.0.1"), "a minute on, none of them counts"
+    for n in range(5000):
+        limits.record(f"10.0.{n // 250}.{n % 250}")
+    assert len(limits._hits) <= route.MAX_SOURCES, "and the addresses kept are bounded too"
+
+
+async def test_refused_requests_through_the_app_keep_a_bounded_store() -> None:
+    app, _ = _limited_app(per_minute=120)
+    route = _route()
+    limits_class = getattr(route, "RefusalLimits", None)
+    log_class = getattr(route, "RefusalLog", None)
+    assert limits_class is not None and log_class is not None, "the route keeps its own bounded refusal count"
+    clock = [1000.0]
+    app.state.teams_guards = (limits_class(120, clock=lambda: clock[0]), log_class(clock=lambda: clock[0]))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        for _ in range(4):
+            for _ in range(300):
+                await c.post("/api/v1/teams/messages", json={}, headers=FORGED)
+            clock[0] += 61
+    assert app.state.teams_guards[0].stored() <= 120
+
+
+async def test_refusals_are_logged_at_most_once_a_minute_per_reason() -> None:
+    import structlog
+
+    app, _ = _limited_app(per_minute=10)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        with structlog.testing.capture_logs() as logs:
+            for _ in range(200):
+                await c.post("/api/v1/teams/messages", json={}, headers=FORGED)
+    refused = [e for e in logs if e["event"] == "teams_request_refused"]
+    assert [(e["reason"], e["status"]) for e in refused] == [("signature", 401), ("rate_limited", 429)], refused
+    assert "authorization" not in str(logs).lower() and "a.b.c" not in str(logs)
 
 
 async def test_verified_deliveries_do_not_fill_the_bucket() -> None:
@@ -297,3 +422,17 @@ async def test_a_body_over_a_mebibyte_is_refused_before_it_is_read() -> None:
     assert (over.status_code, over.json()) == (413, {"error": "too_large"})
     assert at.status_code == 401, "a mebibyte is read, and then refused for its missing token"
     assert conversations.calls == []
+
+
+async def test_a_key_outage_s_refusals_are_not_counted() -> None:
+    """A 503 says the Bot Framework's keys could not be read: Microsoft's deliveries get it too, so it never fills the
+    bucket that refused requests are limited by."""
+    app, _ = _limited_app(per_minute=5)
+
+    async def outage(authorization: Any) -> Any:
+        raise teams("verifier").Refused(503, "keys_unavailable", "the Bot Framework's keys could not be read")
+
+    app.state.teams.verifier.authenticate = outage
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        codes = [(await c.post("/api/v1/teams/messages", json={}, headers=_bearer())).status_code for _ in range(12)]
+    assert codes == [503] * 12, f"a key outage's refusals filled the bucket: {codes}"

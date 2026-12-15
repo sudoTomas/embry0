@@ -136,3 +136,43 @@ async def test_a_script_opens_it_from_the_orchestrator_s_environment(monkeypatch
     assert opened.teams.channel.name == "teams"
     await opened.aclose()
     assert pool.closed and opened.teams.http.is_closed
+
+
+async def test_the_configuration_is_read_at_most_every_few_seconds() -> None:
+    cached = getattr(teams("runtime"), "CachedSettings", None)
+    assert cached is not None, "the app id and tenant are read at most every few seconds, not on every request"
+    reads: list[int] = []
+
+    class Integration:
+        async def get(self) -> dict[str, Any]:
+            reads.append(1)
+            return dict(CONFIG, teams_app_id=str(len(reads)))
+
+    clock = [1000.0]
+    settings = cached(Integration(), clock=lambda: clock[0])
+    assert [await settings.get("teams_app_id") for _ in range(50)] == ["1"] * 50
+    clock[0] += teams("runtime").SETTINGS_SECONDS - 0.1
+    assert await settings.get("teams_app_id") == "1"
+    clock[0] += 0.1
+    assert await settings.get("teams_app_id") == "2", "a change takes effect within the window"
+    assert len(reads) == 2
+
+
+async def test_many_requests_read_the_configuration_once() -> None:
+    reads: list[int] = []
+
+    class Integration:
+        async def get(self) -> dict[str, Any]:
+            reads.append(1)
+            return dict(CONFIG)
+
+    microsoft = _Microsoft()
+    runtime = teams("runtime").build_teams(
+        integration=Integration(),
+        credentials=_Credentials(keys.client_secret()),
+        secrets=_Secrets(),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    for _ in range(100):
+        await runtime.verifier.verify(f"Bearer {botframework.token(now=time.time())}", botframework.activity())
+    assert len(reads) == 1, f"100 verified requests read the configuration {len(reads)} times"

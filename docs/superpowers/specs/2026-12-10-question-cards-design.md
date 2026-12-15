@@ -888,10 +888,13 @@ who holds a captured token can send activities of their own making for its lifet
 - One dedicated hostname with two routes: the messaging endpoint (authenticated by JWT) and card images (capability
   URLs with a MAC, an expiry and revocation).
 - Both are off unless configured.
-- The messaging endpoint's rate limit counts only the requests it refuses. Behind a tunnel every request seems to
-  come from one address, so the limit cannot tell Microsoft from anyone else. Once a minute's bucket of refused
-  requests is full, a request without a bearer token is refused before it is read. A request with a token is
-  always verified, and a verified delivery is never counted, so refused requests cannot crowd out Microsoft's.
+- The messaging endpoint checks a request's size and its token (rules 1 to 5) before it reads the body, so a token
+  the Bot Framework did not sign costs a signature check: no body parsed, no database read (the app id and tenant
+  are read at most every 5 seconds).
+- Its rate limit counts the requests it refuses, at most a minute's limit per address. Behind a tunnel every
+  request seems to come from one address, so the limit cannot tell Microsoft from anyone else by address. Once a
+  minute's limit was refused, any request that would be refused is answered 429 instead. A token the Bot Framework signed for this app and tenant passes every
+  check, so a verified delivery is never limited. Refusals are logged at most once a minute per reason.
 
 **Volume:** the per-person ceiling and the breaker bound what a misbehaving loop can send.
 

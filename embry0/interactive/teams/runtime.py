@@ -14,6 +14,9 @@ step 3, with card actions.
 
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +30,28 @@ from embry0.interactive.teams.verifier import BotFrameworkVerifier, http_fetch
 
 #: How long a call to Microsoft may take, at most, before the client gives up on it.
 HTTP_TIMEOUT_SECONDS = 30.0
+#: How long the integration configuration read is kept: each request reads the app id and the tenant, and a change
+#: takes effect within this long.
+SETTINGS_SECONDS = 5.0
+
+
+class CachedSettings:
+    """The integration configuration, read at most once every :data:`SETTINGS_SECONDS`, however many requests ask."""
+
+    def __init__(self, integration: Any, *, clock: Callable[[], float] | None = None) -> None:
+        self._integration = integration
+        self._clock = clock or time.monotonic
+        self._value: Mapping[str, Any] | None = None
+        self._read_at = 0.0
+        self._lock = asyncio.Lock()
+
+    async def get(self, key: str) -> str:
+        if self._value is None or self._clock() - self._read_at >= SETTINGS_SECONDS:
+            async with self._lock:
+                if self._value is None or self._clock() - self._read_at >= SETTINGS_SECONDS:
+                    self._value = dict(await self._integration.get())
+                    self._read_at = self._clock()
+        return str(self._value.get(key) or "")
 
 
 @dataclass
@@ -49,8 +74,10 @@ def build_teams(
     credential registry and its secrets provider."""
     http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False)
 
+    settings = CachedSettings(integration)
+
     async def setting(key: str) -> str:
-        return str((await integration.get()).get(key) or "")
+        return await settings.get(key)
 
     async def app_id() -> str:
         return await setting("teams_app_id")
