@@ -1289,3 +1289,30 @@ async def test_a_line_seen_once_before_the_fix_is_not_healed_hours_after_it(db_w
     assert tally["healed"] == 0 and verdict == "pending", (
         f"a line seen once, two hours before the fix, was judged {verdict!r} six hours after it: {tally}"
     )
+
+
+async def test_a_moved_case_whose_ids_were_all_seen_at_one_moment_has_no_rate(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Seen once under the old id and once under its line's id at the same moment, the tick that moved it, two hours
+    before the fix. Every row the case has is that one moment, so there is no rate however many rows there are:
+    three hours after the fix it is too early, not healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    moment = now - timedelta(hours=5, minutes=5)
+    stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
+    case_id = await _open_draft(db, title="Stock lookups fail", key="ENG-41", days_ago=1, signature=stored)
+    await _seen(db, stored, count=1, first=moment, last=moment)
+    await _tick(db, [_WARNING.format(n=1, id=_FIRST_IDS[0]), *_UNRELATED], base=moment)
+    assert await _moves(db, case_id), "the fixture: the case did not follow its line"
+    live = normalize_line(_WARNING.format(n=1, id=_FIRST_IDS[0]))
+    row = await LogSignaturesRepository(db).get(signature_id(live), repo=REPO)
+    assert row is not None and row.first_seen_at == row.last_seen_at == moment, f"the fixture: {row}"
+    await _deployed_at(db, case_id, moment + timedelta(hours=2))
+
+    tally = await _sweep(db)
+    verdict = await _verdict(db, case_id)
+    assert tally["healed"] == 0 and verdict == "pending", (
+        f"a moved case whose old and live ids were both seen at one moment, two hours before the fix, was judged "
+        f"{verdict!r} three hours after it: {tally}"
+    )
