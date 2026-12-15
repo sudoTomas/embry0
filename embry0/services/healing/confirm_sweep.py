@@ -50,7 +50,7 @@ from embry0.services.healing.confirm import (
     plan_verification,
 )
 from embry0.services.healing.lifecycle import Stage, Verdict
-from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
+from embry0.services.log_signatures import EarlierTemplate, LineToday, SignatureMasks, compile_masks, line_today
 from embry0.services.loop_schedule import seconds_until_next_run
 from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES
 from embry0.storage.repositories.watcher_runs import RecordedTime
@@ -82,6 +82,8 @@ class _Cases(Protocol):
 
 class _Signatures(Protocol):
     async def get(self, signature_id: str, *, repo: str | None = ...) -> Any: ...
+
+    async def samples_of(self, signature_ids: Sequence[str], *, repo: str | None = ...) -> dict[str, list[str]]: ...
 
     async def lines_like(
         self, *, templates: Sequence[str], heads: Sequence[str], since: datetime, repo: str | None = ...
@@ -291,8 +293,9 @@ def _anchor(case: dict[str, Any]) -> datetime | None:
     return anchor
 
 
-def _templates_of(case: dict[str, Any]) -> list[str]:
-    """Every log template a watcher case was keyed on: its stored one, then each it had before a move.
+def _templates_of(case: dict[str, Any], today: LineToday | None = None) -> list[str]:
+    """Every log template a watcher case was keyed on: its stored one, then each it had before a move, then each its
+    line has today when today's rules make it otherwise (#835).
 
     Nothing for another origin's case: its ``signature`` is not a log
     template (an alert's is its rule's expression).
@@ -300,7 +303,16 @@ def _templates_of(case: dict[str, Any]) -> list[str]:
     stored = case.get("signature")
     if case.get("origin") != "watcher" or not stored:
         return []
-    return list(dict.fromkeys([str(stored), *(str(each) for each in case.get("rekeyed_signatures") or () if each)]))
+    moved = today.templates if today is not None and today.moved else ()
+    return list(
+        dict.fromkeys([str(stored), *(str(each) for each in case.get("rekeyed_signatures") or () if each), *moved])
+    )
+
+
+def _ids_of(case: dict[str, Any]) -> list[str]:
+    """Every signature id a case has had: its own, then each it was moved from, each once."""
+    ids = [case.get("signature_id"), *(case.get("rekeyed_from") or ())]
+    return list(dict.fromkeys(str(each) for each in ids if each))
 
 
 def _settled(case: dict[str, Any], masks: SignatureMasks) -> bool:
@@ -314,11 +326,24 @@ def _settled(case: dict[str, Any], masks: SignatureMasks) -> bool:
 
 @dataclass(frozen=True)
 class _StackLines:
-    """One repository's share of a sweep, read once for all its cases: the stack's own masks, and every line logged
-    since the earliest deploy among its watcher cases that one of their templates may fit (:meth:`held` decides)."""
+    """One repository's share of a sweep, read once for all its cases: the stack's own masks, the raw samples of
+    every signature id its watcher cases have had (#835), and every line logged since the earliest deploy among
+    them that one of their templates, or of their lines today, may fit (:meth:`held` decides)."""
 
     masks: SignatureMasks
     lines: list[Any]
+    samples: dict[str, list[str]]
+
+    def line_today(self, case: dict[str, Any]) -> tuple[LineToday | None, bool]:
+        """The case's line under today's rules, read from its raw samples, and whether any of its ids has a row.
+
+        None when none of its rows keeps a sample: it is then judged on its
+        stored template alone, as before. No row at all means its line was
+        never recorded, so its silence says nothing.
+        """
+        kept = [self.samples[each] for each in _ids_of(case) if each in self.samples]
+        today = line_today(str(case.get("signature") or ""), [line for each in kept for line in each], self.masks)
+        return today, bool(kept)
 
     def held(self, templates: Sequence[str], since: datetime, *, known: set[str]) -> list[Any]:
         """The lines logged at or after ``since`` that one of ``templates`` fits under today's rules, other than
@@ -467,9 +492,12 @@ class ConfirmHealedSweep:
 
         Only for watcher cases with a deploy to judge from, and only the lines
         one of their templates may fit (``lines_like``): ids, times and counts,
-        never samples. A repository whose masks or lines cannot be read maps
-        to None, and its watcher cases wait for the next sweep: matched without
-        its masks, or against no lines, a case whose lines fire would read as
+        never samples. Their own rows' samples are read once too, cut to what
+        a template reads of a line, so that each case's line under today's
+        rules is known (#835) and the lines it gives are read as well. A
+        repository whose masks, samples or lines cannot be read maps to None,
+        and its watcher cases wait for the next sweep: matched without its
+        masks, or against no lines, a case whose lines fire would read as
         silent.
         """
         waiting: dict[str, list[dict[str, Any]]] = {}
@@ -480,8 +508,14 @@ class ConfirmHealedSweep:
         for repo, of_repo in waiting.items():
             try:
                 masks = await self._read_masks(repo)
+                samples = await self._signatures.samples_of(
+                    [each for case in of_repo for each in _ids_of(case)], repo=repo or None
+                )
+                partial = _StackLines(masks, [], samples)
                 templates = [
-                    EarlierTemplate.of(template, masks) for case in of_repo for template in _templates_of(case)
+                    EarlierTemplate.of(template, masks)
+                    for case in of_repo
+                    for template in _templates_of(case, partial.line_today(case)[0])
                 ]
                 lines = await self._signatures.lines_like(
                     templates=[each.again for each in templates],
@@ -493,7 +527,7 @@ class ConfirmHealedSweep:
                 logger.warning("confirm_healed_lines_unreadable", repo=repo or None, exc_info=True)
                 stacks[repo] = None
                 continue
-            stacks[repo] = _StackLines(masks, list(lines))
+            stacks[repo] = _StackLines(masks, list(lines), samples)
         return stacks
 
     async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
@@ -561,11 +595,15 @@ class ConfirmHealedSweep:
 
         signature_id = case.get("signature_id")
         repo = case.get("repo")
-        templates = _templates_of(case)
-        stack = stacks.get(str(repo or "")) if templates else None
-        if templates and stack is None:
+        stack = stacks.get(str(repo or "")) if _templates_of(case) else None
+        if _templates_of(case) and stack is None:
             # Its masks or lines could not be read this sweep (logged once for the repository).
             return "too_early"
+        # #835: its own line under today's rules, from its raw samples. A rule that masks less than when the case was
+        # opened (a stack's mask removed, renamed or narrowed) leaves the stored template as it is, so only the raw
+        # line shows that its id may not be its line's any more.
+        today, has_row = stack.line_today(case) if stack is not None else (None, True)
+        templates = _templates_of(case, today)
         earlier_ids = list(
             dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
         )
@@ -616,7 +654,16 @@ class ConfirmHealedSweep:
         last_seen = max((each.last_seen_at for each in everything), default=None)
         prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
         prior_rate = prior.per_hour
-        settled = _settled(case, stack.masks if stack is not None else ())
+        unsettled_by = [
+            reason
+            for reason, applies in (
+                ("rules", not _settled(case, stack.masks if stack is not None else ())),
+                ("line_today", today is not None and today.moved),
+                ("no_row", not has_row),
+            )
+            if applies
+        ]
+        settled = not unsettled_by
         plan = plan_verification(
             deployed_at=deployed_at,
             now=now,
@@ -647,6 +694,10 @@ class ConfirmHealedSweep:
         # was replaced is a genuinely new event.
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
+        if unsettled_by:
+            # Why its id may no longer be its line's (#835): today's rules change its stored template (rules), its raw
+            # line reads otherwise today (line_today), or none of its ids was ever recorded (no_row).
+            evidence["unsettled_by"] = unsettled_by
         # How the rate was reached (#838): the episodes it counted, the bound that set it, and the rate from lines
         # alone for reference.
         evidence["episodes"] = prior.episodes

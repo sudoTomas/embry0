@@ -170,6 +170,7 @@ class CaseRecorder:
         occurrences: int = 1,
         repo: str | None,
         watcher_run_id: str,
+        case_id: str | None = None,
     ) -> str | None:
         """The analysis proposed a finding the watcher already holds (a
         ``skipped_duplicate`` tick): count it on that finding's case.
@@ -183,12 +184,16 @@ class CaseRecorder:
         ``occurrence_count`` tracks how loud the fault actually is rather than
         how many ticks happened to notice it.
 
+        ``case_id`` names the case outright, for a finding the watcher matched
+        to an open case by that case's line under today's rules rather than by
+        its signature id (#835).
+
         Returns the case id it counted against, or ``None``.
         """
 
         async def write() -> CaseResult | None:
-            case = None
-            if signature_id:
+            case: dict[str, Any] | None = {"id": case_id} if case_id else None
+            if case is None and signature_id:
                 case = await self._cases.find_by_signature(signature_id, repo=repo, origin=Origin.WATCHER)
             if case is None and fingerprint:
                 case = await self._cases.find_by_fingerprint(fingerprint, origin=Origin.WATCHER, repo=repo)

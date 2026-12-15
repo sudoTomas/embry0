@@ -309,12 +309,31 @@ failed for record <record>: upstream timeout`.
   lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.
+- **A case's line today** (#835). Every rule leaves a placeholder as it is,
+  so a case's stored template, normalized again, shows a mask added since
+  it opened but not one removed, renamed or narrowed: the template still
+  carries `<record>` while the line no longer has it. So the sweep and the
+  watcher also read the case's own line: the raw sample lines its signature
+  rows kept from its first windows (`log_signatures.sample_lines`, each cut
+  to the 16,384 characters a template reads), normalized with today's rules
+  and the stack's masks now. When one of them gives a template the stored
+  one is not, nor holds, the case is not settled, and the sweep reads the
+  lines those templates are too: a renamed placeholder's line seen since the
+  deploy is `not_healed`; after a mask removed, each record's line is its
+  own, and silence is `inconclusive`. A watcher case none of whose ids was
+  ever recorded is not settled either. The watcher moves a case to the line
+  its samples give when they give one, the window shows it and does not show
+  the case's own (`watcher_case_signature_rekeyed`, `by=line_today`); samples
+  that give two lines leave the case where it is, and a proposal about one of
+  them is counted on the case rather than filed. The verdict says why a case
+  is not settled (`unsettled_by`: `rules`, `line_today`, `no_row`). Each
+  stack's samples are read once per sweep; the watcher reads a row's samples
+  once, as they never change. Raw lines stay in the process: the evidence
+  holds ids and counts only.
   What it cannot see: a line that changed in a way none of the case's
   templates fits, so that case's silence can still read as healed once its
-  window has passed. Two known ways: an id the rules leave unmasked, such as
-  a pod name a deploy renames (#833), and a stack mask removed or renamed
-  after the case opened, whose placeholder the case's template keeps while
-  no line has it any more (#835).
+  window has passed. One known way: an id the rules leave unmasked, such as
+  a pod name a deploy renames (#833).
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

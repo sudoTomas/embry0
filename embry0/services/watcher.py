@@ -69,6 +69,7 @@ from embry0.services.log_signatures import (
     cluster_stats,
     compile_masks,
     format_cluster_table,
+    line_today,
     normalize_line,
     signature_id,
     storable,
@@ -646,6 +647,12 @@ class WatcherService:
         # #841: where the last fetch's lines start when Loki cut it at the line cap (its oldest line), None when it
         # did not. A cut window's older lines are never fetched, so only the time after the cut is recorded.
         self._fetch_cut_at: datetime | None = None
+        # #835: the raw samples of each signature id an open case is on, by id. A row's samples are written once,
+        # with its first lines, and never change, so each is read once. An id with no row yet is read again.
+        self._samples: dict[str, list[str]] = {}
+        # #835: this tick's open cases that today's rules no longer key on their line, by each template their raw
+        # line has today: what a proposal's line is matched to when no case is on its id.
+        self._lines_today: dict[str, dict[str, Any]] = {}
         self._local_first_model = local_first_model
         self._auto_acceptor = auto_acceptor
         self._credential_resolver = credential_resolver
@@ -1062,15 +1069,18 @@ class WatcherService:
         such line of those days, however many others the stack logged.
         Best effort: a ledger that cannot be read or written costs no tick.
         """
+        self._lines_today = {}
         if not clusters or not self._ledger_on():
             return
         try:
             window = {cluster.signature_id: cluster.template for cluster in clusters}
+            open_cases = await self._cases.open_cases_of(repo=self._repo)
+            followed = await self._follow_lines_today(open_cases, window, masks)
             candidates = [
                 (case, earlier)
-                for case, earlier in _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+                for case, earlier in _earlier_templates(open_cases, masks)
                 # A case none of whose lines this window shows cannot move this tick: nothing is read for it.
-                if any(earlier.holds(template) for template in window.values())
+                if case["id"] not in followed and any(earlier.holds(template) for template in window.values())
             ]
             if not candidates:
                 return
@@ -1110,6 +1120,64 @@ class WatcherService:
                 )
         except Exception:
             logger.warning("watcher_case_rekey_failed", stack=self._repo, exc_info=True)
+
+    async def _follow_lines_today(
+        self, cases: Sequence[dict[str, Any]], window: dict[str, str], masks: SignatureMasks
+    ) -> set[str]:
+        """Move each open finding to the line its raw samples give under today's rules, where that is another line
+        and this window shows it (#835). Returns the cases it looked at this way.
+
+        Re-normalizing a stored template sees a rule that masks more than it
+        did, never one that masks less (a stack's mask removed, renamed or
+        narrowed), as every rule leaves a placeholder as it is. The case's own
+        raw line, kept as its signature row's samples, reads as today's rules
+        make it either way. A case whose samples give one template today, not
+        its stored one, moves to that line when this window shows it and does
+        not show its own; samples that give several stay where they are, as a
+        template that fits two lines does. Either way the case is listed under
+        each of those templates for this tick's dedupe (:attr:`_lines_today`).
+        A case none of whose rows keeps a sample is left to the stored
+        template's own check (:func:`_earlier_templates`).
+        """
+        watched = [case for case in cases if case.get("origin") == "watcher" and case.get("signature")]
+        if self._signatures is None or not watched:
+            return set()
+        wanted = [str(case["signature_id"]) for case in watched if case.get("signature_id")]
+        missing = [each for each in wanted if each not in self._samples]
+        if missing:
+            self._samples.update(await self._signatures.samples_of(missing, repo=self._repo or None))
+        looked: set[str] = set()
+        for case in watched:
+            samples = self._samples.get(str(case.get("signature_id") or ""), [])
+            today = line_today(str(case["signature"]), samples, masks)
+            if today is None or not today.moved:
+                continue
+            looked.add(str(case["id"]))
+            for template in today.templates:
+                self._lines_today.setdefault(template, case)
+            if case.get("signature_id") in window:
+                continue  # its own line still fires
+            if len(today.templates) > 1:
+                logger.info(
+                    "watcher_case_rekey_ambiguous",
+                    case_id=case["id"],
+                    signature_ids=sorted(signature_id(each) for each in today.templates),
+                )
+                continue
+            [template] = today.templates
+            target = signature_id(template)
+            if target not in window:
+                continue
+            moved = await self._recorder.signature_rekeyed(str(case["id"]), signature_id=target, signature=template)
+            logger.info(
+                "watcher_case_signature_rekeyed",
+                case_id=case["id"],
+                from_signature_id=case.get("signature_id"),
+                signature_id=target,
+                written=moved,
+                by="line_today",
+            )
+        return looked
 
     async def _closed_case_holding(self, template: str | None, masks: SignatureMasks) -> dict[str, Any] | None:
         """The closed case whose stored template is ``template``'s line under today's rules, if any.
@@ -2492,6 +2560,10 @@ class WatcherService:
                 prior_case = None
                 if signature_id and self._ledger_on():
                     prior_case = await self._cases.find_by_signature(signature_id, repo=self._repo or None)
+                    if prior_case is None and signature_template in self._lines_today:
+                        # #835: an open case whose own line is this one under today's rules, which could not be
+                        # moved to it (its samples give two lines, or its own line still fires).
+                        prior_case = self._lines_today[signature_template]
                     if prior_case is None:
                         # No case under this id, open or closed. An open one whose
                         # line it is was re-keyed to it this tick; a closed one is
@@ -2514,6 +2586,7 @@ class WatcherService:
                         occurrences=anchor.count if anchor else 1,
                         repo=self._repo,
                         watcher_run_id=result["run_id"],
+                        case_id=str(prior_case["id"]),
                     )
                     return result
 
