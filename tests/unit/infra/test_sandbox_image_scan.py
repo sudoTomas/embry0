@@ -4,7 +4,8 @@ The sandbox images need Node and npm: agents install, boot and test target
 repositories with them. They ran `npm install -g npm@latest`, which moves under
 any rebuild; the npm it fetched vendored undici 6.29.0, with three HIGH
 advisories, and CI's Trivy gate on these images, CRITICAL only, built them
-green. npm is pinned now, and the library gate #305 gave the orchestrator image
+green. npm is pinned now (by version and sha512 since #823:
+test_sandbox_npm_pin.py), and the library gate #305 gave the orchestrator image
 (HIGH and CRITICAL, with an allowlist whose entries carry a reason and an
 expiry date) scans the sandbox images too.
 """
@@ -19,7 +20,7 @@ from typing import Any
 import pytest
 import yaml
 
-from tests.unit.infra.test_orchestrator_image_scan import _allowlist_problems, _instructions
+from tests.unit.infra.test_orchestrator_image_scan import _allowlist_problems
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILES = [ROOT / "infra" / "Dockerfile.sandbox", ROOT / "infra" / "Dockerfile.sandbox.qa"]
@@ -27,23 +28,6 @@ WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 ALLOWLIST = ROOT / "infra" / "trivy" / "sandbox.trivyignore.yaml"
 #: The images CI builds from the two Dockerfiles, by the tag it gives them.
 IMAGES = {"embry0-sandbox:ci": "infra/Dockerfile.sandbox", "embry0-sandbox-qa:latest": "infra/Dockerfile.sandbox.qa"}
-
-_NPM_INSTALL = re.compile(r"\bnpm (?:install|i) (?:-g|--global) npm@(\S+)")
-
-
-def _npm_pins(dockerfile: Path) -> list[str]:
-    return [m.group(1) for ins in _instructions(dockerfile) for m in _NPM_INSTALL.finditer(ins)]
-
-
-def test_each_sandbox_image_installs_one_exact_npm_release() -> None:
-    pins = {path.name: _npm_pins(path) for path in DOCKERFILES}
-    assert all(len(found) == 1 for found in pins.values()), f"each sandbox Dockerfile installs npm once: {pins}"
-    loose = {name: found for name, found in pins.items() if not re.fullmatch(r"\d+\.\d+\.\d+", found[0])}
-    assert not loose, (
-        "npm must be an exact release, not a tag or a range: npm@latest moves under every rebuild, and the "
-        f"npm it fetched vendored undici 6.29.0 with three HIGH advisories (#317): {loose}"
-    )
-    assert len({found[0] for found in pins.values()}) == 1, f"the sandbox images install one npm release: {pins}"
 
 
 def _steps_by_job() -> dict[str, list[dict[str, Any]]]:

@@ -29,9 +29,9 @@
 # place, unused. check-tar8.js checks all of this when the image is built.
 #
 # The patch is made for one npm release, and the script refuses another, so a
-# bump of npm in the Dockerfiles fails the build until the patch is made for
-# it. When an npm release vendors tar >= 8.0.5, pin that npm and delete this
-# directory.
+# bump of npm in install-npm fails the build until the patch is made for it.
+# When an npm release vendors tar >= 8.0.5, pin that npm in install-npm and
+# delete use-tar8, tar8.patch and check-tar8.js.
 set -eu
 
 NPM_VERSION=12.2.3
