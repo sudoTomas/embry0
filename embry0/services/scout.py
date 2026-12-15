@@ -280,7 +280,7 @@ def _rejoin_code_spans(segments: Sequence[str]) -> list[str]:
     i = 0
     while i < len(segments):
         joined, j = segments[i], i
-        while _open_run(joined) and j + 1 < len(segments) and not _GRADE_CELL.fullmatch(cell_text(segments[j + 1])):
+        while _open_run(joined) and j + 1 < len(segments) and not _is_grade(cell_text(segments[j + 1])):
             j += 1
             joined = f"{joined}|{segments[j]}"
             if not _open_run(joined):
@@ -363,7 +363,7 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
             continue
         segments = row_segments(stripped)
         if header is None:
-            lowered = [cell_text(segment).lower() for segment in segments]
+            lowered = [re.sub(r"[*_`]", "", cell_text(segment)).strip().lower() for segment in segments]
             if "crack" in lowered and "grade" in lowered:
                 header = lowered
             continue
@@ -381,12 +381,31 @@ def parse_ledger(report: str | None) -> list[dict[str, str]]:
 _GRADE_CELL = re.compile(
     r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(\([^()]*\))?\s*\.?\s*", re.IGNORECASE
 )
+#: The start of a cell that is a grade with a note after it: a grade word, perhaps bold, then ``-``, ``:``, ``,`` or a
+#: dash (``Break - any user can delete``, ``**Break** — confirmed``).
+_GRADE_NOTED = re.compile(
+    r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*[-:,\u2013\u2014]", re.IGNORECASE
+)
+#: The grade word at the start of a grade cell, whatever follows it (``__Break__``, ``Break.``, ``Break(likely)``).
+_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![a-z])", re.IGNORECASE)
+
+
+def _is_grade(cell: str) -> bool:
+    """Whether a cell reads as a grade: one alone (:data:`_GRADE_CELL`) or one with a note (:data:`_GRADE_NOTED`)."""
+    return bool(_GRADE_CELL.fullmatch(cell) or _GRADE_NOTED.match(cell))
+
+
+def grade_of(cell: str) -> str:
+    """The grade word a grade cell gives, lower-cased; '' for a cell that gives none."""
+    found = _GRADE_WORD.match(cell or "")
+    return found.group(1).lower() if found else ""
 
 
 def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
     """One row's cells under ``header``'s columns.
 
-    The grade is found by what its cell says: the one cell that holds a grade and nothing else. The columns
+    The grade is found by what its cell says: the one cell that holds a grade and nothing else, else the one in
+    reach of the grade column that starts with a grade and a note after a dash, colon or comma. The columns
     before it are read from the left, a pipe the code-span repair left over joining the last of them (the
     evidence) to what follows; the columns after it from the right of the grade, an extra cell past them ignored,
     as GitHub ignores it. With no such cell, or more than one, the row is read as GitHub reads it (extra cells
@@ -398,6 +417,10 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
     at = header.index("grade")
     before, after = header[:at], header[at + 1 :]
     graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
+    if not graded and len(cells) >= len(header):
+        # No cell is a grade alone: one with a note after it will do, where the grade column can have been pushed by
+        # a pipe, never in the columns before it or so far right that the seal would be missing.
+        graded = [i for i in range(at, len(cells) - len(after)) if _GRADE_NOTED.match(cells[i])]
     if len(graded) == 1:
         g = graded[0]
         left = list(segments[:g])
@@ -415,7 +438,7 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
         row["grade"] = ""
         return row
     row = dict(zip(header, cells, strict=False))
-    if not _GRADE_CELL.fullmatch(row["grade"]):
+    if not _is_grade(row["grade"]):
         # What stood where the grade belongs is kept with the evidence, never read as a grade.
         if row["grade"] and "evidence" in row:
             row["evidence"] = f"{row['evidence']} | {row['grade']}".strip(" |")
@@ -454,7 +477,7 @@ def crack_leads(repo: str, area: str, job_id: str, report: str | None) -> list[L
     out: list[Lead] = []
     for row in parse_ledger(report):
         crack = _clean(row["crack"])
-        grade = _clean(row["grade"]).lower().split(" ")[0] if row["grade"] else ""
+        grade = grade_of(row["grade"]) or (_clean(row["grade"]).lower().split(" ")[0] if row["grade"] else "")
         seal = _clean(row["seal"])
         evidence = _clean(row["evidence"])
         size = next((s for s in _SIZES if re.search(rf"\b{s}\b", seal.lower())), "medium")
