@@ -305,6 +305,10 @@ def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
         ("Break (confirmed) by a test", "high"),
         ("Break (likely), see note", "high"),
         ("Hairline (cosmetic) only", "low"),
+        ("`break`", "high"),
+        ("**`Break`**", "high"),
+        ("`Hairline`", "low"),
+        ("****Break", "high"),
         ("Breaking change", "medium"),
         ("Breakdown: see logs", "medium"),
         ("Break-glass only", "medium"),
@@ -385,18 +389,43 @@ def test_a_backtick_nothing_closes_joins_no_cells() -> None:
     "separator", [" -", ":", ",", " \u2013", " \u2014"], ids=["hyphen", "colon", "comma", "en-dash", "em-dash"]
 )
 def test_a_code_span_is_never_joined_across_a_grade_with_a_note(separator: str) -> None:
-    """A stray backtick in the evidence and another in the seal would close one span across the grade cell; a grade
-    cell with a note after it stops the join as a bare grade does, whichever mark introduces the note."""
+    """A stray backtick in the evidence would pair with the first backtick of a code span in the grade cell and join
+    them across the cell boundary; a grade cell with a note after it stops the join as a bare grade does, whichever
+    mark introduces the note, and its own code span, pipe and all, is put back together. The plain split cannot
+    stand in here: its grade cell is cut inside that span."""
     ledger = f"""| ID | Crack | Evidence | Grade | Seal |
 |---|---|---|---|---|
-| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Hairline{separator} cosmetic | Quote the ` key (small) |
+| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Hairline{separator} cosmetic, see `a | b` | Quote the ` key (small) |
 """
     (row,) = parse_ledger(ledger)
-    assert (row["evidence"], row["seal"]) == ("the ` key at cfg/app.py:3", "Quote the ` key (small)"), (
-        f"the grade cell {row['grade']!r} keeps the evidence and the seal apart: {row}"
-    )
+    assert (row["evidence"], row["grade"], row["seal"]) == (
+        "the ` key at cfg/app.py:3",
+        f"Hairline{separator} cosmetic, see `a | b`",
+        "Quote the ` key (small)",
+    ), f"the grade cell keeps the evidence and the seal apart and its code span whole: {row}"
     (lead,) = crack_leads("acme/app", "", "job-1", ledger)
     assert lead.severity == "low", f"the grade with a note after {separator!r} grades it: {lead.severity}"
+
+
+def test_stray_backticks_never_cost_a_grade_the_plain_split_reads() -> None:
+    """Review of #802: a backtick alone in the evidence and another in the seal (or the crack) were joined as one code
+    span across the grade cell, so a row main grades high came out medium with its seal or its path swallowed. Where
+    the joined row has no grade, the plain split's stands, if its own cell opens no code span."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Break high | Quote the ` key (small) |
+| K-02 | Unclosed ` in the template | the ` at tpl.html:3 | Break - throws on render | Close it (small) |
+"""
+    read = {row["id"]: (row["evidence"], row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("the ` key at cfg/app.py:3", "Break high", "Quote the ` key (small)"),
+        "K-02": ("the ` at tpl.html:3", "Break - throws on render", "Close it (small)"),
+    }, f"each cell keeps its words and the grade its cell: {read}"
+    graded = {lead.title: (lead.severity, lead.paths) for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert graded == {
+        "The key is unquoted": ("high", ("cfg/app.py",)),
+        "Unclosed in the template": ("high", ("tpl.html",)),
+    }, f"graded high as main grades them, with their paths: {graded}"
 
 
 def test_a_row_ending_in_an_escaped_pipe_keeps_its_last_cell() -> None:
