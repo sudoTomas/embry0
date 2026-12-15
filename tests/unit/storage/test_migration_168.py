@@ -25,10 +25,8 @@ VERSION = 168
 pytestmark = [pytest.mark.requires_postgres]
 
 
-def test_the_question_cards_migration_is_the_last_entry() -> None:
-    """The newest migration owns this assertion; it passes to the next one
-    (it came from tests/unit/storage/test_migration_165.py)."""
-    assert MIGRATIONS[-1][0] == VERSION, f"migration {VERSION} must add question_cards"
+def test_the_question_cards_migration_is_listed_once() -> None:
+    """The "last entry" assertion passed to tests/unit/storage/test_migration_169.py."""
     assert [v for v, _, _ in MIGRATIONS].count(VERSION) == 1, f"migration {VERSION} must be listed once"
 
 

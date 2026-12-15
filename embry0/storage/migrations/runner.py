@@ -5474,6 +5474,19 @@ deliverable under an "Assumptions" heading.$seed$
             'the send in flight, written before the channel is called and cleared by its outcome; set on a card whose sender stopped, it means the send may have landed';
         """,
     ),
+    (
+        169,
+        "leads (state, lower(repo), kind): the scout finds the leads a finding could repeat by its repository in any case (#797)",
+        # #797: the scout reads the leads a new finding could repeat by
+        # lower(repo), as a lead's id holds the repository lower-cased, so a run
+        # that spells the repository otherwise still finds the lead its insert
+        # would collide with. lower(repo) is no column the (state, repo, kind)
+        # index serves; this one serves it, and the plain one stays for every
+        # other lookup by the repository as stored.
+        """
+        CREATE INDEX IF NOT EXISTS idx_leads_state_lower_repo_kind ON leads (state, lower(repo), kind);
+        """,
+    ),
 ]
 
 

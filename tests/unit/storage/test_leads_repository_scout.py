@@ -80,7 +80,7 @@ async def test_scout_leads_reads_only_the_candidates_and_a_lead_read_once_is_wri
 @pytest.mark.requires_postgres
 @pytest.mark.asyncio
 async def test_the_states_scout_leads_names_are_every_state_the_table_allows(db_with_migrations: DatabasePool) -> None:
-    """The lookup names the states so the (state, repo, kind) index can serve it: a state the table gains and the
+    """The lookup names the states so the (state, lower(repo), kind) index can serve it: a state the table gains and the
     list lacks would hide its leads from every comparison, and their repeats would come back as new leads."""
     from embry0.storage.repositories.leads import LEAD_STATES
 
@@ -89,6 +89,13 @@ async def test_the_states_scout_leads_names_are_every_state_the_table_allows(db_
     )
     allowed = set(re.findall(r"'([a-z_]+)'::text", str(check)))
     assert allowed and allowed <= set(LEAD_STATES), f"LEAD_STATES lacks a state the table allows: {check}"
+    # Enough leads over enough repositories that the planner chooses by the predicate, as on a real table.
+    await db_with_migrations.execute(
+        "INSERT INTO leads (id, kind, repo, source_key, title, data, state, first_seen, last_seen)"
+        " SELECT 'x:' || g, 'crack', 'Org/Repo' || (g % 300), 'k' || g, 't' || g, '{}'::jsonb,"
+        " (ARRAY['open','gone','expired'])[1 + g % 3], now(), now() FROM generate_series(1, 3000) g"
+    )
+    await db_with_migrations.execute("ANALYZE leads")
     async with db_with_migrations.transaction() as conn:
         await conn.execute("SET LOCAL enable_seqscan = off")
         plan = "\n".join(
@@ -100,7 +107,7 @@ async def test_the_states_scout_leads_names_are_every_state_the_table_allows(db_
                 "crack",
             )
         )
-    assert "idx_leads_state_repo_kind" in plan, plan
+    assert "idx_leads_state_lower_repo_kind" in plan, f"the lookup by the repository in any case uses its index: {plan}"
 
 
 @pytest.mark.requires_postgres

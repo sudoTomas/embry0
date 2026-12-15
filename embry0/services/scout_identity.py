@@ -114,6 +114,12 @@ _CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 TITLE_LENGTH = 200
 
 
+def title_claim(title: str) -> str:
+    """A title's claim, token by token as written (:data:`_CODE_TOKEN`): a title has lost its backticks, so its code
+    cannot be told from its prose, and every word keeps its case and every mark counts, as in code."""
+    return " ".join(_CODE_TOKEN.findall(title or ""))
+
+
 def title_of(crack: str) -> str:
     """A crack's title as the scout writes it: no bold or backticks, spacing collapsed, cut at :data:`TITLE_LENGTH`.
     A lead stored before its whole crack was kept has only this to compare."""
@@ -139,13 +145,15 @@ def crack_key(area: str, found: Sequence[Place], grade: str, crack: str, rest: s
     wrote it, code spans and all), so two claims at one line, or one claim graded two ways, are two leads.
 
     A crack graded nothing of :data:`GRADES` had its row misread or its grade left out, and two such rows can read
-    alike while saying different things, so its key also holds ``rest``, the row's other cells: only the same row
-    again has its key."""
+    alike while saying different things, so its key also holds ``rest``, the row's other cells, read as a claim is
+    with their backticks dropped (case, spacing and punctuation aside): only the same row again has its key, however
+    its spacing, stops, case or backticks differ."""
     where = primary(found)
     place = f"{path_of(where.path)}:{where.first if where.first is not None else ''}" if where else ":"
-    said = claim_of(crack) if grade in GRADES else f"{claim_of(crack)}\n{rest}"
-    digest = hashlib.sha256(said.encode()).hexdigest()[:10]
-    return f"{area}:{place}:{grade}:{digest}"
+    if grade in GRADES:
+        return f"{area}:{place}:{grade}:{hashlib.sha256(claim_of(crack).encode()).hexdigest()[:10]}"
+    said = f"{claim_of(crack)}\n{claim_of(rest.replace('`', ''))}"
+    return f"{area}:{place}::{hashlib.sha256(said.encode()).hexdigest()[:10]}"
 
 
 def diff_fingerprint(diff: str) -> str:
@@ -219,7 +227,8 @@ class Known:
     grade: str = ""
     place: Place | None = None
     #: Its claim, as :func:`claim_of` writes it, of its whole crack; for a lead stored before that was kept, of its
-    #: title, and '' when the title may have been cut, so nothing is compared with a claim not known whole.
+    #: title as :func:`title_claim` writes it, and '' when the title may have been cut, so nothing is compared with a
+    #: claim not known whole.
     claim: str = ""
     #: Whether :attr:`claim` is of the whole crack (False: of a title, which a finding is compared with as its own
     #: :func:`title_of`).
@@ -260,7 +269,7 @@ class Known:
             job_id=str(row.get("job_id") or ""),
             grade=str(row.get("grade") or ""),
             place=primary(found),
-            claim=claim_of(crack) if crack else (claim_of(title) if len(title) < TITLE_LENGTH else ""),
+            claim=claim_of(crack) if crack else (title_claim(title) if len(title) < TITLE_LENGTH else ""),
             whole=bool(crack),
             fingerprint=fingerprint,
             patch=patch,
@@ -283,8 +292,8 @@ def repeats(lead: Lead, known: Known, area: str) -> bool:
     if severity_rank(lead.severity) > severity_rank(known.severity) or area != known.area:
         return False
     where = primary([p for p in (Place.of(stored) for stored in lead.data.get("places") or ()) if p])
-    claim = full_claim(lead) if known.whole else title_of(full_claim(lead))
-    return bool(known.claim) and same_place(where, known.place) and claim_of(claim) == known.claim
+    claim = claim_of(full_claim(lead)) if known.whole else title_claim(title_of(full_claim(lead)))
+    return bool(known.claim) and same_place(where, known.place) and claim == known.claim
 
 
 def full_claim(lead: Lead) -> str:

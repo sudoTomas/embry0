@@ -589,3 +589,70 @@ async def test_an_expired_lead_stored_before_this_change_stays_expired_when_foun
     assert await _harvest(loop, runs, jobs, "job-1", found) == 0, "the expired lead found again is no new lead"
     row = await store.get(stored.id)
     assert (row["state"], row["data"]["repeated"]["count"]) == ("expired", 1), (row["state"], row["data"])
+
+
+@pytest.mark.parametrize(
+    ("stored", "found"),
+    [
+        ("`getUser` is never awaited", "`getuser` is never awaited"),
+        ("Reading `user.name` throws for guests", "Reading `user?.name` throws for guests"),
+        ("`x == '0'` is never true for a count", "`x == 0` is never true for a count"),
+    ],
+    ids=["code-case", "optional-chaining", "quoted-zero"],
+)
+async def test_a_lead_stored_with_only_its_title_tells_another_piece_of_code_apart(
+    db_with_migrations: Any, stored: str, found: str
+) -> None:
+    """Review of #803: a lead stored before whole cracks were kept has a title without backticks, and its claim was
+    case-folded with its marks dropped, so a declined old lead took in another piece of code at its line."""
+    from embry0.services.leads import Lead
+
+    loop, runs, jobs, store, decisions, clock = await _setup(db_with_migrations)
+    title = stored.replace("`", "")
+    old = Lead(
+        kind="crack",
+        repo="acme/a",
+        source_key=f":api/users.ts:{title.lower()}",
+        title=title,
+        summary="s",
+        details="Evidence: api/users.ts:12",
+        action="Mend it",
+        severity="medium",
+        paths=("api/users.ts",),
+        data={"template": "kintsugi-trace", "grade": "fracture", "evidence": "api/users.ts:12"},
+    )
+    await store.upsert([old], now=T0)
+    await _decline(decisions, old.id)
+    clock[0] = T0 + timedelta(days=7)
+    added = await _harvest(loop, runs, jobs, "job-1", _ledger(_row(found, "`api/users.ts:12`")))
+    assert added == 1, f"{found!r} at the declined old {title!r}'s line is a new lead"
+    clock[0] = T0 + timedelta(days=8)
+    again = await _harvest(loop, runs, jobs, "job-2", _ledger(_row(stored, "`api/users.ts:12`")))
+    assert again == 0, f"the old lead's own crack {stored!r} found word for word is still its repeat"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "| K-01 | Admin route skips auth | `api/admin.py:12` | High | Add the guard  (small) |",
+        "| K-01 | Admin route skips auth | `api/admin.py:12` | High | Add the guard. (small) |",
+        "| K-01 | Admin route skips auth | `api/admin.py:12` | high | Add the guard (small) |",
+        "| K-02 | Admin route skips auth | api/admin.py:12 | High | Add the guard (small) |",
+        "| K-01 | Admin route skips auth | `api/admin.py:12` | High. | Add the guard (small) |",
+    ],
+    ids=["two-spaces", "full-stop", "lower-case", "no-backticks", "grade-stop"],
+)
+async def test_a_row_whose_grade_cannot_be_read_found_again_as_written_otherwise_is_one_lead(
+    db_with_migrations: Any, variant: str
+) -> None:
+    """Review of #803: such a row is keyed by the whole row, and the key read its raw text, so a run writing it with
+    two spaces, a stop, another case or no backticks made a new lead each time where main kept one."""
+    loop, runs, jobs, store, _, clock = await _setup(db_with_migrations)
+    first = "| K-01 | Admin route skips auth | `api/admin.py:12` | High | Add the guard (small) |"
+    assert await _harvest(loop, runs, jobs, "job-1", _ledger(first)) == 1
+    clock[0] = T0 + timedelta(days=7)
+    added = await _harvest(loop, runs, jobs, "job-2", _ledger(variant))
+    assert added == 0, f"the same row written otherwise is the same lead: {variant!r}"
+    other = "| K-01 | Admin route skips auth | `api/admin.py:12` | High | Remove the route (small) |"
+    clock[0] = T0 + timedelta(days=8)
+    assert await _harvest(loop, runs, jobs, "job-3", _ledger(other)) == 1, "another seal is another row"

@@ -214,3 +214,13 @@ def test_a_crack_s_key_holds_its_code_as_written_and_an_unread_grade_s_whole_row
     assert crack_key("", at, "'admin'", "The `role", "a|b") != crack_key("", at, "'admin'", "The `role", "c|d"), (
         "two misread rows that read alike are two leads"
     )
+    written = crack_key("", at, "high", "Admin route skips auth", "`api/admin.py:12`|High|Add the guard (small)")
+    for otherwise in (
+        "`api/admin.py:12`|High|Add the guard  (small)",
+        "`api/admin.py:12`|High|Add the guard. (small)",
+        "`api/admin.py:12`|high|Add the guard (small)",
+        "api/admin.py:12|High|Add the guard (small)",
+    ):
+        assert crack_key("", at, "high", "Admin route skips auth", otherwise) == written, (
+            f"the same row written otherwise has the same key: {otherwise!r}"
+        )
