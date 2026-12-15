@@ -1490,3 +1490,25 @@ watcher:
   # analysed (skipped_known), unless one is louder than that analysis read by
   # the stack's spike factor. 0 holds none.
   # skip_known_hours: 24
+
+  # Whether the stack learns, from its own lines, which parts of its
+  # correlation-id tokens (name-part-part) are ids and which are names (#832):
+  # a part that shows learned_ids_min_values distinct values between otherwise
+  # identical lines is an id, one seen in learned_ids_min_ticks ticks with
+  # fewer is a name. off: nothing is learned; every token is judged by its
+  # shape. shadow: the stack learns, and each tick logs how many lines'
+  # templates its decisions would change (watcher_learned_ids_shadow), but
+  # none is applied. on: the decisions judge the tokens they cover, in every
+  # template the stack's lines make, and a token with none is judged by its
+  # shape. Write on and off in quotes: YAML reads them bare as true and false.
+  # learned_ids: shadow
+
+  # How many distinct values a part of a correlation-id token must show,
+  # between lines otherwise the same, to be an id. Two names that differ only
+  # there stay apart below it; three or more fold into one signature.
+  # learned_ids_min_values: 3
+
+  # How many ticks must show a part of a correlation-id token, with fewer than
+  # learned_ids_min_values distinct values, for it to be a name: kept whole,
+  # even where its shape reads as an id.
+  # learned_ids_min_ticks: 3
