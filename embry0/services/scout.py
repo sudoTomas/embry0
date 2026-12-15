@@ -382,12 +382,14 @@ _GRADE_CELL = re.compile(
     r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(\([^()]*\))?\s*\.?\s*", re.IGNORECASE
 )
 #: The start of a cell that is a grade with a note after it: a grade word, perhaps bold, then ``-``, ``:``, ``,`` or a
-#: dash (``Break - any user can delete``, ``**Break** — confirmed``).
+#: dash (``Break - any user can delete``, ``**Break** — confirmed``), never a word it begins (``Break-glass``). A code
+#: span is never joined across such a cell.
 _GRADE_NOTED = re.compile(
-    r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*[-:,\u2013\u2014]", re.IGNORECASE
+    r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(?:-(?![a-z])|[:,\u2013\u2014])", re.IGNORECASE
 )
-#: The grade word at the start of a grade cell, whatever follows it (``__Break__``, ``Break.``, ``Break(likely)``).
-_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![a-z])", re.IGNORECASE)
+#: The grade word at the start of a grade cell, whatever follows it (``__Break__``, ``Break.``, ``Break(likely)``,
+#: ``Break because any user can delete``), never a word it begins (``Breaking``, ``Breakdown``, ``Break-glass``).
+_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![a-z]|-[a-z])", re.IGNORECASE)
 
 
 def _is_grade(cell: str) -> bool:
@@ -404,23 +406,20 @@ def grade_of(cell: str) -> str:
 def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
     """One row's cells under ``header``'s columns.
 
-    The grade is found by what its cell says: the one cell that holds a grade and nothing else, else the one in
-    reach of the grade column that starts with a grade and a note after a dash, colon or comma. The columns
+    The grade is found by what its cell says: the one cell that holds a grade and nothing else. The columns
     before it are read from the left, a pipe the code-span repair left over joining the last of them (the
     evidence) to what follows; the columns after it from the right of the grade, an extra cell past them ignored,
     as GitHub ignores it. With no such cell, or more than one, the row is read as GitHub reads it (extra cells
-    ignored, missing ones empty) and keeps a grade only if its grade cell holds one; a row short of cells keeps its
-    last cells for the columns after the grade, so a missing grade costs no seal."""
+    ignored, missing ones empty) and keeps a grade only if its grade cell starts with one, a note after it or not
+    (``Break - any user can delete``, ``Break because …``). The grade is never read from another column, so a seal
+    starting "Break:" stays the seal. A row short of cells keeps its last cells for the columns after the grade, so a
+    missing grade costs no seal."""
     cells = [cell_text(segment) for segment in segments]
     if "grade" not in header:
         return dict(zip(header, [*cells, *[""] * len(header)], strict=False))
     at = header.index("grade")
     before, after = header[:at], header[at + 1 :]
     graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
-    if not graded and len(cells) >= len(header):
-        # No cell is a grade alone: one with a note after it will do, where the grade column can have been pushed by
-        # a pipe, never in the columns before it or so far right that the seal would be missing.
-        graded = [i for i in range(at, len(cells) - len(after)) if _GRADE_NOTED.match(cells[i])]
     if len(graded) == 1:
         g = graded[0]
         left = list(segments[:g])
@@ -438,7 +437,7 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
         row["grade"] = ""
         return row
     row = dict(zip(header, cells, strict=False))
-    if not _is_grade(row["grade"]):
+    if not grade_of(row["grade"]):
         # What stood where the grade belongs is kept with the evidence, never read as a grade.
         if row["grade"] and "evidence" in row:
             row["evidence"] = f"{row['evidence']} | {row['grade']}".strip(" |")

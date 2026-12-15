@@ -271,7 +271,7 @@ LEDGER_GRADES_WITH_NOTES = """| ID | Crack | Evidence | Grade | Seal |
 | K-04 | Upload trusts its size header | api/upload.py:40 | Break. | Measure it (small) |
 | K-05 | Reset link never expires | api/reset.py:9 | __Break__ | Expire it (small) |
 | K-06 | Retry loop never ends | jobs/retry.py:7 | Break(likely) | Cap it (small) |
-| K-07 | Root shell visible | ps aux | grep sshd at deploy/run.sh:4 | Fracture: on every host | Drop it (small) |
+| K-07 | A log line repeats on every call | api/log.py:3 | Hairline: cosmetic | Quiet it (small) |
 | K-08 | A cache key ignores the user | api/cache.py:5 | hairline | Break: key it by user (small) |
 """
 
@@ -288,12 +288,40 @@ def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
         "Upload trusts its size header": "high",
         "Reset link never expires": "high",
         "Retry loop never ends": "high",
-        "Root shell visible": "medium",
+        "A log line repeats on every call": "low",
         "A cache key ignores the user": "low",
     }, f"a grade with a note after it, bold or with a stop keeps its grade: {severity}"
     rows = {row["id"]: row for row in parse_ledger(LEDGER_GRADES_WITH_NOTES)}
-    assert rows["K-07"]["evidence"] == "ps aux | grep sshd at deploy/run.sh:4", rows["K-07"]
     assert rows["K-08"]["seal"] == "Break: key it by user (small)", rows["K-08"]
+
+
+@pytest.mark.parametrize(
+    ("cell", "severity"),
+    [
+        ("Break because any user can delete", "high"),
+        ("Break (P1) - any user can delete", "high"),
+        ("Break high", "high"),
+        ("Break / data loss", "high"),
+        ("Break (confirmed) by a test", "high"),
+        ("Break (likely), see note", "high"),
+        ("Hairline (cosmetic) only", "low"),
+        ("Breaking change", "medium"),
+        ("Breakdown: see logs", "medium"),
+        ("Break-glass only", "medium"),
+        ("hairline-crack", "medium"),
+    ],
+)
+def test_a_grade_cell_that_starts_with_a_grade_keeps_it_whatever_note_follows(cell: str, severity: str) -> None:
+    """Review of #802: a note not introduced by a dash, colon or comma made a high row medium where main read it high.
+    The grade column's cell gives the grade word it starts with, as main reads it; a word that only begins with one
+    (Breaking, Breakdown, Break-glass) gives none."""
+    ledger = f"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Admin route skips auth | api/admin.py:12 | {cell} | Add the guard (small) |
+"""
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.severity == severity, f"a grade cell {cell!r} grades the crack {severity}, not {lead.severity}"
+    assert lead.data["seal"] == "Add the guard (small)", lead.data
 
 
 def test_a_seal_starting_like_a_grade_never_becomes_the_grade() -> None:
@@ -303,14 +331,26 @@ def test_a_seal_starting_like_a_grade_never_becomes_the_grade() -> None:
 |---|---|---|---|---|
 | K-01 | A cache key ignores the user | api/cache.py:5 | maybe | Break: key it by user (small) |
 | K-02 | Admin route skips auth | api/admin.py:12 | Break - any user | Break: add the guard (small) | a note |
+| K-03 | A cache key ignores the role | api/cache.py:9 | maybe | Break: key it by role (small) | a note |
+| K-04 | A cache key ignores the tenant | api/cache.py:14 |  | Break: key it by tenant (small) | a note |
+| K-05 | A cache key ignores the locale | api/cache.py:20 | High | Hairline: key it by locale (large) | checked on staging |
 """
     read = {row["id"]: (row["grade"], row["seal"]) for row in parse_ledger(ledger)}
     assert read == {
         "K-01": ("", "Break: key it by user (small)"),
         "K-02": ("Break - any user", "Break: add the guard (small)"),
-    }, f"the seal keeps its cell and the grade column's note-carrying grade is the grade: {read}"
-    severity = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", ledger)}
-    assert severity == {"A cache key ignores the user": "medium", "Admin route skips auth": "high"}, severity
+        "K-03": ("", "Break: key it by role (small)"),
+        "K-04": ("", "Break: key it by tenant (small)"),
+        "K-05": ("", "Hairline: key it by locale (large)"),
+    }, f"the seal keeps its cell, a cell past it is ignored, and only the grade column gives the grade: {read}"
+    graded = {lead.title: (lead.severity, lead.effort) for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert graded == {
+        "A cache key ignores the user": ("medium", "small"),
+        "Admin route skips auth": ("high", "small"),
+        "A cache key ignores the role": ("medium", "small"),
+        "A cache key ignores the tenant": ("medium", "small"),
+        "A cache key ignores the locale": ("medium", "large"),
+    }, f"graded by the grade column alone, sized by the seal: {graded}"
 
 
 def test_a_pipe_outside_a_code_span_joins_the_evidence_back_together() -> None:
@@ -339,6 +379,24 @@ def test_a_backtick_nothing_closes_joins_no_cells() -> None:
         "K-01": ("The ` key is unquoted", "cfg/app.py:3", "break"),
         "K-02": ("The ` name is unquoted", "cfg/app.py:9", "hairline"),
     }, read
+
+
+@pytest.mark.parametrize(
+    "separator", [" -", ":", ",", " \u2013", " \u2014"], ids=["hyphen", "colon", "comma", "en-dash", "em-dash"]
+)
+def test_a_code_span_is_never_joined_across_a_grade_with_a_note(separator: str) -> None:
+    """A stray backtick in the evidence and another in the seal would close one span across the grade cell; a grade
+    cell with a note after it stops the join as a bare grade does, whichever mark introduces the note."""
+    ledger = f"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Hairline{separator} cosmetic | Quote the ` key (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["evidence"], row["seal"]) == ("the ` key at cfg/app.py:3", "Quote the ` key (small)"), (
+        f"the grade cell {row['grade']!r} keeps the evidence and the seal apart: {row}"
+    )
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.severity == "low", f"the grade with a note after {separator!r} grades it: {lead.severity}"
 
 
 def test_a_row_ending_in_an_escaped_pipe_keeps_its_last_cell() -> None:
