@@ -1092,7 +1092,7 @@ Found in review of 14.1, and left to the pull request that owns each.
 
 **The dashboard (14.5).**
 
-- **The done-when editor keeps the marker.** The job page edits a list as lines (`done — shown by`), so a person's edit drops a `checked_by` triage set; only the `covers` phrases mark it again when the next coding run reads it. The editor shows the marker and sends it (`PUT /jobs/{id}/done-when` takes it since 14.2a).
+- **The done-when editor keeps the marker.** Done in 14.2a. The job page edits a list as lines (`done — shown by`), and an edit used to drop every `checked_by`, so a person who saved the list silently took every item back from the verification run. The page now shows the marker on each item it marks ("checked by the verification run"), and the editor writes it as a line ending in `[verification run]`, in any case. A person keeps that mark, removes it to take the item back, or types it to hand an item over, and a save sends it (`PUT /jobs/{id}/done-when` takes it).
 
 **Smaller.**
 

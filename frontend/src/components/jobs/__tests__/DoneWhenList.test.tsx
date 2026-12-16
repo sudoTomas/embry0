@@ -71,7 +71,64 @@ describe("DoneWhenList (done when, spec 2026-10-26)", () => {
   });
 });
 
+describe("DoneWhenList and the verification run's mark (spec 2026-12-10, 9.3)", () => {
+  const MARKED: DoneWhen = {
+    ...LIST,
+    items: [LIST.items[0], { ...LIST.items[1], checked_by: "verification_run" }],
+  };
+
+  it("keeps an item the verification run shows marked through an edit", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<DoneWhenList doneWhen={MARKED} onSave={onSave} />);
+    const [first, second] = screen.getAllByTestId("done-when-item");
+    expect(second).toHaveTextContent("checked by the verification run");
+    expect(first).not.toHaveTextContent("checked by the verification run");
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByLabelText("Done-when conditions")).toHaveValue(
+      "The boot failure's cause is logged in full — a test with a bad config\n" +
+        "The cause is written down — a PR section [verification run]",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onSave).toHaveBeenCalledWith({
+      items: [
+        { done: "The boot failure's cause is logged in full", shown_by: "a test with a bad config" },
+        { done: "The cause is written down", shown_by: "a PR section", checked_by: "verification_run" },
+      ],
+      out_of_scope: ["Deploy tooling"],
+    });
+  });
+
+  it("lets a person hand an item to the verification run, or take one back", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<DoneWhenList doneWhen={MARKED} onSave={onSave} />);
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const conditions = screen.getByLabelText("Done-when conditions");
+    await userEvent.clear(conditions);
+    await userEvent.click(conditions);
+    await userEvent.paste("The gate passes — bash scripts/gate.sh [verification run]\nThe cause is written down — a PR section");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onSave).toHaveBeenCalledWith({
+      items: [
+        { done: "The gate passes", shown_by: "bash scripts/gate.sh", checked_by: "verification_run" },
+        { done: "The cause is written down", shown_by: "a PR section" },
+      ],
+      out_of_scope: ["Deploy tooling"],
+    });
+  });
+});
+
 describe("parseDoneWhenLines", () => {
+  it("reads the verification run's mark at a line's end, in any case, and only there", () => {
+    expect(parseDoneWhenLines("A — b [verification run]\nC [Verification Run]\n[verification run]\nD [verification run] — e", "")).toEqual({
+      items: [
+        { done: "A", shown_by: "b", checked_by: "verification_run" },
+        { done: "C", shown_by: "", checked_by: "verification_run" },
+        { done: "D [verification run]", shown_by: "e" },
+      ],
+      out_of_scope: [],
+    });
+  });
+
   it("splits a condition from how it is shown and drops bullets and blank lines", () => {
     expect(parseDoneWhenLines("- A — b\n\nC | d\nE", "  x\n")).toEqual({
       items: [

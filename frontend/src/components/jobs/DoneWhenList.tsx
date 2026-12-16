@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { parseDoneWhenLines } from "@/lib/doneWhen";
+import { formatDoneWhenLine, parseDoneWhenLines, RUN_MARK } from "@/lib/doneWhen";
 import type { DoneWhen, DoneWhenEdit } from "@/lib/types/jobs";
 
 const SOURCE_WORDS: Record<DoneWhen["source"], string> = {
@@ -8,12 +8,9 @@ const SOURCE_WORDS: Record<DoneWhen["source"], string> = {
   person: "set by a person",
 };
 
-/** The separator between a condition and how it is shown, in the editor's lines. */
-const SHOWN_SEPARATOR = " — ";
-
 function toLines(doneWhen: DoneWhen | null | undefined): { items: string; scope: string } {
   return {
-    items: (doneWhen?.items ?? []).map((i) => (i.shown_by ? `${i.done}${SHOWN_SEPARATOR}${i.shown_by}` : i.done)).join("\n"),
+    items: (doneWhen?.items ?? []).map(formatDoneWhenLine).join("\n"),
     scope: (doneWhen?.out_of_scope ?? []).join("\n"),
   };
 }
@@ -82,7 +79,10 @@ export function DoneWhenList({
       {editing ? (
         <div className="space-y-2" data-testid="done-when-editor">
           <label className="block space-y-1 text-xs text-fg-muted">
-            <span>One condition per line, then how it is shown after a dash: condition — how it is shown</span>
+            <span>
+              One condition per line, then how it is shown after a dash: condition — how it is shown. End a line with{" "}
+              {RUN_MARK} when embry0's verification run shows it.
+            </span>
             <textarea
               className="h-28 w-full rounded-md border border-border bg-canvas p-2 text-sm text-fg"
               aria-label="Done-when conditions"
@@ -134,6 +134,9 @@ export function DoneWhenList({
                   <span className="min-w-0">
                     <span className="text-fg-secondary">{item.done}</span>
                     {item.shown_by && <span className="text-xs text-fg-muted"> — shown by {item.shown_by}</span>}
+                    {item.checked_by === "verification_run" && (
+                      <span className="text-xs text-fg-muted"> · checked by the verification run</span>
+                    )}
                     {check?.evidence && <span className="block text-xs text-fg-muted">{check.evidence}</span>}
                   </span>
                 </li>
