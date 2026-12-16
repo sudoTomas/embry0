@@ -27,7 +27,9 @@ from pathlib import Path
 import pytest
 
 from tests.unit.infra.test_orchestrator_image_scan import _instructions
-from tests.unit.infra.test_sandbox_image_scan import DOCKERFILES, _npm_pins
+from tests.unit.infra.test_sandbox_image_scan import DOCKERFILES
+from tests.unit.infra.test_sandbox_npm_pin import RUN_SCRIPT as INSTALL_NPM
+from tests.unit.infra.test_sandbox_npm_pin import npm_setting
 
 ROOT = Path(__file__).resolve().parents[3]
 NPM = ROOT / "infra" / "npm"
@@ -73,7 +75,7 @@ def _setting(name: str) -> str:
 
 def test_each_sandbox_image_puts_npm_on_tar_8_where_it_installs_npm() -> None:
     for dockerfile in DOCKERFILES:
-        steps = [ins for ins in _instructions(dockerfile) if re.search(r"\bnpm install -g npm@", ins)]
+        steps = [ins for ins in _instructions(dockerfile) if INSTALL_NPM in ins]
         assert len(steps) == 1, f"{dockerfile.name}: one step installs npm: {steps}"
         step = steps[0]
         assert MOUNT in step, f"{dockerfile.name}: the step that installs npm must mount infra/npm: {step}"
@@ -84,19 +86,18 @@ def test_each_sandbox_image_puts_npm_on_tar_8_where_it_installs_npm() -> None:
             f"npm with the tar it vendors: {step}"
         )
         at = commands.index(RUN_SCRIPT)
-        assert any(c.startswith("npm install -g npm@") for c in commands[:at]), (
-            f"{dockerfile.name}: use-tar8 runs after npm is pinned"
-        )
+        assert INSTALL_NPM in commands[:at], f"{dockerfile.name}: use-tar8 runs after npm is installed"
         early = [c for c in commands[:at] if re.match(r"npm install -g (?!npm@)", c)]
         assert not early, f"{dockerfile.name}: packages installed by npm before it is on tar 8: {early}"
 
 
 def test_the_tar_8_patch_is_made_for_the_npm_the_images_pin() -> None:
-    pins = {pin for dockerfile in DOCKERFILES for pin in _npm_pins(dockerfile)}
+    pinned = npm_setting("NPM_VERSION")
     made_for = _setting("NPM_VERSION")
-    assert pins == {made_for}, (
-        f"the sandbox images pin npm {sorted(pins)}, and {PATCH.relative_to(ROOT)} is made for npm {made_for}: "
-        "make the patch for the new npm, or pin an npm that vendors tar 8 and remove infra/npm"
+    assert pinned == made_for, (
+        f"the sandbox images pin npm {pinned}, and {PATCH.relative_to(ROOT)} is made for npm {made_for}: "
+        "make the patch for the new npm, or pin an npm that vendors tar 8 and remove use-tar8, the patch "
+        "and check-tar8.js"
     )
     assert _text(PATCH).startswith(f"tar8.patch: npm {made_for}'s tar calls")
 

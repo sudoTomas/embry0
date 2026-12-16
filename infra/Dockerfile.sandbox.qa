@@ -40,21 +40,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         temurin-21-jdk \
     # Docker CLI only — no daemon. Talks to DinD over TCP+TLS. The CLI and
     # compose are Go binaries: each release carries the Go standard library it
-    # was built with, so a bump is also how a Go fix arrives. docker 29.10.0
-    # and compose v5.8.1 are built with Go 1.27.4, and compose links
-    # containerd 2.4.2 and klauspost/compress 1.20.5 (#819); what compose
-    # still carries is accepted in infra/trivy/sandbox.trivyignore.yaml.
+    # was built with, so a bump is also how a Go fix arrives. docker 29.10.2
+    # is built with Go 1.27.5. compose v5.8.1 is built with Go 1.27.4 and
+    # links containerd 2.4.2, klauspost/compress 1.20.5 (#819) and
+    # golang.org/x/net 0.60.0; what compose still carries is accepted in
+    # infra/trivy/sandbox.trivyignore.yaml.
     # Each download is checked against the sha256 its publisher gives:
     # Docker's .sha256 beside the tarball, compose's checksums.txt.
     && arch="$(uname -m)" \
     && case "$arch" in \
-         x86_64) docker_sha256=7c1ebadc65c716cdc6d35fc78759ed0e4317debf43c21dd12f066f2006999def \
+         x86_64) docker_sha256=6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9 \
                  compose_sha256=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359 ;; \
-         aarch64) docker_sha256=6e5159e8b5615e0c0c2954a2a1a2a12bc65f5d9b603595dba24a10cb367408cd \
+         aarch64) docker_sha256=99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f \
                   compose_sha256=e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce ;; \
          *) echo "no docker or compose checksum for $arch" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL https://download.docker.com/linux/static/stable/"$arch"/docker-29.10.0.tgz -o /tmp/docker.tgz \
+    && curl -fsSL https://download.docker.com/linux/static/stable/"$arch"/docker-29.10.2.tgz -o /tmp/docker.tgz \
     && echo "$docker_sha256  /tmp/docker.tgz" | sha256sum -c - \
     && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin docker/docker \
     && rm /tmp/docker.tgz \
@@ -83,10 +84,10 @@ RUN --mount=type=bind,source=infra/npm,target=/opt/npm \
     curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/* \
-    # npm, pinned as in Dockerfile.sandbox (#317), and on tar 8 as there
-    # (infra/npm/use-tar8), before it installs the packages below: see the
-    # reasons there.
-    && npm install -g npm@12.2.3 \
+    # npm, pinned by version and sha512 as in Dockerfile.sandbox (#317,
+    # infra/npm/install-npm), and on tar 8 as there (infra/npm/use-tar8),
+    # before it installs the packages below: see the reasons there.
+    && sh /opt/npm/install-npm \
     && sh /opt/npm/use-tar8 \
     # vibium is pinned EXACTLY (not @latest): it's CalVer with nightlies, its
     # behavior shifts between releases (storage-state shape, pipe transport),
@@ -97,7 +98,8 @@ RUN --mount=type=bind,source=infra/npm,target=/opt/npm \
     # became browser_set/unset, browser_find reads a bare string as a
     # description, and new tools call models. A bump is deliberate: the
     # granted and excluded tools (browser_backends.py) must match its
-    # tools/list, which CI checks against this image.
+    # tools/list, which CI checks against this image. What its Go build
+    # still carries is accepted in infra/trivy/sandbox.trivyignore.yaml.
     # See docs/spikes/2026-08-27-vibium-browser-backend.md (#229/#231).
     && npm install -g @playwright/mcp@latest playwright@latest vibium@26.11.16
 

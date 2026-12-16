@@ -1,0 +1,50 @@
+#!/bin/sh
+# Install npm in the sandbox images: one release, checked by its sha512.
+#
+# `npm install -g npm@<version>` installs whatever the registry serves for that
+# version when the image is built. npm checks the download against the
+# integrity the registry's own metadata gives, so a registry or a mirror that
+# serves another tarball under the same version passes that check. This script
+# downloads the release's tarball, checks it against the sha512 pinned here,
+# and has npm install that file, offline: npm bundles every package it
+# depends on, so nothing else is fetched, and --no-update-notifier skips its
+# check for a newer release. tar 8 is pinned the same way, in use-tar8.
+#
+# Why this release: not the Node distribution's npm (its vendored tar carries
+# CRITICAL CVE-2026-59873, fixed in tar >= 7.5.19), nor npm@latest, which moves
+# under any rebuild (#317). CI's Trivy library gate scans what it vendors, and
+# infra/trivy/sandbox.trivyignore.yaml says what it accepts. 12.2.3 vendors
+# undici 6.29.1, which fixes the three HIGHs of the 6.29.0 that 12.2.1
+# vendored.
+#
+# A bump changes NPM_VERSION and NPM_SHA512 together. NPM_SHA512 is the
+# registry's dist.integrity of that release, in hex:
+#
+#   npm view npm@<version> dist.integrity      # sha512-<base64>
+#   printf %s '<base64>' | base64 -d | od -An -v -tx1 | tr -d ' \n'
+#
+# and the sha512sum of the tarball the registry serves for it. use-tar8 is
+# made for one npm release and refuses another, so its patch moves with it.
+set -eu
+
+NPM_VERSION=12.2.3
+# The registry's dist.integrity of npm 12.2.3, in hex.
+NPM_SHA512=a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5
+
+if ! printf '%s\n' "$NPM_SHA512" | grep -Eqx '[0-9a-f]{128}'; then
+    echo "install-npm: NPM_SHA512 must be the sha512 of npm $NPM_VERSION's tarball, in hex" >&2
+    exit 1
+fi
+
+work=$(mktemp -d)
+curl -fsSL "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz" -o "$work/npm.tgz"
+echo "$NPM_SHA512  $work/npm.tgz" | sha512sum -c -
+npm install -g --offline --no-update-notifier "$work/npm.tgz"
+rm -rf -- "${work:?}"
+
+found=$(npm --version)
+if [ "$found" != "$NPM_VERSION" ]; then
+    echo "install-npm: installed npm $NPM_VERSION, and npm says it is $found" >&2
+    exit 1
+fi
+echo "install-npm: npm $NPM_VERSION, checked by its sha512"
