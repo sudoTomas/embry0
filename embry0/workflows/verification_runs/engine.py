@@ -274,6 +274,8 @@ class VerificationRunEngine:
     #: The stops this process runs now, by run id: a stop is never started twice for one run.
     _stops: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     _reconcile_slots: asyncio.Semaphore | None = None
+    #: The runs whose start this process is asking for now: from their supersede until the start answers.
+    _starting: set[str] = field(default_factory=set)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -309,29 +311,38 @@ class VerificationRunEngine:
             )
         # A run its backend is asked to start supersedes the branch's active run (D11): that one is asked to stop
         # (it is stopping), and the new run starts at once; the old one's stop goes on in the background after the
-        # start, whatever it takes.
-        superseded = await self._supersede(request)
-        queued_at = self.now()
-        deadline = (
-            queued_at + timedelta(minutes=settings.queue_timeout_minutes + settings.timeout_minutes) + DEADLINE_SLACK
-        )
-        await self._insert(request, round=round, attempt=attempt, queued_at=queued_at, deadline=deadline)
-        await self.repo.note(request.run_id, {"request": _kept_request(request)})
-        row = await self.repo.get(request.run_id)
-        assert row is not None  # noqa: S101 - written just above
+        # start, whatever it takes. Until the start answers, the runs it asked to stop wait for it: a refusal gives
+        # them back (_newer_start_in_flight).
+        self._starting.add(request.run_id)
         try:
-            started = await backend.start(request)
-        except Exception:  # noqa: BLE001 - a backend that raises is down, never a crash of the job
-            logger.warning("verification_run_start_raised", run_id=request.run_id, exc_info=True)
-            started = NoVerdict("backend_down", "the backend could not be asked to start the run")
-        if isinstance(started, NoVerdict):
-            # A start the backend refused (or that raised) ran nothing: it supersedes nothing either. Its row ends and
-            # the runs it asked to stop are the branch's active runs again, in one transaction, their stops never
-            # started; one another run took the branch from meanwhile is stopped after all.
-            return await self._give_back(request, row, started, superseded, known)
-        for old_request, old_row in superseded:
-            self._spawn_stop(old_request, old_row)
-        await self.repo.dispatched(request.run_id, external_id=started.external_id, external_url=started.external_url)
+            superseded = await self._supersede(request)
+            queued_at = self.now()
+            deadline = (
+                queued_at
+                + timedelta(minutes=settings.queue_timeout_minutes + settings.timeout_minutes)
+                + DEADLINE_SLACK
+            )
+            await self._insert(request, round=round, attempt=attempt, queued_at=queued_at, deadline=deadline)
+            await self.repo.note(request.run_id, {"request": _kept_request(request)})
+            row = await self.repo.get(request.run_id)
+            assert row is not None  # noqa: S101 - written just above
+            try:
+                started = await backend.start(request)
+            except Exception:  # noqa: BLE001 - a backend that raises is down, never a crash of the job
+                logger.warning("verification_run_start_raised", run_id=request.run_id, exc_info=True)
+                started = NoVerdict("backend_down", "the backend could not be asked to start the run")
+            if isinstance(started, NoVerdict):
+                # A start the backend refused (or that raised) ran nothing: it supersedes nothing either. Its row
+                # ends and the runs it asked to stop are the branch's active runs again, in one transaction, their
+                # stops never started; one another run took the branch from meanwhile is stopped after all.
+                return await self._give_back(request, row, started, superseded, known)
+            for old_request, old_row in superseded:
+                self._spawn_stop(old_request, old_row)
+            await self.repo.dispatched(
+                request.run_id, external_id=started.external_id, external_url=started.external_url
+            )
+        finally:
+            self._starting.discard(request.run_id)
         say(f"Verification run {request.run_id}: dispatched to {settings.backend} for {request.head_sha[:12]}.")
         row = await self.repo.get(request.run_id) or row
         return await self._wait(request, row, known, say)
@@ -455,7 +466,7 @@ class VerificationRunEngine:
         while True:
             current = await self.repo.get(request.run_id)
             if current is not None and current["status"] not in ACTIVE_STATUSES:
-                if self.now() < deadline and await self._newer_start_in_flight(current):
+                if self.now() < deadline and self._newer_start_in_flight(current):
                     # A newer run asked this one to stop and is being started: a start the backend refuses gives
                     # this run back, so it is not read as superseded until the newer one is dispatched.
                     await self.sleep(float(settings.poll_seconds_min))
@@ -493,7 +504,10 @@ class VerificationRunEngine:
                     )
                 say(f"Verification run {request.run_id}: the command started.")
             if isinstance(observation, ENDED):
-                return await self._end(request, await self.repo.get(request.run_id) or row, observation, known)
+                verdict = await self._end(request, await self.repo.get(request.run_id) or row, observation, known)
+                if await self._lost_to_a_start_in_flight(request.run_id):
+                    continue  # given back if that start is refused, when the next poll answers the same end
+                return verdict
             if now >= deadline or (not started and now >= queue_deadline and not isinstance(observation, Running)):
                 latest: Mapping[str, Any] = await self.repo.get(request.run_id) or row
                 if last_error is not None and not answered:
@@ -510,24 +524,31 @@ class VerificationRunEngine:
                 # The waiter's own stop runs here, not in the background: the job's next attempt must not start a second
                 # run while this one may still live at its backend (section 17). Not for a backend that is down: it
                 # answers no stop either, and waiting for it would hold the job until the run's deadline.
-                return await self._stop_with(request, latest, ending, wait=ending.reason != "backend_down")
+                verdict = await self._stop_with(request, latest, ending, wait=ending.reason != "backend_down")
+                if await self._lost_to_a_start_in_flight(request.run_id):
+                    continue  # given back if that start is refused, when this run is stopped after all
+                return verdict
             await self.sleep(delay)
             if started:
                 delay = min(delay * 2, float(settings.poll_seconds_max))
 
     # ---- stopping --------------------------------------------------------------------------------------------
 
-    async def _newer_start_in_flight(self, row: Mapping[str, Any]) -> bool:
-        """Whether ``row`` is stopping for a newer run of its branch whose start is still being asked for: the newer
-        run is not written yet, or is still queued. Its backend may refuse it, which gives this run back."""
+    def _newer_start_in_flight(self, row: Mapping[str, Any]) -> bool:
+        """Whether ``row`` is stopping for a newer run of its branch whose start this process is asking for now: its
+        backend may refuse it, which gives this run back. A start a restart interrupted is in flight no more: the
+        reconcile stops the runs it superseded."""
         if row.get("status") != STOPPING or Ending.of(row).status != "superseded":
             return False
         report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
         newer_id = (report or {}).get("superseded_by")
-        if not newer_id:
-            return False
-        newer = await self.repo.get(str(newer_id))
-        return newer is None or newer["status"] == "queued"
+        return bool(newer_id) and str(newer_id) in self._starting
+
+    async def _lost_to_a_start_in_flight(self, run_id: str) -> bool:
+        """Whether the waiter's own end, or its own stop, of ``run_id`` lost to a newer run's supersede whose start is
+        still in flight: the waiter waits on, as a refused start gives the run back with nobody else waiting on it."""
+        current = await self.repo.get(run_id)
+        return current is not None and self._newer_start_in_flight(current)
 
     async def stop(self, request: RunRequest, handle: RunHandle, *, until: datetime) -> bool:
         """Find-then-cancel until ``find`` (or a poll of the handle the row names) sees the run ended, or ``until``.
