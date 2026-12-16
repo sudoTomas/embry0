@@ -342,7 +342,7 @@ async def test_a_read_whose_cancellation_waits_on_the_server_holds_up_no_request
     try:
         first = await _within(settings.get("teams_app_id"), 2.0)
         assert first == botframework.APP_ID, f"the request that started the read: {first}"
-        clock[0] += 300  # the held read is past five minutes, the failure's spacing long over
+        clock[0] += 299  # the held read is past five minutes; the stuck one was given up on not quite five ago
         late = await asyncio.gather(*(_within(settings.get("teams_app_id"), 2.0) for _ in range(20)))
         assert late == ["SettingsUnavailable"] * 20, f"past five minutes, while the read is unfinished: {set(late)}"
         assert store.reads == 2, f"a read started while the stuck one was unfinished: {store.reads} reads"
@@ -410,3 +410,69 @@ async def test_a_read_cancelled_with_its_request_is_cancelled_and_holds_back_the
         assert (later, store.reads) == ("SettingsUnavailable", 1), f"while the cancelled read is unfinished: {later}"
     finally:
         store.release.set()
+
+
+async def test_a_read_that_never_finishes_holds_back_the_next_for_five_minutes_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection that never answers (half-open: its cancellation is never acknowledged) holds back the next read
+    for five minutes after it was given up on, not for good: then another read is tried, on another connection."""
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.2, raising=False)
+    clock = [1000.0]
+    store = _HangsLikeAsyncpg()
+    settings = runtime.CachedSettings(store, clock=lambda: clock[0])
+    assert await settings.get("teams_app_id") == botframework.APP_ID
+    store.hang = True
+    clock[0] += 10
+    try:
+        assert await _within(settings.get("teams_app_id"), 2.0) == botframework.APP_ID, "the held read serves"
+        given_up = clock[0]
+        store.hang = False  # the database is healthy: only that one connection never answers
+        clock[0] = given_up + 299.9
+        before = await _within(settings.get("teams_app_id"), 2.0)
+        assert (before, store.reads) == ("SettingsUnavailable", 2), (
+            f"within five minutes of giving up on it, no read starts beside the stuck one: {before}"
+        )
+        clock[0] = given_up + 300
+        after = await _within(settings.get("teams_app_id"), 2.0)
+        assert (after, store.reads) == (botframework.APP_ID, 3), (
+            f"five minutes after giving up on it, another read is tried and serves: {after}"
+        )
+    finally:
+        store.release.set()
+
+
+async def test_a_read_given_up_on_leaves_no_error_unretrieved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A read given up on that ends in an error, once its cancellation is answered, has that error taken: asyncio
+    would otherwise log "Task exception was never retrieved" when the read is collected."""
+    import gc
+
+    runtime = teams("runtime")
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.05, raising=False)
+    release = asyncio.Event()
+
+    class LosesItsConnection:
+        async def get(self) -> dict[str, Any]:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                raise ConnectionResetError("the connection was lost while the read was cancelled") from None
+            return dict(CONFIG)
+
+    loop = asyncio.get_running_loop()
+    logged: list[str] = []
+    loop.set_exception_handler(lambda _loop, context: logged.append(str(context.get("message", ""))))
+    try:
+        settings = runtime.CachedSettings(LosesItsConnection(), clock=lambda: 1000.0)
+        assert await _within(settings.get("teams_app_id"), 2.0) == "SettingsUnavailable"
+        await asyncio.sleep(0.05)  # the read ends, in its error
+        del settings
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+        release.set()
+    assert not [m for m in logged if "never retrieved" in m], (
+        f"an abandoned read's error was left unretrieved: {logged}"
+    )
