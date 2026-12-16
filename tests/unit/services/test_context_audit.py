@@ -47,6 +47,9 @@ from embry0.settings.sections import CATALOG
 from embry0.settings.store import build_snapshot
 
 T0 = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+#: When a fake forge's commits landed unless a test dates one: long before any test's clock, so a change read from
+#: the forge has settled (context_audit.settle_minutes) unless the test is about settling.
+LONG_AGO = "2026-01-01T00:00:00Z"
 FP = "f" * 64
 HEAD = "1" * 40
 #: Who the proposals route dispatches a finding's fix job as (#222).
@@ -84,15 +87,19 @@ class FakeForge:
 
     def __init__(self) -> None:
         self.repos: dict[str, tuple[str | None, dict[str, str]]] = {}
+        #: Each repository's head commit's committer date, as GitHub's commit listing sends it.
+        self.committed: dict[str, str | None] = {}
         self.calls: list[str] = []
         # True: every read gives the event loop a turn, as a real request does.
         self.yields = False
         self.in_flight = 0
         self.most_in_flight = 0
 
-    def put(self, repo: str, head: str | None, files: dict[str, str]) -> None:
-        """A repository whose default branch is at ``head``; None for one with no commit."""
+    def put(self, repo: str, head: str | None, files: dict[str, str], *, committed: str | None = LONG_AGO) -> None:
+        """A repository whose default branch is at ``head``, a commit that landed at ``committed`` (None: the forge
+        sends no date); None for one with no commit."""
         self.repos[repo] = (head, dict(files))
+        self.committed[repo] = committed
 
     async def get(self, path: str, **kwargs: Any) -> Resp:
         self.calls.append(path)
@@ -110,7 +117,9 @@ class FakeForge:
             return Resp(409, {"message": "Git Repository is empty."})
         if parts[4] == "commits":
             assert kwargs == {"params": {"per_page": 1}}, kwargs
-            return Resp(200, [{"sha": head, "commit": {"tree": {"sha": f"tree-{head}"}}}])
+            dated = self.committed[repo]
+            commit = {"tree": {"sha": f"tree-{head}"}, **({"committer": {"date": dated}} if dated else {})}
+            return Resp(200, [{"sha": head, "commit": commit}])
         assert parts[4:6] == ["git", "trees"] and parts[6] == f"tree-{head}", path
         assert kwargs == {"params": {"recursive": "1"}}, kwargs
         entries = [{"path": p, "type": "blob", "sha": s} for p, s in files.items()]
@@ -296,8 +305,10 @@ class World:
         templates: tuple[str, ...] = (TEMPLATE,),
         credential_error: Exception | None = None,
         rate_limit: int | None = None,
+        settle_minutes: int = 0,
     ) -> None:
         self.clock = Clock(T0)
+        self.settle_minutes = settle_minutes
         self.forge = FakeForge()
         self.jobs = FakeJobs(self.clock)
         self.executor = FakeExecutor()
@@ -351,7 +362,11 @@ class World:
 
         async def budget_reader(organizations: Any = ()) -> BudgetView:
             deployment = {"context_audit_max_jobs_per_tick": self.cap, "context_audit_job_usd": self.budget}
-            rows = [{"scope": "deployment", "data": {"budget": deployment}, "generation": 1, "updated_at": None}]
+            # A test not about settling reads a change as due at the next wake (context_audit.settle_minutes 0); the
+            # settle's own tests ask for their wait.
+            audit = {"settle_minutes": self.settle_minutes}
+            data = {"budget": deployment, "context_audit": audit}
+            rows = [{"scope": "deployment", "data": data, "generation": 1, "updated_at": None}]
             for owner in sorted(set(self.layers) | self.imported):
                 ledger = moved_paths if owner in self.imported else []
                 values = self.layers.get(owner, {})
@@ -453,7 +468,10 @@ def tried(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> A
 )
 # Each case names the reading it is read against by its fingerprint and head (ctx), built when the test runs.
 def test_due_reason(newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str) -> None:
-    assert due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live) == reason
+    assert (
+        due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, settle_minutes=60, now=T0, live=live)
+        == reason
+    )
 
 
 @pytest.mark.parametrize(
@@ -474,7 +492,16 @@ def test_due_reason_by_hand(
     newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str
 ) -> None:
     assert (
-        due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live, by_hand=True)
+        due_reason(
+            newest,
+            ctx(**current),
+            days=days,
+            failure_retry_hours=6.0,
+            settle_minutes=60,
+            now=T0,
+            live=live,
+            by_hand=True,
+        )
         == reason
     )
 
@@ -941,6 +968,7 @@ async def test_the_survey_says_per_repository_what_the_read_endpoint_shows() -> 
                 "reason": OFF,
                 "days": None,
                 "held_until": None,
+                "settles_at": None,
             }
         ],
         "unread": [],

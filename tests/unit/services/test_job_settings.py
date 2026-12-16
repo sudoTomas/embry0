@@ -296,6 +296,8 @@ async def test_without_a_store_or_with_one_that_fails_a_job_runs_on_the_defaults
             "exclude_dirs": None,
             # #818: how long a change waits after a failed audit; new, so its default is the section's own.
             "failure_retry_hours": 6.0,
+            # How long a change's edits settle before it starts an audit; new, so its default is the section's own.
+            "settle_minutes": 60,
             "check_minutes": 15,
             "read_concurrency": 8,
             "rate_reserve_percent": 20,

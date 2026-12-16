@@ -171,6 +171,18 @@ describe("ContextAuditTable", () => {
     expect(within(rows()[0]).getByTestId("context-audit-next")).toHaveTextContent("a-newer-reason");
   });
 
+  it("says when a settling repository's edits settle", () => {
+    renderTable(survey([row("acme/web", { reason: "settling", settles_at: "2026-10-20T13:10:00Z" })]));
+    expect(within(rows()[0]).getByTestId("context-audit-next").textContent).toMatch(/^Due once edits settle, at .+/);
+  });
+
+  it("says a repository whose files changed a moment ago waits for the edits to settle", () => {
+    renderTable(survey([row("acme/web", { reason: "settling" })]));
+    const next = within(rows()[0]).getByTestId("context-audit-next");
+    expect(next).toHaveTextContent("Due once edits settle");
+    expect(next.querySelector("[title]")?.getAttribute("title")).toContain("context_audit.settle_minutes");
+  });
+
   it("links the pull request an audit opened from its fixes", () => {
     renderTable(survey([row("acme/web", { newest_job: job({ pr_url: "https://github.com/acme/web/pull/12" }) }), row("acme/api")]));
     const links = screen.getAllByTestId("context-audit-pr");
