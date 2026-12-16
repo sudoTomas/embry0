@@ -145,6 +145,32 @@ describe("ContextAuditTable", () => {
     );
   });
 
+  it("says a repository whose files changed after a failed audit waits, rather than failing to render it (#818)", () => {
+    renderTable(
+      survey([
+        row("acme/web", {
+          newest_job: job({ status: "failed", error_code: "ERR_UPSTREAM_HTTP", stale: null }),
+          reason: "held",
+        }),
+      ]),
+    );
+    const next = within(rows()[0]).getByTestId("context-audit-next");
+    expect(next).toHaveTextContent("Waiting after a failure");
+    expect(next.querySelector("[title]")?.getAttribute("title")).toContain("context_audit.failure_retry_hours");
+  });
+
+  it("says until when a held repository waits", () => {
+    renderTable(survey([row("acme/web", { reason: "held", held_until: "2026-10-20T18:00:00Z" })]));
+    const next = within(rows()[0]).getByTestId("context-audit-next");
+    expect(next.textContent).toMatch(/^Waiting after a failure until .+/);
+    expect(next.textContent).not.toBe("Waiting after a failure until ");
+  });
+
+  it("shows a reason it does not know as it is rather than failing to render the table", () => {
+    renderTable(survey([row("acme/web", { reason: "a-newer-reason" as never })]));
+    expect(within(rows()[0]).getByTestId("context-audit-next")).toHaveTextContent("a-newer-reason");
+  });
+
   it("links the pull request an audit opened from its fixes", () => {
     renderTable(survey([row("acme/web", { newest_job: job({ pr_url: "https://github.com/acme/web/pull/12" }) }), row("acme/api")]));
     const links = screen.getAllByTestId("context-audit-pr");

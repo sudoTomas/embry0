@@ -196,6 +196,35 @@ class FakeJobs:
                 out[repo] = {**newest, "live": any(r["status"] in _LIVE for r in mine)}
         return out
 
+    async def recent_per_repo(
+        self,
+        repos: Collection[str],
+        *,
+        limit: int,
+        pipeline_template: str,
+        dispatched_by: str | None = None,
+        exclude_dispatched_by: Collection[str] = (),
+        leader_agent: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        self.recent_reads = [*getattr(self, "recent_reads", []), sorted(repos)]
+        self.recent_excluded = [*getattr(self, "recent_excluded", []), sorted(exclude_dispatched_by)]
+        out: dict[str, list[dict[str, Any]]] = {}
+        for repo in repos:
+            mine = [
+                r
+                for r in self.rows
+                if r["repo"] == repo
+                and (
+                    r["pipeline_template"] == pipeline_template
+                    or (dispatched_by and r["dispatched_by"] == dispatched_by)
+                    or (leader_agent and r.get("leader_agent") == leader_agent)
+                )
+                and (r["dispatched_by"] or "") not in exclude_dispatched_by
+            ]
+            if mine:
+                out[repo] = sorted(mine, key=lambda r: r["created_at"], reverse=True)[:limit]
+        return out
+
     def finish(self, repo: str, status: str, when: datetime, report: str | None = None) -> None:
         row = next(r for r in reversed(self.rows) if r["repo"] == repo)
         row.update(status=status, finished_at=when, result_summary=report)
@@ -297,7 +326,7 @@ class World:
                 raise self.credential_error
             return self.forge
 
-        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool) -> str:
+        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool, **extra: Any) -> str:
             self.attempts.append(context.repo)
             return await start_context_audit_job(
                 context,
@@ -306,6 +335,7 @@ class World:
                 templates=self.templates,
                 budget_usd=budget_usd,
                 open_pr=open_pr,
+                **extra,
             )
 
         # The settings document's budget section: the deployment's caps, and
@@ -390,7 +420,8 @@ def done(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> At
 
 
 def tried(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> Attempt:
-    """A failed, cancelled or refused attempt: no finish time counts."""
+    """An attempt that did not finish its work: no finish time counts. Not marked failed, it reads as a start
+    refused before a job existed; a failed job's wait after a change is test_context_audit_failure_hold's."""
     return Attempt(started_at=T0 - timedelta(days=days_ago), fingerprint=fp, head_sha=head)
 
 
@@ -422,7 +453,7 @@ def tried(days_ago: float, *, fp: str | None = FP, head: str | None = HEAD) -> A
 )
 # Each case names the reading it is read against by its fingerprint and head (ctx), built when the test runs.
 def test_due_reason(newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str) -> None:
-    assert due_reason(newest, ctx(**current), days=days, now=T0, live=live) == reason
+    assert due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live) == reason
 
 
 @pytest.mark.parametrize(
@@ -442,7 +473,10 @@ def test_due_reason(newest: Attempt | None, current: dict[str, str], days: int |
 def test_due_reason_by_hand(
     newest: Attempt | None, current: dict[str, str], days: int | None, live: bool, reason: str
 ) -> None:
-    assert due_reason(newest, ctx(**current), days=days, now=T0, live=live, by_hand=True) == reason
+    assert (
+        due_reason(newest, ctx(**current), days=days, failure_retry_hours=6.0, now=T0, live=live, by_hand=True)
+        == reason
+    )
 
 
 def test_an_attempt_reads_the_job_row_it_came_from() -> None:
@@ -453,8 +487,10 @@ def test_an_attempt_reads_the_job_row_it_came_from() -> None:
         "pipeline_config": {"context_fingerprint": FP, "head_sha": HEAD, "max_budget_usd": 2.0},
     }
     assert Attempt.from_job(row) == Attempt(T0 - timedelta(hours=1), T0, FP, HEAD)
-    failed = {**row, "status": "failed"}
-    assert Attempt.from_job(failed) == Attempt(T0 - timedelta(hours=1), None, FP, HEAD), "only a completion finishes"
+    failed = {**row, "status": "failed", "error_code": "ERR_UPSTREAM_HTTP"}
+    assert Attempt.from_job(failed) == Attempt(
+        T0 - timedelta(hours=1), None, FP, HEAD, failed=True, error_code="ERR_UPSTREAM_HTTP"
+    ), "only a completion finishes"
     bare = {"status": "running", "created_at": T0, "pipeline_config": None}
     assert Attempt.from_job(bare) == Attempt(T0)
     assert Attempt.from_job({"status": "pending"}) is None
@@ -904,6 +940,7 @@ async def test_the_survey_says_per_repository_what_the_read_endpoint_shows() -> 
                 "due": False,
                 "reason": OFF,
                 "days": None,
+                "held_until": None,
             }
         ],
         "unread": [],

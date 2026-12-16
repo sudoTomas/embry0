@@ -667,7 +667,7 @@ async def _audits(app: FastAPI, db: DatabasePool) -> None:
     await _templates(app, db)
     loop = app.state.context_audit
 
-    async def start(context: Any, budget_usd: float, open_pr: bool, run_with: Any = None) -> str:
+    async def start(context: Any, budget_usd: float, open_pr: bool, run_with: Any = None, forced: bool = False) -> str:
         return await start_context_audit_job(
             context,
             jobs=app.state.jobs_repo,
@@ -678,6 +678,7 @@ async def _audits(app: FastAPI, db: DatabasePool) -> None:
             db=app.state.db,
             audit_log_path=None,
             run_with=run_with,
+            forced=forced,
         )
 
     async def forge(_org: Any) -> _Heads:

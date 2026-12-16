@@ -239,6 +239,8 @@ INTERNAL_PIPELINE_KEYS: tuple[str, ...] = (
     "context_fingerprint",
     "head_sha",
     "actor",
+    # A person forced a context audit: it starts the schedule's count of failures in a row again (#818).
+    "forced",
     *STARTED_JOB_KEYS,
 )
 #: ``pipeline_config`` keys ``POST /jobs`` writes from its own fields, which a request may also set there: the same

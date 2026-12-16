@@ -2600,7 +2600,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             return None if executor is None else await executor.dispatch_refusal(actor=_CONTEXT_AUDIT_ACTOR)
 
         async def _start_context_audit(
-            context: _RepoContext, budget_usd: float, open_pr: bool, run_with: Any = None
+            context: _RepoContext, budget_usd: float, open_pr: bool, run_with: Any = None, forced: bool = False
         ) -> str:
             return await start_context_audit_job(
                 context,
@@ -2612,6 +2612,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 db=db,
                 audit_log_path=config.audit_log_path,
                 run_with=run_with,
+                forced=forced,
                 # Scheduled audits prefer background_models.context_audit (else its default) as the
                 # repository reads it, from the settings document at each start (#164).
                 local_first_model=(await _context_audit_models())(context.repo) or None,

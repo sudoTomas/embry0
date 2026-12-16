@@ -171,6 +171,7 @@ async def test_the_read_lists_each_repository_with_instruction_files_and_why_it_
                 "due": True,
                 "reason": "changed",
                 "days": 7,
+                "held_until": None,
             }
         ],
         "unread": [],

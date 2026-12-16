@@ -630,6 +630,70 @@ async def test_newest_per_repo_leaves_out_a_job_the_budget_gate_refused(jobs_rep
 
 
 @pytest.mark.asyncio
+async def test_recent_per_repo_answers_each_repository_s_newest_audits_newest_first(jobs_repo: JobsRepository):
+    """#818: the context audit counts its failures in a row from these, matched and filtered as newest_per_repo."""
+    if not hasattr(jobs_repo, "recent_per_repo"):
+        pytest.fail("JobsRepository has no recent_per_repo: the schedule cannot count failures in a row")
+    db = jobs_repo._db
+
+    async def job(repo: str, hours_ago: int, status: str, **kw: Any) -> str:
+        error_code = kw.pop("error_code", None)
+        job_id = await jobs_repo.create(repo=repo, task="t", **kw)
+        await db.execute(
+            "UPDATE jobs SET created_at = NOW() - make_interval(hours => $2), status = $3, error_code = $4"
+            " WHERE job_id = $1",
+            job_id,
+            hours_ago,
+            status,
+            error_code,
+        )
+        return job_id
+
+    audit = {"pipeline_template": "context-audit"}
+    oldest = await job("acme/web", 40, "completed", **audit)
+    forced = await job(
+        "acme/web", 30, "failed", pipeline_config={"forced": True}, error_code="ERR_UPSTREAM_HTTP", **audit
+    )
+    middle = await job("acme/web", 20, "failed", error_code="ERR_UPSTREAM_HTTP", **audit)
+    await job("acme/web", 15, "failed", error_code="ERR_BUDGET_REFUSED", **audit)  # refused at the gate: no work
+    await job("acme/web", 12, "completed", pipeline_template="analysis-default")  # another template
+    await job("acme/web", 11, "failed", dispatched_by="embry0:proposals", **audit)  # a finding's fix job
+    newest = await job("acme/web", 10, "failed", error_code="ERR_AGENT_PROCESS_FAILED", **audit)
+    other = await job("acme/api", 5, "failed", **audit)
+    # Matched as newest_per_repo matches: plan_route rewrote the template, but the schedule dispatched it; or the
+    # context auditor led a copy of the template under another name.
+    rerouted = await job(
+        "acme/ops", 8, "failed", pipeline_template="code-default", dispatched_by="embry0:context-audit"
+    )
+    copied = await job("acme/ops", 6, "failed", pipeline_template="audit-copy")
+    await db.execute("UPDATE jobs SET leader_agent = 'context-auditor' WHERE job_id = $1", copied)
+    await job("acme/ops", 4, "failed", pipeline_template="code-default")  # neither: another job of the repository
+
+    recent = await jobs_repo.recent_per_repo(
+        ["acme/web", "acme/api", "acme/ops", "acme/none"],
+        limit=3,
+        pipeline_template="context-audit",
+        dispatched_by="embry0:context-audit",
+        leader_agent="context-auditor",
+        exclude_dispatched_by=("embry0:proposals",),
+    )
+    assert [r["job_id"] for r in recent["acme/ops"]] == [copied, rerouted], (
+        "a job the schedule dispatched, and one the context auditor led, count whatever their template; another "
+        "job of the repository does not"
+    )
+    assert set(recent) == {"acme/web", "acme/api", "acme/ops"}, "a repository with no such job is absent"
+    web = recent["acme/web"]
+    assert [r["job_id"] for r in web] == [newest, middle, forced], (
+        "newest first, at most the limit, without the gate's refusal, another template or the excluded actor"
+    )
+    assert oldest not in [r["job_id"] for r in web], "past the limit"
+    assert (web[0]["status"], web[0]["error_code"]) == ("failed", "ERR_AGENT_PROCESS_FAILED")
+    assert web[2]["pipeline_config"] == {"forced": True}, "the forced mark is read back"
+    assert [r["job_id"] for r in recent["acme/api"]] == [other]
+    assert await jobs_repo.recent_per_repo([], limit=3, pipeline_template="context-audit") == {}
+
+
+@pytest.mark.asyncio
 async def test_result_summaries_answers_each_jobs_report(jobs_repo: JobsRepository):
     done = await jobs_repo.create(repo="acme/web", task="t", pipeline_template="context-audit")
     await jobs_repo._db.execute(

@@ -100,7 +100,7 @@ class Audits:
         async def client_for(_org: Any) -> FakeForge:
             return self.forge
 
-        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool) -> str:
+        async def start_job(context: RepoContext, budget_usd: float, open_pr: bool, **extra: Any) -> str:
             return await start_context_audit_job(
                 context,
                 jobs=self.jobs,
@@ -108,6 +108,7 @@ class Audits:
                 templates=FakeTemplates(TEMPLATE),
                 budget_usd=budget_usd,
                 open_pr=open_pr,
+                **extra,
             )
 
         async def no_gate() -> None:
