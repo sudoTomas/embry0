@@ -189,11 +189,12 @@ async def test_discard_drop_ignores_anything_but_an_exact_drop_path(path):
 # ---- the embedded scripts, run for real on the host -----------------------
 
 
-def _run_write(drop_root: Path, name: str, mode: str, data: bytes):
+def _run_write(drop_root: Path, name: str, mode: str, data: bytes, *, umask: int = -1):
     return subprocess.run(
         [sys.executable, "-I", "-c", sandbox_files._WRITE, str(drop_root), "tok0", name, mode],
         input=data,
         capture_output=True,
+        umask=umask,
     )
 
 
@@ -204,6 +205,24 @@ def test_write_script_makes_a_fresh_root_only_reader_readable_file(tmp_path):
     assert staged.read_bytes() == b"hello"
     assert stat.S_IMODE(staged.parent.stat().st_mode) == 0o711, "drop dir is root-only to write"
     assert stat.S_IMODE(staged.stat().st_mode) & 0o044, "the reader can read it (other bits set)"
+
+
+@pytest.mark.parametrize("umask", [0o077, 0o022, 0o000], ids=["strict", "usual", "none"])
+def test_write_script_makes_the_same_modes_whatever_the_umask(tmp_path, umask):
+    """#836: the script runs with whatever umask ``docker exec`` hands it. Under a strict one the drop dir was made
+    0700, and ``/run/embry0``, when the script made it, too: a reader other than root could not reach its file.
+    Every directory the script makes, and the file, has the script's own mode."""
+    run = tmp_path / "run"
+    run.mkdir()
+    res = _run_write(run / "embry0" / "drop", "areas.yml", "600", b"hello", umask=umask)
+    assert res.returncode == 0, res.stderr
+    staged = Path(res.stdout.decode())
+    made = [run / "embry0", run / "embry0" / "drop", staged.parent]
+    modes = {str(d.relative_to(run)): oct(stat.S_IMODE(d.stat().st_mode)) for d in made}
+    assert modes == {"embry0": "0o755", "embry0/drop": "0o711", "embry0/drop/tok0": "0o711"}, (
+        f"under umask {umask:04o} the directories were made {modes}"
+    )
+    assert stat.S_IMODE(staged.stat().st_mode) == 0o644, "the file is root-only to write, readable by the reader"
 
 
 def test_write_script_will_not_reuse_a_drop_dir(tmp_path):
