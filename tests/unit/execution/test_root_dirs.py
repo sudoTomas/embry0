@@ -1,11 +1,13 @@
 """``root_dirs.WALK``, the walk from ``/`` both root writers start with, run for real on the host for each writer.
 
-The drop writer (``sandbox_files._WRITE``) and the git config writer (``sandbox_git._WRITE_CONFIG``) run here as
-plain ``python3 -I`` under ``<tmp>/run``, laid out as ``/run`` is. For each:
+The drop writer (``sandbox_files._WRITE``) and the git config writer (``sandbox_git._WRITE_CONFIG``) run here
+under the interpreter flags production uses (``root_dirs.PYTHON``) in ``<tmp>/run``, laid out as ``/run`` is. For
+each:
 
 - the directories it makes get their modes, whatever the umask, and existing ones are given them;
 - a link, a file or someone else's directory at any step is refused, exit 3, before anything is written, and a
   ``/run`` others can write is refused unless it is sticky;
+- a ``.pth`` file in the interpreter's site-packages does not run;
 - a trace of every path the script hands the kernel shows that after the top directory each step is one name
   relative to the descriptor of the directory above it, opened without following a link.
 
@@ -68,7 +70,7 @@ def _steps(writer: Writer, run: Path) -> list[Path]:
 
 def _write(writer: Writer, run: Path, *, umask: int = -1, prelude: str = "") -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
-        [sys.executable, "-I", "-c", prelude + writer.script, *writer.args(_steps(writer, run)[-1])],
+        [sys.executable, *root_dirs.PYTHON[1:], "-c", prelude + writer.script, *writer.args(_steps(writer, run)[-1])],
         input=b"bytes",
         capture_output=True,
         umask=umask,
@@ -153,6 +155,31 @@ def test_refuses_a_link_or_a_file_at_any_step(writer: Writer, tmp_path: Path, st
     assert f"{root_dirs.REFUSED_MARK} {steps[step]} is a link or not a directory" in res.stderr.decode()
     assert res.stdout == b"", "no path is reported"
     _nothing_written(steps, planted=steps[step], elsewhere=elsewhere)
+
+
+def test_a_pth_file_in_site_packages_does_not_run(writer: Writer, tmp_path: Path) -> None:
+    """The writers run as root under ``-I -S``: ``site`` is never imported, so a ``.pth`` file (or
+    ``sitecustomize``) someone could plant in the image's site-packages does not run. Shown in a throwaway venv,
+    whose site-packages ``site`` reads; the same interpreter without ``-S`` runs the file, so the plant works."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", str(venv)], check=True)
+    python = venv / "bin" / "python"
+    (site,) = (venv / "lib").glob("python*/site-packages")
+    ran = tmp_path / "pth-ran"
+    (site / "zz-planted.pth").write_text(f"import os; os.close(os.open({str(ran)!r}, os.O_CREAT | os.O_WRONLY))\n")
+    flags = [f for f in root_dirs.PYTHON[1:] if f != "-S"]
+    subprocess.run([python, *flags, "-c", "pass"], check=True)
+    assert ran.exists(), "the planted .pth did not run without -S: the test shows nothing"
+    ran.unlink()
+    run = _run_dir(tmp_path)
+    res = subprocess.run(
+        [python, *root_dirs.PYTHON[1:], "-c", writer.script, *writer.args(_steps(writer, run)[-1])],
+        input=b"bytes",
+        capture_output=True,
+        cwd="/",
+    )
+    assert res.returncode == 0, res.stderr
+    assert not ran.exists(), f"a .pth in site-packages ran under {root_dirs.PYTHON}"
 
 
 @pytest.mark.parametrize("step", [0, 1, 2], ids=["run", "below run", "innermost"])

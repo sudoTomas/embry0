@@ -17,12 +17,18 @@ scripts begin with :data:`WALK`, Python source that defines ``own_path``:
 * A refusal writes ``embry0-write-refused: <why>`` to stderr and exits
   :data:`REFUSED_EXIT`.
 
-The scripts run as ``python3 -I`` with the working directory ``/``, so no
-agent-owned directory is on ``sys.path`` or is the cwd.
+The scripts run under :data:`PYTHON` with the working directory ``/``: no
+agent-owned directory is on ``sys.path`` or is the cwd, and ``site`` is not
+imported, so no ``.pth`` file or ``sitecustomize`` in the image runs as root.
+They need only ``os``, ``stat`` and ``sys``.
 """
 
 from __future__ import annotations
 
+#: The interpreter a root writer runs under: isolated (``-I``: no environment,
+#: no user site, no script or working directory on ``sys.path``) and without
+#: ``site`` (``-S``: no ``.pth`` file or ``sitecustomize`` runs).
+PYTHON = ("python3", "-I", "-S")
 #: The exit status of a script that refused a directory.
 REFUSED_EXIT = 3
 #: The first words of the line a refusing script writes to stderr.

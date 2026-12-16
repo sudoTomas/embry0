@@ -179,7 +179,7 @@ async def put_bytes_for_reader(
     import secrets
 
     token = secrets.token_hex(16)
-    command = ["python3", "-I", "-c", _WRITE, DROP_ROOT, token, _bare_name(name), format(mode, "o")]
+    command = [*root_dirs.PYTHON, "-c", _WRITE, DROP_ROOT, token, _bare_name(name), format(mode, "o")]
     path = await docker.run_cmd(
         docker.build_exec_cmd(container, command, user="root", workdir="/", interactive=True),
         timeout=timeout,

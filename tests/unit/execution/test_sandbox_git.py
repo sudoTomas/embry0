@@ -462,8 +462,8 @@ async def test_configure_writes_embry0s_file_as_root_and_the_agents_with_the_bea
         "embry0's file is written as root, cwd /"
     )
     assert root["cmd"][7:] == ["c1", *sandbox_git.WRITE_CONFIG_ARGV]
-    assert sandbox_git.WRITE_CONFIG_ARGV[:3] == ["python3", "-I", "-c"], "isolated: no agent directory on sys.path"
-    assert sandbox_git.WRITE_CONFIG_ARGV[4:] == [sandbox_git.CONFIG_PATH]
+    assert sandbox_git.WRITE_CONFIG_ARGV[:4] == ["python3", "-I", "-S", "-c"], "isolated, and no site: no .pth runs"
+    assert sandbox_git.WRITE_CONFIG_ARGV[5:] == [sandbox_git.CONFIG_PATH]
     assert BEARER in root["stdin_data"].decode()
     assert agent["cmd"][:3] == ["docker", "exec", "-i"] and "-u" not in agent["cmd"], "the agent's file as the agent"
     assert agent["stdin_data"] == f"{BEARER}\n".encode()
@@ -475,7 +475,7 @@ def _write_config(config: Path, text: bytes) -> subprocess.CompletedProcess[byte
     """The config writer run for real, as ``python3 -I`` with cwd ``/``; the walk to its directory is tested for both
     root writers in ``test_root_dirs.py``."""
     return subprocess.run(
-        [sys.executable, *sandbox_git.WRITE_CONFIG_ARGV[1:4], str(config)], input=text, capture_output=True, cwd="/"
+        [sys.executable, *sandbox_git.WRITE_CONFIG_ARGV[1:-1], str(config)], input=text, capture_output=True, cwd="/"
     )
 
 

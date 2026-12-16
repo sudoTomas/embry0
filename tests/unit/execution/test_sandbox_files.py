@@ -54,10 +54,10 @@ async def test_put_writes_as_root_isolated_from_stdin_into_a_root_only_drop():
     (call,) = docker.calls
     cmd = call["cmd"]
     assert cmd[:7] == ["docker", "exec", "-i", "-u", "root", "-w", "/"], "root, isolated, cwd /"
-    assert cmd[7] == "C1" and cmd[8:11] == ["python3", "-I", "-c"]
-    assert cmd[11] == sandbox_files._WRITE
-    assert cmd[12] == sandbox_files.DROP_ROOT and cmd[14:] == ["areas.yml", "644"]
-    assert cmd[13] and cmd[13] != "areas.yml", "a fresh random drop token"
+    assert cmd[7] == "C1" and cmd[8:12] == ["python3", "-I", "-S", "-c"], "isolated, and no site: no .pth runs as root"
+    assert cmd[12] == sandbox_files._WRITE
+    assert cmd[13] == sandbox_files.DROP_ROOT and cmd[15:] == ["areas.yml", "644"]
+    assert cmd[14] and cmd[14] != "areas.yml", "a fresh random drop token"
     assert call["stdin_data"] == b"payload" and not any("payload" in str(w) for w in cmd)
 
 
@@ -186,7 +186,7 @@ async def test_discard_drop_ignores_anything_but_an_exact_drop_path(path):
 
 def _run_write(drop_root: Path, name: str, mode: str, data: bytes, *, umask: int = -1):
     return subprocess.run(
-        [sys.executable, "-I", "-c", sandbox_files._WRITE, str(drop_root), "tok0", name, mode],
+        [sys.executable, "-I", "-S", "-c", sandbox_files._WRITE, str(drop_root), "tok0", name, mode],
         input=data,
         capture_output=True,
         umask=umask,

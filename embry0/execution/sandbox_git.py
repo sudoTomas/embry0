@@ -711,9 +711,9 @@ except BaseException:
 """
 )
 
-#: Writes stdin to :data:`CONFIG_PATH` as root (``-u root -w /``): every directory on its way checked from ``/``
-#: down, the file replaced whole.
-WRITE_CONFIG_ARGV: list[str] = ["python3", "-I", "-c", _WRITE_CONFIG, CONFIG_PATH]
+#: Writes stdin to :data:`CONFIG_PATH` as root (``-u root -w /``, ``python3 -I -S``): every directory on its way
+#: checked from ``/`` down, the file replaced whole.
+WRITE_CONFIG_ARGV: list[str] = [*root_dirs.PYTHON, "-c", _WRITE_CONFIG, CONFIG_PATH]
 
 
 def agent_config_body(route: ProxyRoute, identity: Any | None) -> str:
