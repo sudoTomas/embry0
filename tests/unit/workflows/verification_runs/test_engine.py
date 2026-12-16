@@ -713,6 +713,13 @@ async def test_a_start_that_gives_no_verdict_supersedes_nothing(db_with_migratio
             raise ConnectionError("the backend is unreachable")
 
         backend.start = start_raises  # type: ignore[method-assign]
+    real_give_back = engine.repo.end_unstarted
+
+    async def slow_give_back(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.05)  # a stop started before the run is given back would cancel it meanwhile
+        return await real_give_back(*args, **kwargs)
+
+    engine.repo.end_unstarted = slow_give_back  # type: ignore[method-assign]
     verdict = await engine.run(_request("job-B", head=OTHER_HEAD), round=0, attempt=1)
     assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
     await engine.settle()
