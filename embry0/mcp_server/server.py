@@ -1213,7 +1213,7 @@ async def context_audit_status(owner: str, refresh: bool = False) -> dict[str, A
     files changed but its newest audit failed and its wait is not over: context_audit.failure_retry_hours
     doubled for each failure in a row, or the full interval when the run hit its own limits; held_until
     says until when; settling: its files changed less than context_audit.settle_minutes ago and the
-    newest audit is not yet days old; settles_at says until when), and its own
+    change has been pending less than days; settles_at says until when), and its own
     days, its repository's layer included. unread lists the repositories the forge did not answer
     for, with why; deferred, those not read while the organization's credential is down to
     context_audit.rate_reserve_percent of its rate limit. Each repository's last reading

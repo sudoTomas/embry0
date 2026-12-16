@@ -157,8 +157,9 @@ class ContextAuditSettings(SectionModel):
             "before the change makes it due: a burst of edits then costs one audit, of the files as they settled. "
             "The change is timed by the commit date of the first head the schedule read the files at as they "
             "are, or by the read before it when that read still saw other files and is later (a commit pushed "
-            "long after it was made). A first audit does not wait for it, and once the newest audit is days old "
-            "a change is due without waiting, so files edited without a pause are still audited every interval. "
+            "long after it was made). A first audit does not wait for it, and a change pending days since the "
+            "schedule first saw it is due without waiting, so files edited without a pause are still audited once "
+            "an interval. "
             "After a failed audit the later of this and failure_retry_hours applies. 0: a change is due at the "
             "next wake. A run by hand reads it too, and starts a settling repository when it names it with force."
         ),
