@@ -219,11 +219,14 @@ class VerificationRunsRepository:
                 list(ACTIVE),
             )
             for old_id in restore:
-                async with conn.transaction():  # a savepoint: a branch another run took leaves this one stopping
-                    try:
+                try:
+                    # A savepoint, rolled back when another run took the branch: that one stays the branch's run, this
+                    # one stays stopping, and the transaction goes on. Caught outside the savepoint's block, so the
+                    # savepoint is rolled back, not released in an aborted transaction.
+                    async with conn.transaction():
                         result = await conn.execute(_RESUME, old_id, list(ACTIVE))
-                    except asyncpg.UniqueViolationError:
-                        continue
+                except asyncpg.UniqueViolationError:
+                    continue
                 if result.endswith(" 1"):
                     restored.append(old_id)
         return restored

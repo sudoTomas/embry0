@@ -90,3 +90,29 @@ async def test_retention_blanks_the_code_of_ended_runs_of_ended_jobs_only(db_wit
     assert blanked["status"] == "failed", "the run's verdict stays; only its code goes"
     assert kept["output_tail"], "a run of a job still running keeps its output"
     assert await repo.blank_code(ended_before=cutoff, ended_jobs=["completed"]) == 0, "idempotent"
+
+
+async def test_a_refused_start_gives_back_each_branch_nobody_took_and_ends_itself(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """``end_unstarted``: the refused start ends ``error`` and each run it asked to stop is active again with the
+    status it had, except one whose branch another run took meanwhile, which stays stopping. That one's conflict is
+    rolled back alone: the transaction goes on, the others are restored and the refused run ends."""
+    repo = VerificationRunsRepository(db_with_migrations)
+    stop = {"status": "superseded", "reason": None, "detail": ""}
+    taken = await _run(db_with_migrations, job_id="job-A", branch="feature")
+    await repo.dispatched(taken, external_id="ext-a", external_url="")
+    assert await repo.stopping(taken, stop)
+    free = await _run(db_with_migrations, job_id="job-A2", branch="other")
+    assert await repo.stopping(free, stop)
+    holder = await _run(db_with_migrations, job_id="job-C", branch="feature")  # took the first branch meanwhile
+    refused = await _run(db_with_migrations, job_id="job-B", branch="elsewhere")
+    try:
+        restored = await repo.end_unstarted(
+            refused, reason="backend_down", finished_at=NOW, report={}, restore=[taken, free]
+        )
+    except Exception as exc:  # noqa: BLE001 - the assertion says what went wrong
+        raise AssertionError(f"giving back a branch another run took raised {type(exc).__name__}: {exc}") from exc
+    assert restored == [free], restored
+    rows = {r: (await repo.get(r) or {}).get("status") for r in (taken, free, holder, refused)}
+    assert rows == {taken: "stopping", free: "queued", holder: "queued", refused: "error"}, rows
