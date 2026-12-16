@@ -58,6 +58,8 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from embry0.execution import root_dirs
+
 if TYPE_CHECKING:
     from embry0.sandbox.github.git_ops import ProxyRoute
 
@@ -678,15 +680,40 @@ def config_text(*, route: ProxyRoute | None, sandbox_token: str, identity: Any |
     return "\n".join(lines) + "\n"
 
 
-#: Writes stdin to :data:`CONFIG_PATH` as root: a root-owned directory nobody else can write, the file replaced whole.
-WRITE_CONFIG_ARGV: list[str] = [
-    "sh",
-    "-c",
-    "set -e; umask 022; f=" + shlex.quote(CONFIG_PATH) + "; d=${f%/*}; p=${d%/*}; "
-    'for x in "$p" "$d"; do if [ -L "$x" ]; then echo "$x is a symlink" >&2; exit 1; fi; '
-    'mkdir -p "$x"; chmod 0755 "$x"; [ "$(stat -c %u "$x")" = 0 ]; done; '
-    't=$(mktemp "$d/.config.XXXXXX"); cat > "$t"; chmod 0644 "$t"; mv -f "$t" "$f"',
-]
+# Written as root (-I, cwd /), after root_dirs.WALK, which reaches the config's
+# directory from / one checked directory at a time, as the drop writer does:
+# /run/embry0 and its git directory (both 0755) are made if missing, and every
+# directory is refused (exit 3, "embry0-write-refused:") if it is a link, not a
+# directory, or not the writer's own, and /run if it is writable by anyone but
+# its owner and not sticky. Stdin goes into a fresh O_EXCL|O_NOFOLLOW file
+# beside the config, 0644, renamed over it, all through the git directory's
+# descriptor: the file is replaced whole, and a write that fails leaves no
+# temporary file behind.
+_WRITE_CONFIG = (
+    root_dirs.WALK
+    + r"""
+where, base = os.path.split(sys.argv[1])
+config_dir = own_path(where, (0o755, 0o755))
+data = sys.stdin.buffer.read()
+tmp = ".%s.%s" % (base, os.urandom(8).hex())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=config_dir)
+try:
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+    os.rename(tmp, base, src_dir_fd=config_dir, dst_dir_fd=config_dir)
+except BaseException:
+    os.unlink(tmp, dir_fd=config_dir)
+    raise
+"""
+)
+
+#: Writes stdin to :data:`CONFIG_PATH` as root (``-u root -w /``): every directory on its way checked from ``/``
+#: down, the file replaced whole.
+WRITE_CONFIG_ARGV: list[str] = ["python3", "-I", "-c", _WRITE_CONFIG, CONFIG_PATH]
 
 
 def agent_config_body(route: ProxyRoute, identity: Any | None) -> str:
@@ -738,7 +765,7 @@ async def configure(
         check_sandbox_token(sandbox_token)
     text = config_text(route=route, sandbox_token=sandbox_token, identity=identity)
     await docker.run_cmd(
-        docker.build_exec_cmd(container, list(WRITE_CONFIG_ARGV), interactive=True, user="root"),
+        docker.build_exec_cmd(container, list(WRITE_CONFIG_ARGV), interactive=True, user="root", workdir="/"),
         timeout=15,
         stdin_data=text.encode(),
     )

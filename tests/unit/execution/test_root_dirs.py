@@ -1,6 +1,6 @@
 """``root_dirs.WALK``, the walk from ``/`` both root writers start with, run for real on the host for each writer.
 
-The drop writer (``sandbox_files._WRITE``) runs here as
+The drop writer (``sandbox_files._WRITE``) and the git config writer (``sandbox_git._WRITE_CONFIG``) run here as
 plain ``python3 -I`` under ``<tmp>/run``, laid out as ``/run`` is. For each:
 
 - the directories it makes get their modes, whatever the umask, and existing ones are given them;
@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from embry0.execution import root_dirs, sandbox_files
+from embry0.execution import root_dirs, sandbox_files, sandbox_git
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,7 @@ class Writer:
 
 WRITERS = {
     "drop": Writer(sandbox_files._WRITE, (("embry0", 0o755), ("drop", 0o711)), lambda d: [str(d), "tok0", "f", "644"]),
+    "git config": Writer(sandbox_git._WRITE_CONFIG, (("embry0", 0o755), ("git", 0o755)), lambda d: [str(d / "config")]),
 }
 
 

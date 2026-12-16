@@ -152,8 +152,14 @@ clean, so embry0's steps run; the git-proxy refuses LFS transfers regardless.
 - git 2.32 or newer in the sandbox image (`GIT_CONFIG_GLOBAL`); every embry0
   image ships 2.39;
 - bash;
+- python3, which writes embry0's config (`python3 -I`); every embry0 image
+  ships it;
 - a root filesystem embry0 can write `/run/embry0/git` on, as root (the
-  default; the image's `/run` must be root-owned and closed to other users).
+  default). The image's `/run` must be root-owned and writable by no one
+  else, unless it is sticky. Otherwise the write is refused with
+  `embry0-write-refused:` and exit 3, as it is for a link, a file or a
+  directory root does not own at `/run`, `/run/embry0` or
+  `/run/embry0/git`.
 
 No image needs rebuilding for any of this: embry0 writes its config at run
 time and sends the commands as shell text.
