@@ -496,11 +496,12 @@ def test_the_config_writer_replaces_the_file_whole_readable_by_all_writable_by_r
         assert sorted(p.name for p in config.parent.iterdir()) == ["config"], "no temporary file is left beside it"
 
 
-def test_a_config_write_that_fails_leaves_no_temporary_file(tmp_path):
+def test_a_directory_at_the_config_is_refused_leaving_no_temporary_file(tmp_path):
     config = _config_path(tmp_path)
     config.mkdir(parents=True)  # a directory where the file goes: the rename over it fails
     res = _write_config(config, b"[user]\n")
-    assert res.returncode != 0, "the write cannot succeed"
+    assert res.returncode == 3, f"a directory at the config: exit {res.returncode}, {res.stderr!r}"
+    assert f"embry0-write-refused: {config} is a directory" in res.stderr.decode()
     assert sorted(p.name for p in config.parent.iterdir()) == ["config"], "the temporary file was removed"
 
 

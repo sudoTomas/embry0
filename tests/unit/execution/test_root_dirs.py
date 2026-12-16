@@ -5,7 +5,8 @@ under the interpreter flags production uses (``root_dirs.PYTHON``) in ``<tmp>/ru
 each:
 
 - the directories it makes get their modes, whatever the umask, and existing ones are given them;
-- a link, a file or someone else's directory at any step is refused, exit 3, before anything is written, and a ``/run`` others can write is refused unless it is sticky;
+- a link, a file or someone else's directory at any step, or no ``/run``, is refused, exit 3, before anything is
+  written, and a ``/run`` others can write is refused unless it is sticky;
 - a ``.pth`` file in the interpreter's site-packages does not run;
 - a trace shows that after the top directory each step is one name relative to the descriptor of the directory
   above it. The trace sees every call through ``os`` or ``posix`` that takes a path, every open the interpreter
@@ -156,6 +157,15 @@ def test_refuses_a_link_or_a_file_at_any_step(writer: Writer, tmp_path: Path, st
     assert f"{root_dirs.REFUSED_MARK} {steps[step]} is a link or not a directory" in res.stderr.decode()
     assert res.stdout == b"", "no path is reported"
     _nothing_written(steps, planted=steps[step], elsewhere=elsewhere)
+
+
+def test_refuses_a_missing_run(writer: Writer, tmp_path: Path) -> None:
+    """``/run`` is part of every image; the writer never makes it."""
+    run = tmp_path / "run"
+    res = _write(writer, run)
+    assert res.returncode == root_dirs.REFUSED_EXIT, f"no /run: exit {res.returncode}, {res.stderr!r}"
+    assert f"{root_dirs.REFUSED_MARK} {run} is a link or not a directory" in res.stderr.decode()
+    assert not run.exists(), "/run was made"
 
 
 def test_a_pth_file_in_site_packages_does_not_run(writer: Writer, tmp_path: Path) -> None:

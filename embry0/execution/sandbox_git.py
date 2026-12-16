@@ -688,7 +688,7 @@ def config_text(*, route: ProxyRoute | None, sandbox_token: str, identity: Any |
 # its owner and not sticky. Stdin goes into a fresh O_EXCL|O_NOFOLLOW file
 # beside the config, 0644, renamed over it, all through the git directory's
 # descriptor: the file is replaced whole, and a write that fails leaves no
-# temporary file behind.
+# temporary file behind. A directory at the config's name is refused (exit 3).
 _WRITE_CONFIG = (
     root_dirs.WALK
     + r"""
@@ -704,7 +704,10 @@ try:
         os.fchmod(fd, 0o644)
     finally:
         os.close(fd)
-    os.rename(tmp, base, src_dir_fd=config_dir, dst_dir_fd=config_dir)
+    try:
+        os.rename(tmp, base, src_dir_fd=config_dir, dst_dir_fd=config_dir)
+    except IsADirectoryError:
+        refuse("%s is a directory" % sys.argv[1])
 except BaseException:
     os.unlink(tmp, dir_fd=config_dir)
     raise
