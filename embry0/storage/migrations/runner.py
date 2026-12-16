@@ -5501,6 +5501,12 @@ deliverable under an "Assumptions" heading.$seed$
         """
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_from TIMESTAMPTZ;
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_to TIMESTAMPTZ;
+        -- A span is both bounds or neither, and runs forward. Half a span would read as an unbounded range (all
+        -- time recorded), and an inverted one makes range_agg raise, which would leave the stack's cases waiting.
+        ALTER TABLE watcher_runs DROP CONSTRAINT IF EXISTS watcher_runs_recorded_span;
+        ALTER TABLE watcher_runs ADD CONSTRAINT watcher_runs_recorded_span CHECK (
+            (recorded_from IS NULL) = (recorded_to IS NULL) AND (recorded_from IS NULL OR recorded_from < recorded_to)
+        );
         CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_recorded
             ON watcher_runs (repo, recorded_to) WHERE recorded_to IS NOT NULL;
         """,

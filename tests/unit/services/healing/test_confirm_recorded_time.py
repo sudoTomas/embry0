@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from embry0.services.healing import confirm, confirm_sweep
@@ -27,6 +28,7 @@ from embry0.services.healing.lifecycle import Verdict
 from embry0.storage.repositories.log_signatures import SignatureRow
 
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+HOUR = timedelta(hours=1)
 
 
 def _observed_plan(**kwargs: Any) -> Any:
@@ -303,3 +305,70 @@ def test_counting_recorded_time_never_reads_healed_where_clock_time_would_not() 
         if clock == "not_healed":
             assert recorded == "not_healed", f"a sighting read {recorded}: {rate=} {elapsed=} {observed=}"
     assert healed_both > 1000, f"the generator reached healed only {healed_both} times: it measured nothing"
+
+
+# ---- is the stack logging at all ---------------------------------------------
+
+
+def _liveness() -> Any:
+    try:
+        from embry0.services import log_liveness
+    except ImportError:
+        pytest.fail("nothing asks Loki whether a stack logged at all: an empty window cannot be told from a dead one")
+    return log_liveness
+
+
+@pytest.mark.parametrize(
+    ("logql", "selector"),
+    [
+        ('{compose_project="x"} |~ "(?i)error"', '{compose_project="x"}'),
+        ('  {app="a", level!="debug"} | json', '{app="a", level!="debug"}'),
+        ('{msg="a } inside"} |= "x"', '{msg="a } inside"}'),
+        ('{msg="a \\" quote }"} |= "x"', '{msg="a \\" quote }"}'),
+        ("{path=`C:\\} raw`} | logfmt", "{path=`C:\\} raw`}"),
+        ('rate({app="a"}[5m])', None),
+        ('{app="a"', None),
+        ("", None),
+    ],
+)
+def test_the_stream_selector_is_the_query_s_leading_braces(logql: str, selector: str | None) -> None:
+    assert _liveness().stream_selector(logql) == selector
+
+
+@pytest.mark.parametrize(
+    ("answer", "lines"),
+    [
+        (httpx.Response(200, json={"data": {"result": [{"metric": {}, "value": [0, "17"]}]}}), 17),
+        (httpx.Response(200, json={"data": {"result": []}}), 0),
+        (httpx.Response(500, text="boom"), None),
+        (httpx.Response(200, text="not json"), None),
+    ],
+)
+async def test_lines_logged_is_a_count_or_none_never_a_made_up_zero(answer: httpx.Response, lines: int | None) -> None:
+    live = _liveness()
+    asked: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return answer
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    got = await live.lines_logged("http://loki.test", '{app="a"}', NOW - timedelta(minutes=30), NOW, http_client=client)
+    assert got == lines
+    [request] = asked
+    assert request.url.path == "/loki/api/v1/query"
+    assert request.url.params["query"] == 'sum(count_over_time({app="a"}[1800s]))'
+    assert request.url.params["time"] == str(int(NOW.timestamp() * 1e9))
+
+
+async def test_lines_logged_gives_up_after_its_timeout() -> None:
+    live = _liveness()
+    seen: list[Any] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions.get("timeout"))
+        raise httpx.ReadTimeout("slow", request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    assert await live.lines_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client) is None
+    assert seen and all(value == live.LIVENESS_TIMEOUT_SECONDS for value in seen[0].values()), seen

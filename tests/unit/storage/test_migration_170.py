@@ -8,6 +8,8 @@ covers. The number is ``VERSION`` alone.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from embry0.storage.database import DatabasePool
@@ -38,3 +40,31 @@ async def test_a_run_has_a_recorded_span_and_an_index_to_read_it_by(db_with_migr
         "SELECT indexdef FROM pg_indexes WHERE tablename = 'watcher_runs' AND indexname = 'idx_watcher_runs_repo_recorded'"
     )
     assert definition and "(repo, recorded_to)" in definition, f"migration {VERSION} adds the index: {definition}"
+
+
+_ELEVEN = datetime(2026, 12, 1, 11, 0, tzinfo=UTC)
+_NOON = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize(
+    ("recorded_from", "recorded_to"),
+    [(_ELEVEN, None), (None, _NOON), (_NOON, _ELEVEN)],
+    ids=["half-from", "half-to", "inverted"],
+)
+async def test_a_run_cannot_store_half_a_span_or_one_that_runs_backwards(
+    db_with_migrations: DatabasePool, recorded_from: datetime | None, recorded_to: datetime | None
+) -> None:
+    """Half a span reads as an unbounded range, all time recorded; an inverted one makes range_agg raise and leaves
+    the stack's cases waiting. The table refuses both."""
+    try:
+        await db_with_migrations.execute(
+            "INSERT INTO watcher_runs (id, window_start, window_end, action, repo, recorded_from, recorded_to) "
+            "VALUES ('wr-x', now(), now(), 'no_change', 'r', $1::timestamptz, $2::timestamptz)",
+            recorded_from,
+            recorded_to,
+        )
+    except Exception as exc:  # noqa: BLE001 - the constraint's refusal, whatever the driver calls it
+        assert "watcher_runs_recorded_span" in str(exc), f"refused, but not by the span's own rule: {exc}"
+    else:
+        pytest.fail(f"migration {VERSION} let a run store the span {recorded_from} to {recorded_to}")

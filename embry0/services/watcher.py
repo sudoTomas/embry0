@@ -58,6 +58,7 @@ from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
+from embry0.services.log_liveness import lines_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
     LogCluster,
@@ -508,6 +509,11 @@ def _known_issue_lines(open_cases: Sequence[dict[str, Any]] | None, recent_title
     return lines
 
 
+#: How much of a window's end a tick does not claim as recorded (#841): a line stamped then may reach Loki after the
+#: tick read the window, through a shipper's batching or a clock ahead of the orchestrator's, and the next window
+#: starts where this one ended, so it would never be read. Two minutes of each tick, about 3 % of an hour's window,
+#: go unclaimed; a skew or a delay longer than that still reads as silence, about skew / interval of a tick's time.
+_RECORDED_MARGIN = timedelta(minutes=2)
 #: How far back the watcher looks for the lines a case's template fits before it moves the case to one of them.
 _REKEY_MEMORY_DAYS = 30
 #: Closed cases read for the one a regression links back to by its template (:meth:`WatcherService._closed_case_holding`).
@@ -901,6 +907,25 @@ class WatcherService:
             stamps = [entry.timestamp for entry in entries]
             cut = window_end if any(at is None for at in stamps) else min(at for at in stamps if at is not None)
         return window_start if cut is None else min(max(cut, window_start), window_end)
+
+    def _records_windows(self) -> bool:
+        """Whether a tick writes its window's lines to the signature memory at all: it has one, and clustering is on."""
+        return self._signatures is not None and self._clustering_mode() != "off"
+
+    async def _stack_logged(self, start: datetime, end: datetime) -> bool:
+        """Whether the stack's streams logged any line from ``start`` to ``end``, whatever it said (#841).
+
+        One count from Loki over the stream selector the stack's LogQL starts
+        with (:mod:`embry0.services.log_liveness`). No selector, no answer, or
+        no line is False: the window then claims nothing.
+        """
+        selector = stream_selector(self._config.watcher_logql)
+        if selector is None:
+            logger.warning("watcher_liveness_no_selector", stack=self._repo)
+            return False
+        count = await lines_logged(self._config.watcher_loki_url, selector, start, end, http_client=self._http)
+        logger.info("watcher_liveness_checked", stack=self._repo, lines=count)
+        return count is not None and count > 0
 
     # ---- log-signature clustering (#289, SH-P3.1) --------------------------
 
@@ -2182,7 +2207,16 @@ class WatcherService:
                 # Loki returns newest-first up to the cap, so a full excerpt
                 # means the OLDEST matches of the window were dropped.
                 tick_fields["log_lines_truncated"] = len(lines) >= self._config.watcher_max_log_lines
+                recorded_to = window_end - _RECORDED_MARGIN
+                # #841: a window with no matching line claims time only when the stack logged in it at all: a
+                # pipeline that stopped also matches nothing, and its silence is not a fault's. One count from Loki.
+                alive = not entries and self._records_windows() and await self._stack_logged(window_start, window_end)
                 if len(lines) < self._config.watcher_min_log_lines:
+                    if alive and recorded_from < recorded_to:
+                        # Quiet: nothing matched and the stack is alive, so the memory holds the whole window. A quiet
+                        # window with a few lines claims nothing: they are recorded once it fills.
+                        tick_fields["recorded_from"] = recorded_from
+                        tick_fields["recorded_to"] = recorded_to
                     return await record("skipped_quiet", log_lines=len(lines))
 
                 # #289: deterministic clustering. In `shadow` the ranked table is
@@ -2206,11 +2240,11 @@ class WatcherService:
                 clusters, delta, recorded = await self._record_log_signatures(
                     entries, window_start=window_start, masks=masks
                 )
-                if recorded and recorded_from < window_end:
+                if recorded and recorded_from < recorded_to and (entries or alive):
                     # #841: the time whose lines the signature memory now holds, on every row this tick writes.
                     # Confirm-healed counts only this time as observed after a deploy.
                     tick_fields["recorded_from"] = recorded_from
-                    tick_fields["recorded_to"] = window_end
+                    tick_fields["recorded_to"] = recorded_to
                 # Before anything reads a case by its signature id this tick.
                 await self._rekey_held_cases(clusters, masks)
 

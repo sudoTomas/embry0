@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import structlog.testing
 
 from embry0.services.healing.confirm_sweep import ConfirmHealedSweep
 from embry0.services.healing.lifecycle import ResolutionPath
@@ -33,6 +34,33 @@ pytestmark = pytest.mark.requires_postgres
 REPO = "owner/repo"
 LINE = "ERROR c.e.orders.OrderSync : order export failed: upstream answered 503"
 QUIET = "NO_ISSUE\nRATIONALE: known"
+
+
+def _margin() -> timedelta:
+    from embry0.services import watcher
+
+    margin = getattr(watcher, "_RECORDED_MARGIN", None)
+    assert isinstance(margin, timedelta) and margin > timedelta(0), (
+        "a tick claims its window up to its own clock: a line that reaches Loki late reads as silence"
+    )
+    return margin
+
+
+def _loki_counting(lines: int | None) -> httpx.AsyncClient:
+    """A Loki that answers the liveness count with ``lines`` (None: it fails), and records each count asked."""
+
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.params.get("query", ""))
+        if lines is None:
+            return httpx.Response(503, text="unavailable")
+        result = [{"metric": {}, "value": [0, str(lines)]}] if lines else []
+        return httpx.Response(200, json={"data": {"resultType": "vector", "result": result}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    client.asked = asked  # type: ignore[attr-defined]
+    return client
 
 
 def _spans_reader(runs: WatcherRunsRepository) -> Any:
@@ -123,8 +151,8 @@ async def test_a_tick_that_records_its_window_says_which_time_it_recorded(db_wit
     )
     await svc.run_once()
     [row] = await _rows(db_with_migrations)
-    assert row["recorded_from"] == row["window_start"] and row["recorded_to"] == row["window_end"], (
-        f"a tick that wrote its window's lines did not say it recorded the window: {row}"
+    assert row["recorded_from"] == row["window_start"] and row["recorded_to"] == row["window_end"] - _margin(), (
+        f"a tick that wrote its window's lines did not say it recorded the window, up to its margin: {row}"
     )
 
 
@@ -137,16 +165,85 @@ async def test_a_quiet_tick_records_no_time(db_with_migrations: DatabasePool) ->
     assert row["action"] == "skipped_quiet" and row["recorded_from"] is None, f"a quiet tick claimed time: {row}"
 
 
-async def test_an_empty_window_a_stack_analyses_is_recorded_whole(db_with_migrations: DatabasePool) -> None:
-    """A stack that asks for no minimum of lines reads an empty window as it is: nothing was logged, and the
-    signature memory holds all of it, so the time counts."""
-    svc, _, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=[QUIET], watcher_min_log_lines=0)
+@pytest.mark.parametrize("min_log_lines", [0, 3])
+async def test_a_window_with_no_matching_line_claims_its_time_when_the_stack_is_alive(
+    db_with_migrations: DatabasePool, min_log_lines: int
+) -> None:
+    """Nothing matched, and Loki counts lines from the stack's streams in the window: the stack logged, none of it a
+    fault, so the memory holds the whole window. A quiet tick (below the minimum) and a stack that asks for none
+    alike."""
+    deliverables = [QUIET] if min_log_lines == 0 else []
+    svc, _, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=deliverables, watcher_min_log_lines=min_log_lines
+    )
     svc._fetch_log_entries = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    svc._http = _loki_counting(12)
     await svc.run_once()
     [row] = await _rows(db_with_migrations)
-    assert row["recorded_from"] == row["window_start"] and row["recorded_to"] == row["window_end"], (
-        f"an empty window the tick read whole claimed no time: {row}"
+    assert row["recorded_from"] == row["window_start"] and row["recorded_to"] == row["window_end"] - _margin(), (
+        f"an empty window of a stack that logged claimed no time: {row}"
     )
+    assert svc._http.asked == ['sum(count_over_time({compose_project="x"}[3600s]))'], (
+        f"one count of every line the stack's selector names, over the window: {svc._http.asked}"
+    )
+
+
+@pytest.mark.parametrize("min_log_lines", [0, 3])
+@pytest.mark.parametrize("count", [0, None], ids=["no-line", "no-answer"])
+async def test_a_window_with_no_matching_line_claims_nothing_when_the_pipeline_may_be_down(
+    db_with_migrations: DatabasePool, min_log_lines: int, count: int | None
+) -> None:
+    """Nothing matched, and Loki counts no line at all from the stack, or cannot say: a stopped stack or shipper
+    looks the same as a quiet one, so the window claims nothing. On main a stack with no minimum claimed it."""
+    deliverables = [QUIET] if min_log_lines == 0 else []
+    svc, _, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=deliverables, watcher_min_log_lines=min_log_lines
+    )
+    svc._fetch_log_entries = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    svc._http = _loki_counting(count)
+    await svc.run_once()
+    [row] = await _rows(db_with_migrations)
+    assert row["recorded_from"] is None, f"an empty window claimed time with no sign the stack was logging: {row}"
+
+
+async def test_a_quiet_window_with_a_few_lines_claims_nothing_even_when_alive(db_with_migrations: DatabasePool) -> None:
+    """Its lines are not written to the memory until the window fills, so claiming it would read them as silence."""
+    svc, _, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=[])
+    svc._fetch_log_entries = AsyncMock(return_value=_as_entries([LINE]))  # type: ignore[method-assign]
+    svc._http = _loki_counting(500)
+    await svc.run_once()
+    [row] = await _rows(db_with_migrations)
+    assert row["action"] == "skipped_quiet" and row["recorded_from"] is None, (
+        f"a quiet window whose line was not recorded claimed its time: {row}"
+    )
+    assert svc._http.asked == [], (
+        f"a window that matched lines asked Loki for a count it does not use: {svc._http.asked}"
+    )
+
+
+@pytest.mark.parametrize("matched", [True, False], ids=["lines", "empty-and-alive"])
+async def test_a_window_shorter_than_the_margin_claims_nothing_and_is_no_error(
+    db_with_migrations: DatabasePool, matched: bool
+) -> None:
+    """A tick a minute after the last one (a run started by hand) reads a window shorter than the margin: the part it
+    may claim is empty, so it claims nothing. That is a normal tick, not an invalid span to log as an error."""
+    now = datetime.now(UTC)
+    await _run(db_with_migrations, start=now - timedelta(hours=1), end=now - timedelta(minutes=1), recorded=None)
+    svc, _, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=[QUIET] if matched else [])
+    entries = _as_entries([LINE] * 4, base=now - timedelta(seconds=30)) if matched else []
+    svc._fetch_log_entries = AsyncMock(return_value=entries)  # type: ignore[method-assign]
+    svc._http = _loki_counting(12)
+    with structlog.testing.capture_logs() as logs:
+        await svc.run_once()
+    row = max(await _rows(db_with_migrations), key=lambda r: r["window_end"])
+    assert row["window_end"] - row["window_start"] < _margin(), (
+        f"the tick did not start where the last one ended: {row}"
+    )
+    assert row["recorded_from"] is None and row["recorded_to"] is None, (
+        f"a window shorter than the margin claimed time: {row}"
+    )
+    invalid = [entry for entry in logs if entry["event"] == "watcher_run_recorded_span_invalid"]
+    assert invalid == [], f"a window shorter than the margin was logged as an invalid span: {invalid}"
 
 
 async def test_a_tick_with_clustering_off_records_no_time(db_with_migrations: DatabasePool) -> None:
@@ -175,9 +272,59 @@ async def test_a_window_at_the_line_cap_records_only_from_its_oldest_kept_line(
     svc._fetch_log_entries = AsyncMock(return_value=_as_entries([LINE] * 4, base=oldest))  # type: ignore[method-assign]
     await svc.run_once()
     [row] = await _rows(db_with_migrations)
-    assert row["recorded_from"] == oldest and row["recorded_to"] == row["window_end"], (
+    assert row["recorded_from"] == oldest and row["recorded_to"] == row["window_end"] - _margin(), (
         f"a window cut at the line cap claimed the time before its oldest kept line: {row}"
     )
+
+
+def _loki_window(values: list[tuple[datetime | str, str]]) -> httpx.AsyncClient:
+    """A Loki that answers the window's query with ``values`` (a stamp, or text it cannot read as one, and a line)."""
+
+    def stamp(at: datetime | str) -> str:
+        return at if isinstance(at, str) else str(int(at.timestamp() * 1e9))
+
+    body = {
+        "data": {"result": [{"stream": {"container_name": "orders"}, "values": [[stamp(a), t] for a, t in values]}]}
+    }
+    return httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=body)))
+
+
+async def test_a_tick_claims_its_window_from_where_loki_cut_it_however_few_lines_it_kept(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The review's k3: the cap is three; Loki answers with two errors and a DEBUG line it counts against the cap,
+    the oldest; the watcher keeps the two errors. The tick claims the window from the DEBUG line, not from its start,
+    though its two kept lines are fewer than the cap."""
+    svc, _, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=[QUIET], watcher_max_log_lines=3, watcher_min_log_lines=1
+    )
+    now = datetime.now(UTC).replace(microsecond=0)
+    debug = "2026-12-01T11:30:00.000Z DEBUG 1 --- [main] c.e.orders.OrderSync : polling for errors"
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = _loki_window(
+        [(now - timedelta(minutes=10), LINE), (now - timedelta(minutes=20), LINE), (now - timedelta(minutes=30), debug)]
+    )
+    await svc.run_once()
+    [row] = await _rows(db_with_migrations)
+    assert row["recorded_from"] == now - timedelta(minutes=30), (
+        f"the tick claimed the time before where Loki cut its window: {row}"
+    )
+
+
+async def test_a_window_cut_where_a_stamp_cannot_be_read_claims_nothing(db_with_migrations: DatabasePool) -> None:
+    """The review's a2: Loki's answer fills the cap and one of its stamps cannot be read, so where it cut cannot be
+    placed: the tick claims nothing rather than the time from its oldest readable line."""
+    svc, _, _ = build_watcher(
+        db_with_migrations, repo=REPO, deliverables=[QUIET], watcher_max_log_lines=3, watcher_min_log_lines=1
+    )
+    now = datetime.now(UTC).replace(microsecond=0)
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = _loki_window(
+        [(now - timedelta(minutes=10), LINE), (now - timedelta(minutes=20), LINE), ("not-a-stamp", LINE)]
+    )
+    await svc.run_once()
+    [row] = await _rows(db_with_migrations)
+    assert row["recorded_from"] is None, f"a cut that cannot be placed claimed time: {row}"
 
 
 async def test_loki_s_cut_counts_the_noise_lines_it_returned(db_with_migrations: DatabasePool) -> None:
@@ -321,6 +468,34 @@ async def test_a_case_is_not_healed_on_time_the_watcher_had_not_recorded(db_with
     assert later is not None
     verdicts = [e["detail"]["updates"]["healed_verdict"] for e in later["events"] if e["event"] == "verdict_recorded"]
     assert verdicts == ["not_healed"], f"a line recorded firing since the deploy gave the verdicts {verdicts} ({tally})"
+
+
+@pytest.mark.parametrize(("count", "first", "eighth_day"), [(40, "healed", "healed"), (0, "pending", "inconclusive")])
+async def test_a_fix_that_silences_its_stack_is_confirmed_while_the_stack_is_alive(
+    db_with_migrations: DatabasePool, count: int, first: str, eighth_day: str
+) -> None:
+    """The review's c3: the stack's only error line is the case's (24 an hour). After the fix the stack matches
+    nothing: every tick is quiet. Loki counts other lines from it, so those ticks claim their windows, and the case is
+    healed once its window has passed in them. Loki counting none (the stack or its shipper stopped) claims nothing:
+    the case waits, and is inconclusive at eight days. Before the liveness check both read as the second."""
+    db = db_with_migrations
+    now = datetime.now(UTC).replace(microsecond=0)
+    deploy = now - timedelta(minutes=30)
+    case_id = await _deployed_case(db, deploy)
+    svc, _, _ = build_watcher(db, repo=REPO, deliverables=[])
+    svc._fetch_log_entries = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    svc._http = _loki_counting(count)
+    out = await svc.run_once()
+    assert out["action"] == "skipped_quiet", out
+
+    await _sweep(db, now + timedelta(minutes=1)).run_once()
+    case = await _service(db).get(case_id)
+    assert case is not None and case["healed_verdict"] == first, (
+        f"a silenced stack whose Loki counts {count} lines gave {case and case['healed_verdict']!r} after the fix"
+    )
+    await _sweep(db, deploy + timedelta(days=8)).run_once()
+    case = await _service(db).get(case_id)
+    assert case is not None and case["healed_verdict"] == eighth_day, case and case["healed_verdict"]
 
 
 async def test_a_case_whose_watcher_stopped_is_inconclusive_not_healed(db_with_migrations: DatabasePool) -> None:

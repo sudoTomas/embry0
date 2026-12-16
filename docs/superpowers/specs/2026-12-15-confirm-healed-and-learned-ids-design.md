@@ -49,7 +49,17 @@ Reproduced on `main`: a case whose line fires 24 times an hour (a 15-minute wind
 
 ### Design
 
-- **A tick says which time it recorded.** A tick that wrote its window's lines to the signature memory stores the span on its run row (`watcher_runs.recorded_from`, `recorded_to`; one migration). The span is its window, or, when Loki's answer filled the line cap, the part from the oldest line Loki returned. That count includes noise lines the watcher then drops, since they took a place in Loki's answer. A tick that recorded nothing stores no span: a quiet tick, clustering off, a write that failed. A cut whose line cannot be placed in time claims nothing.
+- **A tick says which time it recorded.** A tick that wrote its window's lines to the signature memory stores the span on its run row (`watcher_runs.recorded_from`, `recorded_to`; one migration).
+  - **Where the span starts:** its window's start, or, when Loki's answer filled the line cap, the oldest line Loki returned. That count includes noise lines the watcher then drops, since they took a place in Loki's answer. A cut whose line cannot be placed in time claims nothing.
+  - **Where it ends:** two minutes before the tick's own clock (see Limits).
+  - **No span:** a tick that recorded nothing stores none: clustering off, a write that failed.
+  - **Two columns, one rule.** The table refuses half a span or one that runs backwards (a CHECK). Half a span would read as an unbounded range, so all time recorded; an inverted one makes `range_agg` raise, which would leave the stack's cases waiting for good.
+- **A window with no matching line.** It holds nothing to write, so it is all in the memory, but only if the stack was logging at all: a stopped stack or log shipper also matches nothing. So the tick asks Loki for one count of every line the stack's stream selector names (the `{…}` its LogQL starts with), over the window, bounded by a 10-second timeout.
+  - **A count above zero:** the window is claimed.
+  - **Zero, or no answer:** the window claims nothing.
+  - **Both kinds of tick:** this holds for a quiet tick (fewer lines than `watcher_min_log_lines`) and for a stack whose minimum is 0, which on `main` claimed every empty window, a dead pipeline's included.
+  - **A quiet window with a few matching lines** claims nothing. Its lines are written to the memory only once the window fills, so claiming it would read them as silence.
+  - **What quiet stacks get.** A fix that silences its stack is confirmed once its window has passed in time the stack was seen logging. A stack whose pipeline is down records nothing, and its cases end `inconclusive` at eight days.
 - **A case's window passes in recorded time.** The sweep reads each stack's spans once per sweep, merged by the database (`range_agg`), from the earliest deploy among its cases with a signature. For each case it measures how much of the time since the deploy they cover. The plan is ready when that recorded time reaches the window; until then it is too early.
 - **A bound on waiting.** A case whose window is not recorded eight days after its deploy (the longest window and a day, `UNOBSERVED_AFTER`) is `inconclusive`. So a stack whose watcher stopped neither holds its cases pending for good nor lets them read healed. A sighting since the deploy is `not_healed` whatever was recorded.
 - **Evidence.** The verdict carries `observed_s` beside `elapsed_s`, and the ticket comment says how many minutes were recorded.
@@ -61,7 +71,8 @@ Recorded time is at most the time since the deploy, so a window passes no sooner
 
 ### Limits
 
-A line Loki takes in after the tick that read its window (late ingestion) is never recorded, as on `main`.
+- **Late lines and clock skew.** A line stamped before a tick's clock but taken in by Loki after the tick read its window is never read: the next window starts where this one ended. That is the same for a shipper's batching delay and for a log source whose clock runs ahead of the orchestrator's. Each costs about the delay ÷ the interval of a tick's time as false silence.
+- **The margin.** So a span ends two minutes before the tick's clock (`_RECORDED_MARGIN`). Those two minutes of each window are never claimed, about 3 % of an hourly tick's time, which the eight-day bound has room for. A delay or a skew longer than that still reads as silence, as on `main`.
 
 ## 2. #838: the rate counts episodes, not lines
 

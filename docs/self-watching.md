@@ -307,12 +307,26 @@ the deploy (#841):
 
 - **A tick says which time it recorded.** A tick that wrote its window's
   lines to the signature memory stores that span on its run row
-  (`watcher_runs.recorded_from`, `recorded_to`): its window, or, when Loki
-  answered with as many lines as `watcher_max_log_lines` and so left out the
-  window's oldest ones, the part from its oldest returned line on. A tick that
-  recorded nothing stores no span: a quiet tick (fewer lines than
-  `watcher_min_log_lines`, read again next tick), a tick with
-  `log_clustering_mode` off, a write that failed.
+  (`watcher_runs.recorded_from`, `recorded_to`). It starts at the window's
+  start, or, when Loki answered with as many lines as
+  `watcher_max_log_lines` and so left out the window's oldest ones, at its
+  oldest returned line. It ends two minutes before the tick's own clock: a
+  line stamped in those two minutes may reach Loki after the tick read the
+  window (a shipper's batching, a source's clock ahead of the
+  orchestrator's), and the next window starts where this one ended. A tick
+  with clustering off, or whose write failed, stores no span. The table
+  refuses half a span or one that runs backwards.
+- **A window with no matching line** claims its time only when the stack
+  was logging. The tick asks Loki for one count of every line the stack's
+  stream selector (the `{…}` its LogQL starts with) names in the window,
+  with a 10-second timeout: above zero, the window is claimed; zero, or no
+  answer, claims nothing, since a stopped stack or log shipper matches
+  nothing too. This is what a quiet stack gets: a quiet tick (fewer lines
+  than `watcher_min_log_lines`) that matched nothing claims its window when
+  the stack logged, and a fix that silences its stack is confirmed once its
+  window has passed in that time. A quiet window with a few matching lines
+  claims nothing until it fills, as its lines are not written until then. A
+  stack whose minimum is 0 follows the same rule for an empty window.
 - **A case's window is recorded time.** The sweep reads each stack's spans
   once per sweep and measures, for each case with a signature, how much of the
   time since its deploy they cover. The window sized from the line's rate
@@ -328,9 +342,12 @@ the deploy (#841):
 - **Before this change no tick stored a span,** so a case deployed before it
   counts only the time recorded after it, and waits or reads `inconclusive`
   rather than being judged on time that cannot be told apart from a gap.
-- **What it still cannot see:** a line Loki takes in after the tick that read
-  its window (late ingestion). The next window starts where that one ended, so
-  the line is never recorded.
+- **What it still cannot see:** a line Loki takes in more than two minutes
+  after it was stamped, or a log source whose clock runs more than two minutes
+  ahead of the orchestrator's. The next window starts where the one that
+  missed it ended, so the line is never recorded; each such delay costs about
+  its length ÷ the interval of a tick's time as false silence.
+
 ## What the analysis job carries
 
 Since #378 an analysis job carries its stack's `repo` (before, `NULL`). That
