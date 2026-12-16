@@ -424,6 +424,43 @@ async def test_a_person_s_edit_while_the_run_runs_is_kept(db_with_migrations: Da
 
 
 @pytestmark_db
+async def test_a_person_s_edit_between_the_verdict_s_read_and_its_write_is_kept(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    """The verdict is written over the list it read only (#830): an edit that lands after the read is read again
+    and decided on, never overwritten by the list the verdict was first decided on."""
+    from embry0.storage.repositories.jobs import JobsRepository
+    from embry0.workflows.issue_to_pr.nodes._verification_run import verification_run_node
+
+    await _job(db_with_migrations)
+    checked = _state()["done_when"]
+    person = parse_done_when({"items": [{"done": "A person's new finish line"}]}, source="person")
+    edits: list[str] = []
+
+    class EditAfterRead(JobsRepository):
+        async def get(self, job_id: str) -> Any:
+            row = await super().get(job_id)
+            if not edits:  # the verdict's own read: the person saves their list right after it
+                edits.append("edited")
+                await self.update(job_id, done_when=person)
+            return row
+
+    jobs = EditAfterRead(db_with_migrations)
+    await jobs.update("job-1", done_when=checked)
+    engine = _engine(db_with_migrations, FakeBackend())
+    with patch(
+        "embry0.workflows.issue_to_pr.nodes._verification_run._pushed_head", new=AsyncMock(return_value=(HEAD, None))
+    ):
+        cmd = await verification_run_node(_state(), {"configurable": {"verification_runs": engine, "jobs_repo": jobs}})
+    assert edits == ["edited"], "the edit never landed between the verdict's read and its write"
+    stored = (await JobsRepository(db_with_migrations).get("job-1"))["done_when"]
+    assert stored["source"] == "person" and [i["done"] for i in stored["items"]] == ["A person's new finish line"], (
+        f"the verdict's write undid a person's edit made between its read and its write: {stored}"
+    )
+    assert cmd.update["done_when"]["source"] == "person", "the job goes on with the person's list"
+
+
+@pytestmark_db
 async def test_a_run_with_no_verdict_is_run_again_after_a_bounded_wait(
     db_with_migrations: DatabasePool, quiet: None
 ) -> None:

@@ -204,27 +204,21 @@ async def _decide_list(
     """The run's verdict on the job's list as it is stored now, by item id: a person may have replaced the list on
     the job page while the run ran, which a run that wrote back the job's own older copy would undo. Only the items
     the stored report leaves pending for the run change; a stored list with none (a person's new list) is kept as it
-    is and not written. Without a stored list, the job's own copy is decided."""
-    from embry0.services.done_when import apply_verdict, as_list, current
+    is and not written. Without a stored list, the job's own copy is decided.
 
-    job_id = str(state.get("job_id") or "")
-    jobs_repo = configurable.get("jobs_repo")
-    try:
-        stored = await current(jobs_repo, job_id, state.get("done_when"))
-    except StoredValueTooDeep:
-        raise  # its list may be anything (#527): never decided on a guess
-    except Exception:  # noqa: BLE001 - the job's own copy serves
-        logger.warning("verification_run_list_read_failed", job_id=job_id, exc_info=True)
-        stored = as_list(state.get("done_when"))
-    decided = apply_verdict(stored, passed=passed, evidence=evidence, keep_pending=keep_pending)
-    if on_unmet_review and decided is not None and isinstance(decided.get("report"), dict):
-        decided = {**decided, "report": {**decided["report"], "on_unmet": "review"}}
-    if decided is not None and decided != stored and jobs_repo is not None and job_id:
-        try:
-            await jobs_repo.update(job_id, done_when=decided)
-        except Exception:  # noqa: BLE001 - the state's copy still drives the job
-            logger.warning("verification_run_list_persist_failed", job_id=job_id, exc_info=True)
-    return decided
+    Decided and written by ``rewrite_stored``, over the value it read only: an edit that lands between the read and
+    the write is read and decided again, never overwritten (#830). A row too deep to read raises (#527)."""
+    from embry0.services.done_when import apply_verdict, rewrite_stored
+
+    def decide(stored: dict[str, Any] | None) -> dict[str, Any] | None:
+        decided = apply_verdict(stored, passed=passed, evidence=evidence, keep_pending=keep_pending)
+        if on_unmet_review and decided is not None and isinstance(decided.get("report"), dict):
+            decided = {**decided, "report": {**decided["report"], "on_unmet": "review"}}
+        return decided
+
+    return await rewrite_stored(
+        configurable.get("jobs_repo"), str(state.get("job_id") or ""), state.get("done_when"), decide
+    )
 
 
 def _after(settings: VerificationRunsSettings, rounds: int) -> str:

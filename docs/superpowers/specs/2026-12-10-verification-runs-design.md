@@ -830,7 +830,7 @@ It:
 - **What the run decides:**
   - on `passed`, they become met, with evidence "verification run <id> passed on <sha>";
   - on any other outcome, they stay unmet, with the outcome as evidence. Once the rounds are spent they stay pending too, so the run a pause's continue starts decides them again (9.4).
-  - It decides them on the list as it is stored when the run ends, by item id: a person may replace the list on the job page while the run runs, and the job's own older copy is never written back over it.
+  - It decides them on the list as it is stored when the run ends, by item id: a person may replace the list on the job page while the run runs, and the job's own older copy is never written back over it. The verdict is written over the list it read only (`done_when.rewrite_stored`, #830): an edit that lands between that read and the write is read again and decided on.
 - **A run with no covered items still gates the job.**
 
 ### 9.4 When the rounds run out
