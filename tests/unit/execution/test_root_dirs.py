@@ -5,11 +5,12 @@ under the interpreter flags production uses (``root_dirs.PYTHON``) in ``<tmp>/ru
 each:
 
 - the directories it makes get their modes, whatever the umask, and existing ones are given them;
-- a link, a file or someone else's directory at any step is refused, exit 3, before anything is written, and a
-  ``/run`` others can write is refused unless it is sticky;
+- a link, a file or someone else's directory at any step is refused, exit 3, before anything is written, and a ``/run`` others can write is refused unless it is sticky;
 - a ``.pth`` file in the interpreter's site-packages does not run;
-- a trace of every path the script hands the kernel shows that after the top directory each step is one name
-  relative to the descriptor of the directory above it, opened without following a link.
+- a trace shows that after the top directory each step is one name relative to the descriptor of the directory
+  above it. The trace sees every call through ``os`` or ``posix`` that takes a path, every open the interpreter
+  audits (``io.open``, ``pathlib``, ``open``), every process the script starts, and every other ``os`` audit event
+  given a path. It does not see what a C extension does without an audit event; the writers import none.
 
 An unprivileged test cannot make a directory another user owns, so ownership refusals use a prelude that reports
 chosen directories as another user's through ``os.fstat``; production sends the scripts unchanged.
@@ -228,19 +229,27 @@ def test_refuses_a_run_others_can_write_unless_it_is_sticky(
 
 # ---- every step through the descriptor above it ---------------------------
 
-#: The ``os`` functions that take a path, each wrapped by the tracing prelude.
-_TRACED = (
+#: The ``os``/``posix`` functions that take a path, each wrapped by the tracing prelude: it records their
+#: descriptors and flags, which audit events do not all carry, and ``stat`` and ``lstat``, which raise none.
+_WRAPPED = (
     "open stat lstat mkdir makedirs chmod chown lchown rename replace remove unlink rmdir listdir scandir link "
     "symlink readlink access utime truncate mkfifo mknod chdir statvfs"
 ).split()
+#: Audit events that start a process.
+_SPAWNS = ["os.system", "subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty"]
 
 
 def _tracing(into: Path) -> str:
-    """A prelude recording every call the script makes to a path-taking ``os`` function or to ``open``: its path
-    arguments, its ``*dir_fd`` arguments and, for ``os.open``, its flags. Written to ``into`` at exit."""
+    """A prelude recording, until exit, two kinds of call, written to ``into`` as JSON:
+
+    - every call to a path-taking ``os``/``posix`` function (both modules, so ``posix.lstat`` is seen too) and to
+      ``open``: its path arguments, its ``*dir_fd`` arguments and, for ``os.open``, its flags;
+    - every audit event raised outside those wrappers that opens a file (``io.open``, ``pathlib``), starts a
+      process, or is another ``os`` event given a path rather than a descriptor.
+    """
     return f"""
-import atexit, builtins, json, os
-_calls, _dump = [], builtins.open
+import atexit, builtins, json, os, posix, sys
+_calls, _dump, _inside, _done = [], builtins.open, [], []
 def _traced(name, real):
     def call(*args, **kwargs):
         paths = [os.fsdecode(a) for a in args[: 1 if name in ("open", "builtins.open") else 2]
@@ -248,28 +257,54 @@ def _traced(name, real):
         fds = {{k: v for k, v in kwargs.items() if k.endswith("dir_fd")}}
         flags = args[1] if name == "open" and len(args) > 1 else kwargs.get("flags")
         _calls.append({{"call": name, "paths": paths, "fds": fds, "flags": flags}})
-        return real(*args, **kwargs)
+        _inside.append(name)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            _inside.pop()
     return call
-for _name in {_TRACED!r}:
-    if hasattr(os, _name):
-        setattr(os, _name, _traced(_name, getattr(os, _name)))
+for _name in {_WRAPPED!r}:
+    if hasattr(posix, _name):
+        _wrapped = _traced(_name, getattr(posix, _name))
+        setattr(posix, _name, _wrapped)
+        setattr(os, _name, _wrapped)
 builtins.open = _traced("builtins.open", builtins.open)
-atexit.register(lambda: _dump({str(into)!r}, "w").write(json.dumps(_calls)))
+def _audit(event, args):
+    if _inside or _done:
+        return
+    by_path = bool(args) and isinstance(args[0], (str, bytes, os.PathLike))
+    if event == "open" or event in {_SPAWNS!r} or (event.startswith("os.") and by_path):
+        _calls.append({{"call": "audit " + event, "paths": [repr(a) for a in args[:2]], "fds": {{}}, "flags": None}})
+sys.addaudithook(_audit)
+def _finish():
+    _done.append(True)
+    with _dump({str(into)!r}, "w") as out:
+        out.write(json.dumps(_calls))
+atexit.register(_finish)
 """
 
 
-_TWO_DIRS = {"rename": ("src_dir_fd", "dst_dir_fd"), "replace": ("src_dir_fd", "dst_dir_fd"), "link": ("src_dir_fd",)}
+#: The only calls a writer makes after the top directory, each by one name relative to a descriptor.
+_ALLOWED = {"open", "mkdir", "rename", "remove", "unlink"}
+_TWO_DIRS = {"rename": ("src_dir_fd", "dst_dir_fd")}
 
 
 def _not_through_a_descriptor(calls: list[dict[str, Any]], top: Path) -> list[str]:
-    """What, after the first call (``os.open`` of ``top`` as a directory), is not one name opened relative to a
-    descriptor: a path with a ``/``, a call without the descriptor it needs, a directory opened following a link,
-    a file made without ``O_EXCL | O_NOFOLLOW``."""
+    """What, after the first call (``os.open`` of ``top`` as a directory), is not an open, mkdir, rename or unlink
+    of one name relative to a descriptor: a call made around ``os`` (``io.open``, ``pathlib``, a process), any other
+    call, a path with a ``/``, a call without the descriptor it needs, a directory opened following a link, a file
+    made without ``O_EXCL | O_NOFOLLOW``."""
     first, *rest = calls
     wrong = []
     if first["call"] != "open" or first["paths"] != [str(top)] or not first["flags"] & os.O_DIRECTORY:
         wrong.append(f"the first step is not an open of {top} as a directory: {first}")
     for call in rest:
+        if call["call"].startswith("audit "):
+            wrong.append(f"around os: {call}")
+            continue
+        if call["call"] not in _ALLOWED:
+            wrong.append(f"not an open, mkdir, rename or unlink: {call}")
+            continue
         needed = _TWO_DIRS.get(call["call"], ("dir_fd",))
         if any("/" in p or p in ("", ".", "..") for p in call["paths"]) or any(
             call["fds"].get(k) is None for k in needed
@@ -284,10 +319,9 @@ def _not_through_a_descriptor(calls: list[dict[str, Any]], top: Path) -> list[st
 
 
 def test_reaches_every_step_through_the_descriptor_above_it(writer: Writer, tmp_path: Path) -> None:
-    """After the top directory, each step is one name relative to the descriptor of the directory above it: nothing
-    is reached by its path again, so a directory moved in between is never the one used. A line pin cannot see an
-    extra step by path added beside the pinned ones (a second stat of /run, a second open of the drop root);
-    this trace does."""
+    """After the top directory, each step is an open, mkdir, rename or unlink of one name relative to the descriptor
+    of the directory above it: nothing is reached by its path again, so a directory moved in between is never the
+    one used, and no call that would follow a final link (a chmod, a stat by name) is made at all."""
     run = _run_dir(tmp_path)
     trace = tmp_path / "trace.json"
     res = _write(writer, run, prelude=_tracing(trace))
@@ -297,13 +331,34 @@ def test_reaches_every_step_through_the_descriptor_above_it(writer: Writer, tmp_
     assert _not_through_a_descriptor(calls, tmp_path) == []
 
 
-def test_the_trace_sees_a_step_taken_by_its_path(tmp_path: Path) -> None:
-    """The trace's check can fire: a stat by path, after the top directory's open, is named."""
-    trace = tmp_path / "trace.json"
-    script = (
-        f"import os\nos.open({str(tmp_path)!r}, os.O_RDONLY | os.O_DIRECTORY)\nos.stat({str(tmp_path / 'run')!r})\n"
-    )
+#: For each way a script could reach a file without the descriptors, a line doing it and the start of what the
+#: trace names. Each is run after the top directory's open; each must be named, once.
+_AROUND = {
+    "os.stat by path": ("os.stat({run!r})", "not an open, mkdir, rename or unlink: {'call': 'stat'"),
+    "posix.lstat by path": ("posix.lstat({run!r})", "not an open, mkdir, rename or unlink: {'call': 'lstat'"),
+    "io.open by path": ("io.open({new!r}, 'xb').close()", "around os: {'call': 'audit open'"),
+    "pathlib": ("pathlib.Path({new!r}).write_bytes(b'x')", "around os: {'call': 'audit open'"),
+    "open by path": ("open({new!r}, 'xb').close()", "not an open, mkdir, rename or unlink: {'call': 'builtins.open'"),
+    "chmod by name": (
+        "os.chmod('run', 0o755, dir_fd=top)",
+        "not an open, mkdir, rename or unlink: {'call': 'chmod'",
+    ),
+    "a process": ("os.system('true')", "around os: {'call': 'audit os.system'"),
+}
+
+
+@pytest.mark.parametrize("way", sorted(_AROUND))
+def test_the_trace_names_each_way_around_the_descriptors(tmp_path: Path, way: str) -> None:
+    """The trace's check can fire, on every channel it claims to see. The modules are imported before the trace
+    starts, as the writers' are: an import's own reads of the library are not the script's steps."""
     _run_dir(tmp_path)
-    subprocess.run([sys.executable, "-I", "-c", _tracing(trace) + script], check=True)
+    line, named = _AROUND[way]
+    trace = tmp_path / "trace.json"
+    body = line.format(run=str(tmp_path / "run"), new=str(tmp_path / "run" / "new"))
+    script = f"top = os.open({str(tmp_path)!r}, os.O_RDONLY | os.O_DIRECTORY)\n{body}\n"
+    imports = "import io, os, pathlib, posix\n"
+    subprocess.run(
+        [sys.executable, *root_dirs.PYTHON[1:], "-c", imports + _tracing(trace) + script], check=True, cwd="/"
+    )
     wrong = _not_through_a_descriptor(json.loads(trace.read_text()), tmp_path)
-    assert len(wrong) == 1 and wrong[0].startswith("by its path: {'call': 'stat'"), wrong
+    assert len(wrong) == 1 and wrong[0].startswith(named), wrong
