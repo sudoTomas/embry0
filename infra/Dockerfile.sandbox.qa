@@ -98,7 +98,8 @@ RUN --mount=type=bind,source=infra/npm,target=/opt/npm \
     # became browser_set/unset, browser_find reads a bare string as a
     # description, and new tools call models. A bump is deliberate: the
     # granted and excluded tools (browser_backends.py) must match its
-    # tools/list, which CI checks against this image.
+    # tools/list, which CI checks against this image. What its Go build
+    # still carries is accepted in infra/trivy/sandbox.trivyignore.yaml.
     # See docs/spikes/2026-08-27-vibium-browser-backend.md (#229/#231).
     && npm install -g @playwright/mcp@latest playwright@latest vibium@26.11.16
 

@@ -36,3 +36,69 @@ vulnerabilities:
       - usr/local/lib/docker/cli-plugins/docker-compose
     statement: compose v5.8.1 links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-12); removed by a compose release that links >= 0.62.0
     expired_at: 2026-12-29
+  # compose v5.8.1 (QA image) is built with Go 1.27.4 and links
+  # golang.org/x/net 0.60.0. The QA sandbox runs it as `docker compose`,
+  # directly and through qa-compose, to run a repository's QA stack in DinD.
+  # The fixes for the five advisories below (CVE-2026-97044, -97047, -97048,
+  # -97049, -97053) are in Go 1.27.5, and for -97044 and -97047 also in
+  # golang.org/x/net 0.64.0. No compose release has them as of 2026-12-16:
+  # v5.8.1 is the newest. Re-decided by the expiry; removed by a compose
+  # release built with Go >= 1.27.5 that links x/net >= 0.64.0.
+  - id: CVE-2026-97044
+    paths:
+      - usr/local/lib/docker/cli-plugins/docker-compose
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the QA sandbox runs as `docker compose` and through qa-compose; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97047
+    paths:
+      - usr/local/lib/docker/cli-plugins/docker-compose
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the QA sandbox runs as `docker compose` and through qa-compose; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97048
+    paths:
+      - usr/local/lib/docker/cli-plugins/docker-compose
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the QA sandbox runs as `docker compose` and through qa-compose; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97049
+    paths:
+      - usr/local/lib/docker/cli-plugins/docker-compose
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the QA sandbox runs as `docker compose` and through qa-compose; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97053
+    paths:
+      - usr/local/lib/docker/cli-plugins/docker-compose
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the QA sandbox runs as `docker compose` and through qa-compose; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  # vibium 26.11.16 (QA image) is built with Go 1.26.11 and links
+  # golang.org/x/net 0.62.0. The QA agent runs it as its browser MCP server,
+  # `vibium mcp --headless` (embry0/workflows/qa/browser_backends.py). The
+  # fixes for the five advisories below are in Go 1.26.12, and for -97044
+  # and -97047 also in golang.org/x/net 0.64.0. No vibium release has them
+  # as of 2026-12-16: 26.11.16 is the newest. Re-decided by the expiry;
+  # removed by a vibium release built with Go >= 1.26.12 that links
+  # x/net >= 0.64.0.
+  - id: CVE-2026-97044
+    paths:
+      - usr/lib/node_modules/vibium/node_modules/@vibium/linux-x64/bin/vibium
+    statement: vibium 26.11.16 (Go 1.26.11, golang.org/x/net 0.62.0), which the QA agent runs as `vibium mcp`; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97047
+    paths:
+      - usr/lib/node_modules/vibium/node_modules/@vibium/linux-x64/bin/vibium
+    statement: vibium 26.11.16 (Go 1.26.11, golang.org/x/net 0.62.0), which the QA agent runs as `vibium mcp`; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97048
+    paths:
+      - usr/lib/node_modules/vibium/node_modules/@vibium/linux-x64/bin/vibium
+    statement: vibium 26.11.16 (Go 1.26.11, golang.org/x/net 0.62.0), which the QA agent runs as `vibium mcp`; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97049
+    paths:
+      - usr/lib/node_modules/vibium/node_modules/@vibium/linux-x64/bin/vibium
+    statement: vibium 26.11.16 (Go 1.26.11, golang.org/x/net 0.62.0), which the QA agent runs as `vibium mcp`; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
+  - id: CVE-2026-97053
+    paths:
+      - usr/lib/node_modules/vibium/node_modules/@vibium/linux-x64/bin/vibium
+    statement: vibium 26.11.16 (Go 1.26.11, golang.org/x/net 0.62.0), which the QA agent runs as `vibium mcp`; no fixed upstream release as of 2026-12-16; re-decide by expiry
+    expired_at: 2026-12-29
