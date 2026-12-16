@@ -229,6 +229,89 @@ async def test_a_row_holding_no_item_is_swapped_over_what_it_holds() -> None:
     assert _items(row.value) == _items(LIST) and row.value == updates["done_when"], f"never written: {row.value}"
 
 
+A, B, C = (
+    {"done": "The export writes a header row", "shown_by": "test_export_header"},
+    {"done": "The importer skips the header row", "shown_by": "test_import_skips_header"},
+    {"done": "The changelog names the header", "shown_by": "CHANGELOG.md"},
+)
+X = {"done": "The importer rejects a file without a header", "shown_by": "test_import_rejects"}
+ABC = parse_done_when({"items": [A, B, C]})
+ALL_MET = [{"id": i["id"], "met": True, "evidence": f"{i['shown_by']} passes"} for i in (ABC or {}).get("items") or []]
+
+
+def _by_words(listed: Any) -> dict[str, tuple[bool, str]]:
+    """Each stored item's verdict keyed by its condition, so a renumbering cannot hide a mismatch."""
+    entries = _entries(listed)
+    return {i["done"]: entries.get(i["id"], (None, "<no entry>")) for i in (listed or {}).get("items") or []}
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [[B, C], [B, A], [C, A, B], [A, C]],
+    ids=["the first item deleted", "reordered", "rotated", "the middle item deleted"],
+)
+@pytest.mark.asyncio
+async def test_an_item_that_moved_keeps_its_verdict_under_its_new_id(edit: list[dict[str, str]]) -> None:
+    """An edit numbers its items again by position: [A, B, C] saved as [B, C] puts B at d1. Matching by id and words
+    together dropped every verdict that moved, and sent work the run had met back to the developer."""
+    row = Row(edited({"items": edit}, by="person@example.com"))
+    updates, goto = await check_done_when(
+        {"job_id": "J"}, {"jobs_repo": row}, _result(ALL_MET), ABC, writer=lambda _e: None
+    )
+    assert _by_words(row.value) == {i["done"]: (True, f"{i['shown_by']} passes") for i in edit}, (
+        f"verdicts lost or misplaced after {[i['done'][:20] for i in edit]}: {_by_words(row.value)}"
+    )
+    assert (row.value["report"]["unmet"], goto) == ([], None), "everything that remains was met: the route goes on"
+    assert [e["id"] for e in row.value["report"]["items"]] == [i["id"] for i in row.value["items"]]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_met_item_on_the_last_retry_does_not_fail_the_job() -> None:
+    from tests.unit.workflows.test_done_when_on_unmet import _settings
+
+    row = Row(edited({"items": [B, C]}, by="person@example.com"))
+    state = {"job_id": "J", "done_when_retries": 1, "errors": [], **_settings("fail", retries=1)}
+    updates, goto = await check_done_when(state, {"jobs_repo": row}, _result(ALL_MET), ABC, writer=lambda _e: None)
+    assert goto is None and "errors" not in updates, (
+        f"the run met both items that remain, yet the job ends at {goto}: {updates.get('errors')}"
+    )
+
+
+def test_two_items_with_the_same_words_are_paired_in_order() -> None:
+    twice = parse_done_when({"items": [A, A, B]})
+    report = check_report(
+        twice,
+        "x\n"
+        + json.dumps(
+            {
+                "done_when": [
+                    {"id": "d1", "met": True, "evidence": "first"},
+                    {"id": "d2", "met": False, "evidence": "no"},
+                ]
+            }
+        ),
+    )
+    merged = _apply(edited({"items": [A, A]}, by="p"), twice, report)
+    assert _entries(merged) == {"d1": (True, "first"), "d2": (False, "no")}
+    assert merged["report"]["unmet"] == ["d2"]
+
+
+@pytest.mark.parametrize(
+    ("edit", "pending"),
+    [([A, B], ["d2"]), ([B, A], ["d1"]), ([A, X], []), ([A], [])],
+    ids=["unchanged", "reordered: re-keyed", "a new condition took the id", "the item deleted"],
+)
+def test_the_items_a_verification_run_decides_are_re_keyed_and_never_handed_to_a_new_condition(
+    edit: list[dict[str, str]], pending: list[str]
+) -> None:
+    """#827's verification run decides the ids in pending_verification. Copied unchanged, d2 would mark X met with a
+    verdict the run asked for B."""
+    ab = parse_done_when({"items": [A, B]})
+    report = {**check_report(ab, "x\n" + json.dumps({"done_when": ALL_MET[:1]})), "pending_verification": ["d2"]}
+    merged = _apply(edited({"items": edit}, by="p"), ab, report)
+    assert merged["report"].get("pending_verification") == pending, merged["report"]
+
+
 # ---- applying a report to the stored list ----
 
 

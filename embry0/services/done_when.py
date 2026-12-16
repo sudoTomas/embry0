@@ -363,45 +363,68 @@ def _wording(item: Mapping[str, Any]) -> tuple[str, str]:
     return str(item.get("done") or ""), str(item.get("shown_by") or "")
 
 
+#: The keys of a report that list item ids besides ``unmet``, re-keyed by :func:`apply_report` like its entries.
+#: ``pending_verification``: the items a verification run is to decide (spec 2026-12-10, section 9.3).
+ID_LIST_REPORT_KEYS: tuple[str, ...] = ("pending_verification",)
+
+
 def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict[str, Any] | None:
     """A run's ``report`` on ``worked_to``, the list it read when it started, applied to ``stored``, the job's list as
-    it is stored when the run ends, by item id (#830).
+    it is stored when the run ends (#830).
 
     A person may replace the list on the job page while a run works
     (``PUT /jobs/{id}/done-when``), and a run that wrote back its own copy
-    with its report undid that edit. Here the stored list is kept: each of
-    its items takes the run's entry for its id when the run worked to that
-    same item, its condition and how it is shown unchanged. Any other item,
-    one the edit added or reworded (an edit numbers its items again, so an id
-    alone may now name another condition), is unmet with
+    with its report undid that edit. Here the stored list is kept, and each
+    of its items takes the run's entry for the item the run worked to with
+    the same words, its condition and how it is shown, re-keyed to the
+    stored item's id: an edit numbers its items again by position, so after
+    an item is removed or the list is reordered the same condition sits
+    under another id, and an id alone may name another condition. An item
+    with no such counterpart, one the edit added or reworded, is unmet with
     :data:`NOT_CHECKED_EVIDENCE`, so the next coding run works to it. An item
-    the run reported on that the edit removed is dropped with it. Every other
-    key of the report is the run's. With no stored list, ``worked_to``'s.
+    the edit removed is dropped with its entry. Two items with the same words
+    are paired in order.
+
+    Every other key of the report is the run's, but a list of item ids in it
+    (``pending_verification``, the items a verification run is to decide) is
+    re-keyed the same way and keeps only the items the run worked to: an id
+    a new condition took over must not inherit a verdict meant for the old
+    one. With no stored list, ``worked_to``'s.
     """
     listed = as_list(stored) or as_list(worked_to)
     if listed is None:
         return None
-    ran = {str(i["id"]): _wording(i) for i in items_of(worked_to)}
     raw_entries = report.get("items")
     said = {
         str(e.get("id")): dict(e)
         for e in (raw_entries if isinstance(raw_entries, list) else [])
         if isinstance(e, Mapping)
     }
+    # The ids the run reported on, by the words of the item each named, in the order the run's list held them.
+    by_words: dict[tuple[str, str], list[str]] = {}
+    for item in items_of(worked_to):
+        if str(item["id"]) in said:
+            by_words.setdefault(_wording(item), []).append(str(item["id"]))
     run_unmet = {str(u) for u in report.get("unmet") or ()}
     entries: list[dict[str, Any]] = []
     unmet: list[str] = []
+    rekeyed: dict[str, str] = {}
     for item in items_of(listed):
-        key = str(item["id"])
-        entry = said.get(key)
-        if entry is not None and ran.get(key) == _wording(item):
-            entries.append(entry)
-            if key in run_unmet:
+        ran = by_words.get(_wording(item)) or []
+        if ran:
+            ran_id = ran.pop(0)
+            rekeyed[ran_id] = item["id"]
+            entries.append({**said[ran_id], "id": item["id"]})
+            if ran_id in run_unmet:
                 unmet.append(item["id"])
         else:
             entries.append({"id": item["id"], "met": False, "evidence": NOT_CHECKED_EVIDENCE})
             unmet.append(item["id"])
-    return {**listed, "report": {**report, "items": entries, "unmet": unmet}}
+    applied: dict[str, Any] = {**report, "items": entries, "unmet": unmet}
+    for key in ID_LIST_REPORT_KEYS:
+        if isinstance(report.get(key), list):
+            applied[key] = [rekeyed[str(i)] for i in report[key] if str(i) in rekeyed]
+    return {**listed, "report": applied}
 
 
 #: How many times :func:`rewrite_stored` reads the list again after another writer changed it under it.
