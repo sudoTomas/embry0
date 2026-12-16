@@ -56,8 +56,9 @@ async def test_a_run_ends_once_and_the_second_writer_learns_it_lost(db_with_migr
 
 async def test_the_gauges_reads_count_active_and_overdue_runs(db_with_migrations: DatabasePool) -> None:
     repo = VerificationRunsRepository(db_with_migrations)
-    late = await _run(db_with_migrations, branch="late", deadline=NOW - timedelta(minutes=30))
-    await _run(db_with_migrations, branch="soon", deadline=NOW + timedelta(minutes=30))
+    now = datetime.now(UTC)  # the overdue read compares with the database's clock now, not with the import's NOW
+    late = await _run(db_with_migrations, branch="late", deadline=now - timedelta(minutes=30))
+    await _run(db_with_migrations, branch="soon", deadline=now + timedelta(minutes=30))
     await repo.dispatched(late, external_id="1", external_url="")
     await repo.started(late, started_at=NOW)
     assert await repo.active_counts() == {("github_workflow", "running"): 1, ("github_workflow", "queued"): 1}
