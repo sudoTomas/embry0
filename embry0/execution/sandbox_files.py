@@ -43,6 +43,7 @@ import re
 import shlex
 from typing import TYPE_CHECKING
 
+from embry0.execution import root_dirs
 from embry0.execution.docker_client import OutputTooLargeError
 
 if TYPE_CHECKING:
@@ -73,72 +74,32 @@ READ_NOT_REGULAR = "not_regular"
 READ_TOO_LARGE = "too_large"
 _EXIT_REASON = {3: READ_LINK, 4: READ_MISSING, 5: READ_PERMISSION, 6: READ_NOT_REGULAR, 7: READ_TOO_LARGE}
 
-# Written as root (-I, cwd /). Its own umask, as sandbox_git's config writer
-# sets, so every mode below is exact whatever umask docker exec hands it.
-#
-# The drop root is reached from / one directory at a time, each opened
-# relative to the one before it as a directory without following a link, and
-# refused (exit 3, stderr "embry0-write-refused:") if that fails or it is not
-# the writer's own:
-#   /run must also be writable by no one but its owner, or else sticky, so no
-#   one else can put an entry there or move the owner's;
-#   /run/embry0 (0755, as sandbox_git gives it) and the drop root (0711) are
-#   made if missing and given their modes through the descriptor checked.
-# A token directory that already exists is refused the same way. The token
-# directory and the file are made through the drop root's descriptor, never by
-# path again.
+# Written as root (-I, cwd /), after root_dirs.WALK, which reaches the drop
+# root from / one checked directory at a time: /run/embry0 (0755) and the drop
+# root (0711) are made if missing, and every directory is refused (exit 3,
+# "embry0-write-refused:") if it is a link, not a directory, or not the
+# writer's own, and /run if it is writable by anyone but its owner and not
+# sticky. A token directory that already exists is refused the same way. The
+# token directory and the file are each reached through the descriptor of the
+# directory above them, never by path.
 #
 # Stdin goes into a fresh O_EXCL|O_NOFOLLOW file in the token directory,
 # root-owned and readable through its other bits (no chown: the sandbox has no
 # CAP_CHOWN, and a chowned file would be agent-writable). Its mode is capped at
 # 0755: never writable by group or other, never set-id or sticky.
-_WRITE = r"""
-import os, stat, sys
-os.umask(0o022)
+_WRITE = (
+    root_dirs.WALK
+    + r"""
 drop_root, token, name, mode_s = sys.argv[1:5]
 mode = (int(mode_s, 8) & 0o755) | 0o044
-me = os.geteuid()
-
-
-def refuse(why):
-    sys.stderr.write("embry0-write-refused: " + why)
-    raise SystemExit(3)
-
-
-def open_dir(path, at, shown):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
-    except OSError as exc:
-        refuse("%s is a link or not a directory (%s)" % (shown, exc.strerror))
-    st = os.fstat(fd)
-    if st.st_uid != me:
-        refuse("%s is not the writer's own" % shown)
-    return fd, st.st_mode
-
-
-def own_dir(path, at, dir_mode, shown):
-    try:
-        os.mkdir(path, dir_mode, dir_fd=at)
-    except FileExistsError:
-        pass
-    fd = open_dir(path, at, shown)[0]
-    os.fchmod(fd, dir_mode)
-    return fd
-
-
-parent, base = os.path.split(drop_root)
-run_path, pname = os.path.split(parent)
-top, rname = os.path.split(run_path)
-run, run_mode = open_dir(rname, os.open(top, os.O_RDONLY | os.O_DIRECTORY), run_path)
-if run_mode & (stat.S_IWGRP | stat.S_IWOTH) and not run_mode & stat.S_ISVTX:
-    refuse("%s is writable by others and not sticky" % run_path)
-drop = own_dir(base, own_dir(pname, run, 0o755, parent), 0o711, drop_root)
+drop = own_path(drop_root, (0o755, 0o711))
 try:
     os.mkdir(token, 0o711, dir_fd=drop)  # fresh: a reused name (never, it is random) is refused
 except FileExistsError:
     refuse("%s already exists" % os.path.join(drop_root, token))
+tok = open_dir(token, drop, os.path.join(drop_root, token))[0]
 data = sys.stdin.buffer.read()
-fd = os.open(os.path.join(token, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=drop)
+fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=tok)
 try:
     while data:
         data = data[os.write(fd, data):]
@@ -147,6 +108,7 @@ finally:
     os.close(fd)
 sys.stdout.write(os.path.join(drop_root, token, name))
 """
+)
 
 # Read as the agent (-I, cwd /). No final-link following; a FIFO/device returns
 # at once; a regular file is required; bytes past the limit are refused. The
