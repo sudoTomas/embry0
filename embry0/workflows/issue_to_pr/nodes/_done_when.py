@@ -21,7 +21,9 @@ operator set another; #182); still unmet after that → the job's
 
 The report is kept on the list, on state and on the job row, so review and
 the job page see it. It is applied to the list as the row holds it when the
-run ends, by item id, and written over that same value only
+run ends, by each item's words (an item that moved keeps its verdict under
+its new id; ``services.done_when.apply_report``), and written over that same
+value only
 (``services.done_when.rewrite_stored``): a person may replace the list while
 the run works, and the run's older copy must not undo that (#830).
 """
@@ -106,8 +108,8 @@ async def check_done_when(
     allowed = job_section(state, DONE_WHEN).retries
 
     def decide(stored: dict[str, Any] | None) -> dict[str, Any] | None:
-        # The run's report on the list as it is stored now, by item id (#830): a person's edit made while the run
-        # worked is kept, and the items the run did not work to are unmet, for the next run.
+        # The run's report on the list as it is stored now, by each item's words (#830): a person's edit made while
+        # the run worked is kept, and the items the run did not work to are unmet, for the next run.
         checked = apply_report(stored, done_when, ran)
         report = (checked or {}).get("report") or {}
         if report.get("unmet") and retries >= allowed and unmet_action(state) == "review":

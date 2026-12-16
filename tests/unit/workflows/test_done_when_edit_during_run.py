@@ -4,8 +4,9 @@
 list when its run starts, and the done-when check used to write the run's own
 copy back, with its report, when the run ended: a person's list replaced
 during a run of up to 30 minutes was lost without a word. The run's report is
-now applied to the list as the row holds it when the run ends, by item id,
-and written over that same value only.
+now applied to the list as the row holds it when the run ends, by each
+item's words (its condition and how it is shown, exactly as stored), re-keyed
+to the id the item has now, and written over that same value only.
 """
 
 from __future__ import annotations
@@ -310,6 +311,81 @@ def test_the_items_a_verification_run_decides_are_re_keyed_and_never_handed_to_a
     report = {**check_report(ab, "x\n" + json.dumps({"done_when": ALL_MET[:1]})), "pending_verification": ["d2"]}
     merged = _apply(edited({"items": edit}, by="p"), ab, report)
     assert merged["report"].get("pending_verification") == pending, merged["report"]
+
+
+def _report(listed: Any, met: dict[str, bool]) -> list[dict[str, Any]]:
+    """The run's final report on ``listed``: each item met or not, as ``met`` says by id."""
+    return [
+        {"id": i["id"], "met": met[i["id"]], "evidence": f"{i['id']} {'passes' if met[i['id']] else 'fails'}"}
+        for i in (listed or {}).get("items") or []
+    ]
+
+
+@pytest.mark.parametrize(
+    ("worked_to", "met", "edit", "unmet_words"),
+    [
+        ([A, B, C], {"d1": True, "d2": False, "d3": True}, [B, C], [B]),
+        ([A, B], {"d1": True, "d2": False}, [B, A], [B]),
+        ([A, B], {"d1": True, "d2": False}, [B], [B]),
+        ([A, B], {"d1": False, "d2": True}, [B, A], [A]),
+    ],
+    ids=["the first deleted", "reordered", "only the unmet one kept", "reordered, the other unmet"],
+)
+@pytest.mark.asyncio
+async def test_an_item_the_run_left_unmet_stays_unmet_under_its_new_id(
+    worked_to: list[dict[str, str]], met: dict[str, bool], edit: list[dict[str, str]], unmet_words: list[dict[str, str]]
+) -> None:
+    """Whether an item stays unmet is the run's entry for it, read under the id the run used: read under the stored
+    id, [A met, B unmet] saved as [B] would read nothing unmet, and the job would go on past B."""
+    listed = parse_done_when({"items": worked_to})
+    row = Row(edited({"items": edit}, by="person@example.com"))
+    updates, goto = await check_done_when(
+        {"job_id": "J"}, {"jobs_repo": row}, _result(_report(listed, met)), listed, writer=lambda _e: None
+    )
+    stored_ids = {i["done"]: i["id"] for i in row.value["items"]}
+    assert row.value["report"]["unmet"] == [stored_ids[w["done"]] for w in unmet_words], row.value["report"]
+    assert goto == "developer", "an item still unmet sends the work back"
+
+
+@pytest.mark.parametrize(
+    ("changed", "keeps"),
+    [
+        ({**B, "shown_by": "test_import_rejects_headless"}, False),
+        ({**B, "shown_by": B["shown_by"].upper()}, False),
+        ({**B, "done": B["done"].lower()}, False),
+        ({**B, "done": B["done"] + "."}, False),
+        ({**B, "done": "  The importer  skips the\theader row ", "shown_by": " " + B["shown_by"] + " "}, True),
+    ],
+    ids=["shown by changed", "shown by recased", "condition recased", "a full stop added", "whitespace only"],
+)
+def test_the_words_are_the_condition_and_how_it_is_shown_exactly_as_stored(
+    changed: dict[str, str], keeps: bool
+) -> None:
+    """Case and punctuation count, so a recased or repunctuated item reads not checked, the safe direction; a change
+    of whitespace alone keeps the verdict, since a saved list has its whitespace collapsed."""
+    ab = parse_done_when({"items": [A, B]})
+    merged = _apply(
+        edited({"items": [A, changed]}, by="p"), ab, check_report(ab, "x\n" + json.dumps({"done_when": ALL_MET[:2]}))
+    )
+    expected = (True, ALL_MET[1]["evidence"]) if keeps else (False, NOT_CHECKED)
+    assert _entries(merged)["d2"] == expected, f"{changed} read as {_entries(merged)['d2']}"
+
+
+@pytest.mark.parametrize(
+    ("deleted", "reads"),
+    [(0, (True, "d1 passes")), (1, (True, "d1 passes"))],
+    ids=["the met one deleted", "the unmet one deleted"],
+)
+def test_twins_with_contradictory_verdicts_settle_by_position(deleted: int, reads: tuple[bool, str]) -> None:
+    """Deliberate: the run reported one copy of A met and the other not. Delete either, and the A that stands takes
+    the first entry, as twins are paired in order. Only a report contradicting itself gets here."""
+    twins = parse_done_when({"items": [A, A, B]})
+    report = check_report(
+        twins, "x\n" + json.dumps({"done_when": _report(twins, {"d1": True, "d2": False, "d3": True})})
+    )
+    kept = [item for n, item in enumerate([A, A]) if n != deleted] + [B]
+    merged = _apply(edited({"items": kept}, by="p"), twins, report)
+    assert _entries(merged)["d1"] == reads, _entries(merged)
 
 
 # ---- applying a report to the stored list ----

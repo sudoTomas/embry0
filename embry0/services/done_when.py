@@ -382,8 +382,16 @@ def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict
     under another id, and an id alone may name another condition. An item
     with no such counterpart, one the edit added or reworded, is unmet with
     :data:`NOT_CHECKED_EVIDENCE`, so the next coding run works to it. An item
-    the edit removed is dropped with its entry. Two items with the same words
-    are paired in order.
+    the edit removed is dropped with its entry.
+
+    The words are compared exactly as stored. Case and punctuation count, so
+    an item recased or repunctuated reads not checked, the safe direction;
+    whitespace does not need to, since a list is stored with its whitespace
+    collapsed (:func:`parse_done_when`). Two items with the same words take
+    the run's entries in the order they stand, deliberately even when the run
+    reported one of them met and the other not: deleting either keeps the
+    first entry. Whether an item stays unmet is read from the run's own entry
+    for it, under the id the run used.
 
     Every other key of the report is the run's, but a list of item ids in it
     (``pending_verification``, the items a verification run is to decide) is
