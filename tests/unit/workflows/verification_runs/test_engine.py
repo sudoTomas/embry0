@@ -612,8 +612,12 @@ async def test_the_reconcile_never_stops_a_run_twice_and_bounds_its_stops(db_wit
         await asyncio.sleep(0.01)  # every stop that may start, starts
     assert inflight["now"] == 2, f"the reconcile runs at most reconcile_concurrency stops at once: {inflight}"
     release.set()
+    for _ in range(500):  # each stop that ends hands its slot to the next
+        if inflight["calls"] == 5 and inflight["now"] == 0:
+            break
+        await asyncio.sleep(0.002)
+    assert inflight["calls"] == 5 and inflight["most"] == 2, f"a stop that ended kept its slot: {inflight}"
     await engine.settle()
-    assert inflight["calls"] == 5 and inflight["most"] == 2, inflight
     assert {r["status"] for r in await _rows(db)} == {"cancelled"}
 
 
@@ -983,6 +987,86 @@ async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_
     released.set()
     a_verdict = await asyncio.wait_for(a_task, 10)
     assert a_verdict.status == "passed", a_verdict
+
+
+async def test_after_a_restart_an_attempt_s_own_stop_does_not_queue_behind_other_runs_stops(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The reconcile runs first after a restart and resumes every stopping run's stop, a few at once. An attempt
+    replayed then waits for its own run's stop alone, bounded by its own run's deadline: never behind other
+    repositories' stops, which may last to their own deadlines, hours away."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    db = db_with_migrations
+    await _job(db, "job-O")
+    await _job(db, "job-X")
+    backend = FakeBackend(hide_ids=True)
+    engine, clock, _counted = _engine(db, backend, reconcile_concurrency=1)
+    other = _request("job-O", repo="acme/other", queue_timeout_minutes=5)
+    await _left_stopping(engine, backend, other, Ending("error", "queue_timeout", "x"), deadline=timedelta(hours=6))
+    clock.at = START + timedelta(minutes=5)  # the restart
+    engine.sleep = _tick  # the other's stop holds the one slot: its run is never listed, its deadline never comes
+    assert await engine.reconcile() == 1
+    for _ in range(500):
+        if engine._reconcile_slots is not None and engine._reconcile_slots.locked():
+            break
+        await asyncio.sleep(0.002)
+    mine = _request("job-X", queue_timeout_minutes=5)
+    await _left_stopping(
+        engine, backend, mine, Ending("error", "queue_timeout", "x"), queued=timedelta(seconds=1), findable=True
+    )
+    assert await engine.reconcile() == 1  # the reconcile's next pass takes job X's stop up too
+    await asyncio.sleep(0.05)
+    row = await engine.repo.get(mine.run_id)
+    assert row is not None and row["status"] == "stopping", "job X's stop, which alone ends at once, took no slot"
+    try:
+        verdict = await asyncio.wait_for(engine.run(mine, round=0, attempt=1), 5)
+    except TimeoutError:
+        verdict = None
+    finally:
+        held = other.run_id in engine._stops
+        for task in list(engine._tasks):
+            task.cancel()
+    assert verdict is not None, "the replay of job X's attempt still waited after 5 s, behind the other run's stop"
+    assert (verdict.status, verdict.reason) == ("error", "queue_timeout"), verdict
+    assert held, "the other run's stop still held the reconcile's slot"
+    row = await engine.repo.get(mine.run_id)
+    assert row is not None and row["status"] == "error", row and row["status"]
+
+
+async def test_a_stop_an_attempt_waits_on_takes_no_reconcile_slot(db_with_migrations: DatabasePool) -> None:
+    """While an attempt waits on its own run's stop, a stop of that run the reconcile starts runs at once, outside
+    its slots: the attempt never waits behind other runs' stops, whichever started its run's stop."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    db = db_with_migrations
+    await _job(db, "job-O")
+    await _job(db, "job-X")
+    backend = FakeBackend(hide_ids=True)
+    engine, clock, _counted = _engine(db, backend, reconcile_concurrency=1)
+    other = _request("job-O", repo="acme/other", queue_timeout_minutes=5)
+    await _left_stopping(engine, backend, other, Ending("error", "queue_timeout", "x"), deadline=timedelta(hours=6))
+    mine = _request("job-X", queue_timeout_minutes=5)
+    await _left_stopping(
+        engine, backend, mine, Ending("error", "queue_timeout", "x"), queued=timedelta(seconds=1), findable=True
+    )
+    clock.at = START + timedelta(minutes=5)
+    engine.sleep = _tick
+    engine._waited_on.add(mine.run_id)  # job X's attempt waits on its run's stop
+    try:
+        assert await engine.reconcile() == 2
+        for _ in range(500):
+            if (await engine.repo.get(mine.run_id) or {}).get("status") != "stopping":
+                break
+            await asyncio.sleep(0.002)
+        row = await engine.repo.get(mine.run_id)
+        queued = mine.run_id in engine._queued
+    finally:
+        for task in list(engine._tasks):
+            task.cancel()
+    assert row is not None and row["status"] == "error" and not queued, (
+        f"the stop of a run its attempt waits on queued for a reconcile slot: {row and row['status']}, queued={queued}"
+    )
 
 
 async def test_a_replay_of_a_run_stopping_for_a_start_in_flight_waits_on_it_as_its_waiter_would(

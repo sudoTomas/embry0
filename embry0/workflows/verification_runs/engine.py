@@ -274,6 +274,10 @@ class VerificationRunEngine:
     #: The stops this process runs now, by run id: a stop is never started twice for one run.
     _stops: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     _reconcile_slots: asyncio.Semaphore | None = None
+    #: The reconcile's stops still waiting for one of its slots, by run id.
+    _queued: set[str] = field(default_factory=set)
+    #: The runs whose own attempt waits for their stop: a stop of one takes no reconcile slot.
+    _waited_on: set[str] = field(default_factory=set)
     #: The runs whose start this process is asking for now: from their supersede until the start answers.
     _starting: set[str] = field(default_factory=set)
 
@@ -362,19 +366,13 @@ class VerificationRunEngine:
         return await self._ended_unasked(request, round, attempt, reason, detail)
 
     async def _found(self, request: RunRequest, *, round: int, attempt: int) -> dict[str, Any] | None:  # noqa: A002
-        found = await self.repo.for_attempt(
+        return await self.repo.for_attempt(
             job_id=request.job_id,
             head_sha=request.head_sha,
             command_digest=request.command_digest,
             round=round,
             attempt=attempt,
         )
-        if found is not None and found["status"] == STOPPING and not self._newer_start_in_flight(found):
-            # Asked to stop before a restart: its stop goes on, here, and its end is the verdict.
-            kept = request_of(found)
-            if kept is not None:
-                self._spawn_stop(kept, found)
-        return found
 
     async def _resumed(
         self, request: RunRequest, found: Mapping[str, Any], known: list[str], say: Callable[[str], None]
@@ -391,12 +389,30 @@ class VerificationRunEngine:
         return self._verdict_of(found)
 
     async def _await_stop(self, row: Mapping[str, Any]) -> RunVerdict:
-        """The verdict of this attempt's run that is stopping: once its stop ends, as its waiter would have had it,
-        except for a backend that is down, which is never waited on (its stop goes on in the background)."""
+        """The verdict of this attempt's run that is stopping: once its own stop ends, as its waiter would have had
+        it. A stop that waits for one of the reconcile's slots is taken out of that queue and run at once: the
+        attempt waits for its own run's stop, bounded by that run's deadline, never behind other runs' stops. A
+        backend that is down is never waited on: its stop goes on in the background."""
         run_id = str(row["id"])
-        task = self._stops.get(run_id)
-        if task is not None and Ending.of(row).reason != "backend_down":
-            await asyncio.shield(task)
+        if Ending.of(row).reason == "backend_down":
+            if run_id not in self._stops and (kept := request_of(row)) is not None:
+                self._spawn_stop(kept, row)
+            return self._verdict_of(await self.repo.get(run_id) or row)
+        self._waited_on.add(run_id)
+        try:
+            task = self._stops.get(run_id)
+            if task is not None and run_id in self._queued:
+                task.cancel()  # still waiting for a reconcile slot: it has asked the backend nothing yet
+                await asyncio.wait({task})
+                task = self._stops.get(run_id)
+            if task is None:
+                current = await self.repo.get(run_id)
+                kept = request_of(current) if current is not None and current["status"] == STOPPING else None
+                task = self._spawn_stop(kept, current) if kept is not None and current is not None else None
+            if task is not None:
+                await asyncio.shield(task)
+        finally:
+            self._waited_on.discard(run_id)
         return self._verdict_of(await self.repo.get(run_id) or row)
 
     async def _give_back(
@@ -624,11 +640,18 @@ class VerificationRunEngine:
             if current is None or current["status"] != STOPPING:
                 return  # its stop ended meanwhile (another stop of it, before a restart or in this process)
             row = current
-            if bounded:
+            if bounded and run_id not in self._waited_on:
                 if self._reconcile_slots is None:
                     self._reconcile_slots = asyncio.Semaphore(max(1, self.reconcile_concurrency))
-                async with self._reconcile_slots:
+                self._queued.add(run_id)
+                try:
+                    await self._reconcile_slots.acquire()
+                finally:
+                    self._queued.discard(run_id)
+                try:
                     seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
+                finally:
+                    self._reconcile_slots.release()
             else:
                 seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
             ending = Ending.of(row)
