@@ -14,9 +14,11 @@ are written through ``PUT /config/settings``.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
@@ -59,6 +61,10 @@ LEDGER = """## Ledger
 """
 
 
+async def _no_ticks(_loop: ScoutLoop) -> None:
+    """The ticker the lifespan starts for the production scout, stopped: it returns before its first tick."""
+
+
 @pytest.fixture
 async def app(
     db_with_migrations: DatabasePool,
@@ -67,7 +73,14 @@ async def app(
 ) -> AsyncIterator[Any]:
     """The real app through its real lifespan, with ``acme``, ``globex`` and ``quiet`` registered, and the
     operator's own server offered (the provider catalogue, as stored before the start), so a write may name
-    ``custom/<model>``."""
+    ``custom/<model>``. The scout's ticker never runs, so only the ticks a test runs read anything.
+
+    The ticker ticks at once and then every five minutes, on the same ``scout_runs`` as a test's own loop but on
+    the real job store. A first tick slowed by a loaded runner came after a test had recorded its first finished
+    scouting job: it found no such job, marked the run read with no leads, and the test's tick never saw it, as
+    the ticker of tests/unit/api/test_background_scope_live.py once started jobs of its own beside a test's (#412).
+    """
+    monkeypatch.setattr(ScoutLoop, "start", _no_ticks)
     await store_providers(db_with_migrations, "custom", **LOCAL_SERVER)
     with patch.dict(os.environ, {}, clear=True):
         config = Embry0Config(  # type: ignore[call-arg]
@@ -129,7 +142,9 @@ class FakeJobs:
 
 
 class FakeLeads:
-    async def expire(self, *, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
         return []
 
     def __init__(self) -> None:
@@ -159,7 +174,7 @@ class FakeLeads:
         self.stored += list(leads)
         return len(leads)
 
-    async def seen_again(self, ids: Sequence[str], *, now: datetime) -> None:
+    async def seen_again(self, found: Mapping[str, Sequence[Mapping[str, Any]]], *, now: datetime) -> None:
         return None
 
     def by_repo(self) -> dict[str, list[str]]:
@@ -372,4 +387,24 @@ async def test_a_write_landing_during_a_tick_never_mixes_two_versions_of_the_doc
     assert jobs.pinned(control["started"]) == {"acme/widgets": [("garden", model)]}, (
         f"the documents after the write alone start garden on {model}, so the tick above had two versions to mix "
         f"(#414): {jobs.pinned(control['started'])}"
+    )
+
+
+async def test_the_production_scout_s_ticker_does_not_run_beside_a_test_s_ticks(
+    app: Any, db_with_migrations: DatabasePool
+) -> None:
+    """What every test here rests on: the ticker the lifespan starts returns without a tick, so it never reads a
+    scouting run a test records, nor starts one of its own."""
+    await _put(app, "scout:\n  max_in_flight: 10\n" + MODEL)
+    runs = ScoutRunsRepository(db_with_migrations)
+    await runs.record(job_id="done-0", repo="acme/widgets", area="", template="kintsugi-trace", now=NOW)
+    ticker = asyncio.create_task(app.state.scout.start())
+    done, _ = await asyncio.wait({ticker}, timeout=5)
+    ticker.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await ticker
+    unread = [str(run["job_id"]) for run in await runs.unharvested()]
+    assert done and unread == ["done-0"], (
+        "the production scout's ticker returns before its first tick, so a run a test recorded waits for the "
+        f"test's own tick: {'it returned' if done else 'it was still ticking 5 seconds on'}, unread runs {unread}"
     )
