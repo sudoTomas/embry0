@@ -137,7 +137,9 @@ first.
 - **Ledger** - a Markdown table with the columns ID | Crack | Evidence | \
 Grade | Seal. IDs run K-01, K-02 and so on in table order. Crack is one \
 plain sentence. Evidence is file:line, or the command and the output it \
-printed. Seal is the fix in one line, its size (small, medium or large), \
+printed. Inside a cell write every pipe as `\\|`, a command's and code's \
+included (`ps aux \\| grep x`, `a \\|\\| b`): a bare pipe ends the cell. \
+Seal is the fix in one line, its size (small, medium or large), \
 and "decision first" when a person must choose before it can be made.
 - **Gates** - each gate you ran with its result line, then "Gates not \
 run" with the reason for each.

@@ -224,3 +224,14 @@ def test_a_crack_s_key_holds_its_code_as_written_and_an_unread_grade_s_whole_row
         assert crack_key("", at, "high", "Admin route skips auth", otherwise) == written, (
             f"the same row written otherwise has the same key: {otherwise!r}"
         )
+
+
+def test_a_title_s_claim_sets_its_backslashes_aside() -> None:
+    """A title stored before ledger cells were unescaped kept a Markdown escape (``user\\_id``); the same crack read
+    since has none, and must still be the same claim."""
+    from embry0.services.scout_identity import title_claim
+
+    assert title_claim("The user\\_id is never set") == title_claim("The user_id is never set"), (
+        "an escaped underscore is the underscore"
+    )
+    assert title_claim("The user_id is never set") != title_claim("The userid is never set")

@@ -116,8 +116,9 @@ TITLE_LENGTH = 200
 
 def title_claim(title: str) -> str:
     """A title's claim, token by token as written (:data:`_CODE_TOKEN`): a title has lost its backticks, so its code
-    cannot be told from its prose, and every word keeps its case and every mark counts, as in code."""
-    return " ".join(_CODE_TOKEN.findall(title or ""))
+    cannot be told from its prose, and every word keeps its case and every mark counts, as in code. Backslashes are
+    set aside: a title stored before ledger cells were unescaped kept them (``user\\_id``), one made since has none."""
+    return " ".join(_CODE_TOKEN.findall((title or "").replace("\\", "")))
 
 
 def title_of(crack: str) -> str:

@@ -131,6 +131,367 @@ def test_the_ledger_rows_are_read_and_the_gates_after_it_are_not() -> None:
     assert parse_ledger("no table here") == []
 
 
+LEDGER_ESCAPED_PIPES = r"""## Ledger
+
+| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The README names a flag the CLI does not take | `README.md:12`; `grep -rn "\-\-fast\|\-\-quick" src` prints nothing | hairline | Drop the flag from the README (small) |
+| K-02 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error; `grep "ok\\|saved" api` finds no check | fracture | Return the error (small) |
+"""
+
+
+def test_an_escaped_pipe_stays_in_its_cell_and_the_columns_after_it_keep_their_place() -> None:
+    """GitHub's tables read a pipe right after a backslash as part of its cell, whatever precedes the backslash:
+    a grep alternation quoted as evidence must not shift the grade and the seal one column right, which made a
+    hairline a medium crack with no seal (#796)."""
+    first, second = parse_ledger(LEDGER_ESCAPED_PIPES)
+    assert first["grade"] == "hairline", f"the escaped pipe split the evidence cell: grade read as {first['grade']!r}"
+    assert first["seal"] == "Drop the flag from the README (small)", f"the seal moved: {first['seal']!r}"
+    assert r'"\-\-fast|\-\-quick"' in first["evidence"], f"the evidence lost its pipe: {first['evidence']!r}"
+    assert second["grade"] == "fracture", (
+        rf"a pipe after \\ is still escaped, as GitHub reads it: grade read as {second['grade']!r}"
+    )
+    assert r'`grep "ok\|saved" api`' in second["evidence"], (
+        rf"the code span reads grep \"ok\|saved\" as GitHub renders it: {second['evidence']!r}"
+    )
+    fracture, hairline = crack_leads("acme/app", "", "job-1", LEDGER_ESCAPED_PIPES)
+    assert (fracture.severity, fracture.data["grade"]) == ("medium", "fracture")
+    assert (hairline.severity, hairline.data["seal"]) == ("low", "Drop the flag from the README (small)"), (
+        "a hairline whose evidence quotes an escaped pipe is a low lead with its own seal, not a medium one"
+    )
+
+
+LEDGER_UNESCAPED_PIPES = """## Ledger
+
+| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A worker leaks its child processes | `ps aux | grep worker` lists 40 after a day | hairline | Reap them (small) |
+| K-02 | Token check skipped | `if (!user || !token)` at api/auth.ts:41 | break | Check both (small) |
+| K-03 | Health answers ok with the database down | `curl -s localhost:8080/health | jq .db` prints null | fracture | Check the database (small) |
+| K-04 | A row past repair | a | b | nonsense | Seal (small) |
+| K-05 | A failed upload is reported as saved | `api/upload.py:40` returns ok on error | fracture | Return the error (small) |
+"""
+
+
+def test_an_unescaped_pipe_in_the_evidence_is_read_back_into_it() -> None:
+    """A model quotes commands and code unescaped. GitHub's table splits such a cell, and read as split, the grade
+    came from the evidence (#796). The pipe goes back into its code span; a row that still makes no sense keeps
+    what GitHub reads of it, with no grade, and is never dropped."""
+    rows = {row["id"]: row for row in parse_ledger(LEDGER_UNESCAPED_PIPES)}
+    assert sorted(rows) == ["K-01", "K-02", "K-03", "K-04", "K-05"], f"no row is dropped: {sorted(rows)}"
+    assert (rows["K-02"]["evidence"], rows["K-02"]["grade"]) == ("`if (!user || !token)` at api/auth.ts:41", "break")
+    assert rows["K-03"]["evidence"] == "`curl -s localhost:8080/health | jq .db` prints null", rows["K-03"]
+    assert (rows["K-01"]["evidence"], rows["K-01"]["seal"]) == (
+        "`ps aux | grep worker` lists 40 after a day",
+        "Reap them (small)",
+    )
+    assert rows["K-04"]["grade"] == "", f"a row whose grade cannot be told keeps none: {rows['K-04']}"
+    token = next(lead for lead in crack_leads("acme/app", "", "job-1", LEDGER_UNESCAPED_PIPES) if "Token" in lead.title)
+    assert (token.severity, token.paths) == ("high", ("api/auth.ts",)), "a skipped token check graded break is high"
+
+
+LEDGER_PIPES_ELSEWHERE = r"""## Ledger
+
+| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-02 | The `a || b` guard lets anonymous users through | api/auth.ts:41 | break | Check both (small) |
+| K-06 | Health check lies | api/health.py:12 | fracture | Pipe through `| jq .db` and check (small) |
+| K-08 | Pipeline hides errors | `a | b` at run.sh:9 | hairline | Use `set -o pipefail` or `a || exit` (small) |
+| K-14 | X leaks | `a | b` x.py:1 | **break** | Fix (small) |
+| K-15 | Y leaks | `a | b` y.py:1 | Fracture (likely) | Fix (small) |
+| K-17 | Z leaks | `a | b` z.py:1 | hairline | |
+| K-20 | W leaks | w.py:1 | hairline | Fix (small) | a note past the seal |
+| K-24 | Output is lost | run.sh:9 | hairline | Break up `cmd | tee log` into two steps (small) |
+"""
+
+
+def test_a_pipe_in_any_free_text_cell_keeps_the_row_its_words_and_its_grade() -> None:
+    """Review of #802: a pipe in the seal dropped the row, a pipe in the crack cut the title to "The a", a cell past
+    the seal dropped the row, an empty seal was lost, and a seal starting "Break up" with a pipe in it made a
+    hairline a break. The grade is the one cell that holds a grade and nothing else, and every other cell keeps its
+    words, code spans whole."""
+    rows = {row["id"]: row for row in parse_ledger(LEDGER_PIPES_ELSEWHERE)}
+    read = {k: (r["grade"], r["seal"]) for k, r in rows.items()}
+    assert read == {
+        "K-02": ("break", "Check both (small)"),
+        "K-06": ("fracture", "Pipe through `| jq .db` and check (small)"),
+        "K-08": ("hairline", "Use `set -o pipefail` or `a || exit` (small)"),
+        "K-14": ("**break**", "Fix (small)"),
+        "K-15": ("Fracture (likely)", "Fix (small)"),
+        "K-17": ("hairline", ""),
+        "K-20": ("hairline", "Fix (small)"),
+        "K-24": ("hairline", "Break up `cmd | tee log` into two steps (small)"),
+    }, f"each row keeps its grade and its seal: {read}"
+    assert rows["K-02"]["crack"] == "The `a || b` guard lets anonymous users through", rows["K-02"]["crack"]
+    leads = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", LEDGER_PIPES_ELSEWHERE)}
+    assert (leads["Output is lost"], leads["X leaks"], leads["Y leaks"]) == ("low", "high", "medium"), leads
+
+
+def test_a_row_whose_grade_cannot_be_told_is_kept_with_none_and_no_grade_is_invented() -> None:
+    """A row missing its grade cell (or, at five cells, holding something else there) is kept ungraded, for the grade
+    rule to place; a grade word inside the evidence never becomes its grade."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-21 | Loop never exits | `while x | break` run.sh:5 | Exit early (small) |
+| K-22 | Shell never stops | `yes | head | break` run.sh:2 | hairline |
+| K-30 | A stray note | ev.py:3 | maybe | Fix (small) |
+"""
+    with capture_logs() as logs:
+        rows = {row["id"]: row for row in parse_ledger(ledger)}
+    read = {k: (r["grade"], r["evidence"], r["seal"]) for k, r in rows.items()}
+    assert read == {
+        "K-21": ("", "`while x | break` run.sh:5", "Exit early (small)"),
+        "K-22": ("hairline", "`yes | head | break` run.sh:2", ""),
+        "K-30": ("", "ev.py:3 | maybe", "Fix (small)"),
+    }, f"no grade is invented and nothing is lost: {read}"
+    leads = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert leads == {"Loop never exits": "medium", "Shell never stops": "low", "A stray note": "medium"}, leads
+    ungraded = sorted(e["row"] for e in logs if e["event"] == "scout_ledger_row_ungraded")
+    assert ungraded == ["K-21", "K-30"], ungraded
+
+
+def test_a_row_shorter_than_its_header_is_kept_with_its_missing_cells_empty() -> None:
+    """#824: a header with a column more than its rows dropped every row. GitHub pads a short row with empty cells."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal | Notes |
+|---|---|---|---|---|---|
+| K-01 | A failed upload is reported as saved | api/upload.py:40 | fracture | Return the error (small) |
+| K-02 | Retries never back off | api/retry.py:9 | hairline |
+"""
+    read = {row["id"]: (row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {"K-01": ("fracture", "Return the error (small)"), "K-02": ("hairline", "")}, (
+        f"a short row is padded, not dropped: {read}"
+    )
+
+
+LEDGER_GRADES_WITH_NOTES = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Admin route skips auth | api/admin.py:12 | Break - any user can delete | Add the guard (small) |
+| K-02 | Export skips the role check | api/export.py:8 | **Break** — confirmed | Check the role (small) |
+| K-03 | A label is misspelt | ui/label.tsx:3 | hairline - cosmetic | Fix the label (small) |
+| K-04 | Upload trusts its size header | api/upload.py:40 | Break. | Measure it (small) |
+| K-05 | Reset link never expires | api/reset.py:9 | __Break__ | Expire it (small) |
+| K-06 | Retry loop never ends | jobs/retry.py:7 | Break(likely) | Cap it (small) |
+| K-07 | A log line repeats on every call | api/log.py:3 | Hairline: cosmetic | Quiet it (small) |
+| K-08 | A cache key ignores the user | api/cache.py:5 | hairline | Break: key it by user (small) |
+"""
+
+
+def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
+    """Review of #802: a grade cell with a note outside brackets lost its grade (medium where main had high), and
+    ``Break.``, ``__Break__`` and ``Break(likely)`` were medium. A cell starting with a grade word and a note after a
+    dash, colon or comma is a grade, in reach of the grade column only, so a seal starting "Break:" never is."""
+    severity = {lead.title: lead.severity for lead in crack_leads("acme/app", "", "job-1", LEDGER_GRADES_WITH_NOTES)}
+    assert severity == {
+        "Admin route skips auth": "high",
+        "Export skips the role check": "high",
+        "A label is misspelt": "low",
+        "Upload trusts its size header": "high",
+        "Reset link never expires": "high",
+        "Retry loop never ends": "high",
+        "A log line repeats on every call": "low",
+        "A cache key ignores the user": "low",
+    }, f"a grade with a note after it, bold or with a stop keeps its grade: {severity}"
+    rows = {row["id"]: row for row in parse_ledger(LEDGER_GRADES_WITH_NOTES)}
+    assert rows["K-08"]["seal"] == "Break: key it by user (small)", rows["K-08"]
+
+
+@pytest.mark.parametrize(
+    ("cell", "severity"),
+    [
+        ("Break because any user can delete", "high"),
+        ("Break (P1) - any user can delete", "high"),
+        ("Break high", "high"),
+        ("Break / data loss", "high"),
+        ("Break (confirmed) by a test", "high"),
+        ("Break (likely), see note", "high"),
+        ("Hairline (cosmetic) only", "low"),
+        ("`break`", "high"),
+        ("**`Break`**", "high"),
+        ("`Hairline`", "low"),
+        ("****Break", "high"),
+        ("Breaking change", "medium"),
+        ("Breakdown: see logs", "medium"),
+        ("Break-glass only", "medium"),
+        ("hairline-crack", "medium"),
+    ],
+)
+def test_a_grade_cell_that_starts_with_a_grade_keeps_it_whatever_note_follows(cell: str, severity: str) -> None:
+    """Review of #802: a note not introduced by a dash, colon or comma made a high row medium where main read it high.
+    The grade column's cell gives the grade word it starts with, as main reads it; a word that only begins with one
+    (Breaking, Breakdown, Break-glass) gives none."""
+    ledger = f"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Admin route skips auth | api/admin.py:12 | {cell} | Add the guard (small) |
+"""
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.severity == severity, f"a grade cell {cell!r} grades the crack {severity}, not {lead.severity}"
+    assert lead.data["seal"] == "Add the guard (small)", lead.data
+
+
+def test_a_seal_starting_like_a_grade_never_becomes_the_grade() -> None:
+    """A grade with a note is looked for only where the grade column can be, leaving the seal its cell; where two
+    cells could be it, the grade column's own is the grade."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A cache key ignores the user | api/cache.py:5 | maybe | Break: key it by user (small) |
+| K-02 | Admin route skips auth | api/admin.py:12 | Break - any user | Break: add the guard (small) | a note |
+| K-03 | A cache key ignores the role | api/cache.py:9 | maybe | Break: key it by role (small) | a note |
+| K-04 | A cache key ignores the tenant | api/cache.py:14 |  | Break: key it by tenant (small) | a note |
+| K-05 | A cache key ignores the locale | api/cache.py:20 | High | Hairline: key it by locale (large) | checked on staging |
+"""
+    read = {row["id"]: (row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("", "Break: key it by user (small)"),
+        "K-02": ("Break - any user", "Break: add the guard (small)"),
+        "K-03": ("", "Break: key it by role (small)"),
+        "K-04": ("", "Break: key it by tenant (small)"),
+        "K-05": ("", "Hairline: key it by locale (large)"),
+    }, f"the seal keeps its cell, a cell past it is ignored, and only the grade column gives the grade: {read}"
+    graded = {lead.title: (lead.severity, lead.effort) for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert graded == {
+        "A cache key ignores the user": ("medium", "small"),
+        "Admin route skips auth": ("high", "small"),
+        "A cache key ignores the role": ("medium", "small"),
+        "A cache key ignores the tenant": ("medium", "small"),
+        "A cache key ignores the locale": ("medium", "large"),
+    }, f"graded by the grade column alone, sized by the seal: {graded}"
+
+
+def test_a_pipe_outside_a_code_span_joins_the_evidence_back_together() -> None:
+    """The cells left over between the crack and the grade are the evidence a pipe split: they are joined back,
+    pipe and all, so its path is still found."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Root shell visible | ps aux | grep sshd at deploy/run.sh:4 | break | Drop it (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["crack"], row["evidence"]) == ("Root shell visible", "ps aux | grep sshd at deploy/run.sh:4"), row
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert (lead.severity, lead.paths) == ("high", ("deploy/run.sh",)), (lead.severity, lead.paths)
+
+
+def test_a_backtick_nothing_closes_joins_no_cells() -> None:
+    """A stray backtick opens a code span that never closes: its cell is left as it is, never joined to the next
+    one, and never across a grade to a backtick in the seal."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The ` key is unquoted | cfg/app.py:3 | break | Quote the ` key (small) |
+| K-02 | The ` name is unquoted | cfg/app.py:9 | hairline | Quote it (small) |
+"""
+    read = {row["id"]: (row["crack"], row["evidence"], row["grade"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("The ` key is unquoted", "cfg/app.py:3", "break"),
+        "K-02": ("The ` name is unquoted", "cfg/app.py:9", "hairline"),
+    }, read
+
+
+@pytest.mark.parametrize(
+    "separator", [" -", ":", ",", " \u2013", " \u2014"], ids=["hyphen", "colon", "comma", "en-dash", "em-dash"]
+)
+def test_a_code_span_is_never_joined_across_a_grade_with_a_note(separator: str) -> None:
+    """A stray backtick in the evidence would pair with the first backtick of a code span in the grade cell and join
+    them across the cell boundary; a grade cell with a note after it stops the join as a bare grade does, whichever
+    mark introduces the note, and its own code span, pipe and all, is put back together. The plain split cannot
+    stand in here: its grade cell is cut inside that span."""
+    ledger = f"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Hairline{separator} cosmetic, see `a | b` | Quote the ` key (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["evidence"], row["grade"], row["seal"]) == (
+        "the ` key at cfg/app.py:3",
+        f"Hairline{separator} cosmetic, see `a | b`",
+        "Quote the ` key (small)",
+    ), f"the grade cell keeps the evidence and the seal apart and its code span whole: {row}"
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.severity == "low", f"the grade with a note after {separator!r} grades it: {lead.severity}"
+
+
+def test_stray_backticks_never_cost_a_grade_the_plain_split_reads() -> None:
+    """Review of #802: a backtick alone in the evidence and another in the seal (or the crack) were joined as one code
+    span across the grade cell, so a row main grades high came out medium with its seal or its path swallowed. Where
+    the joined row has no grade, the plain split's stands, if its own cell opens no code span."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The key is unquoted | the ` key at cfg/app.py:3 | Break high | Quote the ` key (small) |
+| K-02 | Unclosed ` in the template | the ` at tpl.html:3 | Break - throws on render | Close it (small) |
+"""
+    read = {row["id"]: (row["evidence"], row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {
+        "K-01": ("the ` key at cfg/app.py:3", "Break high", "Quote the ` key (small)"),
+        "K-02": ("the ` at tpl.html:3", "Break - throws on render", "Close it (small)"),
+    }, f"each cell keeps its words and the grade its cell: {read}"
+    graded = {lead.title: (lead.severity, lead.paths) for lead in crack_leads("acme/app", "", "job-1", ledger)}
+    assert graded == {
+        "The key is unquoted": ("high", ("cfg/app.py",)),
+        "Unclosed in the template": ("high", ("tpl.html",)),
+    }, f"graded high as main grades them, with their paths: {graded}"
+
+
+def test_a_row_ending_in_an_escaped_pipe_keeps_its_last_cell() -> None:
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Logs are lost | run.sh:9 | hairline | Pipe them into tee \\|
+"""
+    (row,) = parse_ledger(ledger)
+    assert row["seal"] == "Pipe them into tee |", f"an escaped pipe is the cell's own: {row}"
+
+
+def test_a_row_with_two_cells_reading_as_a_grade_is_read_as_github_reads_it() -> None:
+    """Which cell is the grade is told only when one cell alone reads as one; a crack that is a grade word is not."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Fracture | api/x.py:1 | hairline | Fix (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["crack"], row["grade"]) == ("Fracture", "hairline"), row
+
+
+def test_a_header_in_bold_is_still_the_ledger_s_header() -> None:
+    ledger = """| ID | **Crack** | Evidence | **Grade** | __Seal__ |
+|---|---|---|---|---|
+| K-01 | A failed upload is reported as saved | api/upload.py:40 | fracture | Return the error (small) |
+"""
+    assert [(r["crack"], r["grade"], r["seal"]) for r in parse_ledger(ledger)] == [
+        ("A failed upload is reported as saved", "fracture", "Return the error (small)")
+    ], "a bold header names the same columns"
+
+
+def test_a_row_closed_with_two_pipes_is_read_as_github_reads_it() -> None:
+    """GitHub leaves out an empty cell past the last column: a row ending in || is an ordinary row."""
+    rows = parse_ledger(
+        "| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n"
+        "| K-01 | README names a missing flag | README.md:12 | hairline | Drop it (small) ||\n"
+    )
+    assert [(row["grade"], row["seal"]) for row in rows] == [("hairline", "Drop it (small)")], (
+        f"a row closed with || is read like any other: {rows}"
+    )
+
+
+def test_the_kintsugi_agent_is_told_to_escape_a_pipe_inside_a_cell() -> None:
+    from embry0.workflows.issue_to_pr.specialist_agents import KINTSUGI_SYSTEM_PROMPT
+
+    told = (
+        "write every pipe as `\\|`" in KINTSUGI_SYSTEM_PROMPT and "a bare pipe ends the cell" in KINTSUGI_SYSTEM_PROMPT
+    )
+    assert told, "the kintsugi prompt asks for every pipe inside a ledger cell to be written as a backslash-pipe"
+
+
+def test_markdown_escapes_read_as_github_renders_them_outside_code_spans_only() -> None:
+    r"""A model escapes Markdown in a cell (``my\_mod.py``): the path is ``my_mod.py``, not ``_mod.py``. Inside a
+    code span a backslash is itself."""
+    ledger = r"""| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | A helper swallows errors | my\_mod.py:7 catches \*every\* error; `re.split("a\_b")` | fracture | Re-raise (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert row["evidence"] == r'my_mod.py:7 catches *every* error; `re.split("a\_b")`', (
+        f"backslash escapes are read outside code spans and kept inside them: {row['evidence']!r}"
+    )
+    (lead,) = crack_leads("acme/app", "", "job-1", ledger)
+    assert lead.paths == ("my_mod.py",), f"the escaped underscore is part of the path: {lead.paths}"
+
+
 def test_cracks_become_leads_graded_by_severity_sized_by_their_seal_and_placed_by_their_files() -> None:
     leads = crack_leads("acme/app", "Leads", "job-1", LEDGER)
     assert [(lead.severity, lead.effort) for lead in leads] == [
