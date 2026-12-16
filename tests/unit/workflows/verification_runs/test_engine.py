@@ -118,6 +118,30 @@ async def _rows(db: DatabasePool) -> list[dict[str, Any]]:
     return [dict(r) for r in await db.fetch("SELECT * FROM verification_runs ORDER BY queued_at, id")]
 
 
+async def _left_stopping(
+    engine: VerificationRunEngine,
+    backend: FakeBackend,
+    request: Any,
+    ending: Any,
+    *,
+    deadline: timedelta = timedelta(minutes=100),
+    queued: timedelta = timedelta(0),
+    findable: bool = False,
+) -> None:
+    """``request``'s run as a restart left it: started at its backend, its row stopping with ``ending``. Unless
+    ``findable``, its backend cannot list it yet (a GitHub run a while after its dispatch)."""
+    await engine._insert(request, round=0, attempt=1, queued_at=START + queued, deadline=START + deadline)
+    await engine.repo.note(
+        request.run_id,
+        {"request": {"repo": request.repo, "forge": "github", "settings": request.settings.model_dump(mode="json")}},
+    )
+    await backend.start(request)
+    if not findable:
+        backend.undiscoverable.add(request.run_id)
+    await engine.repo.dispatched(request.run_id, external_id=None, external_url="")
+    assert await engine.repo.stopping(request.run_id, ending.as_dict())
+
+
 # --- section 9.1: each outcome from the backend's answers -------------------------------------------------------
 
 
@@ -645,6 +669,8 @@ async def test_after_a_restart_an_attempt_waits_for_its_own_run_s_stop(db_with_m
 
     engine.sleep = sleep
     again = await engine.run(first, round=0, attempt=1)
+    returned_at = clock.at - START  # read before anything else awaits: a background stop moves the same clock
+    assert returned_at >= timedelta(minutes=40), f"attempt 1's replay returned at {returned_at}, before its stop ended"
     assert (again.status, again.reason) == ("error", "queue_timeout"), again
     seen: list[tuple[timedelta, bool]] = []
     real_start = backend.start
@@ -756,3 +782,33 @@ async def test_a_waiter_whose_run_a_refused_start_gave_back_goes_on_to_its_verdi
     b_verdict, a_verdict = await b_task, await a_task
     assert (b_verdict.status, b_verdict.reason) == ("error", "backend_down"), b_verdict
     assert a_verdict.status == "passed", f"job A's waiter read {a_verdict.status} while B's start was in flight"
+
+
+async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_down(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A run asked to stop because its backend answered nothing answers no stop either: the replayed attempt returns
+    its end at once, and the stop goes on in the background to the run's deadline."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    first = _request(queue_timeout_minutes=5)
+    ending = Ending("error", "backend_down", "the backend did not answer a single poll")
+    await _left_stopping(engine, backend, first, ending)
+
+    async def raises(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionError("the backend is unreachable")
+
+    backend.poll = raises  # type: ignore[method-assign]
+    backend.find = raises  # type: ignore[method-assign]
+    backend.cancel = raises  # type: ignore[method-assign]
+    clock.at = START + timedelta(minutes=5)  # the restart
+    again = await engine.run(first, round=0, attempt=1)
+    returned_at = clock.at - START
+    assert (again.status, again.reason) == ("error", "backend_down"), again
+    assert returned_at == timedelta(minutes=5), f"the replay waited until {returned_at} on a backend that is down"
+    await engine.settle()
+    row = await engine.repo.get(first.run_id)
+    assert row is not None and (row["status"], row["reason"]) == ("error", "backend_down"), "the stop records the end"
