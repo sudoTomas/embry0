@@ -32,6 +32,13 @@ const NEXT: Record<ContextAuditReason, Next> = {
       "context_audit.failure_retry_hours have passed, doubled for each failure in a row, or the interval when the " +
       "audit's own run is too big for its limits. Force a run by hand to start it now.",
   },
+  settling: {
+    label: "Due once edits settle",
+    tone: "neutral",
+    title:
+      "Its instruction files changed recently: the schedule audits them once they have stayed unchanged for " +
+      "context_audit.settle_minutes",
+  },
   off: { label: "Schedule off", tone: "neutral", title: "The schedule is off: audits start only by hand" },
 };
 
@@ -44,6 +51,9 @@ function nextFor(row: ContextAuditRepo): Next {
   const next = known ?? { label: String(row.reason), tone: "neutral", title: "" };
   if (row.reason === "held" && row.held_until) {
     return { ...next, label: `${next.label} until ${formatDateTime(row.held_until)}` };
+  }
+  if (row.reason === "settling" && row.settles_at) {
+    return { ...next, label: `${next.label}, at ${formatDateTime(row.settles_at)}` };
   }
   return next;
 }

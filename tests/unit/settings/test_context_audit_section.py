@@ -79,6 +79,7 @@ def test_nothing_written_reads_the_built_in_files_every_15_minutes_8_repositorie
         "files": None,
         "exclude_dirs": None,
         "failure_retry_hours": 6.0,
+        "settle_minutes": 60,
         "check_minutes": 15,
         "read_concurrency": 8,
         "rate_reserve_percent": 20,
@@ -282,7 +283,7 @@ def test_git_lists_exactly_the_files_the_schedule_selects_for_any_rules_the_sect
 
 def test_the_files_are_a_repository_s_and_the_cadence_the_deployment_s() -> None:
     section = _section()
-    owners = {"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}
+    owners = {"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours", "settle_minutes"}
     assert section.settable("organization") == owners
     assert section.settable("repository") == owners, "repositories differ: each may name its own"
     assert {"check_minutes", "read_concurrency"} <= section.settable("deployment")
@@ -350,6 +351,40 @@ def test_the_wait_after_a_failed_audit_is_an_organization_s_and_a_repository_s_o
     assert (read(WIDGETS), read(GIZMOS), read(GADGETS)) == (0, 1, 12), (
         "a repository's own wait wins, its organization's reaches the rest of its repositories, another reads the "
         "deployment's"
+    )
+
+
+@pytest.mark.parametrize(
+    ("minutes", "accepted"),
+    [(0, True), (1, True), (60, True), (1440, True), (-1, False), (1441, False), (None, False), (30.5, False)],
+)
+def test_the_settle_time_is_whole_minutes_from_none_to_a_day(minutes: Any, accepted: bool) -> None:
+    raw = {"settle_minutes": minutes}
+    if accepted:
+        try:
+            model = _section().validate(raw)
+        except SectionRefused as refused:
+            pytest.fail(f"{raw} was refused: {refused.errors}")
+        assert model.model_dump().get("settle_minutes") == minutes, f"{raw} read as {model.model_dump()}"
+    else:
+        assert [str(e["loc"][0]) for e in _refusal(raw)] == ["settle_minutes"], f"{raw} must be refused"
+
+
+def test_the_settle_time_is_an_organization_s_and_a_repository_s_own() -> None:
+    snapshot = _snapshot(
+        {
+            "deployment": {"settle_minutes": 30},
+            "organization:acme": {"settle_minutes": 120},
+            f"repository:{WIDGETS}": {"settle_minutes": 0},
+        }
+    )
+
+    def read(repo: str) -> Any:
+        return snapshot.get(_section(), repo=repo).model_dump().get("settle_minutes")
+
+    assert (read(WIDGETS), read(GIZMOS), read(GADGETS)) == (0, 120, 30), (
+        "a repository's own settle time wins, its organization's reaches the rest of its repositories, another reads "
+        "the deployment's"
     )
 
 
