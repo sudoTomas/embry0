@@ -1,7 +1,8 @@
 """The measure the matcher bounds use (tests/fixtures/cpu_cost.py) follows the work, not the host.
 
 - It grows with the work: ten times the same work measures about ten times as much, within what load moves it.
-- It reads the reference and the work in turns, so load that leaves between them is not read as cheap work.
+- It reads the reference and the work in turns, so load that leaves between them is not read as cheap work, and
+  load that arrives after the work, or comes for one reading, is not read as costly work.
 - It does not count waiting: a thread that sleeps, as one waiting for a CPU on a busy host does, measures nothing
   for it.
 - A matcher that backtracks measures thousands of passes of re over its text.
@@ -47,7 +48,8 @@ def test_load_that_leaves_between_the_reference_and_the_work_is_not_read_as_chea
     #834: the clock charges each pass the same time, so the load is the one simulated here and nothing else. On
     the real clock, the load on a shared runner moves the two readings apart by as much as the simulated load
     does: the measure read in turns fell to 0.65, and read all at once it rose to 0.95, so no bound between them
-    held."""
+    held. The load is shown to reach a reading before the work, and to leave once the work runs: a measure that
+    timed something else read every turn loaded, and both sides at twice their cost made exactly 1."""
     from tests.fixtures import cpu_cost
 
     per_pass = 4e-3
@@ -62,9 +64,43 @@ def test_load_that_leaves_between_the_reference_and_the_work_is_not_read_as_chea
     loaded = reference_seconds(["abc"])
     assert loaded == pytest.approx(2 * per_pass, rel=1e-12), f"the load did not reach the reference: {loaded:.2e} s"
     measured = cost(same(lambda: quiet.append(True)), ["abc"])
+    assert quiet, "the work never ran, so the load never left: the measure timed something other than the work"
     assert measured == pytest.approx(1.0, rel=1e-12), (
         f"load that left before the work measured one pass of the reference as {measured:.2f}"
     )
+
+
+@pytest.mark.parametrize("load", ["arrives after the work", "comes for one reading"])
+def test_load_that_arrives_or_comes_for_one_reading_is_not_read_as_costly_work(
+    monkeypatch: pytest.MonkeyPatch, load: str
+) -> None:
+    """Load can arrive as well as leave. Read in two stretches, the work's then the reference's, load that arrives
+    once the work's last call is done falls on every reading of the reference, and one pass measures half of
+    itself. A burst during the reading of one call is not the work's cost either: only the least of the turns
+    leaves it out, where the last reading measured twice. The clock charges each pass the same time, as above."""
+    from tests.fixtures import cpu_cost
+
+    per_pass, turns = 4e-3, 3
+    works = 0
+
+    def work() -> None:
+        nonlocal works
+        works += 1
+
+    def charged(run: Callable[[], object], *, times: int = 1) -> float:
+        before = works
+        for _ in range(times):
+            run()
+        if load == "arrives after the work":
+            busy = before == turns  # every reading taken once the work's last call is done
+        else:
+            busy = before < turns == works  # the reading of the work's last call, and no other
+        return per_pass * times * (2 if busy else 1)
+
+    monkeypatch.setattr(cpu_cost, "cpu_seconds", charged)
+    measured = cost(same(work), ["abc"], runs=turns)
+    assert works == turns, f"the work ran {works} times in {turns} turns: the load's moment never came"
+    assert measured == pytest.approx(1.0, rel=1e-12), f"load that {load} measured one pass as {measured:.2f}"
 
 
 def test_waiting_is_not_counted() -> None:
