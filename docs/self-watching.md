@@ -316,17 +316,37 @@ the deploy (#841):
   orchestrator's), and the next window starts where this one ended. A tick
   with clustering off, or whose write failed, stores no span. The table
   refuses half a span or one that runs backwards.
-- **A window with no matching line** claims its time only when the stack
-  was logging. The tick asks Loki for one count of every line the stack's
-  stream selector (the `{…}` its LogQL starts with) names in the window,
-  with a 10-second timeout: above zero, the window is claimed; zero, or no
-  answer, claims nothing, since a stopped stack or log shipper matches
-  nothing too. This is what a quiet stack gets: a quiet tick (fewer lines
-  than `watcher_min_log_lines`) that matched nothing claims its window when
-  the stack logged, and a fix that silences its stack is confirmed once its
-  window has passed in that time. A quiet window with a few matching lines
-  claims nothing until it fills, as its lines are not written until then. A
-  stack whose minimum is 0 follows the same rule for an empty window.
+- **A window with no matching line** holds nothing to write, but is
+  silence only where a service was seen logging in it: a stopped service or
+  log shipper matches nothing too. The tick asks Loki one question, with a
+  10-second timeout for the whole call: for each service (the
+  `container_name` label, as a signature's `services` are read), in which
+  five-minute buckets of the time the tick may claim did it log any line at
+  all (`sum by (container_name) (count_over_time(… [300s]))`, stepped at the
+  buckets' ends, over the `{…}` the stack's LogQL starts with). The count
+  leaves out the watcher's own events and the log-query route's lines, as
+  every watcher query does, so on the stack that watches embry0 the last
+  tick's own lines never make it read alive. Each service claims the newest
+  run of consecutive buckets that each hold one of its lines
+  (`watcher_live_spans`, per run and service). No answer, or no line,
+  claims nothing. A service that died after its last line is claimed for
+  less than a bucket past it, and one line vouches for no more than its own
+  bucket, under the shortest window (15 minutes), however often a quiet
+  tick reads the window again.
+- **Whose silence that is.** Confirm-healed counts a service's live time
+  only for a case whose lines came from that service: the services its
+  signature rows name (its own and each it had before a re-key), every one
+  of which must have been seen logging. Another service that went on
+  logging says nothing about a dead one. A case whose rows name no service,
+  or one whose list is full (12) and may have dropped some, counts recorded
+  windows only.
+- **What quiet stacks get.** A quiet tick (fewer lines than
+  `watcher_min_log_lines`) that matched nothing claims its services' live
+  time, and a fix that silences its stack is confirmed once its window has
+  passed in time its service was seen logging. A quiet window with a few
+  matching lines claims nothing until it fills, as its lines are not written
+  until then, and asks Loki nothing. A stack whose minimum is 0 follows the
+  same rule for an empty window. A stack with clustering off claims nothing.
 - **A case's window is recorded time.** The sweep reads each stack's spans
   once per sweep and measures, for each case with a signature, how much of the
   time since its deploy they cover. The window sized from the line's rate
@@ -342,11 +362,28 @@ the deploy (#841):
 - **Before this change no tick stored a span,** so a case deployed before it
   counts only the time recorded after it, and waits or reads `inconclusive`
   rather than being judged on time that cannot be told apart from a gap.
-- **What it still cannot see:** a line Loki takes in more than two minutes
-  after it was stamped, or a log source whose clock runs more than two minutes
-  ahead of the orchestrator's. The next window starts where the one that
-  missed it ended, so the line is never recorded; each such delay costs about
-  its length ÷ the interval of a tick's time as false silence.
+- **What it still cannot see:**
+  - a line Loki takes in more than two minutes after it was stamped, or a
+    log source whose clock runs more than two minutes ahead of the
+    orchestrator's. The next window starts where the one that missed it
+    ended, so the line is never recorded; each such delay costs about its
+    length ÷ the interval of a tick's time as false silence;
+  - a window with matching lines is recorded for every service: if the
+    case's service died while another service's errors filled the window,
+    its silence there reads as observed, as on `main`;
+  - a fault that goes on in a form the stack's LogQL does not match: a fix
+    that also changes the log format (`level=error msg=…` where the filter
+    reads `ERROR`) leaves every window quiet while the service keeps
+    logging, and the case reads `healed`. Any watcher that reads text has
+    this limit, `main` included;
+  - a service that logs but has stopped doing the work that failed (hung
+    behind a lock, heartbeats only) is live to the count;
+  - a case whose service's name changes after the deploy (a container
+    renamed) is never confirmed on quiet time, and ends `inconclusive`;
+  - on a stack whose streams carry no `container_name` label, every line's
+    service is `?`, both in a signature's `services` and in the count, so
+    the live time is the whole stack's: any stream that logs keeps every
+    case's silence observed.
 
 ## What the analysis job carries
 

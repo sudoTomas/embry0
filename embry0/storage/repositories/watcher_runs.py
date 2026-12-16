@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, cast
 
@@ -103,6 +103,28 @@ _FINDING_ACTIONS = ["proposed", "deferred"]
 UNPARSEABLE_DETAIL_PREFIX = "unparseable analysis output"
 
 
+Span = tuple[datetime, datetime]
+
+
+class RecordedTime(list[Span]):
+    """What a stack's ticks observed between two times (#841), each kind merged and cut to the bounds.
+
+    The list itself is the time whose matching lines a tick wrote to the
+    signature memory, for every service (``windows``): what the reader
+    answered before live time was kept. ``live``: per service, time in a
+    window with no matching line in which Loki saw that service log; silence
+    there is that service's only.
+    """
+
+    def __init__(self, windows: Iterable[Span] = (), live: Mapping[str, list[Span]] | None = None) -> None:
+        super().__init__(windows)
+        self.live: dict[str, list[Span]] = {service: list(spans) for service, spans in (live or {}).items()}
+
+    @property
+    def windows(self) -> list[Span]:
+        return list(self)
+
+
 class WatcherRunsRepository:
     """Insert/read operations for the watcher_runs table."""
 
@@ -131,15 +153,25 @@ class WatcherRunsRepository:
         repo: str = "",
         recorded_from: datetime | None = None,
         recorded_to: datetime | None = None,
+        live_spans: Mapping[str, Span] | None = None,
     ) -> str:
         """One tick's row. ``recorded_from`` and ``recorded_to`` bound the time whose lines the tick wrote to the
-        signature memory (#841), both or neither: what confirm-healed counts as observed."""
+        signature memory (#841), both or neither: what confirm-healed counts as observed. ``live_spans``: for a
+        window with no matching line, per service, the time Loki saw that service log (``watcher_live_spans``),
+        written with the row."""
         if (recorded_from is None) != (recorded_to is None) or (
             recorded_from is not None and recorded_to is not None and recorded_to <= recorded_from
         ):
             # Not raised: this is the tick's last write (#347). A span that cannot be one claims nothing.
             logger.error("watcher_run_recorded_span_invalid", recorded_from=recorded_from, recorded_to=recorded_to)
             recorded_from = recorded_to = None
+        live = {
+            service: span
+            for service, span in (live_spans or {}).items()
+            if isinstance(service, str) and service and span[0] < span[1]
+        }
+        if len(live) != len(live_spans or {}):
+            logger.error("watcher_run_live_span_invalid", live_spans=dict(live_spans or {}))
         if action not in WATCHER_ACTIONS:
             # #347: this is the tick's LAST write, after the logs were fetched
             # and the analysis paid for. Raising here lost the whole row, so an
@@ -151,7 +183,7 @@ class WatcherRunsRepository:
             detail = f"{unknown}: {detail}" if detail else unknown
             action = "error"
         run_id = f"wr-{uuid.uuid4().hex[:12]}"
-        await self._db.execute(
+        insert = (
             """
             INSERT INTO watcher_runs (
                 id, window_start, window_end, log_lines, action, detail,
@@ -184,22 +216,32 @@ class WatcherRunsRepository:
             recorded_from,
             recorded_to,
         )
+        if not live:
+            await self._db.execute(*insert)
+        else:
+            async with self._db.transaction() as conn:
+                await conn.execute(*insert)
+                await conn.executemany(
+                    "INSERT INTO watcher_live_spans (run_id, service, live_from, live_to) VALUES ($1, $2, $3, $4)",
+                    [(run_id, service, start, stop) for service, (start, stop) in sorted(live.items())],
+                )
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
 
-    async def recorded_spans(self, *, repo: str, since: datetime, until: datetime) -> list[tuple[datetime, datetime]]:
-        """The time between ``since`` and ``until`` whose lines the stack's ticks wrote to the signature memory
-        (#841), as separate spans, earliest first.
+    async def recorded_spans(self, *, repo: str, since: datetime, until: datetime) -> RecordedTime:
+        """What the stack's ticks observed between ``since`` and ``until`` (#841): the time whose lines they wrote to
+        the signature memory, and per service the live time of windows with no matching line, as separate spans,
+        earliest first.
 
         The database merges the ticks' spans, which overlap when a tick
         re-reads a window it did not move past, so a span appears once
         however many ticks covered it. A gap is time no tick recorded: before
         the next tick, a window clamped to the look-back, the part of a window
-        Loki cut at the line cap. Exactly one stack's: ``repo`` as its ticks
-        store it.
+        Loki cut at the line cap, time no service was seen logging. Exactly
+        one stack's: ``repo`` as its ticks store it.
         """
         if until <= since:
-            return []
+            return RecordedTime()
         rows = await self._db.fetch(
             """
             SELECT lower(span) AS start, upper(span) AS stop
@@ -214,7 +256,27 @@ class WatcherRunsRepository:
             since,
             until,
         )
-        return [(row["start"], row["stop"]) for row in rows]
+        live_rows = await self._db.fetch(
+            """
+            SELECT service, lower(span) AS start, upper(span) AS stop
+              FROM (
+                   SELECT l.service, range_agg(tstzrange(l.live_from, l.live_to)) * tstzmultirange(tstzrange($2, $3))
+                          AS spans
+                     FROM watcher_live_spans l
+                     JOIN watcher_runs w ON w.id = l.run_id
+                    WHERE w.repo = $1 AND l.live_to > $2 AND l.live_from < $3
+                    GROUP BY l.service
+                   ) per_service, unnest(spans) AS span
+             ORDER BY 1, 2
+            """,
+            repo,
+            since,
+            until,
+        )
+        live: dict[str, list[Span]] = {}
+        for row in live_rows:
+            live.setdefault(row["service"], []).append((row["start"], row["stop"]))
+        return RecordedTime(((row["start"], row["stop"]) for row in rows), live)
 
     async def list_recent(
         self, limit: int = 50, repo: str | None = None, repos: Sequence[str] | None = None

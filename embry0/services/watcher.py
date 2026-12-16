@@ -58,7 +58,7 @@ from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
-from embry0.services.log_liveness import lines_logged, stream_selector
+from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, services_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
     LogCluster,
@@ -867,7 +867,7 @@ class WatcherService:
         dropped = 0
         fetched: list[datetime | None] = []  # every line Loki returned, noise included: where its cut fell
         for stream in (body.get("data") or {}).get("result") or []:
-            container = (stream.get("stream") or {}).get("container_name", "?")
+            container = (stream.get("stream") or {}).get(SERVICE_LABEL, UNKNOWN_SERVICE)
             for ts, line in stream.get("values") or []:
                 fetched.append(_loki_ts(ts))
                 stripped = line.strip()
@@ -912,20 +912,21 @@ class WatcherService:
         """Whether a tick writes its window's lines to the signature memory at all: it has one, and clustering is on."""
         return self._signatures is not None and self._clustering_mode() != "off"
 
-    async def _stack_logged(self, start: datetime, end: datetime) -> bool:
-        """Whether the stack's streams logged any line from ``start`` to ``end``, whatever it said (#841).
+    async def _services_logged(self, start: datetime, end: datetime) -> dict[str, Span]:
+        """For each of the stack's services, the time from ``start`` to ``end`` Loki saw it log, whatever it said
+        (#841): the newest run of five-minute buckets that each hold one of its lines.
 
         One count from Loki over the stream selector the stack's LogQL starts
         with (:mod:`embry0.services.log_liveness`). No selector, no answer, or
-        no line is False: the window then claims nothing.
+        no line claims nothing.
         """
         selector = stream_selector(self._config.watcher_logql)
         if selector is None:
             logger.warning("watcher_liveness_no_selector", stack=self._repo)
-            return False
-        count = await lines_logged(self._config.watcher_loki_url, selector, start, end, http_client=self._http)
-        logger.info("watcher_liveness_checked", stack=self._repo, lines=count)
-        return count is not None and count > 0
+            return {}
+        claims = await services_logged(self._config.watcher_loki_url, selector, start, end, http_client=self._http)
+        logger.info("watcher_liveness_checked", stack=self._repo, services=None if claims is None else len(claims))
+        return claims or {}
 
     # ---- log-signature clustering (#289, SH-P3.1) --------------------------
 
@@ -2208,15 +2209,16 @@ class WatcherService:
                 # means the OLDEST matches of the window were dropped.
                 tick_fields["log_lines_truncated"] = len(lines) >= self._config.watcher_max_log_lines
                 recorded_to = window_end - _RECORDED_MARGIN
-                # #841: a window with no matching line claims time only when the stack logged in it at all: a
-                # pipeline that stopped also matches nothing, and its silence is not a fault's. One count from Loki.
-                alive = not entries and self._records_windows() and await self._stack_logged(window_start, window_end)
+                if not entries and self._records_windows() and recorded_from < recorded_to:
+                    # #841: a window with no matching line holds nothing to write, but is silence only where a
+                    # service was seen logging: a service or a shipper that stopped matches nothing too. Claimed per
+                    # service, for the time Loki saw it log, on every row this tick writes; confirm-healed counts
+                    # it only for a case whose lines came from that service. A quiet window with a few lines claims
+                    # nothing and asks nothing: they are recorded once it fills.
+                    live = await self._services_logged(recorded_from, recorded_to)
+                    if live:
+                        tick_fields["live_spans"] = live
                 if len(lines) < self._config.watcher_min_log_lines:
-                    if alive and recorded_from < recorded_to:
-                        # Quiet: nothing matched and the stack is alive, so the memory holds the whole window. A quiet
-                        # window with a few lines claims nothing: they are recorded once it fills.
-                        tick_fields["recorded_from"] = recorded_from
-                        tick_fields["recorded_to"] = recorded_to
                     return await record("skipped_quiet", log_lines=len(lines))
 
                 # #289: deterministic clustering. In `shadow` the ranked table is
@@ -2240,7 +2242,7 @@ class WatcherService:
                 clusters, delta, recorded = await self._record_log_signatures(
                     entries, window_start=window_start, masks=masks
                 )
-                if recorded and recorded_from < recorded_to and (entries or alive):
+                if recorded and entries and recorded_from < recorded_to:
                     # #841: the time whose lines the signature memory now holds, on every row this tick writes.
                     # Confirm-healed counts only this time as observed after a deploy.
                     tick_fields["recorded_from"] = recorded_from

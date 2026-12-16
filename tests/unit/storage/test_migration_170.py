@@ -1,9 +1,11 @@
-"""Migration 170: ``watcher_runs.recorded_from`` and ``recorded_to``, the time a tick recorded (#841).
+"""Migration 170: ``watcher_runs.recorded_from`` and ``recorded_to``, and ``watcher_live_spans``: the time a tick
+recorded (#841).
 
 Confirm-healed counted a case's silence from the deploy to its own clock,
 while the signature memory is only as fresh as the last window a tick
 recorded. A tick that writes its window's lines now says which time that
-covers. The number is ``VERSION`` alone.
+covers, and one whose window matched nothing says, per service, when Loki saw
+that service log. The number is ``VERSION`` alone.
 """
 
 from __future__ import annotations
@@ -68,3 +70,31 @@ async def test_a_run_cannot_store_half_a_span_or_one_that_runs_backwards(
         assert "watcher_runs_recorded_span" in str(exc), f"refused, but not by the span's own rule: {exc}"
     else:
         pytest.fail(f"migration {VERSION} let a run store the span {recorded_from} to {recorded_to}")
+
+
+@pytest.mark.requires_postgres
+async def test_a_service_s_live_time_belongs_to_its_run_and_runs_forward(db_with_migrations: DatabasePool) -> None:
+    """``watcher_live_spans``: a run's per-service live time. Backwards it would make range_agg raise; it goes with
+    its run; one span per run and service."""
+    db = db_with_migrations
+    found = await db.fetchval("SELECT to_regclass('watcher_live_spans') IS NOT NULL")
+    assert found, f"migration {VERSION} adds watcher_live_spans"
+    await db.execute(
+        "INSERT INTO watcher_runs (id, window_start, window_end, action, repo) "
+        "VALUES ('wr-x', now(), now(), 'skipped_quiet', 'r')"
+    )
+    insert = "INSERT INTO watcher_live_spans (run_id, service, live_from, live_to) VALUES ($1, $2, $3, $4)"
+    await db.execute(insert, "wr-x", "orders", _ELEVEN, _NOON)
+    for args, rule in (
+        (("wr-x", "worker", _NOON, _ELEVEN), "watcher_live_spans_forward"),
+        (("wr-x", "orders", _ELEVEN, _NOON), "watcher_live_spans_pkey"),
+        (("wr-none", "orders", _ELEVEN, _NOON), "watcher_live_spans_run_id_fkey"),
+    ):
+        try:
+            await db.execute(insert, *args)
+        except Exception as exc:  # noqa: BLE001 - the constraint's refusal, whatever the driver calls it
+            assert rule in str(exc), f"refused, but not by {rule}: {exc}"
+        else:
+            pytest.fail(f"migration {VERSION} let a run store the live span {args}")
+    await db.execute("DELETE FROM watcher_runs WHERE id = 'wr-x'")
+    assert await db.fetchval("SELECT count(*) FROM watcher_live_spans") == 0, "a run's live time outlived the run"

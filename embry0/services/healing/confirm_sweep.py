@@ -44,6 +44,8 @@ from embry0.services.healing.confirm import Judgement, Readiness, judge, plan_ve
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
 from embry0.services.loop_schedule import seconds_until_next_run
+from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES
+from embry0.storage.repositories.watcher_runs import RecordedTime
 
 logger = structlog.get_logger(__name__)
 
@@ -116,7 +118,8 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
 _HELD_IDS_KEPT = 50
 
 #: ``(repo=, since=, until=) -> spans``: the time a stack's watcher wrote to the signature memory (#841).
-RecordedSpans = Callable[..., Awaitable[Sequence[tuple[datetime, datetime]]]]
+#: ``WatcherRunsRepository.recorded_spans``. A reader that answers a plain sequence of spans knows only whole windows.
+RecordedSpans = Callable[..., Awaitable[RecordedTime | Sequence[tuple[datetime, datetime]]]]
 
 
 def recorded_within(spans: Sequence[tuple[datetime, datetime]], since: datetime, until: datetime) -> timedelta:
@@ -129,6 +132,55 @@ def recorded_within(spans: Sequence[tuple[datetime, datetime]], since: datetime,
             total += stop - start
             reached = stop
     return total
+
+
+def _merged(spans: Sequence[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    merged: list[tuple[datetime, datetime]] = []
+    for start, stop in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+        else:
+            merged.append((start, stop))
+    return merged
+
+
+def _intersected(
+    left: Sequence[tuple[datetime, datetime]], right: Sequence[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    both = []
+    for a_start, a_stop in _merged(left):
+        for b_start, b_stop in _merged(right):
+            start, stop = max(a_start, b_start), min(a_stop, b_stop)
+            if stop > start:
+                both.append((start, stop))
+    return both
+
+
+def case_services(rows: Sequence[Any]) -> list[str] | None:
+    """The services a case's lines came from: every one its signature rows name (its own and each it had before a
+    re-key). None when that is not known: no row names one, or a row's list is full, so it may have dropped some."""
+    services: set[str] = set()
+    for row in rows:
+        named = list(getattr(row, "services", None) or ())
+        if len(named) >= MAX_STORED_SERVICES:
+            return None
+        services.update(str(service) for service in named)
+    return sorted(services) or None
+
+
+def observed_spans(recorded: RecordedTime, services: Sequence[str] | None) -> list[tuple[datetime, datetime]]:
+    """The time a case's silence counts over (#841): every window whose lines were recorded and, when the services
+    its lines came from are known, the time of windows with no matching line in which every one of them was seen
+    logging. Another service's logging says nothing about a dead one's silence, so a case whose services are not
+    known counts recorded windows only."""
+    spans = list(recorded.windows)
+    if services:
+        live: list[tuple[datetime, datetime]] | None = None
+        for service in services:
+            own = _merged(recorded.live.get(service, ()))
+            live = own if live is None else _intersected(live, own)
+        spans += live or []
+    return spans
 
 
 def _anchor(case: dict[str, Any]) -> datetime | None:
@@ -347,7 +399,7 @@ class ConfirmHealedSweep:
             stacks[repo] = _StackLines(masks, list(lines))
         return stacks
 
-    async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, list[tuple[datetime, datetime]] | None]:
+    async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
         """Each stack's recorded time since the earliest deploy among its cases that carry a signature id, read once.
 
         A stack whose recorded time cannot be read maps to None, and its cases
@@ -364,10 +416,11 @@ class ConfirmHealedSweep:
                 repo = str(case.get("repo") or "")
                 since[repo] = min(anchor, since.get(repo, anchor))
         now = self._clock()
-        found: dict[str, list[tuple[datetime, datetime]] | None] = {}
+        found: dict[str, RecordedTime | None] = {}
         for repo, earliest in since.items():
             try:
-                found[repo] = list(await self._recorded_spans(repo=repo, since=earliest, until=now))
+                read = await self._recorded_spans(repo=repo, since=earliest, until=now)
+                found[repo] = read if isinstance(read, RecordedTime) else RecordedTime(read)
             except Exception:
                 logger.warning("confirm_healed_recorded_time_unreadable", repo=repo or None, exc_info=True)
                 found[repo] = None
@@ -393,7 +446,7 @@ class ConfirmHealedSweep:
         self,
         case: dict[str, Any],
         stacks: dict[str, _StackLines | None],
-        recorded: dict[str, list[tuple[datetime, datetime]] | None] | None = None,
+        recorded: dict[str, RecordedTime | None] | None = None,
     ) -> str:
         case_id = str(case["id"])
         deployed_at = _anchor(case)
@@ -401,12 +454,12 @@ class ConfirmHealedSweep:
             return "too_early"
         now = self._clock()
         observed: timedelta | None = None
+        recorded_time: RecordedTime | None = None
         if self._recorded_spans is not None and case.get("signature_id"):
-            spans = (recorded or {}).get(str(case.get("repo") or ""))
-            if spans is None:
+            recorded_time = (recorded or {}).get(str(case.get("repo") or ""))
+            if recorded_time is None:
                 # Its stack's recorded time could not be read this sweep (logged once for the stack).
                 return "too_early"
-            observed = recorded_within(spans, deployed_at, now)
 
         signature_id = case.get("signature_id")
         repo = case.get("repo")
@@ -428,6 +481,9 @@ class ConfirmHealedSweep:
             # next pass, so wait rather than record a verdict on nothing.
             logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
             return "too_early"
+        if recorded_time is not None:
+            services = case_services([each for each in (row, *earlier) if each is not None])
+            observed = recorded_within(observed_spans(recorded_time, services), deployed_at, now)
         # Lines its templates fit (the one it has, and each it had before a move), under ids it was never moved to:
         # a case whose template fits two lines stays where it is, and a move to the wrong one of them must not
         # leave the other's sightings unread.

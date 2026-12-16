@@ -5489,7 +5489,7 @@ deliverable under an "Assumptions" heading.$seed$
     ),
     (
         170,
-        "watcher_runs.recorded_from/recorded_to: the time whose lines a tick wrote to the signature memory (#841)",
+        "watcher_runs.recorded_from/recorded_to and watcher_live_spans: the time a tick recorded (#841)",
         # #841: confirm-healed measured a case's silence from the deploy to its
         # own clock, while the signature memory is only as fresh as the last
         # window a tick recorded: up to an hour behind, and with gaps where a
@@ -5498,6 +5498,13 @@ deliverable under an "Assumptions" heading.$seed$
         # confirm-healed counts only that time as observed. NULL on a tick that
         # recorded nothing (quiet, clustering off, a failed write) and on every
         # row older than this migration: no time before it counts as recorded.
+        #
+        # A window with no matching line holds nothing to write, and is only
+        # silence where a service was seen logging in it: watcher_live_spans
+        # keeps, per tick and service, the time Loki saw that service log
+        # (whatever it said). Confirm-healed counts that time only for a case
+        # whose own lines came from that service, so a service that died while
+        # its neighbours went on logging claims nothing.
         """
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_from TIMESTAMPTZ;
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_to TIMESTAMPTZ;
@@ -5509,6 +5516,17 @@ deliverable under an "Assumptions" heading.$seed$
         );
         CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_recorded
             ON watcher_runs (repo, recorded_to) WHERE recorded_to IS NOT NULL;
+        -- The stack is the run's (no repo column of its own), so a stack adopted or renamed on watcher_runs
+        -- takes its live time along.
+        CREATE TABLE IF NOT EXISTS watcher_live_spans (
+            run_id     TEXT NOT NULL REFERENCES watcher_runs (id) ON DELETE CASCADE,
+            service    TEXT NOT NULL,
+            live_from  TIMESTAMPTZ NOT NULL,
+            live_to    TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (run_id, service),
+            CONSTRAINT watcher_live_spans_forward CHECK (live_from < live_to)
+        );
+        CREATE INDEX IF NOT EXISTS idx_watcher_live_spans_to ON watcher_live_spans (live_to);
         """,
     ),
 ]

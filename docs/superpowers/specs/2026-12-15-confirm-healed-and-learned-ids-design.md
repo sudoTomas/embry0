@@ -54,12 +54,15 @@ Reproduced on `main`: a case whose line fires 24 times an hour (a 15-minute wind
   - **Where it ends:** two minutes before the tick's own clock (see Limits).
   - **No span:** a tick that recorded nothing stores none: clustering off, a write that failed.
   - **Two columns, one rule.** The table refuses half a span or one that runs backwards (a CHECK). Half a span would read as an unbounded range, so all time recorded; an inverted one makes `range_agg` raise, which would leave the stack's cases waiting for good.
-- **A window with no matching line.** It holds nothing to write, so it is all in the memory, but only if the stack was logging at all: a stopped stack or log shipper also matches nothing. So the tick asks Loki for one count of every line the stack's stream selector names (the `{…}` its LogQL starts with), over the window, bounded by a 10-second timeout.
-  - **A count above zero:** the window is claimed.
-  - **Zero, or no answer:** the window claims nothing.
-  - **Both kinds of tick:** this holds for a quiet tick (fewer lines than `watcher_min_log_lines`) and for a stack whose minimum is 0, which on `main` claimed every empty window, a dead pipeline's included.
-  - **A quiet window with a few matching lines** claims nothing. Its lines are written to the memory only once the window fills, so claiming it would read them as silence.
-  - **What quiet stacks get.** A fix that silences its stack is confirmed once its window has passed in time the stack was seen logging. A stack whose pipeline is down records nothing, and its cases end `inconclusive` at eight days.
+- **A window with no matching line.** It holds nothing to write, so it is all in the memory, but it is silence only where a service was seen logging in it: a stopped service or log shipper also matches nothing. The first design (one count of every line over the whole window) failed review: a single line, a startup line before a hang included, claimed a window that quiet ticks grow to the six-hour look-back; a line in the unclaimed margin vouched for the claimed span; the self stack read alive on the watcher's own lines; a sibling service kept a dead one's stack alive. So:
+  - **One stepped count per service.** The tick asks Loki one `query_range`, `sum by (container_name) (count_over_time(<selector> <exclusions> [300s]))`, stepped at the ends of the five-minute buckets that fit whole in the time it may claim (from the span's start to its end, two minutes before the clock), with a 10-second timeout for the whole call. The buckets end on whole multiples of five minutes since the epoch, so a Loki that aligns a query to its step answers at the same times, and a point at any other time is not read.
+  - **The exclusions.** The count leaves out the watcher's own events and the log-query route's lines (`LOGQL_OWN_EVENTS_EXCLUSION`, `LOGQL_LOG_QUERY_EXCLUSION`), as every watcher query does: the selector is cut off the stack's LogQL before its own filters.
+  - **The claim.** Each service claims the newest run of consecutive buckets that each hold one of its lines, on its own row of `watcher_live_spans` (run, service, span; the stack is the run's). A service that died after its last line is claimed for less than a bucket past it; one line vouches for its own bucket only, and every tick's buckets fall on the same grid, so however often quiet ticks read a grown window again, a lone line claims five minutes, under the shortest window (15 minutes).
+  - **Zero, or no answer:** nothing is claimed.
+  - **Whose silence it is.** The sweep counts a service's live time only for a case whose lines came from it: the services its signature rows name (`log_signatures.services`, kept since the table began), every one of which must have been seen logging (an intersection, as a line from either may be the fault). A case whose rows name none, or whose list is full and may have dropped some, counts recorded windows only.
+  - **Both kinds of tick:** this holds for a quiet tick (fewer lines than `watcher_min_log_lines`) and for a stack whose minimum is 0, which on `main` claimed every empty window, a dead pipeline's included. A stack with clustering off claims nothing, as its sightings are never recorded.
+  - **A quiet window with a few matching lines** claims nothing and asks nothing. Its lines are written to the memory only once the window fills, so claiming it would read them as silence.
+  - **What quiet stacks get.** A fix that silences its stack is confirmed once its window has passed in time its service was seen logging. A service that stopped, or whose shipper did, records nothing, and its cases end `inconclusive` at eight days.
 - **A case's window passes in recorded time.** The sweep reads each stack's spans once per sweep, merged by the database (`range_agg`), from the earliest deploy among its cases with a signature. For each case it measures how much of the time since the deploy they cover. The plan is ready when that recorded time reaches the window; until then it is too early.
 - **A bound on waiting.** A case whose window is not recorded eight days after its deploy (the longest window and a day, `UNOBSERVED_AFTER`) is `inconclusive`. So a stack whose watcher stopped neither holds its cases pending for good nor lets them read healed. A sighting since the deploy is `not_healed` whatever was recorded.
 - **Evidence.** The verdict carries `observed_s` beside `elapsed_s`, and the ticket comment says how many minutes were recorded.
@@ -73,6 +76,11 @@ Recorded time is at most the time since the deploy, so a window passes no sooner
 
 - **Late lines and clock skew.** A line stamped before a tick's clock but taken in by Loki after the tick read its window is never read: the next window starts where this one ended. That is the same for a shipper's batching delay and for a log source whose clock runs ahead of the orchestrator's. Each costs about the delay ÷ the interval of a tick's time as false silence.
 - **The margin.** So a span ends two minutes before the tick's clock (`_RECORDED_MARGIN`). Those two minutes of each window are never claimed, about 3 % of an hourly tick's time, which the eight-day bound has room for. A delay or a skew longer than that still reads as silence, as on `main`.
+- **A window with matching lines is recorded for every service.** If the case's service died while another service's errors filled the window, its silence there reads as observed, as on `main`. Scoping it would take a per-service count on busy windows too, a second Loki query per tick.
+- **A fault the LogQL stops matching.** A fix that also changes the log format (`level=error msg=…` where the stack's filter reads `ERROR`) leaves every window quiet while the service keeps logging the fault, and the case reads `healed`. Any watcher that reads text has this limit; `main` too.
+- **Logging is not working.** A service hung behind a lock that still logs heartbeats is live to the count.
+- **A renamed service** (its container's name changed by the deploy) is never seen logging under the case's names, so its case ends `inconclusive`.
+- **A stack with no `container_name` label** reads every line as the service `?`, in signatures and in the count alike, so its live time is the whole stack's, siblings included. Scoping it would need the label such a stack does carry, a setting per stack.
 
 ## 2. #838: the rate counts episodes, not lines
 
@@ -375,7 +383,7 @@ One pull request per issue, in the order above, each on its own branch. This spe
 
 | # | Issue | Changes | Migration | Setting |
 |---|---|---|---|---|
-| 1 | #841 | a tick's recorded span; the sweep's recorded time and its bound on waiting; this spec | `watcher_runs.recorded_from`, `recorded_to` and an index | none |
+| 1 | #841 | a tick's recorded span and per-service live time; the sweep's recorded time and its bound on waiting; this spec | `watcher_runs.recorded_from`, `recorded_to` and an index; `watcher_live_spans` | none |
 | 2 | #838 | `_prior_rate`, the verdict evidence, fixture rewrites | none | none |
 | 3 | #835 | the case's line today in the sweep, the move and the dedupe; a samples read | none | none |
 | 4 | #833 | the pod rule; similar lines in the sweep | `log_signatures.outline` and its index | none |
@@ -389,6 +397,8 @@ Migration numbers are taken at merge time, the next free one on `main`. Nothing 
    - The plan on recorded time, clamped to the clock, and the bound on waiting at its edge.
    - The spans measured once however they overlap, and only inside the bounds.
    - What a tick records: a window, none for a quiet tick, clustering off or a failed write, and from the oldest line Loki returned at the line cap, noise included.
+   - What an empty window claims, through real ticks against a Loki that holds lines: each service's newest run of buckets; nothing for a dead pipeline, a line in the margin, the watcher's own lines, clustering off or no selector; one line vouching for a bucket at most, however often the window is read again.
+   - Whose silence it is: a case's live time from its own services only, every one of them (a sibling's logging, a second service dead, services unknown).
    - #841's reproduction end to end (too early, then `not_healed`), and a stopped watcher (`inconclusive` at eight days).
    - The property over generated cases.
 2. **#838.**

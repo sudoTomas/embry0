@@ -14,6 +14,7 @@ Pure arithmetic and a sweep on fakes; the database half is
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -335,40 +336,221 @@ def test_the_stream_selector_is_the_query_s_leading_braces(logql: str, selector:
     assert _liveness().stream_selector(logql) == selector
 
 
-@pytest.mark.parametrize(
-    ("answer", "lines"),
-    [
-        (httpx.Response(200, json={"data": {"result": [{"metric": {}, "value": [0, "17"]}]}}), 17),
-        (httpx.Response(200, json={"data": {"result": []}}), 0),
-        (httpx.Response(500, text="boom"), None),
-        (httpx.Response(200, text="not json"), None),
-    ],
-)
-async def test_lines_logged_is_a_count_or_none_never_a_made_up_zero(answer: httpx.Response, lines: int | None) -> None:
+def _bucketed() -> Any:
     live = _liveness()
+    assert hasattr(live, "services_logged"), (
+        "the liveness count is one total over the window: one line claims all of it"
+    )
+    return live
+
+
+def _scoped() -> Any:
+    assert hasattr(confirm_sweep, "observed_spans"), "any service's logging counts as every case's silence"
+    return confirm_sweep
+
+
+def _matrix(*series: tuple[dict[str, str], list[tuple[datetime, str]]]) -> httpx.Response:
+    result = [
+        {"metric": metric, "values": [[at.timestamp(), value] for at, value in values]} for metric, values in series
+    ]
+    return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": result}})
+
+
+def test_buckets_fit_whole_in_the_span_and_end_on_whole_steps() -> None:
+    """A Loki that aligns a query's steps to its step width answers at the same times; no bucket reaches outside
+    the span it may vouch for."""
+    live = _bucketed()
+    start, end = NOW - timedelta(minutes=58, seconds=30), NOW - timedelta(minutes=2, seconds=13)
+    ends = live.bucket_ends(start, end)
+    assert ends[0] == NOW - timedelta(minutes=5), f"the newest bucket does not end on the last whole step: {ends[0]}"
+    assert ends[-1] - live.LIVENESS_STEP >= start, f"the oldest bucket starts before the span: {ends[-1]}"
+    assert ends == sorted(ends, reverse=True) and len(ends) == 10, ends
+    assert all(int(at.timestamp()) % 300 == 0 for at in ends), ends
+    assert live.bucket_ends(NOW - timedelta(minutes=4), NOW) == [], "a span shorter than a bucket has a bucket"
+    assert len(live.bucket_ends(NOW - timedelta(days=3), NOW)) == live.MAX_BUCKETS, "the buckets are not bounded"
+
+
+def test_a_claim_is_the_newest_run_of_buckets_that_each_hold_a_line() -> None:
+    live = _bucketed()
+    ends = [NOW - k * 5 * timedelta(minutes=1) for k in range(8)]  # newest first
+    assert live.newest_run({ends[2], ends[3], ends[5], ends[6], ends[7]}, ends) == (
+        ends[3] - live.LIVENESS_STEP,
+        ends[2],
+    )
+    assert live.newest_run({ends[0]}, ends) == (ends[0] - live.LIVENESS_STEP, ends[0])
+    assert live.newest_run(set(), ends) is None
+
+
+def test_the_count_leaves_out_the_watcher_s_own_lines_and_counts_per_service() -> None:
+    from embry0.services.watcher_recursion import LOGQL_LOG_QUERY_EXCLUSION, LOGQL_OWN_EVENTS_EXCLUSION
+
+    query = _bucketed().count_query('{compose_project="x"}')
+    assert query == (
+        f'sum by (container_name) (count_over_time({{compose_project="x"}} {LOGQL_OWN_EVENTS_EXCLUSION} '
+        f"{LOGQL_LOG_QUERY_EXCLUSION} [300s]))"
+    ), query
+
+
+async def test_each_service_claims_the_newest_run_of_buckets_it_logged_in() -> None:
+    live = _bucketed()
+    start, end = NOW - HOUR, NOW
+    ends = live.bucket_ends(start, end)
     asked: list[httpx.Request] = []
+    answer = _matrix(
+        ({"container_name": "orders"}, [(at, "3") for at in ends[:4]] + [(ends[6], "1")]),
+        ({"container_name": "postgres"}, [(ends[1], "2"), (ends[2], "0"), (ends[3], "NaN")]),
+        ({}, [(ends[0], "1"), (ends[0] - timedelta(seconds=30), "9")]),
+        ({"container_name": "off-grid"}, [(ends[2] + timedelta(seconds=90), "4")]),  # a point off the grid is not read
+        ({"container_name": "not-a-count"}, [(ends[0], "NaN"), (ends[1], "+Inf"), (ends[2], "-1")]),
+    )
 
     def respond(request: httpx.Request) -> httpx.Response:
         asked.append(request)
         return answer
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    got = await live.lines_logged("http://loki.test", '{app="a"}', NOW - timedelta(minutes=30), NOW, http_client=client)
-    assert got == lines
+    claims = await live.services_logged("http://loki.test/", '{compose_project="x"}', start, end, http_client=client)
+    assert claims == {
+        "orders": (ends[3] - live.LIVENESS_STEP, ends[0]),
+        "postgres": (ends[1] - live.LIVENESS_STEP, ends[1]),
+        "?": (ends[0] - live.LIVENESS_STEP, ends[0]),
+    }, claims
     [request] = asked
-    assert request.url.path == "/loki/api/v1/query"
-    assert request.url.params["query"] == 'sum(count_over_time({app="a"}[1800s]))'
-    assert request.url.params["time"] == str(int(NOW.timestamp() * 1e9))
+    assert request.url.path == "/loki/api/v1/query_range", request.url
+    params = request.url.params
+    assert params["query"] == live.count_query('{compose_project="x"}'), params
+    assert (params["start"], params["end"], params["step"]) == (
+        str(int(ends[-1].timestamp()) * 10**9),
+        str(int(ends[0].timestamp()) * 10**9),
+        "300",
+    ), params
 
 
-async def test_lines_logged_gives_up_after_its_timeout() -> None:
-    live = _liveness()
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(500, text="boom"),
+        httpx.Response(206, json={"status": "success", "data": {"resultType": "matrix", "result": []}}),
+        httpx.Response(200, text="not json"),
+        httpx.Response(
+            200,
+            json={
+                "status": "error",
+                "error": "too many outstanding requests",
+                "data": {"resultType": "matrix", "result": [{"metric": {}, "values": [[NOW.timestamp() - 300, "5"]]}]},
+            },
+        ),
+        httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": []}}),
+        httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": [{"values": []}]}}),
+        httpx.Response(200, json=[1, 2]),
+    ],
+    ids=["500", "206", "not-json", "status-error", "vector", "no-metric", "array"],
+)
+async def test_an_answer_loki_cannot_stand_behind_is_none_never_nothing_logged(answer: httpx.Response) -> None:
+    live = _bucketed()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer))
+    assert await live.services_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client) is None
+
+
+async def test_no_line_anywhere_is_no_claim() -> None:
+    live = _bucketed()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: _matrix()))
+    assert await live.services_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client) == {}
+
+
+async def test_the_count_gives_up_after_its_timeout_however_slowly_loki_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client's timeout applies to each phase of a request; a Loki that trickles its answer could pass each.
+    The whole call is bounded."""
+    import asyncio
+
+    live = _bucketed()
+    monkeypatch.setattr(live, "LIVENESS_TIMEOUT_SECONDS", 0.05)
     seen: list[Any] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         seen.append(request.extensions.get("timeout"))
-        raise httpx.ReadTimeout("slow", request=request)
+        await asyncio.sleep(5)
+        return _matrix()
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    assert await live.lines_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client) is None
-    assert seen and all(value == live.LIVENESS_TIMEOUT_SECONDS for value in seen[0].values()), seen
+    started = asyncio.get_running_loop().time()
+    assert await live.services_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client) is None
+    assert asyncio.get_running_loop().time() - started < 2, "the count waited past its timeout"
+    assert seen and all(value == 0.05 for value in seen[0].values()), seen
+
+
+# ---- whose silence the live time is ------------------------------------------------
+
+
+def _recorded_time(windows: list[Any], live: dict[str, list[Any]]) -> Any:
+    from embry0.storage.repositories import watcher_runs
+
+    recorded = getattr(watcher_runs, "RecordedTime", None)
+    assert recorded is not None, "recorded time cannot tell a window's lines from a service seen logging"
+    return recorded(windows=windows, live=live)
+
+
+def test_live_time_counts_only_where_every_service_of_the_case_was_seen_logging() -> None:
+    a, b, c, d = (NOW - k * HOUR for k in (4, 3, 2, 1))
+    recorded = _recorded_time([(a, b)], {"orders": [(b, d)], "worker": [(c, NOW)], "postgres": [(a, NOW)]})
+    spans = _scoped().observed_spans
+    assert sorted(spans(recorded, ["orders"])) == [(a, b), (b, d)]
+    assert sorted(spans(recorded, ["orders", "worker"])) == [(a, b), (c, d)], "one service's logging vouched for both"
+    assert spans(recorded, None) == [(a, b)], "a case whose services are unknown counted another service's logging"
+    assert spans(recorded, ["gone"]) == [(a, b)], "a service never seen logging was counted"
+
+
+def test_a_case_s_services_are_unknown_when_a_list_may_have_dropped_some() -> None:
+    from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES
+
+    services = _scoped().case_services
+    assert services([SimpleNamespace(services=["b", "a"]), SimpleNamespace(services=["a", "c"])]) == ["a", "b", "c"]
+    assert services([SimpleNamespace(services=[])]) is None
+    assert services([]) is None
+    full = [f"s{n}" for n in range(MAX_STORED_SERVICES)]
+    assert services([SimpleNamespace(services=["a"]), SimpleNamespace(services=full)]) is None
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_counts_live_time_for_the_services_the_case_s_lines_came_from() -> None:
+    """The case's line came from ``backend``. Postgres logging all along says nothing about it; backend logging does."""
+    case = _case()  # deployed twenty minutes ago; the line's window is fifteen
+    sibling = _recorded_time([], {"postgres": [(NOW - HOUR, NOW)]})
+    sweep, service, _ = _sweep([case], sibling)
+    await sweep.run_once()
+    assert service.verdicts == [], f"another service's logging vouched for the case's: {service.verdicts}"
+    own = _recorded_time([], {"backend": [(NOW - HOUR, NOW)]})
+    sweep, service, _ = _sweep([case], own)
+    await sweep.run_once()
+    assert service.verdicts == [Verdict.HEALED], service.verdicts
+
+
+@pytest.mark.asyncio
+async def test_a_moved_case_needs_the_services_of_its_earlier_signature_seen_logging_too() -> None:
+    """The case moved from sig0 (worker's line) to sig1 (orders'). Orders logging alone does not observe worker."""
+    case = _case(rekeyed_from=["sig0"])
+    rows = {"sig1": _row(), "sig0": replace(_row(), signature_id="sig0", services=["worker"])}
+    for live, want in (
+        ({"backend": [(NOW - HOUR, NOW)]}, []),
+        ({"backend": [(NOW - HOUR, NOW)], "worker": [(NOW - HOUR, NOW)]}, [Verdict.HEALED]),
+    ):
+        sweep, service, _ = _sweep([case], _recorded_time([], live))
+
+        async def _get(signature_id: str, **_k: Any) -> SignatureRow:
+            return rows[signature_id]
+
+        sweep._signatures = SimpleNamespace(get=_get)
+        await sweep.run_once()
+        assert service.verdicts == want, f"live time of {sorted(live)}: {service.verdicts}"
+
+
+async def test_a_tick_claims_at_most_its_cap_of_services_the_first_by_name() -> None:
+    live = _bucketed()
+    ends = live.bucket_ends(NOW - HOUR, NOW)
+    names = [f"svc-{n:03d}" for n in range(live.MAX_LIVE_SERVICES + 6)]
+    answer = _matrix(*(({"container_name": name}, [(ends[0], "1")]) for name in reversed(names)))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer))
+    claims = await live.services_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client)
+    assert sorted(claims) == names[: live.MAX_LIVE_SERVICES], sorted(claims)[-3:]
