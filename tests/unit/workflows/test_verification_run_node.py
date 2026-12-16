@@ -535,6 +535,38 @@ async def test_a_continue_does_not_wait_after_attempts_it_only_replays(
 
 
 @pytestmark_db
+async def test_an_attempt_that_could_not_be_recorded_is_followed_after_the_backoff(
+    db_with_migrations: DatabasePool, quiet: None
+) -> None:
+    """An attempt embry0 could not record (its database failed) ran now, like one that started its run: the next
+    attempt follows it after D10's backoff, never at once."""
+    from embry0.workflows.verification_runs.engine import RunVerdict
+
+    await _job(db_with_migrations)
+    asked: list[int] = []
+    waits: list[float] = []
+
+    class FailsOnce:
+        metrics = None
+
+        async def run(self, request: Any, *, round: int, attempt: int, **_kwargs: Any) -> Any:  # noqa: A002
+            asked.append(attempt)
+            if attempt == 1:
+                raise ConnectionError("the database is down")
+            return RunVerdict(
+                run_id=request.run_id, status="passed", head_sha=HEAD, round=round, attempt=attempt, exit_code=0
+            )
+
+        async def sleep(self, seconds: float) -> None:
+            waits.append(seconds)
+
+    state = _state(job_settings={"verification_runs": _section(error_retries=1), "done_when": {"on_unmet": "pause"}})
+    cmd = await _run_node(state, FailsOnce())
+    assert cmd.update["current_stage"] == "verification_run_passed" and asked == [1, 2], (asked, cmd.update)
+    assert waits == [30.0], f"the attempt after one that could not be recorded waited {waits}"
+
+
+@pytestmark_db
 async def test_pause_continue_pass_decides_the_stored_list(db_with_migrations: DatabasePool, quiet: None) -> None:
     """Production's path: the stored list, as check_done_when stored it, decides the items across the pause."""
     from embry0.storage.repositories.jobs import JobsRepository
