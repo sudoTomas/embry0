@@ -748,6 +748,8 @@ class VerificationRunEngine:
             current = await self.repo.get(str(row["id"]))
             if current is None or current["status"] != STOPPING or str(row["id"]) in self._stops:
                 continue  # ended meanwhile, or this process is stopping it already
+            if self._newer_start_in_flight(current):
+                continue  # the start that asked it to stop has not answered: a refusal gives it back, live
             row = current
             kept = request_of(row)
             if kept is not None:

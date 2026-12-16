@@ -944,6 +944,47 @@ async def test_a_queue_timeout_during_a_refused_start_stops_the_run_after_all(db
     assert backend.cancelled == [a.run_id], f"A is stopped once, by its own waiter: {backend.cancelled}"
 
 
+async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The reconcile, running while job B's start is in flight, leaves job A's run alone: B's start may be refused,
+    which gives A back, live. A goes on to its own verdict."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    released = asyncio.Event()
+    backend.script(*([Running()] * 5000), Exited(0), run_id=a.run_id)
+    real_poll = backend.poll
+
+    async def poll(request: Any, handle: Any) -> Any:
+        if request.run_id == a.run_id and released.is_set():
+            backend._runs[handle.external_id].ended = backend._runs[handle.external_id].ended or Exited(0)  # noqa: SLF001
+        return await real_poll(request, handle)
+
+    backend.poll = poll  # type: ignore[method-assign]
+    hold = asyncio.Event()
+    b_asked, _b_answered = await _refused_while(engine, backend, b, hold)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await b_asked.wait()
+    taken = await engine.reconcile()
+    await asyncio.sleep(0.05)  # a stop the reconcile started would cancel A meanwhile
+    assert taken == 0 and backend.cancelled == [], (
+        f"the reconcile stopped job A's live run ({backend.cancelled}) while B's start was in flight"
+    )
+    hold.set()
+    await b_task
+    released.set()
+    a_verdict = await asyncio.wait_for(a_task, 10)
+    assert a_verdict.status == "passed", a_verdict
+
+
 async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_down(
     db_with_migrations: DatabasePool,
 ) -> None:
