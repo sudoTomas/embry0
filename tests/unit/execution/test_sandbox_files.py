@@ -138,15 +138,36 @@ def test_drop_root_sits_under_a_root_only_parent_not_tmp():
     assert not sandbox_files.DROP_ROOT.startswith("/tmp")
 
 
-def test_the_write_opens_a_fresh_file_without_following_a_link():
-    # Source invariants: a fresh drop dir + O_EXCL + O_NOFOLLOW together mean no
-    # path the agent controls is ever written through. (Behaviourally
-    # indistinguishable in a fresh root-only dir, so pinned here.)
-    assert "os.mkdir(token" in sandbox_files._WRITE, "the drop dir is made fresh, not reused"
-    assert (
-        "os.mkdir(token, 0o711, dir_fd=drop)" in sandbox_files._WRITE and "mode, dir_fd=drop)" in sandbox_files._WRITE
-    ), "below the checked drop root, the token dir and the file are reached through its descriptor, not its path"
-    assert "O_EXCL" in sandbox_files._WRITE and "O_NOFOLLOW" in sandbox_files._WRITE
+@pytest.mark.parametrize(
+    ("line", "why"),
+    [
+        (
+            "run, run_mode = open_dir(rname, os.open(top, os.O_RDONLY | os.O_DIRECTORY), run_path)",
+            "/run is opened through a descriptor on /, not by its path",
+        ),
+        (
+            "drop = own_dir(base, own_dir(pname, run, 0o755, parent), 0o711, drop_root)",
+            "/run/embry0 is opened through /run's checked descriptor, and the drop root through /run/embry0's",
+        ),
+        ("    os.mkdir(token, 0o711, dir_fd=drop)", "the token dir is made fresh, through the drop root's descriptor"),
+        (
+            "fd = os.open(os.path.join(token, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, "
+            "dir_fd=drop)",
+            "the file is made new (O_EXCL), following no link (O_NOFOLLOW), through the drop root's descriptor",
+        ),
+    ],
+    ids=["run", "parent and drop root", "token dir", "file"],
+)
+def test_the_write_reaches_each_step_through_the_one_before(line, why):
+    # Source invariants. A race could tell each of these apart, a unit test
+    # cannot: opening the same directory by path, or the file without
+    # O_NOFOLLOW (O_EXCL already refuses a link there), behaves the same in a
+    # quiet tree. So each line is pinned whole; a substring like "O_NOFOLLOW"
+    # would be found in the directory checks as well.
+    assert line in sandbox_files._WRITE, why
+
+
+def test_the_write_never_chowns():
     assert "os.fchown" not in sandbox_files._WRITE, "no chown: the file stays root-owned and reader-readable"
 
 
@@ -202,9 +223,12 @@ def _run_write(drop_root: Path, name: str, mode: str, data: bytes, *, umask: int
 
 
 def _drop_root(tmp_path: Path) -> Path:
-    """``<tmp>/run/embry0/drop``, laid out as ``DROP_ROOT`` is: ``run`` exists, the script makes the rest."""
-    (tmp_path / "run").mkdir()
-    return tmp_path / "run" / "embry0" / "drop"
+    """``<tmp>/run/embry0/drop``, laid out as ``DROP_ROOT`` is: ``run`` exists, writable by its owner only, and the
+    script makes the rest."""
+    run = tmp_path / "run"
+    run.mkdir()
+    run.chmod(0o755)
+    return run / "embry0" / "drop"
 
 
 def _someone_elses(*dirs: Path) -> str:
@@ -239,9 +263,9 @@ def test_write_script_makes_the_same_modes_whatever_the_umask(tmp_path, umask):
     """#836: the script runs with whatever umask ``docker exec`` hands it. Under a strict one the drop dir was made
     0700, and ``/run/embry0``, when the script made it, too: a reader other than root could not reach its file.
     Every directory the script makes, and the file, has the script's own mode."""
-    run = tmp_path / "run"
-    run.mkdir()
-    res = _run_write(run / "embry0" / "drop", "areas.yml", "600", b"hello", umask=umask)
+    drop = _drop_root(tmp_path)
+    run = drop.parent.parent
+    res = _run_write(drop, "areas.yml", "600", b"hello", umask=umask)
     assert res.returncode == 0, res.stderr
     staged = Path(res.stdout.decode())
     made = [run / "embry0", run / "embry0" / "drop", staged.parent]
@@ -255,7 +279,30 @@ def test_write_script_makes_the_same_modes_whatever_the_umask(tmp_path, umask):
 def test_write_script_will_not_reuse_a_drop_dir(tmp_path):
     drop = _drop_root(tmp_path)
     (drop / "tok0").mkdir(parents=True)  # pre-made: the fresh os.mkdir must refuse
-    assert _run_write(drop, "f", "600", b"x").returncode != 0
+    res = _run_write(drop, "f", "600", b"x")
+    assert res.returncode == 3, f"a token dir that was already there: exit {res.returncode}, {res.stderr!r}"
+    assert f"embry0-write-refused: {drop / 'tok0'} already exists" in res.stderr.decode()
+    assert list((drop / "tok0").iterdir()) == [], "nothing was written in it"
+
+
+@pytest.mark.parametrize(
+    ("run_mode", "refused"),
+    [(0o777, True), (0o757, True), (0o775, True), (0o1777, False), (0o1775, False), (0o755, False)],
+    ids=["writable by all", "by others", "by its group", "sticky", "sticky, by its group", "by its owner only"],
+)
+def test_write_script_refuses_a_run_others_can_write_unless_it_is_sticky(tmp_path, run_mode, refused):
+    """Only ``/run``'s owner may add or move entries there; in a sticky ``/run`` others may move only their own.
+    Otherwise the write is refused before anything is made under it."""
+    drop = _drop_root(tmp_path)
+    run = drop.parent.parent
+    run.chmod(run_mode)
+    res = _run_write(drop, "f", "644", b"x")
+    if refused:
+        assert res.returncode == 3, f"/run at {run_mode:04o}: exit {res.returncode}, {res.stderr!r}"
+        assert f"embry0-write-refused: {run} is writable by others and not sticky" in res.stderr.decode()
+        assert list(run.iterdir()) == [], "nothing was made under it"
+    else:
+        assert res.returncode == 0, f"/run at {run_mode:04o}: {res.stderr!r}"
 
 
 @pytest.mark.parametrize("before", [0o700, 0o777], ids=["narrower", "wider"])
@@ -293,14 +340,18 @@ def _plant(at: Path, what: str, elsewhere: Path) -> None:
 
 
 @pytest.mark.parametrize("what", ["link", "file"])
-@pytest.mark.parametrize("where", ["parent", "drop root"])
+@pytest.mark.parametrize("where", ["run", "parent", "drop root"])
 def test_write_script_refuses_a_drop_root_or_parent_that_is_not_a_directory(tmp_path, where, what):
-    """A link at ``/run/embry0`` or at the drop root, or anything else not a directory, is refused before anything
-    is written, and a link's target is left as it was."""
+    """A link at ``/run``, ``/run/embry0`` or the drop root, or anything else not a directory, is refused before
+    anything is written, and a link's target is left as it was."""
     drop = _drop_root(tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir(mode=0o700)
-    if where == "parent":
+    if where == "run":
+        drop.parent.parent.rmdir()
+        _plant(drop.parent.parent, what, elsewhere)
+        refused = drop.parent.parent
+    elif where == "parent":
         _plant(drop.parent, what, elsewhere)
         refused = drop.parent
     else:
@@ -315,20 +366,22 @@ def test_write_script_refuses_a_drop_root_or_parent_that_is_not_a_directory(tmp_
     assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o700, "the link's target keeps its mode"
 
 
-@pytest.mark.parametrize("where", ["parent", "drop root"])
+@pytest.mark.parametrize("where", ["run", "parent", "drop root"])
 def test_write_script_refuses_a_drop_root_or_parent_someone_else_owns(tmp_path, where):
-    """``/run/embry0`` and the drop root must be the writer's own (root's, in a sandbox): one someone else owns is
-    refused before anything is written or any mode is changed."""
+    """``/run``, ``/run/embry0`` and the drop root must be the writer's own (root's, in a sandbox): one someone else
+    owns is refused before anything is written or any mode is changed."""
     drop = _drop_root(tmp_path)
     drop.mkdir(parents=True, mode=0o700)
     drop.parent.chmod(0o700)
-    refused = drop.parent if where == "parent" else drop
+    refused = {"run": drop.parent.parent, "parent": drop.parent, "drop root": drop}[where]
     res = _run_write(drop, "f", "644", b"x", prelude=_someone_elses(refused))
     assert res.returncode == 3, f"{where} owned by someone else: exit {res.returncode}, {res.stderr!r}"
     assert f"embry0-write-refused: {refused} is not the writer's own" in res.stderr.decode()
     assert list(drop.iterdir()) == [], "nothing was written in the drop root"
-    modes = {d.name: oct(stat.S_IMODE(d.stat().st_mode)) for d in (drop.parent, drop)}
-    assert modes[refused.name] == "0o700", f"the refused directory's mode was changed: {modes}"
+    modes = {d.name: oct(stat.S_IMODE(d.stat().st_mode)) for d in (drop.parent.parent, drop.parent, drop)}
+    # Only a directory checked before the refusal has its mode set; the refused one and those after it keep theirs.
+    parent_after = "0o755" if where == "drop root" else "0o700"
+    assert modes == {"run": "0o755", "embry0": parent_after, "drop": "0o700"}, f"modes after the refusal: {modes}"
 
 
 def test_the_ownership_check_reports_only_the_directories_it_is_given(tmp_path):
