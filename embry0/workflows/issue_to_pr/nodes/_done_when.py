@@ -113,7 +113,7 @@ async def check_done_when(
     def decide(stored: dict[str, Any] | None) -> dict[str, Any] | None:
         # The run's report on the list as it is stored now, by each item's words (#830): a person's edit made while
         # the run worked is kept, and the items the run did not work to are unmet, for the next run.
-        checked = apply_report(stored, done_when, ran)
+        checked = apply_report(stored, done_when, ran, verified=verified)
         report = (checked or {}).get("report") or {}
         if report.get("unmet") and retries >= allowed and unmet_action(state) == "review":
             # The report says the change went on with these items unmet (#182):

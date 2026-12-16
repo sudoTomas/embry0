@@ -469,8 +469,11 @@ def apply_verdict(done_when: Any, *, passed: bool, evidence: str, keep_pending: 
 NOT_CHECKED_EVIDENCE = "not checked: the list changed while this run ran"
 
 
-def _wording(item: Mapping[str, Any]) -> tuple[str, str]:
-    return str(item.get("done") or ""), str(item.get("shown_by") or "")
+def _wording(item: Mapping[str, Any], *, verified: bool = False) -> tuple[str, str, bool]:
+    """What makes ``item`` the one a run worked to: its condition, how it is shown and, while the job's verification
+    runs are on, whether the run checks it: an item a person handed to the run, or took back from it, asks the coding
+    run for something else (spec 2026-12-10, 9.3)."""
+    return str(item.get("done") or ""), str(item.get("shown_by") or ""), verified and checked_by_run(item)
 
 
 #: The keys of a report that list item ids besides ``unmet``, re-keyed by :func:`apply_report` like its entries.
@@ -478,7 +481,9 @@ def _wording(item: Mapping[str, Any]) -> tuple[str, str]:
 ID_LIST_REPORT_KEYS: tuple[str, ...] = ("pending_verification",)
 
 
-def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict[str, Any] | None:
+def apply_report(
+    stored: Any, worked_to: Any, report: Mapping[str, Any], *, verified: bool = False
+) -> dict[str, Any] | None:
     """A run's ``report`` on ``worked_to``, the list it read when it started, applied to ``stored``, the job's list as
     it is stored when the run ends (#830).
 
@@ -508,6 +513,12 @@ def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict
     re-keyed the same way and keeps only the items the run worked to: an id
     a new condition took over must not inherit a verdict meant for the old
     one. With no stored list, ``worked_to``'s.
+
+    With ``verified`` (the job's verification runs are on, spec 2026-12-10,
+    9.3), whether the verification run checks an item is part of its words,
+    and an item with no counterpart that the verification run checks is
+    pending for it with :data:`PENDING_EVIDENCE`, not unmet: the verification
+    run decides it, as it decides those the run left pending.
     """
     listed = as_list(stored) or as_list(worked_to)
     if listed is None:
@@ -519,22 +530,26 @@ def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict
         if isinstance(e, Mapping)
     }
     # The ids the run reported on, by the words of the item each named, in the order the run's list held them.
-    by_words: dict[tuple[str, str], list[str]] = {}
+    by_words: dict[tuple[str, str, bool], list[str]] = {}
     for item in items_of(worked_to):
         if str(item["id"]) in said:
-            by_words.setdefault(_wording(item), []).append(str(item["id"]))
+            by_words.setdefault(_wording(item, verified=verified), []).append(str(item["id"]))
     run_unmet = {str(u) for u in report.get("unmet") or ()}
     entries: list[dict[str, Any]] = []
     unmet: list[str] = []
     rekeyed: dict[str, str] = {}
+    added_pending: list[str] = []
     for item in items_of(listed):
-        ran = by_words.get(_wording(item)) or []
+        ran = by_words.get(_wording(item, verified=verified)) or []
         if ran:
             ran_id = ran.pop(0)
             rekeyed[ran_id] = item["id"]
             entries.append({**said[ran_id], "id": item["id"]})
             if ran_id in run_unmet:
                 unmet.append(item["id"])
+        elif verified and checked_by_run(item):
+            entries.append({"id": item["id"], "met": False, "evidence": PENDING_EVIDENCE})
+            added_pending.append(item["id"])
         else:
             entries.append({"id": item["id"], "met": False, "evidence": NOT_CHECKED_EVIDENCE})
             unmet.append(item["id"])
@@ -542,6 +557,8 @@ def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict
     for key in ID_LIST_REPORT_KEYS:
         if isinstance(report.get(key), list):
             applied[key] = [rekeyed[str(i)] for i in report[key] if str(i) in rekeyed]
+    if added_pending:
+        applied["pending_verification"] = [*(applied.get("pending_verification") or []), *added_pending]
     return {**listed, "report": applied}
 
 
