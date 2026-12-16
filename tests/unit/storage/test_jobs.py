@@ -660,14 +660,28 @@ async def test_recent_per_repo_answers_each_repository_s_newest_audits_newest_fi
     await job("acme/web", 11, "failed", dispatched_by="embry0:proposals", **audit)  # a finding's fix job
     newest = await job("acme/web", 10, "failed", error_code="ERR_AGENT_PROCESS_FAILED", **audit)
     other = await job("acme/api", 5, "failed", **audit)
+    # Matched as newest_per_repo matches: plan_route rewrote the template, but the schedule dispatched it; or the
+    # context auditor led a copy of the template under another name.
+    rerouted = await job(
+        "acme/ops", 8, "failed", pipeline_template="code-default", dispatched_by="embry0:context-audit"
+    )
+    copied = await job("acme/ops", 6, "failed", pipeline_template="audit-copy")
+    await db.execute("UPDATE jobs SET leader_agent = 'context-auditor' WHERE job_id = $1", copied)
+    await job("acme/ops", 4, "failed", pipeline_template="code-default")  # neither: another job of the repository
 
     recent = await jobs_repo.recent_per_repo(
-        ["acme/web", "acme/api", "acme/none"],
+        ["acme/web", "acme/api", "acme/ops", "acme/none"],
         limit=3,
         pipeline_template="context-audit",
+        dispatched_by="embry0:context-audit",
+        leader_agent="context-auditor",
         exclude_dispatched_by=("embry0:proposals",),
     )
-    assert set(recent) == {"acme/web", "acme/api"}, "a repository with no such job is absent"
+    assert [r["job_id"] for r in recent["acme/ops"]] == [copied, rerouted], (
+        "a job the schedule dispatched, and one the context auditor led, count whatever their template; another "
+        "job of the repository does not"
+    )
+    assert set(recent) == {"acme/web", "acme/api", "acme/ops"}, "a repository with no such job is absent"
     web = recent["acme/web"]
     assert [r["job_id"] for r in web] == [newest, middle, forced], (
         "newest first, at most the limit, without the gate's refusal, another template or the excluded actor"

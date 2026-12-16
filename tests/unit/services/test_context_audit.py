@@ -207,6 +207,7 @@ class FakeJobs:
         leader_agent: str | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         self.recent_reads = [*getattr(self, "recent_reads", []), sorted(repos)]
+        self.recent_excluded = [*getattr(self, "recent_excluded", []), sorted(exclude_dispatched_by)]
         out: dict[str, list[dict[str, Any]]] = {}
         for repo in repos:
             mine = [

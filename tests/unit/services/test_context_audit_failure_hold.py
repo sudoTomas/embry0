@@ -32,7 +32,7 @@ from embry0.services.context_audit import (
     Attempt,
     due_reason,
 )
-from tests.unit.services.test_context_audit import FP, HEAD, T0, World, ctx, org, reg
+from tests.unit.services.test_context_audit import FIX_BY, FP, HEAD, T0, World, ctx, org, reg
 from tests.unit.services.test_context_audit_settings import Audits, Documents, _blobs
 
 #: What a held repository reads, named here so a tree without it fails each test on its own assertion.
@@ -129,9 +129,9 @@ WAITS = [
     ("infra: the sandbox image", "ERR_SANDBOX_IMAGE_STALE", (6, 12, 24)),
     ("agent: its turn cap", TURNS, (168, 168, 168)),
     ("agent: the CLI's catch-all, where an overload lands", "ERR_AGENT_PROCESS_FAILED", (6, 12, 24)),
-    ("agent: its time", "ERR_AGENT_TIMEOUT", (6, 12, 24)),
+    ("agent: its time limit, which a hung run reaches too", "ERR_AGENT_TIMEOUT", (6, 12, 24)),
     ("budget: its own hard cap", "ERR_BUDGET_OVERRUN", (168, 168, 168)),
-    ("budget: a call the day or month cap refused", "ERR_BUDGET_CALL_REFUSED", (6, 12, 24)),
+    ("budget: a call a metering proxy refused, usually for the job's own cap", "ERR_BUDGET_CALL_REFUSED", (6, 12, 24)),
     ("config: a provider's quota", "ERR_PROVIDER_QUOTA_EXHAUSTED", (6, 12, 24)),
     ("config: credentials", "ERR_AUTH_REJECTED", (6, 12, 24)),
     ("verification, which an audit cannot reach", "ERR_MAX_RETRIES", (6, 12, 24)),
@@ -168,6 +168,56 @@ def test_the_doubling_stops_at_the_interval() -> None:
     assert _due(_in_a_row(failed(24 * 7), 6), EDITED, days=7, failure_retry_hours=6.0) == CHANGED
     many = _in_a_row(failed(24 * 7), 10_000)
     assert _due(many, EDITED, days=7, failure_retry_hours=6.0) == CHANGED, "a long streak never waits past days"
+
+
+@pytest.mark.parametrize(
+    ("days", "by_hand", "cap_hours"),
+    [(7, False, 24 * 7), (1, False, 24), (None, True, 24 * 365)],
+    ids=["days 7", "days 1", "schedule off, by hand: a year"],
+)
+@pytest.mark.parametrize(("retry_hours", "failures"), [(8760.0, 32), (11.2, 32), (24.0, 31), (6.0, 25), (6.0, 12)])
+def test_a_long_streak_with_a_long_wait_is_capped_and_never_overflows(
+    days: int | None, by_hand: bool, cap_hours: int, retry_hours: float, failures: int
+) -> None:
+    """The doubled wait is capped in hours before a timedelta is built: 8760 h doubled 31 times is past what one, or a
+    start plus one, can hold, and the OverflowError stopped the whole organization's schedule. With the schedule off a
+    run by hand waits at most a year, the longest interval."""
+    rule: dict[str, Any] = {"days": days, "failure_retry_hours": retry_hours, "by_hand": by_hand}
+    reasons = []
+    for hours in (cap_hours - 0.01, cap_hours):
+        try:
+            reasons.append(_due(_in_a_row(failed(hours), failures), EDITED, **rule))
+        except OverflowError as exc:
+            pytest.fail(f"{failures} failures in a row at {retry_hours} h, days {days}: {exc!r}")
+    assert reasons == [HELD, CHANGED], f"held just before {cap_hours} h and due at it: {reasons}"
+    attempt = _in_a_row(failed(1), failures)
+    held_until = getattr(attempt, "held_until", None)
+    if held_until is not None:
+        expected = attempt.started_at + timedelta(hours=cap_hours)
+        assert held_until(days=days, failure_retry_hours=retry_hours) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_repository_with_a_long_failing_streak_does_not_stop_its_organization_s_schedule() -> None:
+    """32 failed audits in a row at failure_retry_hours 8760 raised OverflowError out of the survey: no repository of
+    the organization was audited again, its read answered 500, and a forced run could not clear it."""
+    docs = Documents({"deployment": {"failure_retry_hours": 8760}})
+    world = Audits(docs, "acme/web", "acme/api")
+    world.forge.put("acme/web", "2" * 40, _blobs("CLAUDE.md", "AGENTS.md"))
+    world.forge.put("acme/api", HEAD, _blobs("CLAUDE.md"))
+    for n in range(32):
+        world.jobs.add("acme/web", "failed", T0 - timedelta(hours=32 - n), context_fingerprint="0" * 64)
+        world.jobs.rows[-1]["error_code"] = UPSTREAM
+    started = await world.loop.tick()
+    assert started == ["acme/api"], f"the organization's other repository is not started: {started}"
+    survey = await world.loop.survey(org("acme"))
+    web = next(s for s in survey.repos if s.context.repo == "acme/web")
+    newest_start = T0 - timedelta(hours=1)
+    assert (web.reason, getattr(web, "held_until", None)) == (HELD, newest_start + timedelta(days=7)), (
+        "held a full interval (7 days) after its newest failure, not overflowed"
+    )
+    forced = await world.loop.run(org("acme"), repo="acme/web", force=True)
+    assert [(s.repo, s.reason) for s in forced.started] == [("acme/web", FORCED)], "a forced run starts it"
 
 
 @pytest.mark.parametrize(
@@ -353,6 +403,28 @@ async def test_an_audit_that_did_its_work_starts_the_count_again() -> None:
     world.clock.now = T0 + timedelta(hours=14)
     world.forge.put("acme/web", "9" * 40, {"CLAUDE.md": "9" * 40})
     assert await world.loop.tick() == ["acme/web"], "one failure since it did its work: 6 hours, not 24"
+
+
+@pytest.mark.asyncio
+async def test_a_finding_s_fix_job_between_failed_audits_neither_breaks_nor_joins_the_count() -> None:
+    """A fix job is no audit (FIX_ACTOR): newest first [failed, a completed fix job, failed, failed] is three failures
+    in a row, so the change waits 24 hours, not the 6 a count stopped at the fix job would give."""
+    world = World(org("acme", days=7), repos=(reg("acme/web"),))
+    world.forge.put("acme/web", "2" * 40, {"CLAUDE.md": "e" * 40})
+    for hours_ago, status, by in (
+        (40, "failed", None),
+        (30, "failed", None),
+        (20, "completed", FIX_BY),
+        (10, "failed", None),
+    ):
+        world.jobs.add("acme/web", status, T0 - timedelta(hours=hours_ago), context_fingerprint="0" * 64)
+        world.jobs.rows[-1].update(error_code=UPSTREAM if status == "failed" else None, dispatched_by=by)
+    survey = await world.loop.survey(org("acme", days=7))
+    state = survey.repos[0]
+    assert (state.reason, getattr(state, "held_until", None)) == (HELD, T0 + timedelta(hours=14)), (
+        "three failures in a row wait 24 hours from the newest, ten hours ago"
+    )
+    assert world.jobs.recent_excluded == [["embry0:proposals"]], "the streak is read without the fix jobs"
 
 
 @pytest.mark.asyncio

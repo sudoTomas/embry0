@@ -132,12 +132,12 @@ class ContextAuditSettings(SectionModel):
         description=(
             "How long after a repository's newest audit started, when that audit failed, a change to the "
             "instruction files waits before it makes the repository due again: this many hours after the first "
-            "failure in a row, doubled for each one after it (6, 12, 24...), never longer than days. A failure in "
-            "a row is counted back to the newest audit that did its work, or that a person forced. An audit whose "
-            "run hit its own limits (ERR_AGENT_MAX_TURNS, ERR_BUDGET_OVERRUN) waits days instead: the same run "
-            "hits them again. 0: a change is due at once after any other failure. A run by hand reads it too, and "
-            "starts a held repository at once when it names it with force, as after raising a cap or fixing a "
-            "configuration."
+            "failure in a row, doubled for each one after it (6, 12, 24...), never longer than days (a year for a "
+            "run by hand while the schedule is off). A failure in a row is counted back to the newest audit that "
+            "did its work, or that a person forced. An audit whose run hit its own limits (ERR_AGENT_MAX_TURNS, "
+            "ERR_BUDGET_OVERRUN) waits days instead: the same run hits them again. 0: a change is due at once "
+            "after any other failure. A run by hand reads it too, and starts a held repository at once when it "
+            "names it with force, as after raising a cap or fixing a configuration."
         ),
     )
     # A wake reads the forge: one commit listing per repository, and its tree

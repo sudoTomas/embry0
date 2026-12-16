@@ -91,6 +91,7 @@ from embry0.services.run_with import apply_run_with
 from embry0.settings.sections.context_audit import (
     CHECK_MINUTES_MIN,
     CONTEXT_AUDIT,
+    DAYS_MAX,
     ContextAuditSettings,
     audit_days,
     file_rules,
@@ -160,8 +161,10 @@ FAILED_STATUSES: Final = frozenset({JobStatus.FAILED, JobStatus.CANCELLED, JobSt
 #:
 #: Every other failure backs off (:meth:`Attempt.retry_wait`): an upstream or sandbox error, a restart, a cancel, a
 #: provider's limit or overload (``ERR_AGENT_PROCESS_FAILED`` is the agent CLI's catch-all, where an overload lands),
-#: a call the deployment's day or month cap refused (``ERR_BUDGET_CALL_REFUSED``, which may also be the job's own cap:
-#: the code does not say, and the backoff bounds both), a configuration an operator has to fix, and no code or one
+#: its time limit (``ERR_AGENT_TIMEOUT``, which a hung run reaches too), a model call a metering proxy refused before
+#: sending it (``ERR_BUDGET_CALL_REFUSED``: for an audit usually because the call could pass the job's own cap, which
+#: makes it a run too big for its budget on a metered provider, but also the deployment's day or month; the code does
+#: not say which, and the backoff bounds the cost of both), a configuration an operator has to fix, and no code or one
 #: this build does not know. The verification codes cannot occur: the context-audit template has no reviewer or QA
 #: step, so nothing sends its work back.
 RUN_TOO_BIG_CODES: Final = frozenset({ErrorCode.AGENT_MAX_TURNS, ErrorCode.BUDGET_OVERRUN})
@@ -254,14 +257,19 @@ class Attempt:
         person names it with ``force``. After any other failure,
         ``failure_retry_hours`` doubled for each earlier failure in a row
         (:attr:`failures_in_a_row`): 6, 12, 24 hours..., never longer than
-        ``days``.
+        ``days``, or than the longest interval (a year) while the schedule
+        is off.
+
+        The cap is applied to the hours, before any ``timedelta`` is built:
+        ``failure_retry_hours`` may be 8760, and doubled 31 times that is past
+        what a ``timedelta``, or a start plus it, can hold. An overflow here
+        raised out of the whole organization's survey (#843 review).
         """
-        interval = timedelta(days=days) if days is not None else None
         if self.error_code in RUN_TOO_BIG_CODES:
-            return interval
+            return timedelta(days=days) if days is not None else None
         doublings = min(max(self.failures_in_a_row, 1), MAX_FAILURES_COUNTED) - 1
-        wait = timedelta(hours=failure_retry_hours * 2**doublings)
-        return wait if interval is None else min(wait, interval)
+        cap_hours = (days if days is not None else DAYS_MAX) * 24
+        return timedelta(hours=min(failure_retry_hours * 2.0**doublings, cap_hours))
 
     def held_until(self, *, days: int | None, failure_retry_hours: float) -> datetime | None:
         """When a change to the files after this failed attempt makes the repository due: its start plus
