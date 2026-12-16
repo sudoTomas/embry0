@@ -38,13 +38,13 @@ MET = [
 
 @pytest.mark.asyncio
 async def test_every_item_met_lets_the_route_go_on_and_keeps_the_report() -> None:
-    jobs = MagicMock(update=AsyncMock())
+    jobs = MagicMock(get=AsyncMock(return_value={"done_when": LIST}), replace_done_when=AsyncMock(return_value=True))
     updates, goto = await check_done_when(
         {"job_id": "J"}, {"jobs_repo": jobs}, _result(MET), LIST, writer=lambda _e: None
     )
     assert goto is None
     assert updates["done_when"]["report"]["unmet"] == [] and updates["done_when_followup"] is None
-    jobs.update.assert_awaited_once_with("J", done_when=updates["done_when"])
+    jobs.replace_done_when.assert_awaited_once_with("J", updates["done_when"], expected=LIST)
 
 
 @pytest.mark.asyncio
