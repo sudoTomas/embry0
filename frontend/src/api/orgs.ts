@@ -335,7 +335,7 @@ export interface ContextAuditRepo {
   reason: ContextAuditReason;
   /** While `reason` is `held`, when the wait after its failed audit ends; null otherwise, and while it is held until forced. */
   held_until?: string | null;
-  /** While `reason` is `settling`, when its files will have stayed unchanged `context_audit.settle_minutes`; null otherwise. */
+  /** While `reason` is `settling`, when it is due: its edits settled, or its change pending `days`, whichever first; null otherwise. */
   settles_at?: string | null;
 }
 

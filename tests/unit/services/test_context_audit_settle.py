@@ -110,19 +110,24 @@ def test_a_first_audit_and_an_aged_one_do_not_wait_to_settle() -> None:
 
 
 @pytest.mark.parametrize(
-    ("audited_minutes_ago", "days", "reason"),
+    ("pending_minutes", "days", "reason"),
     [
-        (60 * 24 * 30, 7, CHANGED),  # 30 days old with days 7: due, edits paused or not
+        (60 * 24 * 8, 7, CHANGED),  # pending 8 days with days 7: due, edits paused or not
         (60 * 24 * 7, 7, CHANGED),  # exactly the interval
         (60 * 24 * 7 - 1, 7, SETTLING),  # a minute short of it
-        (60 * 24 * 30, None, SETTLING),  # no interval (a run by hand with the schedule off): nothing overrides it
+        (5, 7, SETTLING),  # a change first seen 5 minutes ago, after an audit 30 days old: the burst settles first
+        (60 * 24 * 30, None, SETTLING),  # no interval (a run by hand with the schedule off): nothing caps it
     ],
 )
-def test_an_interval_passed_overrides_the_settle(audited_minutes_ago: int, days: int | None, reason: str) -> None:
-    """Files edited without a pause as long as settle_minutes would never settle: once the newest audit is days old,
-    a change is due anyway, as the interval rule says."""
-    newest = completed(audited_minutes_ago + 5)  # finished audited_minutes_ago
-    assert _due(newest, edited(5), days=days, by_hand=days is None) == reason
+def test_a_change_pending_an_interval_no_longer_waits_to_settle(
+    pending_minutes: int, days: int | None, reason: str
+) -> None:
+    """Files edited without a pause as long as settle_minutes would never settle: a change pending days, since the
+    schedule first saw the files differ from the newest audit's, is due anyway. Counted from the change, not from the
+    audit: an edit after a quiet period longer than days still waits for its burst to settle."""
+    newest = completed(60 * 24 * 30)
+    since = T0 - timedelta(minutes=pending_minutes)
+    assert _due(newest, edited(5), days=days, by_hand=days is None, pending_since=since) == reason
 
 
 def test_settle_minutes_0_never_waits_whatever_the_time_reads() -> None:
@@ -266,8 +271,9 @@ async def test_files_edited_every_45_minutes_are_still_audited_every_interval() 
     await _first_audit(world)
     edits: dict[int, dict[str, str] | None] = {at: None for at in range(10, 3 * 24 * 60, 45)}
     started = await _ticks(world, range(15, 3 * 24 * 60, 15), edits)
-    assert [minute for minute, _ in started] == [1440 + 15, 2 * 1440 + 30], (
-        f"audits started at {started}: none while the edits never paused, then one an interval after the last audit"
+    assert [minute for minute, _ in started] == [1440 + 15, 1495 + 1440 + 5], (
+        f"audits started at {started}: none while the edits never paused, then one an interval after the change "
+        "first seen pending (+10, then +1495 after the first audit)"
     )
 
 
@@ -343,6 +349,127 @@ async def test_the_read_endpoint_says_when_a_settling_repository_settles() -> No
     assert state.to_dict().get("settles_at") == expected.isoformat()
     world.clock.now = T0 + timedelta(minutes=70)
     assert (await world.loop.survey(org("acme", days=7))).repos[0].to_dict()["settles_at"] is None, "due: nothing"
+
+
+async def _burst(days: int, quiet_minutes: int) -> list[tuple[int, str]]:
+    """A first audit at T0 that did its work, nothing committed for ``quiet_minutes``, then CLAUDE.md edited at +10,
+    +25, +40 and +55 after the quiet period, with a wake every 15 minutes from the end of the quiet period. Returns
+    the audits started, in minutes after the quiet period."""
+    world = World(org("acme", days=days), repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    edits = {quiet_minutes + k for k in (10, 25, 40, 55)}
+    started: list[tuple[int, str]] = []
+    for minute in range(quiet_minutes, quiet_minutes + 4 * 60, 15):
+        for at in sorted(e for e in edits if minute - 15 < e <= minute):
+            world.forge.put(
+                "acme/web", f"{at:040}", {"CLAUDE.md": f"{at:040x}"}, committed=_iso(T0 + timedelta(minutes=at))
+            )
+        world.clock.now = T0 + timedelta(minutes=minute)
+        for repo in await world.loop.tick():
+            started.append((minute - quiet_minutes, repo))
+            world.jobs.finish(repo, "completed", world.clock.now + timedelta(minutes=1))
+    return started
+
+
+@pytest.mark.parametrize(
+    ("days", "quiet_minutes"),
+    [(7, 3 * 24 * 60), (7, 8 * 24 * 60), (1, 25 * 60), (30, 31 * 24 * 60)],
+    ids=["inside the interval", "8 quiet days, days 7", "25 quiet hours, days 1", "31 quiet days, days 30"],
+)
+@pytest.mark.asyncio
+async def test_a_burst_after_a_quiet_period_costs_one_audit_of_the_settled_files(days: int, quiet_minutes: int) -> None:
+    """The cap counts from the change, not from the newest audit: a burst that starts once the newest audit is
+    already days old does not make its first edit due at once, so it costs one audit, not one of the half-edited
+    files at +15 and another at +120."""
+    started = await _burst(days, quiet_minutes)
+    assert started == [(120, "acme/web")], f"the burst cost {started}"
+
+
+@pytest.mark.asyncio
+async def test_settles_at_is_the_earlier_of_the_settle_and_the_cap() -> None:
+    """With days 1 and an edit every 45 minutes the files never settle; the change first seen pending at +10 is due
+    at +1450 by the cap, before the settle of the edit at +1405 would end (+1465)."""
+    world = World(org("acme", days=1), repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    edits: dict[int, dict[str, str] | None] = {at: None for at in range(10, 1440, 45)}
+    assert await _ticks(world, range(15, 1441, 15), edits) == []
+    state = (await world.loop.survey(org("acme", days=1), refresh=False)).repos[0]
+    assert (state.reason, getattr(state, "settles_at", None)) == (SETTLING, T0 + timedelta(minutes=1450)), (
+        "settles_at says when the repository is due: the cap, which ends first"
+    )
+
+
+async def _late_push(world: World, *, unread_at: int | None = None, restart_at: int | None = None) -> list[Any]:
+    """A commit made at +0 and pushed at +100, then a follow-up made and pushed at +110; a wake every 15 minutes, the
+    forge failing at ``unread_at`` or the orchestrator restarting at ``restart_at``."""
+    started: list[tuple[int, str]] = []
+    real_get = world.forge.get
+
+    async def flaky(path: str, **kwargs: Any) -> Any:
+        if unread_at is not None and world.clock.now == T0 + timedelta(minutes=unread_at):
+            raise RuntimeError("the forge did not answer")
+        return await real_get(path, **kwargs)
+
+    world.forge.get = flaky  # type: ignore[method-assign]
+    for minute in range(15, 300, 15):
+        if minute == 105:
+            world.forge.put("acme/web", "a" * 40, {"CLAUDE.md": "1" * 40}, committed=_iso(T0))
+        if minute == 120:
+            world.forge.put("acme/web", "b" * 40, {"CLAUDE.md": "2" * 40}, committed=_iso(T0 + timedelta(minutes=110)))
+        if minute == restart_at:
+            world.loop = ContextAuditLoop(
+                organizations=world.loop._organizations,
+                registry=world.loop._registry,
+                jobs=world.jobs,
+                client_for=world.loop._client_for,
+                start_job=world.loop._start_job,
+                ask_gate=world.loop._ask_gate,
+                budget=world.loop._budget,
+                clock=world.clock,
+            )
+        world.clock.now = T0 + timedelta(minutes=minute)
+        for repo in await world.loop.tick():
+            started.append((minute, repo))
+            world.jobs.finish(repo, "completed", world.clock.now + timedelta(minutes=1))
+    return started
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_keeps_the_read_before_for_a_late_push() -> None:
+    """The wake at +90 could not read the branch; the one at +75 had read the files as they were, so the change
+    landed after +75, and the late push still settles into one audit."""
+    world = World(org("acme", days=7), repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    started = await _late_push(world, unread_at=90)
+    assert started == [(180, "acme/web")], f"after an unread wake the burst cost {started}"
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_a_late_push_is_timed_by_its_commit_date_alone() -> None:
+    """As documented: a restart forgets the read before, so a push read first after it is timed by its commit date
+    alone. A commit made long before it was pushed then reads as settled at once, as before settle_minutes."""
+    world = World(org("acme", days=7), repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    started = await _late_push(world, restart_at=105)
+    assert started == [(105, "acme/web"), (180, "acme/web")], started
+
+
+@pytest.mark.asyncio
+async def test_an_always_failing_repository_edited_before_every_wake_is_audited_once_an_interval() -> None:
+    """Every audit fails upstream and an edit lands before every hourly wake: with settle_minutes 60 the edits never
+    settle, so the failure's backoff never gets to retry; the cap starts one audit an interval, 5 in 30 days."""
+    world = World(org("acme", days=7), repos=(reg("acme/web"),), settle_minutes=60)
+    started: list[int] = []
+    for hour in range(30 * 24):
+        world.clock.now = T0 + timedelta(hours=hour)
+        world.forge.put(
+            "acme/web", f"{hour + 1:040}", {"CLAUDE.md": f"{hour + 1:040x}"}, committed=_iso(world.clock.now)
+        )
+        if await world.loop.tick():
+            started.append(hour)
+            world.jobs.finish("acme/web", "failed", world.clock.now + timedelta(minutes=1))
+            world.jobs.rows[-1]["error_code"] = "ERR_UPSTREAM_HTTP"
+    assert [h // 24 for h in started] == [0, 7, 14, 21, 28], f"audits started at hours {started}"
 
 
 # ---- read from the settings document, as each repository resolves it ----

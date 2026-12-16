@@ -346,6 +346,7 @@ def due_reason(
     now: datetime,
     live: bool = False,
     by_hand: bool = False,
+    pending_since: datetime | None = None,
 ) -> str:
     """Why a repository whose newest context audit is ``newest`` is due at ``now``, or why not.
 
@@ -377,11 +378,15 @@ def due_reason(
     Every change waits, besides, until the files have stayed unchanged
     ``settle_minutes`` since ``current.unchanged_since``, so a burst of edits
     is audited once, as it settled, not on every wake (:data:`SETTLING`);
-    ``0`` waits not at all. A change after a failed audit waits for both,
-    and the later end wins: the reason names the wait that ends last
-    (:data:`HELD` on a tie). A first audit waits for neither, and once the
-    newest audit is ``days`` old a change no longer waits to settle: files
-    edited without a pause long enough are still audited every interval.
+    ``0`` waits not at all. The settle ends at the latest ``days`` after
+    ``pending_since``, when the schedule first saw the files differ from the
+    newest audit's (the time of that change; now when not given), so files
+    edited without a pause long enough are still audited every interval. It
+    is counted from the change, not from the newest audit: a burst that
+    starts after a quiet period longer than ``days`` still costs one audit,
+    of the files as they settled. A change after a failed audit waits for
+    both, and the later end wins: the reason names the wait that ends last
+    (:data:`HELD` on a tie). A first audit waits for neither.
 
     ``by_hand`` is the rule a start by hand reads: the setting being off is
     not :data:`OFF`, and with no interval nothing is :data:`AGED`, so a
@@ -401,10 +406,9 @@ def due_reason(
             if hold is None:
                 return HELD
             waits.append((newest.started_at + hold, HELD))
-        settles_at = settled_at(current, settle_minutes)
-        if settles_at is not None and not _interval_passed(newest, days=days, now=now):
-            # An interval past the newest audit overrides the settle: files edited without a pause are still audited.
-            waits.append((settles_at, SETTLING))
+        settles = settled_at(current, settle_minutes, days=days, pending_since=pending_since or now)
+        if settles is not None:
+            waits.append((settles, SETTLING))
         # The later end wins; on a tie the first listed, the failure's.
         until, reason = max(waits, key=lambda wait: wait[0], default=(now, CHANGED))
         return reason if now < until else CHANGED
@@ -428,12 +432,19 @@ def _interval_passed(newest: Attempt, *, days: int | None, now: datetime) -> boo
     return wait <= 0
 
 
-def settled_at(current: RepoContext, settle_minutes: float) -> datetime | None:
-    """When ``current``'s files will have stayed unchanged ``settle_minutes``; None with no wait to settle (0, or no
-    time known for the change)."""
+def settled_at(
+    current: RepoContext, settle_minutes: float, *, days: int | None = None, pending_since: datetime | None = None
+) -> datetime | None:
+    """When ``current``'s change stops waiting to settle: once its files have stayed unchanged ``settle_minutes``,
+    or once it has been pending ``days`` since ``pending_since``, whichever comes first, so files edited without a
+    pause are still audited every interval. None when nothing waits: ``settle_minutes`` 0, or no time known for
+    the change."""
     if settle_minutes <= 0 or current.unchanged_since is None:
         return None
-    return current.unchanged_since + timedelta(minutes=settle_minutes)
+    end = current.unchanged_since + timedelta(minutes=settle_minutes)
+    if days is not None and pending_since is not None:
+        end = min(end, pending_since + timedelta(days=days))
+    return end
 
 
 def failures_in_a_row(recent: Sequence[Mapping[str, Any]]) -> int:
@@ -732,8 +743,9 @@ class RepoState:
     #: While it is :data:`HELD`, when the wait after its failed audit ends; None otherwise, and while it is held
     #: until a person forces it.
     held_until: datetime | None = None
-    #: While it is :data:`SETTLING`, when its files will have stayed unchanged ``context_audit.settle_minutes``;
-    #: None otherwise.
+    #: While it is :data:`SETTLING`, when it is due: its files having stayed unchanged
+    #: ``context_audit.settle_minutes``, or its change having been pending ``days``, whichever comes first
+    #: (:func:`settled_at`); None otherwise.
     settles_at: datetime | None = None
 
     @property
@@ -1086,6 +1098,12 @@ class ContextAuditLoop:
         # Each repository's last reading and when it was taken, for a survey
         # that asks for no fresh one.
         self._last_read: dict[str, _Reading] = {}
+        # Each repository's last good reading of its files: their fingerprint and when it was taken. A change read
+        # after it landed after it (settle_minutes); a failed read does not replace it.
+        self._seen: dict[str, tuple[str, datetime]] = {}
+        # Each repository whose files differ from those its newest audit read: that audit, and when the schedule
+        # first saw the difference. Such a change is due by then plus days, edits paused or not.
+        self._pending: dict[str, tuple[tuple[str | None, datetime], datetime]] = {}
         # What was last logged about each owner skipped, and about each
         # repository of an owner its last read could not read, so a standing
         # problem is one log line, not one per tick.
@@ -1120,6 +1138,7 @@ class ContextAuditLoop:
         head_sha, tree_sha = head.sha, head.tree
         cached = self._contexts.get(repo)
         if cached is not None and cached.head_sha == head_sha and cached.rules == rules:
+            self._seen[repo] = (cached.fingerprint, now)
             return cached
         blobs = await read_blobs(client, repo, tree_sha)
         # A tree may list a hundred thousand paths, each matched against every glob: off the event loop.
@@ -1133,6 +1152,7 @@ class ContextAuditLoop:
             unchanged_since=self._unchanged_since(repo, cached, digest, head, now),
         )
         self._contexts[repo] = context
+        self._seen[repo] = (digest, now)
         return context
 
     def _unchanged_since(
@@ -1147,17 +1167,20 @@ class ContextAuditLoop:
         can reach the branch long after it was made (a push of older work, a
         committer's clock running behind), so the change also landed after
         the read before, when that read saw other files: the later of the two
-        counts. A head that moved on with the files unchanged keeps the time
-        of the first. Never later than ``now``, the survey's own time: a date
-        ahead of it, or none, counts from ``now``. Lost with the process:
-        after a restart the first head read sets it again.
+        counts; the read before is the last good one, which a failed read
+        since does not replace. A head that moved on with the files unchanged
+        keeps the time of the first. Never later than ``now``, the survey's
+        own time: a date ahead of it, or none, counts from ``now``. Held in
+        the process: after a restart nothing was read before, so the commit
+        date alone counts, and a commit pushed long after it was made reads
+        as settled at once, as before settle_minutes.
         """
         if cached is not None and cached.fingerprint == digest and cached.unchanged_since is not None:
             return cached.unchanged_since
         since = head.committed_at if head.committed_at is not None else now
-        previous = self._last_read.get(repo)
-        if previous is not None and previous.context is not None and previous.context.fingerprint != digest:
-            since = max(since, previous.at)  # the read before saw other files: the change landed after it
+        seen = self._seen.get(repo)
+        if seen is not None and seen[0] != digest:
+            since = max(since, seen[1])  # the read before saw other files: the change landed after it
         return min(since, now)
 
     async def _registered(self, org: Organization) -> list[str]:
@@ -1353,6 +1376,7 @@ class ContextAuditLoop:
             repo_days = settings.days(org, repo)
             retry_hours = settings.failure_retry_hours(org, repo)
             settle_minutes = settings.settle_minutes(org, repo)
+            pending_since = self._pending_since(repo, attempt, context, now)
             reason = due_reason(
                 attempt,
                 context,
@@ -1362,6 +1386,7 @@ class ContextAuditLoop:
                 now=now,
                 live=live,
                 by_hand=by_hand,
+                pending_since=pending_since,
             )
             held_until = (
                 attempt.held_until(days=repo_days, failure_retry_hours=retry_hours)
@@ -1376,7 +1401,11 @@ class ContextAuditLoop:
                     reason,
                     days=repo_days,
                     held_until=held_until,
-                    settles_at=settled_at(context, settle_minutes) if reason == SETTLING else None,
+                    settles_at=(
+                        settled_at(context, settle_minutes, days=repo_days, pending_since=pending_since)
+                        if reason == SETTLING
+                        else None
+                    ),
                 )
             )
         return Survey(
@@ -1387,6 +1416,27 @@ class ContextAuditLoop:
             min(read_at) if read_at else None,
             deferred=tuple(deferred),
         )
+
+    def _pending_since(self, repo: str, newest: Attempt | None, context: RepoContext, now: datetime) -> datetime | None:
+        """When the schedule first saw ``repo``'s files differ from those its newest audit read; None while they do
+        not.
+
+        Kept in the process for that audit, like the settle time: the time
+        of the change it first saw so (its ``unchanged_since``), never later
+        than ``now``. After a restart the first read after it sets it again,
+        so a change pending across a restart may wait up to one more
+        interval for its cap.
+        """
+        if newest is None or newest.fingerprint is None or newest.fingerprint == context.fingerprint:
+            self._pending.pop(repo, None)
+            return None
+        audit = (newest.fingerprint, newest.started_at)
+        held = self._pending.get(repo)
+        if held is not None and held[0] == audit:
+            return held[1]
+        since = min(context.unchanged_since or now, now)
+        self._pending[repo] = (audit, since)
+        return since
 
     def _rate(self, org: Organization) -> _Rate:
         """What the forge last said of the rate limit of the credential ``org`` reads with.
