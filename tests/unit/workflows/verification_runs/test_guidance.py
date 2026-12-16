@@ -128,3 +128,27 @@ def test_failing_test_names_are_fenced_after_the_data_line() -> None:
     opening = lines.index("Failing tests:") + 1
     fence = lines[opening]
     assert set(fence) == {"~"} and opening < at < lines.index(fence, opening + 1), "and inside a fence"
+
+
+def test_an_out_file_keeps_its_path_when_its_end_is_trimmed() -> None:
+    """The path of an out file is kept whole, inside the fence before its excerpt: only the excerpt is trimmed to
+    the block's share, so a long excerpt never cuts the name of the file it came from."""
+    excerpt = "".join(f"<testcase name='t{n}'><failure message='{'y' * 60}'/></testcase>\n" for n in range(300))
+    verdict = RunVerdict(
+        run_id="vr_x",
+        status="failed",
+        head_sha="0" * 40,
+        round=0,
+        attempt=1,
+        exit_code=1,
+        output_tail="".join(f"E   AssertionError: line {n} {'x' * 70}\n" for n in range(400)),
+        out_files=({"path": "reports/junit-integration.xml", "excerpt": excerpt},),
+    )
+    text = followup(verdict, SETTINGS, rounds_left=1)
+    lines = text.splitlines()
+    title = lines.index("Out file (its path, then its end):")
+    assert lines[title + 2] == "reports/junit-integration.xml", (
+        f"the out file's path is not the fence's first line: {lines[title : title + 3]}"
+    )
+    assert "<testcase name='t299'>" in text and "<testcase name='t0'>" not in text, "the excerpt keeps its end"
+    assert len(text.encode("utf-8")) <= FOLLOWUP_MAX_BYTES

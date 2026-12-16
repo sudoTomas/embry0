@@ -44,19 +44,20 @@ def _fenced(text: str) -> list[str]:
     return [fence, text, fence]
 
 
-def _block(title: str, content: str, room: int, *, keep_start: bool = False) -> str:
+def _block(title: str, content: str, room: int, *, keep_start: bool = False, lead: str = "") -> str:
     """``content`` under ``title`` in a fence, trimmed (its end kept, or its start with ``keep_start``) so the whole
-    block is at most ``room`` bytes; "" when there is no room for a useful part of it. The fence is chosen for the
-    whole content and never cut, and ``title`` is embry0's own words: nothing the repository wrote is outside it."""
-    fence = _fence(content)
-    framing = len(title.encode("utf-8")) + 2 * len(fence) + 3
+    block is at most ``room`` bytes; "" when there is no room for a useful part of it. ``lead`` (an out file's path)
+    is kept whole on the fence's first line, before ``content``: only ``content`` is trimmed. The fence is chosen
+    for all of it and never cut, and ``title`` is embry0's own words: nothing the repository wrote is outside it."""
+    fence = _fence(f"{lead}\n{content}" if lead else content)
+    framing = len(title.encode("utf-8")) + 2 * len(fence) + 3 + (len(lead.encode("utf-8")) + 1 if lead else 0)
     budget = room - framing
     if budget < 64:
         return ""
     kept = (
         content.encode("utf-8")[:budget].decode("utf-8", errors="ignore") if keep_start else trim_tail(content, budget)
     )
-    return "\n".join([title, fence, kept, fence])
+    return "\n".join([title, fence, *([lead] if lead else []), kept, fence])
 
 
 def _command(settings: VerificationRunsSettings) -> str:
@@ -137,7 +138,7 @@ def followup(verdict: RunVerdict, settings: VerificationRunsSettings, *, rounds_
         share = room - min(len(files) * 2048, room // 2)
         add(_block("Output (its end):", _tail_lines(verdict.output_tail, FOLLOWUP_LINES), share))
     for out in files:
-        add(_block("Out file (its path, then its end):", f"{out.get('path')}\n{out['excerpt']}", room))
+        add(_block("Out file (its path, then its end):", str(out["excerpt"]), room, lead=str(out.get("path") or "")))
     # Each block took its bytes and its separator from ``room``, which began at the cap less the fixed text and one
     # more byte: the whole text is within the cap.
     return "\n".join([*head, *blocks, *tail])
