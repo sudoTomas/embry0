@@ -294,14 +294,8 @@ class VerificationRunEngine:
         found = await self._found(request, round=round, attempt=attempt)
         if found is not None:
             if found["status"] in ACTIVE_STATUSES:
-                request = _with_id(request, str(found["id"]))
-                say("Verification run: waiting on run " + request.run_id + " again.")
-                return await self._wait(request, found, known, say)
-            if found["status"] == STOPPING:
-                # This attempt's own run, asked to stop before a restart: its waiter waits for the stop again, so the
-                # job's next attempt never starts a second run over a live one (section 17).
-                return await self._await_stop(found)
-            return self._verdict_of(found)
+                say("Verification run: waiting on run " + str(found["id"]) + " again.")
+            return await self._resumed(request, found, known, say)
         request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
         settings = request.settings
         backend = self.backends.get(settings.backend)
@@ -360,11 +354,10 @@ class VerificationRunEngine:
         ``error`` row written ended. It ran nothing, so it supersedes nothing: the branch's active run, another
         job's perhaps, goes on (only a run that dispatches supersedes)."""
         found = await self._found(request, round=round, attempt=attempt)
-        if found is not None and found["status"] not in ACTIVE_STATUSES:
-            return self._verdict_of(found)
         if found is not None:
-            # This attempt's run was dispatched before a restart: it is still the one that judges this head.
-            return await self._wait(_with_id(request, str(found["id"])), found, [], lambda _m: None)
+            # This attempt's run was recorded before (a restart, a replay): it is still the one that judges this head,
+            # waited on as run() waits on it.
+            return await self._resumed(request, found, [], lambda _m: None)
         request = _with_repo(request, normalize_repo_slug(request.repo, self.renames))
         return await self._ended_unasked(request, round, attempt, reason, detail)
 
@@ -376,12 +369,26 @@ class VerificationRunEngine:
             round=round,
             attempt=attempt,
         )
-        if found is not None and found["status"] == STOPPING:
+        if found is not None and found["status"] == STOPPING and not self._newer_start_in_flight(found):
             # Asked to stop before a restart: its stop goes on, here, and its end is the verdict.
             kept = request_of(found)
             if kept is not None:
                 self._spawn_stop(kept, found)
         return found
+
+    async def _resumed(
+        self, request: RunRequest, found: Mapping[str, Any], known: list[str], say: Callable[[str], None]
+    ) -> RunVerdict:
+        """The verdict of this attempt's run, recorded before: an ended run's own; an active run's once it ends; a
+        stopping run's once its stop ends, so the job's next attempt never starts a second run over a live one
+        (section 17). A run stopping for a newer run whose start this process is still asking for is waited on as
+        an active one: a refused start gives it back."""
+        request = _with_id(request, str(found["id"]))
+        if found["status"] in ACTIVE_STATUSES or self._newer_start_in_flight(found):
+            return await self._wait(request, found, known, say)
+        if found["status"] == STOPPING:
+            return await self._await_stop(found)
+        return self._verdict_of(found)
 
     async def _await_stop(self, row: Mapping[str, Any]) -> RunVerdict:
         """The verdict of this attempt's run that is stopping: once its stop ends, as its waiter would have had it,
@@ -459,7 +466,7 @@ class VerificationRunEngine:
         queued_at: datetime = row["queued_at"]
         deadline: datetime = row["deadline_at"]
         queue_deadline = queued_at + timedelta(minutes=settings.queue_timeout_minutes)
-        started = row["status"] == "running"
+        started = _was(row) == "running"
         delay = float(settings.poll_seconds_min)
         last_error: str | None = None
         answered = False
@@ -849,6 +856,15 @@ class VerificationRunEngine:
 
     # The verdict an ended row gives; the old name, kept for callers that read a row they know ended.
     _from_row = _verdict_of
+
+
+def _was(row: Mapping[str, Any]) -> str:
+    """A row's status, or for a stopping row the status it had when it was asked to stop."""
+    if row.get("status") != STOPPING:
+        return str(row.get("status") or "")
+    report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+    kept = (report or {}).get("stopping")
+    return str(kept.get("was") or "") if isinstance(kept, Mapping) else ""
 
 
 def _with_id(request: RunRequest, run_id: str) -> RunRequest:

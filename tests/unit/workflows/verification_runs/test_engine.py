@@ -985,6 +985,46 @@ async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_
     assert a_verdict.status == "passed", a_verdict
 
 
+async def test_a_replay_of_a_run_stopping_for_a_start_in_flight_waits_on_it_as_its_waiter_would(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """An attempt replayed while its run is stopping for a newer run whose start this process is still asking for
+    waits on the run as its waiter would: no stop of it starts, the start's refusal gives it back, and it goes on
+    to the run's own verdict. A run that was running before is not counted as started again."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 5000), Exited(0), run_id=a.run_id)
+    await engine._insert(a, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(
+        a.run_id, {"request": {"repo": a.repo, "forge": "github", "settings": a.settings.model_dump(mode="json")}}
+    )
+    handle = await backend.start(a)
+    await engine.repo.dispatched(a.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    await engine.repo.started(a.run_id, started_at=START)
+    engine._starting.add(b.run_id)  # job B's start, in flight in this process
+    await engine.repo.note(a.run_id, {"superseded_by": b.run_id})
+    assert await engine.repo.stopping(a.run_id, Ending("superseded").as_dict())
+    await engine._insert(b, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    replay = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await asyncio.sleep(0.1)
+    assert not replay.done() and backend.cancelled == [] and a.run_id not in engine._stops, (
+        f"the replay did not wait for the start in flight: done={replay.done()}, cancelled={backend.cancelled}"
+    )
+    await engine.repo.end_unstarted(b.run_id, reason="backend_down", finished_at=START, report={}, restore=[a.run_id])
+    engine._starting.discard(b.run_id)  # the start was refused, and gave the run back
+    backend._runs[handle.external_id].script = [Running(), Exited(0)]  # noqa: SLF001 - still running, then passes
+    verdict = await asyncio.wait_for(replay, 10)
+    assert verdict.status == "passed", verdict
+    assert counted.started == [], f"a run that was running is counted as started again: {counted.started}"
+
+
 async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_down(
     db_with_migrations: DatabasePool,
 ) -> None:
@@ -1013,3 +1053,31 @@ async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_dow
     await engine.settle()
     row = await engine.repo.get(first.run_id)
     assert row is not None and (row["status"], row["reason"]) == ("error", "backend_down"), "the stop records the end"
+
+
+async def test_a_replay_that_records_no_verdict_also_waits_for_its_own_run_s_stop(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """After a restart the node may replay attempt 1 through no_verdict (the forge's tip could not be read this
+    time): that replay waits for attempt 1's own stop too, so attempt 2 never starts beside a live run."""
+    from embry0.workflows.verification_runs.engine import Ending
+
+    await _job(db_with_migrations)
+    backend = FakeBackend(hide_ids=True)
+    backend.script(*([Queued()] * 5000), Exited(0))
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    first = _request(queue_timeout_minutes=5)
+    await _left_stopping(engine, backend, first, Ending("error", "queue_timeout", "x"))
+    clock.at = START + timedelta(minutes=5)
+    real_sleep = clock.sleep
+
+    async def sleep(seconds: float) -> None:
+        await real_sleep(seconds)
+        if clock.at - START >= timedelta(minutes=40):
+            backend.undiscoverable.discard(first.run_id)  # GitHub lists the run 40 minutes in
+
+    engine.sleep = sleep
+    again = await engine.no_verdict(first, round=0, attempt=1, reason="head_unreadable", detail="the tip read failed")
+    returned_at = clock.at - START
+    assert returned_at >= timedelta(minutes=40), f"the no_verdict replay returned at {returned_at}, its run live"
+    assert (again.status, again.reason) == ("error", "queue_timeout"), again
