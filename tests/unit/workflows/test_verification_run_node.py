@@ -335,6 +335,33 @@ async def test_once_the_rounds_are_spent_done_when_on_unmet_decides(
 
 
 @pytestmark_db
+async def test_a_run_that_goes_to_review_unmet_marks_the_job_row(db_with_migrations: DatabasePool, quiet: None) -> None:
+    """``done_when.on_unmet: review`` once the rounds are spent: the stored list carries the mark, written with the
+    verdict over the list it read, not only the job's copy. The job's end reads the list from the row first (a
+    resumed job's state holds only what ran after the pause) to name in the pull request what went to review
+    unmet."""
+    from embry0.storage.repositories.jobs import JobsRepository
+    from embry0.workflows.issue_to_pr.nodes._verification_run import verification_run_node
+
+    await _job(db_with_migrations)
+    jobs = JobsRepository(db_with_migrations)
+    state = _state(on_unmet="review", route_plan=_plan("developer", "reviewer"), verification_fix_rounds=2)
+    await jobs.update("job-1", done_when=state["done_when"])
+    backend = FakeBackend()
+    backend.script(Running(), TimedOut())
+    engine = _engine(db_with_migrations, backend)
+    with patch(
+        "embry0.workflows.issue_to_pr.nodes._verification_run._pushed_head", new=AsyncMock(return_value=(HEAD, None))
+    ):
+        cmd = await verification_run_node(state, {"configurable": {"verification_runs": engine, "jobs_repo": jobs}})
+    assert cmd.goto == "review", cmd.goto
+    stored = (await jobs.get("job-1"))["done_when"]
+    assert stored["report"].get("on_unmet") == "review" and "d2" in stored["report"]["unmet"], (
+        f"the job row's list does not say the change went to review with d2 unmet: {stored['report']}"
+    )
+
+
+@pytestmark_db
 async def test_a_run_with_no_verdict_is_run_again_then_on_unmet_applies_with_no_fix_round(
     db_with_migrations: DatabasePool, quiet: None
 ) -> None:
