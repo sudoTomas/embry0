@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
-from embry0.storage.database import DatabasePool
+from embry0.storage.database import DatabasePool, StoredValueTooDeep
 from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 from embry0.workflows.verification_runs.backend import (
     ACTIVE_STATUSES,
@@ -1357,6 +1357,47 @@ async def test_a_start_cancelled_inside_its_supersede_stops_the_run_it_asked_to_
     assert a.run_id in backend.cancelled and row is not None and row["status"] == "superseded", (
         f"B was cancelled inside its supersede; A's row is {row and row['status']}, stopped: "
         f"{a.run_id in backend.cancelled}"
+    )
+
+
+async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The new run's own row cannot be read (#527, a value too deep): embry0 acts on no guess. The failure goes up
+    as it is; the run it asked to stop is neither given back nor stopped from here (the reconcile reads it later),
+    and the new run's row is not ended."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    real_get = engine.repo.get
+
+    async def get(run_id: str) -> Any:
+        if run_id == b.run_id:
+            raise StoredValueTooDeep("report")
+        return await real_get(run_id)
+
+    engine.repo.get = get  # type: ignore[method-assign]
+    try:
+        with pytest.raises(StoredValueTooDeep):
+            await engine.run(b, round=0, attempt=1)
+    finally:
+        engine.repo.get = real_get  # type: ignore[method-assign]
+    a_row, b_row = await engine.repo.get(a.run_id), await engine.repo.get(b.run_id)
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert a_row is not None and a_row["status"] == "stopping" and a.run_id not in engine._stops, (
+        f"A was acted on after a read that could not be trusted: {a_row and a_row['status']}"
+    )
+    assert b_row is not None and b_row["status"] == "queued", (
+        f"B's unreadable row was ended: {b_row and b_row['status']}"
     )
 
 
