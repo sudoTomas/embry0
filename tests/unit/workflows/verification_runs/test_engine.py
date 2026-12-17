@@ -1380,6 +1380,69 @@ async def test_a_start_cancelled_inside_its_supersede_stops_the_run_it_asked_to_
     )
 
 
+THIRD_HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def _held_refusals(backend: FakeBackend, *requests: Any) -> tuple[dict[str, asyncio.Event], dict[str, asyncio.Event]]:
+    """Each of ``requests``' starts is held until its own event is set, then refused. The events to set, and the
+    events set when each start is asked for."""
+    hold = {r.run_id: asyncio.Event() for r in requests}
+    asked = {r.run_id: asyncio.Event() for r in requests}
+    real_start = backend.start
+
+    async def start(request: Any) -> Any:
+        if request.run_id not in hold:
+            return await real_start(request)
+        asked[request.run_id].set()
+        await hold[request.run_id].wait()
+        return NoVerdict("backend_down", "the backend refused the start")
+
+    backend.start = start  # type: ignore[method-assign]
+    return hold, asked
+
+
+@pytest.mark.parametrize("order", ["older_first", "newer_first", "together"])
+async def test_two_refusals_at_once_leave_no_refused_run_live(db_with_migrations: DatabasePool, order: str) -> None:
+    """Job B's start supersedes job A's live run; while it is in flight, job C's start supersedes B (queued, so the
+    branch's active run). Both are refused, one backend outage refusing both, in either order or together. B ran
+    nothing, so its row ends whatever is stopping it: a refusal of C never gives B back, queued with nobody waiting.
+    The two give-backs, each ending its own run and giving back the other's, never wait on each other."""
+    db = db_with_migrations
+    for job in ("job-A", "job-B", "job-C"):
+        await _job(db, job)
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b, c = _request("job-A"), _request("job-B", head=OTHER_HEAD), _request("job-C", head=THIRD_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    hold, asked = _held_refusals(backend, b, c)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    c_task = asyncio.create_task(engine.run(c, round=0, attempt=1))
+    await asked[c.run_id].wait()
+    first, second = (b, c) if order == "older_first" else (c, b)
+    if order == "together":
+        hold[b.run_id].set()
+        hold[c.run_id].set()
+    else:
+        hold[first.run_id].set()
+        await asyncio.wait_for(b_task if first is b else c_task, 10)
+        hold[second.run_id].set()
+    verdicts = await asyncio.wait_for(asyncio.gather(b_task, c_task), 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    rows = {k: await engine.repo.get(r.run_id) for k, r in (("A", a), ("B", b), ("C", c))}
+    a_waiting = not a_task.done()
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    statuses = {k: row and row["status"] for k, row in rows.items()}
+    assert [v.status for v in verdicts] == ["error", "error"], verdicts
+    assert (statuses["B"], statuses["C"]) == ("error", "error"), f"a refused run is left live: {statuses}"
+    assert statuses["A"] not in ACTIVE_STATUSES or a_waiting, f"A is live with nobody waiting on it: {statuses}"
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:
