@@ -92,7 +92,9 @@ class FakeForge:
         repo = "/".join(path.split("/")[2:4])
         files = FILES if repo == "acme/web" else {"README.md": "d" * 40}
         if path.endswith("/commits"):
-            return Resp(200, [{"sha": HEAD, "commit": {"tree": {"sha": f"tree-{repo}"}}}])
+            # Committed long ago: a change read here has settled (context_audit.settle_minutes).
+            commit = {"tree": {"sha": f"tree-{repo}"}, "committer": {"date": "2026-01-01T00:00:00Z"}}
+            return Resp(200, [{"sha": HEAD, "commit": commit}])
         return Resp(200, {"tree": [{"path": p, "type": "blob", "sha": s} for p, s in files.items()]})
 
 
@@ -172,6 +174,7 @@ async def test_the_read_lists_each_repository_with_instruction_files_and_why_it_
                 "reason": "changed",
                 "days": 7,
                 "held_until": None,
+                "settles_at": None,
             }
         ],
         "unread": [],

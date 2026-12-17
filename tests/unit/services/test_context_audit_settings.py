@@ -65,14 +65,19 @@ class Documents:
     """The settings documents as the loop reads them, through the budget policy's view: each stored scope to its
     values, changed in place between wakes. ``on_read`` runs after each read, with how many there were."""
 
-    def __init__(self, written: Mapping[str, Mapping[str, Any]] | None = None) -> None:
-        self.data: dict[str, dict[str, Any]] = {"deployment": {}}
+    def __init__(self, written: Mapping[str, Mapping[str, Any]] | None = None, *, settle_minutes: int = 0) -> None:
+        # A test not about settling reads a change as due at the next wake (context_audit.settle_minutes 0) unless
+        # the deployment's document it writes names another.
+        self.settle_minutes = settle_minutes
+        self.data: dict[str, dict[str, Any]] = {"deployment": {"context_audit": {"settle_minutes": settle_minutes}}}
         for scope, values in (written or {}).items():
             self.write(scope, **values)
         self.reads = 0
         self.on_read: Callable[[int], None] | None = None
 
     def write(self, scope: str = "deployment", **values: Any) -> None:
+        if scope == "deployment":
+            values = {"settle_minutes": self.settle_minutes, **values}
         self.data.setdefault(scope, {})["context_audit"] = dict(values)
 
     async def view(self, organizations: Any = ()) -> BudgetView:

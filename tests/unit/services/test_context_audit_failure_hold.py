@@ -64,8 +64,10 @@ def completed(hours_ago: float) -> Attempt | None:
 def _due(newest: Attempt | None, current: dict[str, str], **rule: Any) -> str:
     """:func:`due_reason` of ``newest`` against a reading of ``current``. A rule that takes no
     ``failure_retry_hours`` is asked without it, so each case fails on what it reads, not on the call."""
-    if "failure_retry_hours" not in inspect.signature(due_reason).parameters:
-        rule.pop("failure_retry_hours", None)
+    rule.setdefault("settle_minutes", 60)  # no wait to settle: ctx() carries no time the files changed
+    for name in ("failure_retry_hours", "settle_minutes"):
+        if name not in inspect.signature(due_reason).parameters:
+            rule.pop(name, None)
     return due_reason(newest, ctx(**current), now=T0, **rule)
 
 
