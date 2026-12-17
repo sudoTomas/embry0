@@ -97,6 +97,8 @@ export interface DoneWhenItem {
   id: string;
   done: string;
   shown_by: string;
+  /** The job's verification run shows this item, so the developer does not report it (spec 2026-12-10, 9.3). */
+  checked_by?: "verification_run" | null;
 }
 
 /** A coding run's report on one item, as embry0 checked it. */
@@ -118,7 +120,7 @@ export interface DoneWhen {
 
 /** PUT /jobs/{id}/done-when body. */
 export interface DoneWhenEdit {
-  items: { done: string; shown_by: string }[];
+  items: { done: string; shown_by: string; checked_by?: "verification_run" }[];
   out_of_scope: string[];
 }
 

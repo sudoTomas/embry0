@@ -96,21 +96,24 @@ async def check_done_when(
     *,
     writer: Callable[[dict[str, Any]], None],
     agent: str = "developer",
+    verified: bool = False,
 ) -> tuple[dict[str, Any], str | None]:
     """``(updates, goto)`` for a coding run that pushed; ``goto`` None lets the route go on.
 
     A job without a list returns no updates and no goto: nothing changes.
+    ``verified``: the job's verification runs are on, so the items they check
+    wait for the run instead of the developer's report (spec 2026-12-10, 9.3).
     """
     if not items_of(done_when):
         return {}, None
-    ran = check_report(done_when, _last_output(result))
+    ran = check_report(done_when, _last_output(result), verified=verified)
     retries = int(state.get("done_when_retries") or 0)
     allowed = job_section(state, DONE_WHEN).retries
 
     def decide(stored: dict[str, Any] | None) -> dict[str, Any] | None:
         # The run's report on the list as it is stored now, by each item's words (#830): a person's edit made while
         # the run worked is kept, and the items the run did not work to are unmet, for the next run.
-        checked = apply_report(stored, done_when, ran)
+        checked = apply_report(stored, done_when, ran, verified=verified)
         report = (checked or {}).get("report") or {}
         if report.get("unmet") and retries >= allowed and unmet_action(state) == "review":
             # The report says the change went on with these items unmet (#182):

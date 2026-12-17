@@ -5559,6 +5559,29 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_watcher_quiet_sightings_repo_seen ON watcher_quiet_sightings (repo, seen_at);
         """,
     ),
+    (
+        171,
+        "verification_runs.status stopping: a run asked to stop that its backend has not shown ended (spec 2026-12-10, 17)",
+        # Spec 2026-12-10, section 17: stopping a run repeats find-then-cancel
+        # until find sees it ended or its deadline passes. A row asked to stop
+        # (a queue timeout, a newer run of the branch, its job's cancel) is
+        # stopping meanwhile: no longer the branch's one active run, so a newer
+        # run starts at once, and still not ended, so the reconcile and the
+        # overdue gauge see it. Its end waits in report.stopping and is
+        # recorded when the stop ends.
+        """
+        ALTER TABLE verification_runs DROP CONSTRAINT IF EXISTS verification_runs_status_check;
+        ALTER TABLE verification_runs ADD CONSTRAINT verification_runs_status_check CHECK (status IN (
+            'queued', 'dispatched', 'running', 'stopping',
+            'passed', 'failed', 'error', 'timed_out', 'superseded', 'cancelled'));
+        ALTER TABLE verification_runs DROP CONSTRAINT IF EXISTS verification_runs_finished;
+        ALTER TABLE verification_runs ADD CONSTRAINT verification_runs_finished CHECK (
+            (status IN ('queued', 'dispatched', 'running', 'stopping')) = (finished_at IS NULL));
+        DROP INDEX IF EXISTS verification_runs_active;
+        CREATE INDEX IF NOT EXISTS verification_runs_active ON verification_runs (backend, deadline_at)
+            WHERE status IN ('queued', 'dispatched', 'running', 'stopping');
+        """,
+    ),
 ]
 
 

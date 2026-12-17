@@ -11,7 +11,9 @@ to start, and by the readiness check, from the values the repository reads
   itself, both compared with ``REPO_RENAMES`` applied and without regard to
   case;
 - each backend needs its own key: ``workflow_repository`` or
-  ``runner_image``.
+  ``runner_image``. Without it the answer is ``not_configured``, checked
+  first, which the engine reads as verification off for the repository
+  rather than an error (section 17).
 
 A refusal ends the run in ``error`` with its reason, before anything is
 dispatched or started.
@@ -50,10 +52,12 @@ def configuration_refusal(
         if not settings.runner_image:
             return Refusal("not_configured", "set runner_image to the runner image's id on the verify daemon")
         return None
-    if forge != "github":
-        return Refusal("forge_unsupported", "the github_workflow backend verifies GitHub repositories only")
+    # Section 17: a section that names no verify repository is verification off for the repository, whatever its
+    # forge, so a deployment-wide command never turns into an error on every GitLab repository.
     if not settings.workflow_repository:
         return Refusal("not_configured", "set workflow_repository to the private verify repository of this owner")
+    if forge != "github":
+        return Refusal("forge_unsupported", "the github_workflow backend verifies GitHub repositories only")
     target = normalize_repo_slug(repo, renames).lower()
     verify = normalize_repo_slug(settings.workflow_repository, renames).lower()
     if verify == target:

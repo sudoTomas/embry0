@@ -167,3 +167,38 @@ async def test_triage_is_built_from_the_policy_its_job_read() -> None:
     assert "Tell slop apart from bugs" not in system
     assert asked == [TRIAGE_STATE["repo"]], "the meter's level names are read for the job's repository"
     assert "it reads Sloppy or Slop, lean toward slop" in _flat(system), "triage leans by the meter's own names"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["bash scripts/gate.sh", ""])
+async def test_triage_marks_the_items_the_verification_run_shows_only_while_the_runs_are_on(command: str) -> None:
+    """Spec 2026-12-10, 9.3: the done-when guide names the repository's check while its runs are on, from the
+    section its job read."""
+    from embry0.workflows.issue_to_pr.nodes import triage_node
+    from tests.unit.workflows.test_policy_efficiency import TRIAGE_STATE, _sessions_repo, _triage_result
+
+    captured: dict[str, Any] = {}
+
+    async def _run(*args: Any, **kwargs: Any) -> Any:
+        captured["agent_definition"] = kwargs.get("agent_definition")
+        return _triage_result()
+
+    section = {"command": command, "workflow_repository": "acme/verify"}
+    state = {**TRIAGE_STATE, STATE_KEY: {"verification_runs": section}}
+    with (
+        patch("embry0.workflows.issue_to_pr.nodes.run_agent_node", new=AsyncMock(side_effect=_run)),
+        patch("embry0.workflows.issue_to_pr.nodes.get_stream_writer", return_value=lambda _: None),
+    ):
+        await triage_node(
+            state,
+            {
+                "configurable": {
+                    "agent_runner": object(),
+                    "credentials": {},
+                    "agent_sessions_repo": _sessions_repo(None),
+                }
+            },
+        )
+    system = captured["agent_definition"]["system_prompt"]
+    marked = '"checked_by": "verification_run"' in system
+    assert marked is bool(command), f"triage is told of the run exactly while the runs are on (command {command!r})"

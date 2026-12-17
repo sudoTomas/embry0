@@ -64,6 +64,9 @@ class FakeBackend:
     checks: tuple[Check, ...] = ()
     refuse: NoVerdict | None = None
     hide_ids: bool = False
+    #: Run ids that ``find`` cannot see yet, as GitHub lists a dispatched run only a while after a 204: a cancel cannot
+    #: stop such a run either, since a backend stops only a run it can name. A test removes an id to reveal it.
+    undiscoverable: set[str] = field(default_factory=set)
     #: Every request a start was asked for, in order, refused ones included.
     started: list[RunRequest] = field(default_factory=list)
     #: The run id of every cancel asked for, in order, of ended runs too.
@@ -105,6 +108,8 @@ class FakeBackend:
 
     async def find(self, request: RunRequest) -> RunHandle | NoVerdict | None:
         self.finds[request.run_id] += 1
+        if request.run_id in self.undiscoverable:
+            return None
         found = [run.handle for run in self._runs.values() if run.handle.run_id == request.run_id]
         if len(found) > 1:
             return NoVerdict("run_ambiguous", f"{len(found)} runs carry this run's id; none is adopted")
@@ -128,6 +133,9 @@ class FakeBackend:
         self.cancelled.append(handle.run_id)
         if handle.external_id is not None:
             targets = [self._runs.get(handle.external_id)]
+        elif handle.run_id in self.undiscoverable:
+            # A run the backend cannot find yet is one it cannot name, so it cannot stop it (section 17).
+            targets = []
         else:
             # Every run carrying the id: run ids are embry0's own, so two carrying one are both this run's.
             targets = [run for run in self._runs.values() if run.handle.run_id == handle.run_id]

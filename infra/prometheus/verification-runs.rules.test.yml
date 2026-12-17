@@ -1,0 +1,100 @@
+# promtool test rules verification-runs.rules.test.yml
+# Series carry the labels a real scrape of the orchestrator gives them, one
+# sample a minute, starting at 0 as the process seeds them at start.
+rule_files:
+  - verification-runs.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # The dead-man. Seeded 0 for both backends: quiet. A run overdue from minute 30 on github_workflow: fires once it
+  # held 10 minutes, for that backend alone.
+  - interval: 1m
+    input_series:
+      - series: 'embry0_verification_runs_overdue{backend="github_workflow",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x30 1x60'
+      - series: 'embry0_verification_runs_overdue{backend="local_runner",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: Embry0VerificationRunOverdue
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: Embry0VerificationRunOverdue
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: Embry0VerificationRunOverdue
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              backend: github_workflow
+            exp_annotations:
+              summary: "A verification run is past its deadline and still active"
+              description: "1 verification run(s) on the github_workflow backend are still active 15 minutes past their deadline: the job's waiter or the backend never answered. The run's row is in verification_runs (status queued, dispatched or running); the orchestrator stops runs whose job ended every 10 minutes (verification_runs_reconciled), so a run left here belongs to a job that is still running or to a backend that cannot be reached."
+
+  # A backend in use and not run here: fires after 15 minutes. One not in use, or run here, is quiet. The two sides
+  # are joined on backend alone, so a series of another instance cannot hide one.
+  - interval: 1m
+    input_series:
+      - series: 'embry0_verification_backend_up{backend="github_workflow",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x60'
+      - series: 'embry0_verification_backend_in_use{backend="github_workflow",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x10 1x50'
+      - series: 'embry0_verification_backend_up{backend="local_runner",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '1x60'
+      - series: 'embry0_verification_backend_in_use{backend="local_runner",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: Embry0VerificationBackendDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: Embry0VerificationBackendDown
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: Embry0VerificationBackendDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              backend: github_workflow
+            exp_annotations:
+              summary: "A verification-run backend in use is down"
+              description: "A repository's verification_runs section uses the github_workflow backend, and this orchestrator does not run it, or its last health probe failed. Its runs end without a verdict (backend_down) and the jobs' done_when.on_unmet decides. GET /repos/{owner}/{repo}/-/verification-runs/readiness says why."
+
+  # From series created at 0 when the process started: three errors in 6 hours fire, two do not; two timeouts fire,
+  # one does not.
+  - interval: 1m
+    input_series:
+      - series: 'embry0_verification_runs_total{backend="github_workflow",outcome="error",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x20 1x10 2x10 3x60'
+      - series: 'embry0_verification_runs_total{backend="local_runner",outcome="error",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x20 1x10 2x70'
+      - series: 'embry0_verification_runs_total{backend="github_workflow",outcome="timed_out",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x20 1x10 2x70'
+      - series: 'embry0_verification_runs_total{backend="local_runner",outcome="timed_out",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x20 1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: Embry0VerificationRunsErroring
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: Embry0VerificationRunsErroring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              backend: github_workflow
+            exp_annotations:
+              summary: "Verification runs keep ending without a verdict"
+              description: "3 verification runs on the github_workflow backend ended without a verdict in the last 6 hours. embry0_verification_backend_errors_total says why, by reason."
+      - eval_time: 15m
+        alertname: Embry0VerificationRunsTimingOut
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: Embry0VerificationRunsTimingOut
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              backend: github_workflow
+            exp_annotations:
+              summary: "Verification runs keep timing out"
+              description: "2 verification runs on the github_workflow backend timed out in the last 6 hours. A command that needs longer needs a larger timeout_minutes (up to timeout_minutes_max); a hung test is the change's until shown otherwise."

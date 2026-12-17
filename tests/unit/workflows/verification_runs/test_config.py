@@ -61,3 +61,12 @@ def test_each_backend_needs_its_own_key() -> None:
 def test_github_workflow_verifies_github_repositories_only() -> None:
     refusal = configuration_refusal("acme/backend", "gitlab", _settings(workflow_repository="acme/verify"), renames={})
     assert refusal is not None and refusal.reason == "forge_unsupported", refusal
+
+
+def test_a_section_with_no_verify_repository_is_not_configured_on_any_forge() -> None:
+    """Section 17: not_configured is verification off for the repository. A deployment-wide command with no
+    workflow_repository reaches GitLab repositories too, and must not be an error there that fails their jobs."""
+    refusal = configuration_refusal("acme/backend", "gitlab", _settings(), renames={})
+    assert refusal is not None and refusal.reason == "not_configured", (
+        f"a GitLab repository with no verify repository named must read as off, not as {refusal}"
+    )

@@ -296,12 +296,43 @@ The rules and their `promtool` tests are in `infra/prometheus/run-meter.rules*.y
   send has waited 15 minutes: it goes the moment the proxy answers, so the proxy
   is not answering.
 
+## Verification runs
+
+| Metric | Type | Labels |
+|---|---|---|
+| `embry0_verification_runs_total` | counter | `backend` (`github_workflow`, `local_runner`), `outcome` (`passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled`) |
+| `embry0_verification_run_seconds` | histogram | `backend`, `outcome`; buckets from 1 minute to 6 hours |
+| `embry0_verification_queue_seconds` | histogram | `backend` |
+| `embry0_verification_backend_errors_total` | counter | `backend`, `reason` (the closed set of `ErrorReason`) |
+| `embry0_verification_runs_active` | gauge | `backend`, `state` (`queued`, `running`) |
+| `embry0_verification_runs_overdue` | gauge | `backend` |
+| `embry0_verification_backend_in_use` | gauge | `backend` |
+| `embry0_verification_backend_up` | gauge | `backend` |
+
+The runs embry0 runs on a job's pushed head (the glossary's "Verification
+run"). The counters and histograms move when a run starts and ends; the
+counters are seeded 0 for every backend and outcome or reason when the process
+starts. The gauges come from Postgres through the snapshot (source
+`verification_runs`): the active runs, those still active 15 minutes past
+their deadline, the backends a registered repository's effective section uses,
+and the backends this process runs (a backend's health probe joins this with
+its own pull request). The rules and their `promtool` tests are in
+`infra/prometheus/verification-runs.rules*.yml`:
+- `Embry0VerificationRunOverdue`, the dead-man: a run past its deadline and
+  still active, held 10 minutes;
+- `Embry0VerificationBackendDown`: a backend in use that this process does not
+  run, or whose probe failed, held 15 minutes; both sides of its join are
+  aggregated by `backend`;
+- `Embry0VerificationRunsErroring`: 3 runs without a verdict in 6 hours, per
+  backend;
+- `Embry0VerificationRunsTimingOut`: 2 timeouts in 6 hours, per backend.
+
 ## The snapshot itself
 
 | Metric | Type | Labels |
 |---|---|---|
 | `embry0_loop_snapshot_last_success_timestamp_seconds` | gauge | — |
-| `embry0_loop_snapshot_errors_total` | counter | `source`: `queue`, `cases`, `watcher_open_proposals`, `reconciler_daily_dispatches` |
+| `embry0_loop_snapshot_errors_total` | counter | `source`: `queue`, `cases`, `watcher_open_proposals`, `reconciler_daily_dispatches`, `verification_runs` |
 
 The timestamp moves only when **every** source succeeded in one refresh.
 
