@@ -108,6 +108,65 @@ describe("PeoplePage", () => {
     expect(screen.getByLabelText("Identity 1 value")).toHaveValue("cy");
   });
 
+  it("starts a person from a Teams account no person holds, with its email and its Teams identity", async () => {
+    mockSuggestions.mockReturnValue(
+      ready({
+        ...SUGGESTED,
+        teams: {
+          unlinked: [
+            {
+              conversation_ref: "chat-0123456789ab",
+              entra_object_id: "00000000-aaaa-bbbb-cccc-000000000001",
+              email: "dee@example.test",
+              name: "Dee",
+              installed_at: "2026-12-15T09:00:00+00:00",
+            },
+          ],
+          unreachable: [],
+          install_link: null,
+        },
+      }),
+    );
+    renderPage();
+    expect(
+      screen.queryByTestId("suggested-teams-account"),
+      "the People page lists a Teams account no person holds",
+    ).not.toBeNull();
+    const account = screen.getByTestId("suggested-teams-account");
+    expect(account).toHaveTextContent("Teams account dee@example.test, installed the app, linked to no person");
+    await userEvent.click(within(account).getByRole("button", { name: "Add Dee" }));
+    expect(screen.getByLabelText("Identity 1 kind")).toHaveValue("teams");
+    expect(screen.getByLabelText("Identity 1 value")).toHaveValue("00000000-aaaa-bbbb-cccc-000000000001");
+  });
+
+  it("lists who is not reachable in Teams, with the app's install link", () => {
+    mockSuggestions.mockReturnValue(
+      ready({
+        ...SUGGESTED,
+        teams: {
+          unlinked: [],
+          unreachable: [
+            { person_id: "per-ada", name: "Ada", email: "ada@example.test", asked_at: null, problem: "forbidden" },
+          ],
+          install_link: "https://teams.microsoft.com/l/app/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        },
+      }),
+    );
+    renderPage();
+    expect(
+      screen.queryByTestId("unreachable-in-teams"),
+      "the People page lists who is not reachable in Teams",
+    ).not.toBeNull();
+    const section = screen.getByTestId("unreachable-in-teams");
+    expect(section).toHaveTextContent("Not reachable in Teams");
+    expect(within(section).getByText("Ada")).toBeInTheDocument();
+    expect(section).toHaveTextContent("Teams refused the install: a policy may block the app for them.");
+    expect(within(section).getByRole("link", { name: "this link" })).toHaveAttribute(
+      "href",
+      "https://teams.microsoft.com/l/app/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    );
+  });
+
   it("removes a person after asking", async () => {
     remove.mockImplementation((_id: unknown, opts: { onSuccess: () => void }) => opts.onSuccess());
     renderPage();

@@ -176,7 +176,11 @@ async def test_operators_read_admins_write_and_a_limited_key_reads_nobody(people
     limited = keys.limited
     assert (await _call(app, "GET", PEOPLE, limited)).json() == {"people": [], "count": 0}
     assert (await _call(app, "GET", f"{PEOPLE}/{ada['id']}", limited)).status_code == 404
-    assert (await _call(app, "GET", f"{PEOPLE}/suggestions", limited)).json() == {"users": [], "owners": []}
+    assert (await _call(app, "GET", f"{PEOPLE}/suggestions", limited)).json() == {
+        "users": [],
+        "owners": [],
+        "teams": {"unlinked": [], "unreachable": [], "install_link": None},
+    }
     assert (await _call(app, "POST", PEOPLE, limited, {"name": "Bo"})).status_code == 403
     assert (await _call(app, "DELETE", f"{PEOPLE}/{ada['id']}", limited)).status_code == 403
 
@@ -278,3 +282,123 @@ async def test_an_owner_is_suggested_on_its_forge_and_only_that_forge_s_identity
         (o["forge"], o["login"]) for o in (await _call(app, "GET", f"{PEOPLE}/suggestions", MASTER)).json()["owners"]
     }
     assert ("gitlab", "theo") in org and ("github", "theo") not in org, org
+
+
+# ---- Teams accounts and installs (question cards step 3a) ----
+
+OID = "00000000-aaaa-bbbb-cccc-000000000001"
+
+
+async def _teams_account(app: Any, conversation_id: str, *, email: str, oid: str = OID) -> dict[str, Any]:
+    import inspect
+    from datetime import UTC, datetime
+
+    repo = getattr(app.state, "chat_conversations_repo", None)
+    assert repo is not None and "account_email" in inspect.signature(repo.record_personal).parameters, (
+        "the app keeps the Teams accounts with their email and name (question cards step 3a)"
+    )
+    row = await repo.record_personal(
+        conversation_id,
+        channel="teams",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+        platform_user_id="29:1Dee",
+        entra_object_id=oid,
+        now=datetime.now(UTC),
+        account_email=email,
+        account_name="Dee",
+    )
+    assert row is not None
+    return dict(row)
+
+
+async def test_suggestions_list_teams_accounts_no_person_holds_and_who_is_not_reachable(
+    people_app: tuple[Any, Any],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="dee@example.com")
+    pat = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Pat", "email": "pat@example.com"})).json()
+    repo = app.state.chat_conversations_repo
+    waiting = await repo.claim_install(
+        pat["id"],
+        channel="teams",
+        now=datetime.now(UTC) - timedelta(hours=2),
+        every=timedelta(days=1),
+        retry_every=timedelta(minutes=15),
+    )
+    assert waiting is not None
+    await app.state.integration_repo.update(teams_catalog_app_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    teams = (await _suggested(app)).get("teams")
+    assert teams is not None, "the suggestions name the Teams accounts and installs (question cards step 3a)"
+    assert [(a["conversation_ref"], a["email"], a["name"], a["entra_object_id"]) for a in teams["unlinked"]] == [
+        (account["id"], "dee@example.com", "Dee", OID)
+    ]
+    assert [(u["person_id"], u["name"], u["problem"]) for u in teams["unreachable"]] == [(pat["id"], "Pat", None)]
+    assert teams["install_link"] == "https://teams.microsoft.com/l/app/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+
+async def test_without_a_catalog_id_there_is_no_install_link(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    teams = (await _suggested(app)).get("teams")
+    assert teams is not None and teams["install_link"] is None, "no catalog id, no install link"
+
+
+@pytest.mark.parametrize("by", ["email", "teams-identity"])
+async def test_a_person_given_an_account_s_email_or_identity_is_linked_to_it(
+    people_app: tuple[Any, Any], by: str
+) -> None:
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="Dee@Example.com")
+    body: dict[str, Any] = {"name": "Dee"}
+    if by == "email":
+        body["email"] = "dee@example.com"
+    else:
+        body["identities"] = [{"kind": "teams", "value": OID}]
+    made = await _call(app, "POST", PEOPLE, MASTER, body)
+    assert made.status_code == 201, made.text
+    person = made.json()
+    linked = await app.state.chat_conversations_repo.personal(person["id"], channel="teams")
+    assert linked is not None and linked["id"] == account["id"], "the admin's link takes effect at once"
+    assert (await _suggested(app)).get("teams", {}).get("unlinked") == []
+    assert {"kind": "teams", "value": OID} in [
+        {"kind": i["kind"], "value": i["value"]} for i in person["identities"]
+    ], "the person answered has the account's object id as their teams identity"
+
+
+async def test_an_identity_added_later_links_the_account_too(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="someone-else@example.com")
+    person = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee"})).json()
+    added = await _call(app, "POST", f"{PEOPLE}/{person['id']}/identities", MASTER, {"kind": "teams", "value": OID})
+    assert added.status_code == 200, added.text
+    linked = await app.state.chat_conversations_repo.personal(person["id"], channel="teams")
+    assert linked is not None and linked["id"] == account["id"], "an identity added later links the account too"
+
+
+async def test_an_email_given_later_links_the_account(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="dee@example.com")
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee"})
+    person = made.json()
+    changed = await _call(
+        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"email": "dee@example.com"}, if_match=made.headers["ETag"]
+    )
+    assert changed.status_code == 200, changed.text
+    linked = await app.state.chat_conversations_repo.personal(person["id"], channel="teams")
+    assert linked is not None and linked["id"] == account["id"], "an email given later links the account too"
+    again = await _call(
+        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"hours": "09-17"}, if_match=changed.headers["ETag"]
+    )
+    assert again.status_code == 200, f"the version answered is the person as linking left them: {again.text}"
+
+
+async def test_a_disabled_person_is_not_linked_to_an_account(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    await _teams_account(app, "a:1Dee", email="dee@example.com")
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com", "disabled": True})
+    assert made.status_code == 201, made.text
+    assert await app.state.chat_conversations_repo.personal(made.json()["id"], channel="teams") is None, (
+        "a disabled person gets no cards, and no account is linked to them"
+    )

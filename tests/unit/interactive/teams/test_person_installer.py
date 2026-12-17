@@ -1,0 +1,224 @@
+"""Installing the app for a person (spec 2026-12-10, sections 7.4 and 9), through the stored install event.
+
+The installer asks Graph at most once a day for each person and never again for one who removed the app; the
+install event (:func:`record_event`, with identity mapping) then fills in the row it left, so the person has one
+conversation. These tests go through ``record_event`` on a real database, never around it: Graph is the only fake.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity, RetryLater
+from embry0.interactive.conversations import record_event
+from embry0.storage.database import DatabasePool
+from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+from embry0.storage.repositories.people import PeopleRepository
+from tests.unit.interactive.teams import teams
+
+pytestmark = [pytest.mark.requires_postgres]
+
+START = datetime(2026, 12, 15, 9, 0, tzinfo=UTC)
+OID = "00000000-aaaa-bbbb-cccc-000000000001"
+PAT = PlatformIdentity(kind="teams", value=OID, user_id="29:1Pat")
+
+
+class _Graph:
+    """Graph's installation calls: what each was asked for, and what it answers."""
+
+    def __init__(self, answer: Any = "requested") -> None:
+        self.answer = answer
+        self.asked: list[str] = []
+
+    async def install(self, user: str) -> str:
+        self.asked.append(user)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return str(self.answer)
+
+
+class _World:
+    def __init__(self, db: DatabasePool, graph: _Graph) -> None:
+        self.db = db
+        self.clock = [START]
+        self.graph = graph
+        self.people = PeopleRepository(db)
+        self.conversations = ChatConversationsRepository(db)
+        installer_module = teams("installer")
+        assert hasattr(installer_module, "PersonInstaller"), "PersonInstaller installs the app for a person (step 3a)"
+        self.installer = installer_module.PersonInstaller(
+            graph, self.conversations, self.people, now=lambda: self.clock[0]
+        )
+        from embry0.interactive.identity import IdentityMapper
+
+        self.looked_up: list[str] = []
+
+        async def lookup(address: Address, actor: PlatformIdentity) -> dict[str, Any]:
+            self.looked_up.append(actor.value)
+            return {"email": "Pat@Example.com", "name": "Pat"}
+
+        self.mapper = IdentityMapper(people=self.people, lookup=lookup)
+
+    async def install_event(self, conversation_id: str = "a:1PatPersonal", actor: PlatformIdentity = PAT) -> Any:
+        address = Address(
+            conversation_ref="",
+            channel="teams",
+            kind="personal",
+            conversation_id=conversation_id,
+            service_url="https://smba.trafficmanager.net/emea/",
+            tenant_id="11111111-2222-3333-4444-555555555555",
+        )
+        event = ChannelEvent(kind="installed", address=address, actor=actor, background=True)
+        return await record_event(
+            self.conversations, event, channel="teams", now=self.clock[0], identify=self.mapper.identify
+        )
+
+    async def rows(self) -> list[dict[str, Any]]:
+        found = await self.db.fetch(
+            "SELECT id, person_id, state, conversation_id FROM chat_conversations WHERE kind = 'personal'"
+        )
+        return [dict(r) for r in found]
+
+
+async def _pat(world: _World, **fields: Any) -> str:
+    person = await world.people.create({"name": "Pat", "email": "pat@example.com", **fields}, actor="admin")
+    return str(person.id)
+
+
+async def test_an_install_asked_for_is_filled_in_by_its_event_and_the_person_is_linked(
+    db_with_migrations: DatabasePool,
+) -> None:
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    outcome = await world.installer.ensure(pat)
+    assert (outcome.status, world.graph.asked) == ("requested", ["pat@example.com"]), "asked by email, once"
+    waiting = await world.rows()
+    assert [(r["person_id"], r["state"]) for r in waiting] == [(pat, "installing")]
+
+    world.clock[0] += timedelta(minutes=2)
+    row = await world.install_event()
+    assert row is not None and row["id"] == waiting[0]["id"], "the event fills in the row the install left"
+    assert [(r["person_id"], r["state"]) for r in await world.rows()] == [(pat, "active")], "one conversation"
+    person = await world.people.get(pat)
+    assert person is not None and [(i.kind, i.value) for i in person.identities] == [("teams", OID)]
+    audit = await db_with_migrations.fetchrow(
+        "SELECT actor, details FROM audit_log WHERE action = 'person.identity.added' ORDER BY id DESC LIMIT 1"
+    )
+    details = audit["details"] if isinstance(audit["details"], dict) else json.loads(audit["details"])
+    assert (audit["actor"], details.get("via")) == ("system", "teams-install"), "linked by the install, audited so"
+
+    assert (await world.installer.ensure(pat)).status == "active"
+    assert world.graph.asked == ["pat@example.com"], "an active conversation is not installed again"
+
+
+async def test_the_install_goes_by_the_teams_identity_when_the_person_has_one(db_with_migrations: DatabasePool) -> None:
+    world = _World(db_with_migrations, _Graph())
+    person = await world.people.create(
+        {"name": "Pat", "email": "pat@example.com"}, identities=[("teams", OID)], actor="admin"
+    )
+    await world.installer.ensure(str(person.id))
+    assert world.graph.asked == [OID]
+
+
+async def test_it_asks_at_most_once_a_day(db_with_migrations: DatabasePool) -> None:
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    await world.installer.ensure(pat)
+    world.clock[0] += timedelta(hours=23, minutes=59)
+    assert (await world.installer.ensure(pat)).status == "waiting"
+    world.clock[0] += timedelta(minutes=1)
+    assert (await world.installer.ensure(pat)).status == "requested"
+    assert len(world.graph.asked) == 2
+
+
+async def test_it_never_asks_again_for_someone_who_removed_the_app(db_with_migrations: DatabasePool) -> None:
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    await world.installer.ensure(pat)
+    await world.install_event()
+    address = Address(
+        conversation_ref="",
+        channel="teams",
+        kind="personal",
+        conversation_id="a:1PatPersonal",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+    )
+    await record_event(
+        world.conversations,
+        ChannelEvent(kind="uninstalled", address=address, actor=PAT),
+        channel="teams",
+        now=world.clock[0],
+    )
+    world.clock[0] += timedelta(days=30)
+    assert (await world.installer.ensure(pat)).status == "gone"
+    assert world.graph.asked == ["pat@example.com"], "the app is never installed again for one who removed it"
+
+
+async def test_an_account_installed_before_the_person_existed_is_linked_without_asking(
+    db_with_migrations: DatabasePool,
+) -> None:
+    world = _World(db_with_migrations, _Graph())
+    await world.install_event()  # nobody has the account's email yet
+    assert [r["person_id"] for r in await world.rows()] == [None]
+    pat = await _pat(world)
+    assert (await world.installer.ensure(pat)).status == "active"
+    assert world.graph.asked == [], "an account already installed for them is linked, not installed again"
+    assert [(r["person_id"], r["state"]) for r in await world.rows()] == [(pat, "active")]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "problem"),
+    [
+        (lambda: teams("installer").InstallRefused("forbidden", "Graph answered HTTP 403"), "refused", "forbidden"),
+        (lambda: "installed", "refused", "installed_without_event"),
+        (lambda: RetryLater("Graph answered HTTP 503"), "waiting", "unavailable"),
+    ],
+    ids=["refused", "installed-but-no-event", "graph-unavailable"],
+)
+async def test_why_an_install_did_not_happen_is_kept(
+    db_with_migrations: DatabasePool, answer: Any, status: str, problem: str
+) -> None:
+    world = _World(db_with_migrations, _Graph(answer()))
+    pat = await _pat(world)
+    outcome = await world.installer.ensure(pat)
+    assert (outcome.status, outcome.reason) == (status, problem)
+    row = await db_with_migrations.fetchrow("SELECT install_problem FROM chat_conversations WHERE person_id = $1", pat)
+    assert row["install_problem"] == problem
+
+
+async def test_nothing_is_installed_for_a_disabled_person(db_with_migrations: DatabasePool) -> None:
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world, disabled=True)
+    outcome = await world.installer.ensure(pat)
+    assert (outcome.status, world.graph.asked) == ("refused", []), "a disabled person is not installed for"
+
+
+async def test_a_person_with_no_address_is_kept_as_such(db_with_migrations: DatabasePool) -> None:
+    world = _World(db_with_migrations, _Graph())
+    person = await world.people.create({"name": "Pat"}, actor="admin")
+    outcome = await world.installer.ensure(str(person.id))
+    assert (outcome.status, outcome.reason, world.graph.asked) == ("refused", "no_address", [])
+
+
+@pytest.mark.parametrize(
+    ("catalog", "link"),
+    [
+        (
+            "AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "https://teams.microsoft.com/l/app/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        ),
+        ("", None),
+        ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/../elsewhere", None),
+        ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee?x=1", None),
+    ],
+    ids=["guid", "unset", "path", "query"],
+)
+def test_the_install_link_is_made_only_from_a_catalog_id(catalog: str, link: str | None) -> None:
+    installer = teams("installer")
+    assert hasattr(installer, "install_link"), "install_link is the app's own install link (question cards step 3a)"
+    assert installer.install_link(catalog) == link

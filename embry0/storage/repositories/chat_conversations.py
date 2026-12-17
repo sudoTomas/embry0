@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final
 
 from embry0.storage.database import DatabasePool
@@ -24,6 +24,31 @@ GONE: Final = ("removed", "uninstalled_by_user")
 def new_conversation_ref() -> str:
     """A ``chat_conversations`` row's id."""
     return f"chat-{secrets.token_hex(6)}"
+
+
+async def _personal_for_update(conn: Any, channel: str, person_id: str) -> Any:
+    """``person_id``'s personal conversation in ``channel``, locked for the transaction; None when they have none."""
+    return await conn.fetchrow(
+        "SELECT * FROM chat_conversations WHERE channel = $1 AND kind = 'personal' AND person_id = $2 FOR UPDATE",
+        channel,
+        person_id,
+    )
+
+
+async def _unlink(conn: Any, conversation_ref: str, now: datetime) -> None:
+    """A person's conversation another replaces: kept, for the cards sent to it, but no one's and ``removed``."""
+    await conn.execute(
+        """
+        UPDATE chat_conversations
+           SET person_id = NULL,
+               state = CASE WHEN state = 'active' THEN 'removed' ELSE state END,
+               removed_at = COALESCE(removed_at, $2),
+               updated_at = $2
+         WHERE id = $1
+        """,
+        conversation_ref,
+        now,
+    )
 
 
 class ChatConversationsRepository:
@@ -91,38 +116,243 @@ class ChatConversationsRepository:
         platform_user_id: str,
         entra_object_id: str,
         now: datetime,
+        person_id: str | None = None,
+        account_email: str = "",
+        account_name: str = "",
     ) -> dict[str, Any] | None:
-        """A person's personal conversation, from its install event: added, or made active again with what the event
-        says of it. Its person is linked elsewhere (identity mapping), and kept here. None when the conversation is a
-        group's."""
+        """A personal conversation, from its install event: added, or made active again with what the event says of
+        it, keeping a person already linked to it. None when the conversation is a group's.
+
+        With ``person_id`` (the person identity mapping found for the account), the conversation is that person's,
+        and a person has one personal conversation:
+
+        - the waiting row an install embry0 asked for left (``installing``, no conversation yet) is filled in, never
+          a second row added beside it; when the conversation already has a row of its own, that row is kept and
+          the waiting one, which held nothing but the asking, is dropped;
+        - a conversation of theirs elsewhere is replaced by this one, the newest the platform named: it keeps its
+          row, for the cards sent to it, unlinked and ``removed``.
+
+        A conversation already linked to a person keeps that person.
+        """
+        async with self._db.transaction() as conn:
+            existing = await conn.fetchrow(
+                "SELECT * FROM chat_conversations WHERE channel = $1 AND conversation_id = $2 FOR UPDATE",
+                channel,
+                conversation_id,
+            )
+            if existing is not None and existing["kind"] != "personal":
+                return None
+            if existing is not None and existing["person_id"]:
+                person_id = str(existing["person_id"])
+            target = existing
+            if person_id:
+                theirs = await _personal_for_update(conn, channel, person_id)
+                if theirs is not None and (existing is None or theirs["id"] != existing["id"]):
+                    if theirs["conversation_id"] is not None:
+                        await _unlink(conn, theirs["id"], now)
+                    elif existing is None:
+                        target = theirs
+                    else:
+                        await conn.execute("DELETE FROM chat_conversations WHERE id = $1", theirs["id"])
+            values = (
+                conversation_id,
+                person_id,
+                service_url,
+                tenant_id,
+                platform_user_id,
+                entra_object_id,
+                now,
+                account_email,
+                account_name,
+            )
+            if target is None:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO chat_conversations
+                           (id, channel, kind, conversation_id, person_id, service_url, tenant_id, platform_user_id,
+                            entra_object_id, state, installed_at, account_email, account_name, created_at, updated_at)
+                    VALUES ($1, $2, 'personal', $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, ''), 'active', $9,
+                            NULLIF($10, ''), NULLIF($11, ''), $9, $9)
+                    RETURNING *
+                    """,
+                    new_conversation_ref(),
+                    channel,
+                    *values,
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    UPDATE chat_conversations
+                       SET conversation_id = $2,
+                           person_id = $3,
+                           service_url = $4,
+                           tenant_id = $5,
+                           platform_user_id = COALESCE(NULLIF($6, ''), platform_user_id),
+                           entra_object_id = COALESCE(NULLIF($7, ''), entra_object_id),
+                           state = 'active',
+                           installed_at = $8,
+                           removed_at = NULL,
+                           account_email = COALESCE(NULLIF($9, ''), account_email),
+                           account_name = COALESCE(NULLIF($10, ''), account_name),
+                           updated_at = $8
+                     WHERE id = $1
+                    RETURNING *
+                    """,
+                    target["id"],
+                    *values,
+                )
+        return dict(row) if row else None
+
+    async def attach(self, conversation_ref: str, person_id: str, *, now: datetime) -> dict[str, Any] | None:
+        """Link the unlinked, active personal conversation ``conversation_ref`` to ``person_id``: an admin's link, or
+        an account found by the person's email or ``teams`` identity. A waiting row of theirs is dropped, and a
+        conversation of theirs that is gone (removed, or the app uninstalled) keeps its row, unlinked. None when the
+        row is not an unlinked active personal one, or the person already has an active conversation: they keep it,
+        and the account stays listed."""
+        async with self._db.transaction() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT * FROM chat_conversations
+                 WHERE id = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
+                 FOR UPDATE
+                """,
+                conversation_ref,
+            )
+            if row is None:
+                return None
+            theirs = await _personal_for_update(conn, str(row["channel"]), person_id)
+            if theirs is not None:
+                if theirs["conversation_id"] is None:
+                    await conn.execute("DELETE FROM chat_conversations WHERE id = $1", theirs["id"])
+                elif theirs["state"] == "active":
+                    return None
+                else:
+                    await conn.execute(
+                        "UPDATE chat_conversations SET person_id = NULL, updated_at = $2 WHERE id = $1",
+                        theirs["id"],
+                        now,
+                    )
+            linked = await conn.fetchrow(
+                "UPDATE chat_conversations SET person_id = $2, updated_at = $3 WHERE id = $1 RETURNING *",
+                conversation_ref,
+                person_id,
+                now,
+            )
+        return dict(linked) if linked else None
+
+    async def unlinked(self, *, channel: str, limit: int = 200) -> list[dict[str, Any]]:
+        """The active personal conversations linked to no person, newest first: the accounts an admin links."""
+        rows = await self._db.fetch(
+            """
+            SELECT id, conversation_id, entra_object_id, platform_user_id, account_email, account_name, installed_at
+              FROM chat_conversations
+             WHERE channel = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
+             ORDER BY installed_at DESC NULLS LAST, id
+             LIMIT $2
+            """,
+            channel,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def unlinked_matching(
+        self, *, channel: str, entra_object_ids: Iterable[str], email: str
+    ) -> dict[str, Any] | None:
+        """The unlinked active personal conversation whose account is one of ``entra_object_ids``, else the one whose
+        email is ``email``: the account a person's identity or email says is theirs. None when there is none, or
+        several have that email."""
+        ids = [i.lower() for i in entra_object_ids if i]
+        if ids:
+            row = await self._db.fetchrow(
+                """
+                SELECT * FROM chat_conversations
+                 WHERE channel = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
+                   AND LOWER(entra_object_id) = ANY($2::text[])
+                 ORDER BY installed_at DESC NULLS LAST, id
+                 LIMIT 1
+                """,
+                channel,
+                ids,
+            )
+            if row is not None:
+                return dict(row)
+        if not email:
+            return None
+        rows = await self._db.fetch(
+            """
+            SELECT * FROM chat_conversations
+             WHERE channel = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
+               AND LOWER(account_email) = LOWER($2)
+             LIMIT 2
+            """,
+            channel,
+            email,
+        )
+        return dict(rows[0]) if len(rows) == 1 else None
+
+    async def unreachable(self, *, channel: str, now: datetime, after: timedelta) -> list[dict[str, Any]]:
+        """The people an install was asked for whose install event has not come: at once when the asking failed
+        for a reason the platform gave, else ``after`` it was asked for. Each with their name, email and the
+        problem, oldest asking first."""
+        rows = await self._db.fetch(
+            """
+            SELECT c.id, c.person_id, c.install_attempted_at, c.install_problem, p.name, p.email
+              FROM chat_conversations c JOIN people p ON p.id = c.person_id
+             WHERE c.channel = $1 AND c.kind = 'personal' AND c.state = 'installing'
+               AND ((c.install_problem IS NOT NULL AND c.install_problem <> 'unavailable')
+                    OR c.install_attempted_at <= $2::timestamptz - $3::interval)
+             ORDER BY c.install_attempted_at, c.id
+            """,
+            channel,
+            now,
+            after,
+        )
+        return [dict(r) for r in rows]
+
+    async def claim_install(
+        self, person_id: str, *, channel: str, now: datetime, every: timedelta, retry_every: timedelta
+    ) -> dict[str, Any] | None:
+        """``person_id``'s waiting personal conversation, stamped ``now`` with its problem cleared, when embry0 may
+        ask for its app to be installed for them: they have no conversation yet, or theirs is still ``installing``
+        and was last asked for at least ``every`` ago (``retry_every`` when the platform could not be reached then).
+        None otherwise: it is active, it is gone, or it was asked for too lately. Two callers never both win."""
         row = await self._db.fetchrow(
             """
             INSERT INTO chat_conversations
-                   (id, channel, kind, conversation_id, service_url, tenant_id, platform_user_id, entra_object_id,
-                    state, installed_at, created_at, updated_at)
-            VALUES ($1, $2, 'personal', $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), 'active', $8, $8, $8)
-            ON CONFLICT (channel, conversation_id) WHERE conversation_id IS NOT NULL DO UPDATE
-               SET service_url = EXCLUDED.service_url,
-                   tenant_id = EXCLUDED.tenant_id,
-                   platform_user_id = COALESCE(EXCLUDED.platform_user_id, chat_conversations.platform_user_id),
-                   entra_object_id = COALESCE(EXCLUDED.entra_object_id, chat_conversations.entra_object_id),
-                   state = 'active',
-                   installed_at = EXCLUDED.installed_at,
-                   removed_at = NULL,
+                   (id, channel, kind, person_id, state, install_attempted_at, created_at, updated_at)
+            VALUES ($1, $2, 'personal', $3, 'installing', $4, $4, $4)
+            ON CONFLICT (channel, person_id) WHERE kind = 'personal' AND person_id IS NOT NULL DO UPDATE
+               SET install_attempted_at = EXCLUDED.install_attempted_at,
+                   install_problem = NULL,
                    updated_at = EXCLUDED.updated_at
-             WHERE chat_conversations.kind = 'personal'
+             WHERE chat_conversations.state = 'installing'
+               AND (chat_conversations.install_attempted_at IS NULL
+                    OR chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $5::interval
+                    OR (chat_conversations.install_problem = 'unavailable'
+                        AND chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $6::interval))
             RETURNING *
             """,
             new_conversation_ref(),
             channel,
-            conversation_id,
-            service_url,
-            tenant_id,
-            platform_user_id,
-            entra_object_id,
+            person_id,
             now,
+            every,
+            retry_every,
         )
         return dict(row) if row else None
+
+    async def note_install_problem(self, conversation_ref: str, problem: str, *, now: datetime) -> None:
+        """Why the install asked for on the waiting row ``conversation_ref`` has not arrived. A row that is no longer
+        waiting is left as it is."""
+        await self._db.execute(
+            """
+            UPDATE chat_conversations SET install_problem = $2, updated_at = $3
+             WHERE id = $1 AND state = 'installing'
+            """,
+            conversation_ref,
+            problem,
+            now,
+        )
 
     async def record_group(
         self, conversation_id: str, *, channel: str, service_url: str, tenant_id: str, now: datetime

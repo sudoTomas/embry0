@@ -96,6 +96,20 @@ curl -s -X PUT http://localhost:8200/api/v1/config/integrations \
 
 When a release raises the package's version, write and upload it again; installations upgrade from the catalog.
 
+## People and their Teams accounts
+
+A card for a person goes to their personal chat with the bot, so the app must be installed for them, and embry0 must know which Teams account is theirs.
+
+**Who an account is.** Teams names an account by its Entra object id, which embry0 keeps as the person's `teams` identity. When an install event names an account no person holds, embry0 looks it up through the bot (no Graph permission is needed) and reads its email, else its sign-in name. If exactly one enabled person has that email, the account is linked to them, and the link is audited as `person.identity.added` with `"via": "teams-install"` and the actor `system`. Otherwise it is linked to no one: embry0 never makes a person by itself. If the lookup fails, the account is linked to no one too.
+
+**Accounts linked to no one** are listed on the People page under "Not people yet", with the email and name Teams gave, and in `GET /api/v1/people/suggestions` (`teams.unlinked`). Add the person from there, or give an existing person the account's email or its `teams` identity: the account is linked to them at once, unless they already have an active Teams chat with the bot, which they keep.
+
+**Installing the app for a person.** When a card is waiting for a person who has no chat with the bot, embry0 first links an account already installed for them (by their `teams` identity, else their email), and otherwise asks Graph to install the app for them: by their `teams` identity's object id when they have one, else by their email. It asks at most once a day for each person, again after 15 minutes when Graph could not be reached, and never again for someone who removed the app or whose chat the bot was removed from. The install event that follows fills in the waiting chat, and the card goes out.
+
+**Not reachable in Teams.** The People page lists, with the reason, each person whose install was refused (Teams does not know their email, a policy blocks the app, the catalog id is not set, or they have neither an email nor a `teams` identity), or was asked for an hour ago or more and never arrived. It also gives the app's own install link, `https://teams.microsoft.com/l/app/<catalog id>`, which they can open to install it themselves. When Graph says the app is already installed for them but embry0 never received the install event, removing the app and adding it again in Teams sends it. Their cards wait meanwhile.
+
+**One chat per person.** A person has one personal chat with the bot. If a newer install of the app names another chat for them, that one is theirs from then on; the older one is kept, for the cards sent to it, but linked to no one.
+
 ## Smoke test
 
 Run it once on a development tenant after setting up, and again after a change to the Teams adapter. Each step says what to expect; the orchestrator's log names every refusal (`teams_request_refused`, with its reason) and every stored conversation (`chat_conversation_recorded`).
@@ -211,6 +225,7 @@ The bot reads the Bot Framework's keys again for a key id it does not know, at m
 
 ## What it does not do yet
 
-- **Send cards by itself, and act on a press.** Card actions, identity mapping and editing in place come with question cards step 3; the tiers come with steps 4 to 6.
+- **Send cards by itself, and act on a press.** Card actions and editing in place come with question cards step 3; the tiers come with steps 4 to 6. Until then the card sender has no Teams channel, so it neither sends cards nor installs the app for anyone: it installs only for a card it could then send, and never in a dry run.
+- **Upgrade a person's installation** when a release raises the package's version.
 - **Welcome a person.** No welcome message is sent on install, background or not.
 - **Card images.** They come with step 7, with their route on the bot hostname.

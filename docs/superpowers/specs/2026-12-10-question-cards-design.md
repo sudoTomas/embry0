@@ -486,27 +486,41 @@ been added to that chat. embry0 keeps every conversation it may use:
 | `entra_object_id` | |
 | `state` | `installing`, `active`, `removed`, `uninstalled_by_user` or `pending_name` |
 | `install_attempted_at`, `installed_at`, `removed_at`, `updated_at` | |
+| `account_email`, `account_name` | The email (else sign-in name) and display name the member lookup gave for the account (section 9), so an account linked to no person can be listed. |
+| `install_problem` | Why the install last asked for has not arrived, when known: Graph's refusal (`user_not_found`, `forbidden`, `bad_request`, `not_configured`), `unavailable`, `no_address`, or `installed_without_event`. |
 
 Uniqueness: `(channel, conversation_id)`, and `(channel, person_id)` for personal conversations.
 
 **Installing for a person** (D9). When the sender has a card for a person with no active personal conversation:
-1. **Check.** `GET /users/{upn}/teamwork/installedApps`. Under the self-only permission this lists only embry0's own
+0. **Link.** An account already installed and linked to no one, whose object id is the person's `teams` identity or,
+   failing that, whose email is the person's (one account only), is linked to them, and the card goes out. Graph is
+   not asked.
+1. **Check.** `GET /users/{user}/teamwork/installedApps`. Under the self-only permission this lists only embry0's own
    installation, so no catalog lookup is needed to check.
-2. **Install.** If it is absent, `POST /users/{upn}/teamwork/installedApps` with
+2. **Install.** If it is absent, `POST /users/{user}/teamwork/installedApps` with
    `teamsApp@odata.bind = …/appCatalogs/teamsApps/{teams_catalog_app_id}`.
-   - `{upn}` is the person's sign-in name: their `teams` identity's UPN when known, else their email.
-   - The call is made once per person per day at most.
+   - `{user}` is the person's `teams` identity's object id when they have one, else their email. Graph takes either;
+     embry0 keeps no separate UPN.
+   - The call is made once per person per day at most, again after 15 minutes when Graph could not be reached, and
+     never for a person whose conversation is `removed` or `uninstalled_by_user`.
    - The row is `installing` until the install event arrives.
 3. **Install event.** Teams sends `installationUpdate` (add) with the personal conversation.
-   - embry0 stores the reference and links the person (section 9).
+   - embry0 maps the account to a person (section 9) and fills in that person's `installing` row with the
+     conversation: a person has one personal conversation, never a second row beside the waiting one. When the
+     conversation already has a row of its own, that row is kept and the waiting one dropped; a conversation already
+     linked to a person keeps them. A newer conversation for a person replaces an older one, which keeps its row for
+     the cards sent to it, linked to no one and `removed`.
    - It skips the welcome message when `channelData.settings.backgroundInstall` is true, as Microsoft advises.
    - The waiting card goes out.
-4. **Fallback.** If the install is refused (the UPN doesn't resolve, or policy blocks custom apps for that user) or no
-   event arrives within an hour:
-   - the person is shown on the dashboard as "not reachable in Teams", with a personal install link (the app's deep
-     link in the catalog), and their profile page offers the same link;
-   - their cards wait, counted;
-   - pressing the link and opening the app produces the same install event.
+4. **Fallback.** If the install is refused (the user is not found, policy blocks custom apps for that user, the
+   catalog id is not set, the person has neither an email nor a `teams` identity, or Graph says the app is installed
+   though no install event came) or no event arrives within an hour:
+   - the person is shown on the People page as "not reachable in Teams", with the reason when one is known and the
+     app's deep link in the catalog (`https://teams.microsoft.com/l/app/{teams_catalog_app_id}`) to install it
+     themselves;
+   - their cards wait;
+   - opening the link and adding the app produces the same install event. An app installed whose install event never
+     reached embry0 is removed and added again for it to be sent.
 
 **Why this permission and not a broader one.** `TeamsAppInstallation.ReadWriteSelfForUser.All` lets the app install,
 check, upgrade and remove only itself, for any user. Microsoft lists it as the least-privileged application
@@ -632,26 +646,29 @@ it; a `Refusal` is words, and the card keeps its buttons.
 ## 9. Identity mapping
 
 - A Teams presser is identified by `from.aadObjectId` (their Entra object id). embry0 stores it as a
-  `person_identities` row of kind `teams` (a kind the people spec already defines), value = the object id, with the
-  UPN kept beside it for installs.
+  `person_identities` row of kind `teams` (a kind the people spec already defines), value = the object id. Installs
+  go by that object id, else by the person's email (7.4); no UPN is kept.
 - The press also names the user's `29:` id (`from.id`). The channel hands both on (`PlatformIdentity.value` and
   `user_id`): the object id maps the presser to a person, the `29:` id is what a group card's per-person views name.
 - **When an install event, or a press, names an object id no person holds:**
   1. embry0 reads the user's `email` and `userPrincipalName` with the Connector's member lookup (7.3). No Graph
      permission is needed.
-  2. If exactly one person has that email, the identity is linked to them and audited (`identity_linked`,
-     `via="teams-install"`).
-  3. Otherwise the account is listed as unlinked on the People page, for an admin to link.
+  2. If exactly one enabled person has that email, the identity is linked to them and audited as
+     `person.identity.added` (the people spec's action, actor `system`) with `via="teams-install"` in its details.
+  3. Otherwise, or when the lookup fails, the account is listed as unlinked on the People page, with the email and
+     name the lookup gave, for an admin to link: giving a person that email or that `teams` identity links the
+     account to them, unless they already have an active personal conversation.
 
   embry0 never creates a person by itself (people spec, D6).
-- **Outbound:** a person is reached through their `teams` identity's personal conversation. A person with none is
-  installed for by UPN (7.4), which is their email unless an admin set otherwise.
+- **Outbound:** a person is reached through their personal conversation. A person with none is installed for by
+  their `teams` identity's object id, else by their email (7.4).
 
 ## 10. Data model
 
 Migrations take the next free numbers at merge time: `max+1` on main and on open pull requests, contiguous, because
 the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the two credential kinds), 167
-(`chat_conversations`) and 168 (`question_cards`), above the open pull requests that took 164 and 165.
+(`chat_conversations`) and 168 (`question_cards`), above the open pull requests that took 164 and 165. Step 3a adds
+`chat_conversations.account_email`, `account_name` and `install_problem` in the next free number at its merge.
 
 **`question_cards`:**
 

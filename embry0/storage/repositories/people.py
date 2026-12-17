@@ -350,9 +350,12 @@ class PeopleRepository:
         append_audit_file(written, self._audit_log_path)
         return True
 
-    async def add_identity(self, person_id: str, kind: str, value: str, *, actor: str) -> Person | None:
+    async def add_identity(
+        self, person_id: str, kind: str, value: str, *, actor: str, via: str | None = None
+    ) -> Person | None:
         """Give the person an identity, audited as ``person.identity.added``; None when there is no such person.
-        :class:`PersonConflict` when another person holds it."""
+        :class:`PersonConflict` when another person holds it. ``via`` names how, when embry0 linked it itself
+        (``teams-install``: the account's email was the person's)."""
         kind, value = check_identity(kind, value)
         written: Written = []
         try:
@@ -368,7 +371,7 @@ class PeopleRepository:
                     conn,
                     "person.identity.added",
                     actor=actor,
-                    details={"person_id": person_id, "kind": kind, "value": value},
+                    details={"person_id": person_id, "kind": kind, "value": value} | ({"via": via} if via else {}),
                     into=written,
                 )
                 person = await _one(conn, person_id)

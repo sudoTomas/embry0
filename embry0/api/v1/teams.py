@@ -199,7 +199,7 @@ async def teams_messages(request: Request) -> Response:
     parsed = teams.channel.parse_action(verified)
     invoke = activity.get("type") == "invoke"
     if isinstance(parsed, ChannelEvent):
-        await record_event(conversations, parsed, channel="teams", now=now)
+        await record_event(conversations, parsed, channel="teams", now=now, identify=teams.identity.identify)
         return Response(status_code=200)
     if isinstance(parsed, Action | ViewRequest):
         logger.info(

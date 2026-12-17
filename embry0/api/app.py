@@ -907,6 +907,11 @@ async def _init_app_state(
     app.state.people_repo = PeopleRepository(
         db, audit_log_path=users_audit_log if isinstance(users_audit_log, str | pathlib.Path) else None
     )
+    from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+
+    # Question cards' chat conversations: the card sender and the Teams route
+    # use them, and the People page lists the Teams accounts linked to no one.
+    app.state.chat_conversations_repo = ChatConversationsRepository(db)
     app.state.api_keys_repo = ApiKeysRepository(db)
     app.state.audit_repo = AuditRepository(db)
     app.state.deliverables_repo = DeliverablesRepository(db)
@@ -3172,32 +3177,36 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # queued card waits.
     from embry0.interactive.sender import CardSender
     from embry0.settings.sections.question_cards import QUESTION_CARDS as _QUESTION_CARDS
-    from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
     from embry0.storage.repositories.question_cards import QuestionCardsRepository
 
     app.state.question_cards_repo = QuestionCardsRepository(db)
-    app.state.chat_conversations_repo = ChatConversationsRepository(db)
-    app.state.card_sender = CardSender(
-        settings=_scoped_reader(app.state.settings, _QUESTION_CARDS),
-        cards=app.state.question_cards_repo,
-        conversations=app.state.chat_conversations_repo,
-    )
-    card_sender_task = asyncio.create_task(app.state.card_sender.start())
-    app.state.background_tasks.add(card_sender_task)
-    card_sender_task.add_done_callback(app.state.background_tasks.discard)
 
     # The Teams bot (spec 2026-12-10, section 7): what POST /api/v1/teams/messages
-    # verifies and reads activities with. It refuses every request until the
+    # verifies and reads activities with, who a Teams account is, and what
+    # installs the app for a person. It refuses every request until the
     # integration configuration names the Teams app, and reads the app and its
-    # credential again as they change. The sender is not given its channel
-    # until card actions (step 3), so nothing sends a card yet.
+    # credential again as they change. The sender is given its installer, which
+    # it asks for a card's person with no conversation yet when it could then
+    # send the card, but not its channel until card actions (step 3c), so
+    # nothing sends a card or installs the app yet.
     from embry0.interactive.teams.runtime import build_teams
 
     app.state.teams = build_teams(
         integration=app.state.integration_repo,
         credentials=app.state.credentials_repo,
         secrets=app.state.secrets_provider,
+        people=app.state.people_repo,
+        conversations=app.state.chat_conversations_repo,
     )
+    app.state.card_sender = CardSender(
+        settings=_scoped_reader(app.state.settings, _QUESTION_CARDS),
+        cards=app.state.question_cards_repo,
+        conversations=app.state.chat_conversations_repo,
+        installers={"teams": app.state.teams.installer},
+    )
+    card_sender_task = asyncio.create_task(app.state.card_sender.start())
+    app.state.background_tasks.add(card_sender_task)
+    card_sender_task.add_done_callback(app.state.background_tasks.discard)
 
     logger.info("embry0_started")
     yield

@@ -73,6 +73,9 @@ async def test_a_person_s_install_stores_their_conversation_with_their_ids(kind:
         "platform_user_id": "29:1PatUser",
         "entra_object_id": "00000000-aaaa-bbbb-cccc-000000000001",
         "now": NOW,
+        "person_id": None,
+        "account_email": "",
+        "account_name": "",
     }
 
 
@@ -111,3 +114,49 @@ async def test_an_event_with_no_conversation_writes_nothing() -> None:
     event = ChannelEvent(kind="installed", address=_address("personal", ""), actor=PAT)
     assert await _record()(conversations, event, channel="teams", now=NOW) is None
     assert conversations.calls == []
+
+
+def _identified() -> Any:
+    import inspect
+
+    assert "identify" in inspect.signature(_record()).parameters, (
+        "record_event maps a person's install with identity mapping (question cards step 3a)"
+    )
+    from embry0.interactive.identity import Identified
+
+    return Identified
+
+
+async def test_a_person_s_install_is_theirs_when_identity_mapping_finds_them() -> None:
+    Identified = _identified()  # noqa: N806 - the class, found once the step is there
+
+    asked: list[tuple[Any, Any]] = []
+
+    async def identify(actor: Any, address: Any) -> Identified:
+        asked.append((actor, address))
+        return Identified("per-0123456789ab", "pat@example.com", "Pat")
+
+    conversations = _Conversations()
+    event = ChannelEvent(kind="installed", address=_address("personal"), actor=PAT)
+    await _record()(conversations, event, channel="teams", now=NOW, identify=identify)
+    ((_, _, kwargs),) = conversations.calls
+    assert (kwargs["person_id"], kwargs["account_email"], kwargs["account_name"]) == (
+        "per-0123456789ab",
+        "pat@example.com",
+        "Pat",
+    ), "the install names the person identity mapping found, and what the account was called"
+    assert asked == [(PAT, _address("personal"))]
+
+
+async def test_a_group_s_install_asks_nobody_who_it_is() -> None:
+    _identified()
+    asked: list[Any] = []
+
+    async def identify(actor: Any, address: Any) -> Any:
+        asked.append(actor)
+        raise AssertionError("a group chat is nobody's")
+
+    conversations = _Conversations()
+    event = ChannelEvent(kind="added_to_chat", address=_address("group", "19:abc@thread.v2"), actor=PAT)
+    await _record()(conversations, event, channel="teams", now=NOW, identify=identify)
+    assert asked == [] and conversations.calls[0][0] == "record_group"

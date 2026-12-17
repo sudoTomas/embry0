@@ -2,7 +2,13 @@ import { useState } from "react";
 import { Contact } from "lucide-react";
 import { toast } from "sonner";
 import { toastApiError } from "@/api/errorToast";
-import { FORGE_KINDS, type DirectoryPerson, type IdentityKind, type PersonWrite } from "@/api/people";
+import {
+  FORGE_KINDS,
+  type DirectoryPerson,
+  type IdentityKind,
+  type InstallProblem,
+  type PersonWrite,
+} from "@/api/people";
 import { usePeopleDirectory, usePeopleSuggestions, useRemovePerson } from "@/hooks/usePeopleDirectory";
 import { AdminButton } from "@/components/auth/AdminButton";
 import { PersonFormDialog } from "@/components/people/PersonFormDialog";
@@ -31,6 +37,19 @@ const isForge = (forge: string): forge is IdentityKind => (FORGE_KINDS as readon
  * GitHub login holds theirs), each with an Add that starts the form from what embry0 knows of them. embry0 adds nobody
  * by itself.
  */
+/** Why a person is not reachable in Teams, in words an admin can act on. */
+const INSTALL_PROBLEMS: Record<InstallProblem | "none", string> = {
+  none: "Asked for an hour ago or more; the install never arrived. A policy may block the app for them.",
+  unavailable: "Teams could not be reached; embry0 asks again shortly.",
+  user_not_found: "Teams knows no user by their email. Give them a Teams identity (their account's object id).",
+  forbidden: "Teams refused the install: a policy may block the app for them.",
+  bad_request: "Teams refused the request.",
+  not_configured: "The app's catalog id is not set, so nothing can be installed.",
+  no_address: "They have no email or Teams identity to install by.",
+  installed_without_event:
+    "The app is installed for them, but its install event never reached embry0. Removing and adding the app again sends it.",
+};
+
 export function PeoplePage() {
   const [includeDisabled, setIncludeDisabled] = useState(false);
   const [open, setOpen] = useState<Open>(null);
@@ -40,6 +59,9 @@ export function PeoplePage() {
   const remove = useRemovePerson();
   const users = suggestions.data?.users ?? [];
   const owners = suggestions.data?.owners ?? [];
+  const teamsAccounts = suggestions.data?.teams?.unlinked ?? [];
+  const unreachable = suggestions.data?.teams?.unreachable ?? [];
+  const installLink = suggestions.data?.teams?.install_link ?? null;
 
   const runRemove = (person: DirectoryPerson) =>
     remove.mutate(person.id, {
@@ -158,7 +180,7 @@ export function PeoplePage() {
         </div>
         {suggestions.isError ? (
           <PageError message="Failed to load the suggestions" onRetry={() => void suggestions.refetch()} />
-        ) : users.length === 0 && owners.length === 0 ? (
+        ) : users.length === 0 && owners.length === 0 && teamsAccounts.length === 0 ? (
           <p className="text-sm text-fg-secondary">{suggestions.isPending ? "Reading…" : "Everyone embry0 meets is a person."}</p>
         ) : (
           <ul className="divide-y divide-border rounded-lg border border-border">
@@ -222,7 +244,69 @@ export function PeoplePage() {
                 </AdminButton>
               </li>
             ))}
+            {teamsAccounts.map((account) => {
+              const label = account.name || account.email || "A Teams account";
+              return (
+                <li
+                  key={account.conversation_ref}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2"
+                  data-testid="suggested-teams-account"
+                >
+                  <span>
+                    <span className="font-medium">{label}</span>
+                    <span className="block text-xs text-fg-muted">
+                      Teams account{account.email ? ` ${account.email}` : ""}, installed the app, linked to no person
+                    </span>
+                  </span>
+                  <AdminButton
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={`Add ${label}`}
+                    onClick={() =>
+                      setOpen({
+                        kind: "add",
+                        initial: {
+                          name: account.name || account.email || "",
+                          email: account.email ?? undefined,
+                          identities: account.entra_object_id ? [{ kind: "teams", value: account.entra_object_id }] : [],
+                        },
+                      })
+                    }
+                  >
+                    Add
+                  </AdminButton>
+                </li>
+              );
+            })}
           </ul>
+        )}
+        {unreachable.length > 0 && (
+          <div className="space-y-2" data-testid="unreachable-in-teams">
+            <h3 className="text-sm font-semibold">Not reachable in Teams</h3>
+            <p className="text-sm text-muted-foreground">
+              embry0 asked Teams to install its app for them and it has not arrived. Their cards wait until it does.
+              {installLink ? (
+                <>
+                  {" "}
+                  They can install it themselves from{" "}
+                  <a className="underline" href={installLink} target="_blank" rel="noreferrer">
+                    this link
+                  </a>
+                  .
+                </>
+              ) : null}
+            </p>
+            <ul className="divide-y divide-border rounded-lg border border-border">
+              {unreachable.map((person) => (
+                <li key={person.person_id} className="px-4 py-2 text-sm">
+                  <span className="font-medium">{person.name}</span>
+                  {person.email ? <span className="block text-xs text-fg-muted">{person.email}</span> : null}
+                  <span className="block text-xs text-fg-muted">{INSTALL_PROBLEMS[person.problem ?? "none"]}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </section>
       {(open?.kind === "add" || open?.kind === "edit") && (

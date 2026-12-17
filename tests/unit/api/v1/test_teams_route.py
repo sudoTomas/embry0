@@ -46,6 +46,15 @@ class _Conversations:
         return [(args, kwargs) for called, args, kwargs in self.calls if called == name]
 
 
+class _Nobody:
+    """An identity mapper that maps every account to nobody."""
+
+    async def identify(self, actor: Any, address: Any) -> Any:
+        from embry0.interactive.identity import Identified
+
+        return Identified(None)
+
+
 def _teams_runtime() -> Any:
     async def app_id() -> str:
         return botframework.APP_ID
@@ -56,7 +65,7 @@ def _teams_runtime() -> Any:
     verifier = teams("verifier").BotFrameworkVerifier(
         fetch=botframework.Endpoint({"teams-key": ["msteams"]}), app_id=app_id, tenant_id=tenant_id
     )
-    return SimpleNamespace(verifier=verifier, channel=teams("channel").TeamsChannel(connector=None))
+    return SimpleNamespace(verifier=verifier, channel=teams("channel").TeamsChannel(connector=None), identity=_Nobody())
 
 
 def _route() -> Any:
@@ -154,6 +163,32 @@ async def test_an_install_stores_the_person_s_conversation() -> None:
     assert args == ("a:1AbCdEf-ghIJ_kl",)
     assert kwargs["channel"] == "teams" and kwargs["service_url"] == botframework.SERVICE_URL
     assert (kwargs["platform_user_id"], kwargs["entra_object_id"]) == ("29:1PatUser", PAT["aadObjectId"])
+
+
+async def test_an_install_is_the_person_s_the_runtime_s_identity_mapping_finds() -> None:
+    asked: list[str] = []
+
+    class Mapper:
+        async def identify(self, actor: Any, address: Any) -> Any:
+            from embry0.interactive.identity import Identified
+
+            asked.append(actor.value)
+            return Identified("per-0123456789ab", "pat@example.com", "Pat")
+
+    conversations = _Conversations()
+    app = _router_app(conversations)
+    app.state.teams.identity = Mapper()
+    install = _activity(
+        type="installationUpdate",
+        action="add",
+        conversation={"id": "a:1AbCdEf-ghIJ_kl", "conversationType": "personal"},
+        channelData={"tenant": {"id": botframework.TENANT}},
+    )
+    response = await _post(app, install, _bearer())
+    assert response.status_code == 200, response.text
+    assert asked == [PAT["aadObjectId"]], "the route maps the installing account with the runtime's mapper"
+    ((_args, kwargs),) = conversations.named("record_personal")
+    assert (kwargs.get("person_id"), kwargs.get("account_email")) == ("per-0123456789ab", "pat@example.com")
 
 
 async def test_the_bot_added_to_a_group_chat_stores_it() -> None:
@@ -324,6 +359,8 @@ async def test_a_forged_token_is_refused_before_the_body_is_parsed_or_the_databa
         integration=Integration(),
         credentials=None,
         secrets=None,
+        people=None,
+        conversations=None,
         http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
     )
     app = create_app(
@@ -515,6 +552,8 @@ async def test_a_database_outage_answers_503_without_a_read_per_request(monkeypa
         integration=Integration(),
         credentials=None,
         secrets=None,
+        people=None,
+        conversations=None,
         http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
     )
     app.state.chat_conversations_repo = _Conversations()

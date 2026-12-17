@@ -16,26 +16,39 @@ alone, and so is one with no conversation id.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
 import structlog
 
-from embry0.interactive.channel import ChannelEvent
+from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
+from embry0.interactive.identity import Identified
 
 logger = structlog.get_logger(__name__)
 
 
 async def record_event(
-    conversations: Any, event: ChannelEvent, *, channel: str, now: datetime
+    conversations: Any,
+    event: ChannelEvent,
+    *,
+    channel: str,
+    now: datetime,
+    identify: Callable[[PlatformIdentity | None, Address], Awaitable[Identified]] | None = None,
 ) -> dict[str, Any] | None:
-    """Store what ``event`` says of its conversation; the row it wrote, or None when it wrote none."""
+    """Store what ``event`` says of its conversation; the row it wrote, or None when it wrote none.
+
+    A person's install is first mapped to a person with ``identify`` (:class:`~embry0.interactive.identity.
+    IdentityMapper`): the conversation is then theirs, and fills in the waiting row an install embry0 asked for left,
+    never a second row beside it. Mapped to nobody, it keeps the email and name the platform gave, for an admin to
+    link it."""
     address = event.address
     if not address.conversation_id:
         return None
     if event.kind in ("installed", "added_to_chat"):
         if address.kind == "personal":
             actor = event.actor
+            who = await identify(actor, address) if identify is not None else Identified(None)
             row: dict[str, Any] | None = await conversations.record_personal(
                 address.conversation_id,
                 channel=channel,
@@ -44,6 +57,9 @@ async def record_event(
                 platform_user_id=actor.user_id if actor is not None else "",
                 entra_object_id=actor.value if actor is not None else "",
                 now=now,
+                person_id=who.person_id,
+                account_email=who.email,
+                account_name=who.name,
             )
         else:
             row = await conversations.record_group(

@@ -5604,6 +5604,37 @@ deliverable under an "Assumptions" heading.$seed$
         ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS longest_silence_before INTERVAL;
         """,
     ),
+    (
+        173,
+        "chat_conversations.account_email, account_name, install_problem: who a Teams account is, and why an install "
+        "has not arrived (question cards)",
+        # Question cards step 3 (spec 2026-12-10, sections 7.4 and 9): an
+        # install event names an Entra object id; the Connector's member lookup
+        # says whose it is. When no person has that email, the account is
+        # listed for an admin to link, by the email and name kept here. Neither
+        # is a credential, and neither decides anything: the link goes through
+        # a person's own email or an admin. install_problem says why an install
+        # embry0 asked for has not arrived, so the People page can say so at
+        # once rather than after the hour it waits for the install event.
+        """
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS account_email TEXT;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS account_name TEXT;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS install_problem TEXT;
+        ALTER TABLE chat_conversations DROP CONSTRAINT IF EXISTS chat_conversations_install_problem_known;
+        ALTER TABLE chat_conversations ADD CONSTRAINT chat_conversations_install_problem_known CHECK (
+            install_problem IS NULL OR install_problem IN (
+                'unavailable', 'user_not_found', 'forbidden', 'bad_request', 'not_configured', 'no_address',
+                'installed_without_event'
+            )
+        );
+        COMMENT ON COLUMN chat_conversations.account_email IS
+            'question cards: the email (else the sign-in name) Teams gave for the account at install, for linking it to a person';
+        COMMENT ON COLUMN chat_conversations.account_name IS
+            'question cards: the display name Teams gave for the account at install';
+        COMMENT ON COLUMN chat_conversations.install_problem IS
+            'question cards: why the install embry0 last asked for has not arrived; NULL when none is known';
+        """,
+    ),
 ]
 
 

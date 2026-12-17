@@ -59,9 +59,46 @@ export interface SuggestedOwner {
   repos: string[];
 }
 
+/** A Teams account the app is installed for that no person holds: its email and name as Teams gave them. */
+export interface UnlinkedTeamsAccount {
+  conversation_ref: string;
+  entra_object_id: string | null;
+  email: string | null;
+  name: string | null;
+  installed_at: string | null;
+}
+
+/** Why an install embry0 asked for has not arrived, when the platform said. */
+export type InstallProblem =
+  | "unavailable"
+  | "user_not_found"
+  | "forbidden"
+  | "bad_request"
+  | "not_configured"
+  | "no_address"
+  | "installed_without_event";
+
+/** A person not reachable in Teams: the install was refused, or asked for an hour ago or more and never arrived. */
+export interface UnreachableInTeams {
+  person_id: string;
+  name: string;
+  email: string | null;
+  asked_at: string | null;
+  problem: InstallProblem | null;
+}
+
+export interface TeamsSuggestions {
+  unlinked: UnlinkedTeamsAccount[];
+  unreachable: UnreachableInTeams[];
+  /** Where a person opens the app to install it themselves; null until the app's catalog id is set. */
+  install_link: string | null;
+}
+
 export interface PeopleSuggestions {
   users: SuggestedUser[];
   owners: SuggestedOwner[];
+  /** Absent from an orchestrator older than question cards' identity mapping. */
+  teams?: TeamsSuggestions;
 }
 
 export async function fetchDirectory(includeDisabled: boolean): Promise<DirectoryPerson[]> {
