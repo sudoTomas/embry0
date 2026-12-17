@@ -231,6 +231,33 @@ async def test_a_job_s_runs_are_marked_in_the_give_back_s_lock_order(db_with_mig
     assert marked == [True, True], marked
 
 
+async def test_a_job_s_runs_are_all_locked_before_any_is_marked(db_with_migrations: DatabasePool) -> None:
+    """The mark takes ``FOR UPDATE`` on every run it marks, in id order, before it writes any. While it waits for the
+    later run, the earlier one carries that lock, which refuses even ``FOR KEY SHARE``. An UPDATE that locks each
+    run only as it writes it holds at most ``FOR NO KEY UPDATE`` on a run it already wrote, which ``FOR KEY SHARE``
+    passes, so this holds whatever order the plan visits the runs in."""
+    import asyncpg
+
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    earlier, later = sorted([new_run_id(), new_run_id()])
+    for run_id, branch in ((earlier, "earlier"), (later, "later")):
+        await _run(db, job_id="job-A", branch=branch, run_id=run_id)
+        assert await repo.stopping(run_id, {"status": "superseded", "reason": None})
+    async with db.transaction() as holder:
+        await holder.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR UPDATE", later)
+        mark = asyncio.create_task(repo.abandon_job("job-A"))
+        await asyncio.sleep(0.3)  # the mark is waiting for the later run now
+        try:
+            async with db.transaction() as probe:
+                await probe.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR KEY SHARE NOWAIT", earlier)
+            locked_for_update = False
+        except asyncpg.LockNotAvailableError:
+            locked_for_update = True
+    await asyncio.wait_for(mark, 10)
+    assert locked_for_update, "waiting for the later run, the mark held no FOR UPDATE lock on the earlier one"
+
+
 @pytest.mark.parametrize("refused", ["earlier", "later"])
 async def test_a_give_back_locks_its_runs_in_id_order(db_with_migrations: DatabasePool, refused: str) -> None:
     """A give-back locks every run it writes before it writes any, in id order: the order a job's cancel marks its
