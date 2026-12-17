@@ -1891,6 +1891,40 @@ async def test_a_refusal_during_a_job_s_cancel_never_gives_its_run_back(db_with_
     )
 
 
+@pytest.mark.parametrize("ends", ["cancelled", "failed"])
+async def test_a_start_that_ran_nothing_ends_its_own_row_when_it_superseded_nothing(
+    db_with_migrations: DatabasePool, ends: str
+) -> None:
+    """The branch's first run is cancelled, or fails, while its request is recorded, before its backend is asked:
+    its row ends (``cancelled``; ``error``, ``engine_error``), never left queued for a job's cancel to stop at its
+    backend until its deadline, or for a replay to wait out its queue timeout."""
+    db = db_with_migrations
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    b = _request("job-B")
+    recording = _recorded_never(engine, b, fails=ends == "failed")
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await recording.wait()
+    if ends == "cancelled":
+        b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(b.run_id)
+    want = ("cancelled", None) if ends == "cancelled" else ("error", "engine_error")
+    detail = (
+        "its start was cancelled before its backend was asked"
+        if ends == "cancelled"
+        else "embry0 could not record the run before asking its backend"
+    )
+    assert not backend.started, "B's backend was asked"
+    assert row is not None and (row["status"], row["reason"]) == want, (
+        f"B ran nothing and was {ends}; its row is {row and row['status']} ({row and row['reason']})"
+    )
+    assert row["report"].get("detail") == detail, f"B's row tells why it ended as {row['report'].get('detail')!r}"
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:

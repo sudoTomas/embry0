@@ -359,7 +359,7 @@ class VerificationRunEngine:
             # not given back is stopped now, never left stopping with no stop until the reconcile. A failure inside
             # the supersede can hide one whose stopping write landed: those are looked up too.
             superseded = await self._asked_to_stop(request.run_id, superseded)
-            restored = await self._give_back_unasked(request, superseded) if superseded and not asked else []
+            restored = await self._give_back_unasked(request, superseded) if not asked else []
             for old_request, old_row in superseded:
                 if str(old_row["id"]) not in restored:
                     self._spawn_stop(old_request, old_row)
@@ -492,11 +492,12 @@ class VerificationRunEngine:
         self, request: RunRequest, known: Sequence[tuple[RunRequest, Mapping[str, Any]]], *, asked: bool
     ) -> None:
         """For a start cancelled while it asked for its run, in the background: the runs it asked to stop, found by
-        what superseded them (a cancelled write's included), are given back when its backend was never asked, and
-        stopped otherwise, or when they cannot be given back. The start stops counting as in flight only then."""
+        what superseded them (a cancelled write's included), are given back when its backend was never asked, its
+        own row ending ``cancelled``, and stopped otherwise, or when they cannot be given back. The start stops
+        counting as in flight only then."""
         try:
             pairs = await self._asked_to_stop(request.run_id, known)
-            restored = await self._give_back_unasked(request, pairs, cancelled=True) if pairs and not asked else []
+            restored = await self._give_back_unasked(request, pairs, cancelled=True) if not asked else []
             for old_request, old_row in pairs:
                 if str(old_row["id"]) not in restored:
                     self._spawn_stop(old_request, old_row)
@@ -522,7 +523,8 @@ class VerificationRunEngine:
     ) -> list[str]:
         """Give the branch back to the runs a start asked to stop, when its backend was never asked: embry0 failed
         first, or the start was cancelled. ``request``'s row, if written, ends ``error`` (``engine_error``), or
-        ``cancelled``. The ids given back; none when that cannot be written either (the caller stops them)."""
+        ``cancelled``, whether it superseded any or none: it ran nothing, so it is never left queued for a stop or a
+        replay to wait on. The ids given back; none when that cannot be written either (the caller stops them)."""
         try:
             return await self.repo.end_unstarted(
                 request.run_id,
