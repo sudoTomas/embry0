@@ -280,6 +280,10 @@ class VerificationRunEngine:
     _waited_on: set[str] = field(default_factory=set)
     #: The runs whose start this process is asking for now: from their supersede until the start answers.
     _starting: set[str] = field(default_factory=set)
+    #: The jobs this process was asked to cancel: a give-back never makes one of their runs live again, whatever
+    #: the cancel's marks and stops have reached when it lands. Never pruned: a cancelled job is terminal (only a
+    #: paused job resumes), so it never runs again, and the set holds one id per job cancelled in this process.
+    _cancelled_jobs: set[str] = field(default_factory=set)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -455,7 +459,9 @@ class VerificationRunEngine:
             reason=refusal.reason,
             finished_at=self.now(),
             report={"detail": detail} if detail else {},
-            restore=[str(old_row["id"]) for _old_request, old_row in superseded],
+            restore=[
+                str(old_row["id"]) for _r, old_row in superseded if str(old_row["job_id"]) not in self._cancelled_jobs
+            ],
         )
         for old_request, old_row in superseded:
             if str(old_row["id"]) in restored:
@@ -536,7 +542,11 @@ class VerificationRunEngine:
                     if cancelled
                     else "embry0 could not record the run before asking its backend"
                 },
-                restore=[str(old_row["id"]) for _old_request, old_row in superseded],
+                restore=[
+                    str(old_row["id"])
+                    for _r, old_row in superseded
+                    if str(old_row["job_id"]) not in self._cancelled_jobs
+                ],
             )
         except StoredValueTooDeep:
             raise
@@ -852,6 +862,7 @@ class VerificationRunEngine:
     def cancel_job(self, job_id: str) -> asyncio.Task[None]:
         """Ask every active run of a cancelled job to stop and end ``cancelled``; the stops go on in the background
         (spec 7.6), so a job's cancel never waits for them."""
+        self._cancelled_jobs.add(job_id)  # at once, before any await: a refusal after this gives none of them back
         task = asyncio.create_task(self._cancel_job(job_id))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

@@ -1891,6 +1891,88 @@ async def test_a_refusal_during_a_job_s_cancel_never_gives_its_run_back(db_with_
     )
 
 
+@pytest.mark.parametrize("ends", ["refused", "failed"])
+@pytest.mark.parametrize("lands", ["after_the_first_mark", "after_the_read"])
+async def test_a_newer_start_ending_inside_a_job_s_cancel_never_gives_its_run_back(
+    db_with_migrations: DatabasePool, lands: str, ends: str
+) -> None:
+    """Job A is cancelled: the cancel marks the job's stopping runs, reads its active ones, asks them to stop, and
+    marks again. Job B's supersede of A's run lands inside it, after the first mark or after the read (so the
+    cancel's own stopping write loses), and B ends before the second mark: refused, or failed before its backend
+    was asked. Neither mark nor the read saw A as B left it, yet B never gives it back: its job is cancelled, so A
+    is stopped, never live with nobody waiting on it until the reconcile."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    release, reached = asyncio.Event(), asyncio.Event()
+    if ends == "refused":
+        hold, asked = _held_refusals(backend, b)
+        release, reached = hold[b.run_id], asked[b.run_id]
+    else:
+        real_note = engine.repo.note
+
+        async def note(run_id: str, values: Any) -> Any:
+            if run_id == b.run_id and "request" in dict(values):
+                reached.set()
+                await release.wait()
+                raise ConnectionError("the database went away while B's request was recorded")
+            return await real_note(run_id, values)
+
+        engine.repo.note = note  # type: ignore[method-assign]
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    real_active_of_job, real_stopping, real_abandon_job = (
+        engine.repo.active_of_job,
+        engine.repo.stopping,
+        engine.repo.abandon_job,
+    )
+    b_tasks: list[asyncio.Task[Any]] = []
+    marks = 0
+
+    async def supersede_now() -> None:
+        b_tasks.append(asyncio.create_task(engine.run(b, round=0, attempt=1)))
+        await reached.wait()  # B's stopping write on A has landed
+
+    async def active_of_job(job_id: str) -> Any:
+        if job_id == "job-A" and lands == "after_the_first_mark" and not b_tasks:
+            await supersede_now()
+        return await real_active_of_job(job_id)
+
+    async def stopping(run_id: str, end: Any) -> bool:
+        if run_id == a.run_id and dict(end).get("status") == "cancelled" and lands == "after_the_read" and not b_tasks:
+            await supersede_now()
+        return await real_stopping(run_id, end)
+
+    async def abandon_job(job_id: str) -> None:
+        nonlocal marks
+        marks += 1
+        if job_id == "job-A" and marks == 2:  # B ends just before the second mark
+            release.set()
+            await asyncio.gather(asyncio.shield(b_tasks[0]), return_exceptions=True)
+        await real_abandon_job(job_id)
+
+    engine.repo.active_of_job, engine.repo.stopping, engine.repo.abandon_job = (  # type: ignore[method-assign]
+        active_of_job,
+        stopping,
+        abandon_job,
+    )
+    a_task.cancel()  # as the executor cancels a job: its waiter, then its runs
+    await asyncio.gather(a_task, return_exceptions=True)
+    await asyncio.wait_for(engine.cancel_job("job-A"), 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert len(b_tasks) == 1 and marks == 2, f"the interleaving did not happen: {len(b_tasks)} starts, {marks} marks"
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping") and a.run_id in backend.cancelled, (
+        f"job A was cancelled; B superseded A inside the cancel ({lands}) and was {ends} before its second mark: A "
+        f"is {row and row['status']} (cancelled at its backend: {a.run_id in backend.cancelled})"
+    )
+
+
 @pytest.mark.parametrize("ends", ["cancelled", "failed"])
 async def test_a_start_that_ran_nothing_ends_its_own_row_when_it_superseded_nothing(
     db_with_migrations: DatabasePool, ends: str
