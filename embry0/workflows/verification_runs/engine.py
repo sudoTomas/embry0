@@ -524,11 +524,16 @@ class VerificationRunEngine:
         while True:
             current = await self.repo.get(request.run_id)
             if current is not None and current["status"] not in ACTIVE_STATUSES:
-                if self.now() < deadline and self._newer_start_in_flight(current):
-                    # A newer run asked this one to stop and is being started: a start the backend refuses gives
-                    # this run back, so it is not read as superseded until the newer one is dispatched.
-                    await self.sleep(float(settings.poll_seconds_min))
-                    continue
+                if self._newer_start_in_flight(current):
+                    if self.now() < deadline:
+                        # A newer run asked this one to stop and is being started: a start the backend refuses gives
+                        # this run back, so it is not read as superseded until the newer one is dispatched.
+                        await self.sleep(float(settings.poll_seconds_min))
+                        continue
+                    # Past its deadline the waiter gives up on that start, and says so on the row first: a refusal
+                    # then stops the run instead of giving it back, live with nobody waiting on it. A run given back
+                    # before that is active again: the read below finds it, and this waiter stops it, past its deadline.
+                    await self.repo.abandon(request.run_id)
                 again = await self.repo.get(request.run_id)
                 if again is not None and again["status"] in ACTIVE_STATUSES:
                     continue  # given back between the two reads: the newer run's start was refused

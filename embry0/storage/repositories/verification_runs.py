@@ -43,6 +43,7 @@ _RESUME = """
         status = report -> 'stopping' ->> 'was',
         report = report - 'stopping' - 'superseded_by' - 'superseded_on'
     WHERE id = $1 AND status = 'stopping' AND report -> 'stopping' ->> 'was' = ANY($2::text[]) AND deadline_at > $3
+        AND (report -> 'stopping' ->> 'abandoned') IS DISTINCT FROM 'true'
 """
 
 _COLUMNS = (
@@ -197,14 +198,26 @@ class VerificationRunsRepository:
         )
         return result.endswith(" 1")
 
+    async def abandon(self, run_id: str) -> bool:
+        """The run's own waiter gives up on it while it is stopping for a newer run whose start is still being asked
+        for (its deadline passed): marked so, a refusal of that start can no longer give it back, live with nobody
+        waiting on it (:meth:`end_unstarted` refuses it). The row's lock orders the two writes. False when the run is
+        no longer stopping: given back first, or ended."""
+        result = await self._db.execute(
+            "UPDATE verification_runs SET report = jsonb_set(report, '{stopping,abandoned}', 'true'::jsonb) "
+            "WHERE id = $1 AND status = 'stopping'",
+            run_id,
+        )
+        return result.endswith(" 1")
+
     async def end_unstarted(
         self, run_id: str, *, reason: str, finished_at: datetime, report: Mapping[str, Any], restore: Collection[str]
     ) -> list[str]:
         """End a run whose start its backend refused (``error``, ``reason``) and give the branch back to the runs it
         asked to stop (``restore``), in one transaction, so no reader sees those runs stopping for a newer run that
-        already ended. The ids restored; a run another writer ended meanwhile, one whose branch another run took, or
-        one past its deadline at ``finished_at`` (its waiter has returned, so nobody would wait on it), is left
-        stopping, for the caller to stop."""
+        already ended. The ids restored; a run another writer ended meanwhile, one whose branch another run took, one
+        past its deadline at ``finished_at``, or one its waiter gave up on (:meth:`abandon`), is left stopping, for the
+        caller to stop: nobody would wait on it."""
         restored: list[str] = []
         async with self._db.transaction() as conn:
             await conn.execute(

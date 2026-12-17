@@ -1141,6 +1141,107 @@ async def test_settle_returns_when_a_stop_has_just_ended(db_with_migrations: Dat
     await asyncio.wait_for(engine.settle(), 5)
 
 
+async def test_a_waiter_that_gives_up_at_its_deadline_is_never_given_back_by_a_late_refusal(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B's start is refused, and its give-back is still being written when job A's waiter passes A's deadline
+    and gives up on that start. The two are exclusive on A's row: A's waiter says so on the row first, and the
+    give-back, though it read the clock before A's deadline, stops A instead of giving it back with nobody waiting."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    giving_back, waiter_returned = asyncio.Event(), asyncio.Event()
+    real_give_back = engine.repo.end_unstarted
+
+    async def give_back(*args: Any, **kwargs: Any) -> Any:
+        giving_back.set()  # its clock is read: before A's deadline
+        await waiter_returned.wait()
+        return await real_give_back(*args, **kwargs)
+
+    engine.repo.end_unstarted = give_back  # type: ignore[method-assign]
+    hold = asyncio.Event()
+    hold.set()  # B's start is refused at once
+    await _refused_while(engine, backend, b, hold)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await giving_back.wait()
+    row = await engine.repo.get(a.run_id)
+    assert row is not None
+    clock.at = row["deadline_at"] + timedelta(
+        seconds=1
+    )  # A's waiter passes A's deadline while B's give-back is written
+    a_verdict = await asyncio.wait_for(a_task, 10)
+    waiter_returned.set()
+    await asyncio.wait_for(b_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping"), (
+        f"A's waiter gave up ({a_verdict.status}), then the refusal gave A back: A's row is "
+        f"{row and row['status']}, live with nobody waiting on it"
+    )
+    assert a.run_id in backend.cancelled, "A is stopped at its backend"
+
+
+async def test_a_waiter_whose_run_is_given_back_as_it_gives_up_stops_the_run_itself(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The other order: job B's give-back, its clock read before A's deadline, lands just as job A's waiter, past
+    that deadline, gives up on B's start. The waiter's mark then finds A active again: the waiter stops A itself,
+    past its deadline, never leaving it live with nobody waiting on it."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    at_mark, given_back = asyncio.Event(), asyncio.Event()
+    marks: list[bool] = []
+    real_give_back, real_abandon = engine.repo.end_unstarted, engine.repo.abandon
+
+    async def give_back(*args: Any, **kwargs: Any) -> Any:
+        row = await engine.repo.get(a.run_id)
+        assert row is not None
+        clock.at = row["deadline_at"] + timedelta(seconds=1)  # A's deadline passes after this give-back read its clock
+        await at_mark.wait()  # A's waiter is giving up on B's start
+        restored = await real_give_back(*args, **kwargs)
+        given_back.set()
+        return restored
+
+    async def abandon(run_id: str) -> bool:
+        at_mark.set()
+        await given_back.wait()
+        marks.append(await real_abandon(run_id))
+        return marks[-1]
+
+    engine.repo.end_unstarted = give_back  # type: ignore[method-assign]
+    engine.repo.abandon = abandon  # type: ignore[method-assign]
+    hold = asyncio.Event()
+    hold.set()
+    await _refused_while(engine, backend, b, hold)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    await asyncio.wait_for(engine.run(b, round=0, attempt=1), 10)
+    a_verdict = await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert marks == [False], f"the give-back did not land before the waiter's mark: {marks}"
+    assert row is not None and row["status"] == "timed_out" and a.run_id in backend.cancelled, (
+        f"A was given back as its waiter gave up; A's waiter read {a_verdict.status} and A's row is "
+        f"{row and row['status']}: live with nobody waiting on it unless its waiter stops it"
+    )
+    assert a_verdict.status == "timed_out", a_verdict
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:
