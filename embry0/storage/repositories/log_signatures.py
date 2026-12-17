@@ -58,6 +58,84 @@ SILENCE_PERIOD = timedelta(days=15)
 _SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
 
 
+#: #838: a line's silence between its last recording and this one: the read time between them (``$12``, ``$13``, the
+#: starts and stops of the stack's read spans) summed, or all of it where the write names no read time. The two
+#: sightings' range is empty, not inverted, when a late line comes before the last one.
+_SILENCE = """CASE
+        WHEN $12::timestamptz[] IS NULL THEN EXCLUDED.first_seen_at - log_signatures.last_seen_at
+        ELSE COALESCE((
+            SELECT sum(upper(piece) - lower(piece))
+              FROM unnest(
+                   (SELECT range_agg(tstzrange(read.start, read.stop))
+                      FROM unnest($12::timestamptz[], $13::timestamptz[]) AS read(start, stop))
+                   * tstzmultirange(tstzrange(
+                       LEAST(log_signatures.last_seen_at, EXCLUDED.first_seen_at), EXCLUDED.first_seen_at))
+              ) AS piece
+        ), INTERVAL '0')
+    END"""
+
+_UPSERT = (
+    """
+    INSERT INTO log_signatures (
+        signature_id, repo, template, first_seen_at, last_seen_at,
+        occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence
+    )
+    -- $6 and $7 are both the cluster's count, passed twice on
+    -- purpose: reusing one placeholder for a BIGINT column and an
+    -- INTEGER column makes asyncpg refuse to prepare the statement
+    -- ("inconsistent types deduced for parameter $6").
+    VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb, INTERVAL '0')
+    ON CONFLICT (signature_id, repo) DO UPDATE SET
+        template          = EXCLUDED.template,
+        -- #838: the silence between the line's last recording and
+        -- this one, the read time between them ($12, $13) summed,
+        -- kept if the longest of the period of the line's last
+        -- sighting ($10 long, from $11); a later period moves it to
+        -- longest_silence_before, or drops both after a whole
+        -- period without a sighting. Computed before last_seen_at
+        -- moves on (every SET reads the old row).
+        longest_silence   = CASE
+            WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                          $11::timestamptz)
+               = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
+            THEN GREATEST(
+                log_signatures.longest_silence,
+                {silence},
+                INTERVAL '0'
+            )
+            ELSE GREATEST(
+                {silence},
+                INTERVAL '0'
+            )
+        END,
+        longest_silence_before = CASE
+            WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                          $11::timestamptz)
+               = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
+            THEN log_signatures.longest_silence_before
+            WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                          $11::timestamptz)
+               = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz) + $10::interval
+            THEN log_signatures.longest_silence
+        END,
+        first_seen_at     = LEAST(log_signatures.first_seen_at, EXCLUDED.first_seen_at),
+        last_seen_at      = GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+        occurrence_count  = log_signatures.occurrence_count + EXCLUDED.occurrence_count,
+        ticks_seen        = log_signatures.ticks_seen + 1,
+        last_window_count = EXCLUDED.last_window_count,
+        services          = (
+            SELECT COALESCE(array_agg(DISTINCT s), '{}')
+              FROM unnest(log_signatures.services || EXCLUDED.services) AS s
+        ),
+        sample_lines      = CASE
+            WHEN log_signatures.sample_lines = '[]'::jsonb THEN EXCLUDED.sample_lines
+            ELSE log_signatures.sample_lines
+        END,
+        updated_at        = NOW()
+"""
+).replace("{silence}", _SILENCE)
+
+
 @dataclass(frozen=True)
 class SignatureRow:
     """A stored signature, as the ranked table and #312 read it."""
@@ -123,7 +201,7 @@ class LogSignaturesRepository:
         *,
         repo: str | None = None,
         observed_at: datetime | None = None,
-        read_since: datetime | None = None,
+        read_time: Sequence[tuple[datetime, datetime]] | None = None,
     ) -> int:
         """Fold one tick's clusters into the table. Returns rows written.
 
@@ -139,17 +217,21 @@ class LogSignaturesRepository:
         row has none, so the first concrete examples of a signature survive the
         churn of later windows.
 
-        ``read_since`` (#838): where the time the stack's ticks read without a
-        hole begins, up to this window (``WatcherRunsRepository.read_since``).
-        A line's silence counts only from it: time no tick read (the watcher
-        or Loki down past the look-back, a window Loki cut, lines a tick could
-        not keep) is not the line's silence. None counts from the line's last
-        sighting. The longest silence is kept per :data:`SILENCE_PERIOD`.
+        ``read_time`` (#838): the time the stack's ticks read, this window's
+        included (``WatcherRunsRepository.read_spans``). A line's silence is
+        the read time between its last sighting and this window's first,
+        summed: time no tick read (the watcher or Loki down past the
+        look-back, the part of a window Loki cut, lines a tick could not keep)
+        is not the line's silence, and read time on either side of such a hole
+        is. None counts all the time between the two sightings. The longest
+        silence is kept per :data:`SILENCE_PERIOD`.
         """
         if not clusters:
             return 0
         scope = repo or ""
         written = 0
+        starts = None if read_time is None else [start for start, stop in read_time if start < stop]
+        stops = None if read_time is None else [stop for start, stop in read_time if start < stop]
         for cluster in clusters:
             first_seen = cluster.first_seen or observed_at
             last_seen = cluster.last_seen or observed_at
@@ -170,64 +252,7 @@ class LogSignaturesRepository:
             samples = [storable(str(line)) for line in cluster.samples[:MAX_STORED_SAMPLES]]
             services = [storable(str(service)) for service in cluster.services[:MAX_STORED_SERVICES]]
             await self._db.execute(
-                """
-                INSERT INTO log_signatures (
-                    signature_id, repo, template, first_seen_at, last_seen_at,
-                    occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence
-                )
-                -- $6 and $7 are both the cluster's count, passed twice on
-                -- purpose: reusing one placeholder for a BIGINT column and an
-                -- INTEGER column makes asyncpg refuse to prepare the statement
-                -- ("inconsistent types deduced for parameter $6").
-                VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb, INTERVAL '0')
-                ON CONFLICT (signature_id, repo) DO UPDATE SET
-                    template          = EXCLUDED.template,
-                    -- #838: the silence between the line's last recording and
-                    -- this one, from where the ticks' read time begins at the
-                    -- earliest ($12), kept if the longest of the period of the
-                    -- line's last sighting ($10 long, from $11); a later period
-                    -- moves it to longest_silence_before, or drops both after a
-                    -- whole period without a sighting. Computed before
-                    -- last_seen_at moves on (every SET reads the old row).
-                    longest_silence   = CASE
-                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
-                                      $11::timestamptz)
-                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
-                        THEN GREATEST(
-                            log_signatures.longest_silence,
-                            EXCLUDED.first_seen_at - GREATEST(log_signatures.last_seen_at, $12::timestamptz),
-                            INTERVAL '0'
-                        )
-                        ELSE GREATEST(
-                            EXCLUDED.first_seen_at - GREATEST(log_signatures.last_seen_at, $12::timestamptz),
-                            INTERVAL '0'
-                        )
-                    END,
-                    longest_silence_before = CASE
-                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
-                                      $11::timestamptz)
-                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
-                        THEN log_signatures.longest_silence_before
-                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
-                                      $11::timestamptz)
-                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz) + $10::interval
-                        THEN log_signatures.longest_silence
-                    END,
-                    first_seen_at     = LEAST(log_signatures.first_seen_at, EXCLUDED.first_seen_at),
-                    last_seen_at      = GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
-                    occurrence_count  = log_signatures.occurrence_count + EXCLUDED.occurrence_count,
-                    ticks_seen        = log_signatures.ticks_seen + 1,
-                    last_window_count = EXCLUDED.last_window_count,
-                    services          = (
-                        SELECT COALESCE(array_agg(DISTINCT s), '{}')
-                          FROM unnest(log_signatures.services || EXCLUDED.services) AS s
-                    ),
-                    sample_lines      = CASE
-                        WHEN log_signatures.sample_lines = '[]'::jsonb THEN EXCLUDED.sample_lines
-                        ELSE log_signatures.sample_lines
-                    END,
-                    updated_at        = NOW()
-                """,
+                _UPSERT,
                 cluster.signature_id,
                 scope,
                 storable(cluster.template),
@@ -239,7 +264,8 @@ class LogSignaturesRepository:
                 samples,
                 SILENCE_PERIOD,
                 _SILENCE_EPOCH,
-                read_since,
+                starts,
+                stops,
             )
             written += 1
         return written

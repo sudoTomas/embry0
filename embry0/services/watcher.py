@@ -914,30 +914,31 @@ class WatcherService:
             cut = window_end if any(at is None for at in stamps) else min(at for at in stamps if at is not None)
         return window_start if cut is None else min(max(cut, window_start), window_end)
 
-    async def _read_since(self, window_start: datetime, recorded_from: datetime | None) -> datetime | None:
-        """Where the time the stack's ticks read without a hole begins, up to this window (#838): a line's silence
-        counts from it at the earliest, so a silence that spans time no tick read is not kept as the line's.
+    async def _read_time(
+        self, window_start: datetime, window_end: datetime, recorded_from: datetime | None
+    ) -> list[Span] | None:
+        """The time the stack's ticks read, this window's included (#838): a line's silence counts only over it,
+        summed between two sightings, so time no tick read is not kept as the line's silence and read time on either
+        side of a hole still is.
 
-        The window's own cut first: Loki never returned its lines before
-        ``recorded_from``. Then the runs' read time
-        (:meth:`WatcherRunsRepository.read_since`), back over two of the
-        periods a silence is kept for. None, which counts from the line's last
-        sighting as before, when that cannot be read.
+        The runs' read time (:meth:`WatcherRunsRepository.read_spans`) back
+        over two of the periods a silence is kept for, and this window's own
+        from ``recorded_from``: Loki never returned its lines before its cut.
+        None, which counts from the line's last sighting as before, when the
+        runs cannot be read.
         """
-        if recorded_from is not None and recorded_from > window_start:
-            return recorded_from
         try:
-            since = await self._runs.read_since(
-                repo=self._repo,
-                at=window_start,
-                horizon=window_start - 2 * SILENCE_PERIOD,
-                slack=_RECORDED_MARGIN + _READ_SLACK,
+            spans = await self._runs.read_spans(
+                repo=self._repo, since=window_start - 2 * SILENCE_PERIOD, slack=_RECORDED_MARGIN + _READ_SLACK
             )
         except Exception:  # noqa: BLE001
-            logger.warning("watcher_read_since_failed", stack=self._repo, exc_info=True)
+            logger.warning("watcher_read_time_failed", stack=self._repo, exc_info=True)
             return None
         # isinstance, not truthiness: test doubles answer any attribute.
-        return since if isinstance(since, datetime) else None
+        if not isinstance(spans, list):
+            return None
+        own = max(recorded_from or window_start, window_start)
+        return [*spans, (own, window_end)] if own < window_end else list(spans)
 
     def _records_windows(self) -> bool:
         """Whether a tick writes its window's lines to the signature memory at all: it has one, and clustering is on."""
@@ -1245,6 +1246,7 @@ class WatcherService:
         window_start: datetime,
         masks: SignatureMasks,
         recorded_from: datetime | None = None,
+        window_end: datetime | None = None,
     ) -> tuple[list[LogCluster], WindowDelta | None, bool]:
         """Cluster the window, persist it, and classify what changed.
 
@@ -1259,9 +1261,10 @@ class WatcherService:
         broken observation must never cost a tick its analysis — the one paid
         step it has. A tick with no delta falls back to the old behaviour
         rather than refusing to work. ``masks`` are the stack's own
-        (:meth:`_read_signature_masks`). ``recorded_from``: where the window's
-        lines are all in hand (:meth:`_recorded_from`), from which a line's
-        silence counts (:meth:`_read_since`).
+        (:meth:`_read_signature_masks`). ``recorded_from`` and ``window_end``:
+        where the window's lines are all in hand (:meth:`_recorded_from`), the
+        window's part of the time a line's silence counts over
+        (:meth:`_read_time`).
         """
         if self._clustering_mode() == "off":
             return [], None, False
@@ -1313,7 +1316,7 @@ class WatcherService:
                         cluster_entries(fresh, masks=masks),
                         repo=repo,
                         observed_at=window_start,
-                        read_since=await self._read_since(window_start, recorded_from),
+                        read_time=await self._read_time(window_start, window_end or window_start, recorded_from),
                     )
                 recorded = True
             except Exception:
@@ -2312,7 +2315,7 @@ class WatcherService:
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
                 clusters, delta, recorded = await self._record_log_signatures(
-                    entries, window_start=window_start, masks=masks, recorded_from=recorded_from
+                    entries, window_start=window_start, masks=masks, recorded_from=recorded_from, window_end=window_end
                 )
                 if recorded and entries and recorded_from < recorded_to:
                     # #841: the time whose lines the signature memory now holds, on every row this tick writes.

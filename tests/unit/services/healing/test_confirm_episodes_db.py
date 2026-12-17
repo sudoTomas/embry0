@@ -10,8 +10,10 @@ for it in each docstring. The pure half is ``test_confirm_episodes.py``.
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,6 +22,7 @@ from embry0.services.healing.confirm_sweep import ConfirmHealedSweep
 from embry0.services.healing.lifecycle import ResolutionPath
 from embry0.services.healing.service import HealingCaseService, TrackerRef
 from embry0.services.log_signatures import LogCluster, normalize_line, signature_id
+from embry0.services.watcher import WatcherService
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.log_signatures import LogSignaturesRepository
@@ -420,46 +423,63 @@ async def test_a_moved_business_hours_line_is_not_healed_on_its_new_id_s_short_s
 LOOKBACK = 6 * HOUR
 
 
-async def _watched(db: DatabasePool, lines: list[datetime], ticks: list[datetime]) -> None:
+async def _watcher_read(db: DatabasePool, start: datetime, end: datetime, recorded_from: datetime) -> dict[str, Any]:
+    """What the watcher's own read passes to the store for a window (``WatcherService._read_time``). On the tree
+    before #838's fourth round, where the read time began (``_read_since``); before its second, nothing."""
+    watcher = SimpleNamespace(_runs=WatcherRunsRepository(db), _repo=REPO)
+    params = inspect.signature(LogSignaturesRepository.record_window).parameters
+    if "read_time" in params:
+        return {"read_time": await WatcherService._read_time(watcher, start, end, recorded_from)}  # type: ignore[arg-type]
+    if "read_since" in params:
+        return {"read_since": await WatcherService._read_since(watcher, start, recorded_from)}  # type: ignore[attr-defined]
+    return {}
+
+
+async def _watched(
+    db: DatabasePool,
+    lines: list[datetime],
+    ticks: list[datetime],
+    *,
+    cut: Callable[[datetime, datetime], datetime | None] | None = None,
+    busy: bool = False,
+) -> None:
     """The line as a watcher ticking at ``ticks`` records it. A tick reads from where the last analysed window ended,
-    at most the look-back back; one that holds lines writes them, from where its stack's read time begins, and claims
-    its window; one that holds none is quiet and reads its window without moving the next one's start."""
+    at most the look-back back. ``cut``: where Loki cut a window at the line cap, if it did; the line's sightings
+    before it are not fetched. A tick that holds lines writes the line's, with the read time the watcher passes, and
+    claims its window from the cut; one that holds none is quiet and reads its window without moving the next one's
+    start, unless the stack is ``busy`` (other lines in every window)."""
     runs = WatcherRunsRepository(db)
     analysed_end: datetime | None = None
     for tick in ticks:
         start = tick - LOOKBACK if analysed_end is None or analysed_end < tick - LOOKBACK else analysed_end
-        seen = [at for at in lines if start <= at < tick]
-        if not seen:
+        cut_at = cut(start, tick) if cut is not None else None
+        recorded_from = start if cut_at is None else max(cut_at, start)
+        seen = [at for at in lines if recorded_from <= at < tick]
+        if not seen and not busy and cut_at is None:
             await runs.create(window_start=start, window_end=tick, action="skipped_quiet", log_lines=0, repo=REPO)
             continue
-        # Where the store or the runs cannot say it (the tree before #838's second round), the write names none.
-        read = (
-            {"read_since": await runs.read_since(repo=REPO, at=start, horizon=start - 30 * DAY, slack=3 * MINUTE)}
-            if hasattr(runs, "read_since")
-            and "read_since" in inspect.signature(LogSignaturesRepository.record_window).parameters
-            else {}
-        )
-        await LogSignaturesRepository(db).record_window(
-            [
-                LogCluster(
-                    signature_id=signature_id(TEMPLATE),
-                    template=TEMPLATE,
-                    count=len(seen),
-                    first_seen=seen[0],
-                    last_seen=seen[-1],
-                )
-            ],
-            repo=REPO,
-            observed_at=start,
-            **read,
-        )
+        if seen:
+            await LogSignaturesRepository(db).record_window(
+                [
+                    LogCluster(
+                        signature_id=signature_id(TEMPLATE),
+                        template=TEMPLATE,
+                        count=len(seen),
+                        first_seen=seen[0],
+                        last_seen=seen[-1],
+                    )
+                ],
+                repo=REPO,
+                observed_at=start,
+                **await _watcher_read(db, start, tick, recorded_from),
+            )
         await runs.create(
             window_start=start,
             window_end=tick,
             action="no_change",
-            log_lines=len(seen),
+            log_lines=200 if cut_at is not None else max(len(seen), 8),
             repo=REPO,
-            recorded_from=start,
+            recorded_from=recorded_from,
             recorded_to=tick - 2 * MINUTE,
         )
         analysed_end = tick
@@ -546,8 +566,8 @@ async def test_a_tick_keeps_a_silence_only_over_time_the_stack_s_ticks_read(
     db_with_migrations: DatabasePool, watched: bool
 ) -> None:
     """A real tick. The line was last written sixty hours ago. Down: no tick read the stack since, and this one is
-    clamped to the look-back, so the line showed at most six hours of silence. Watched: quiet ticks read every hour
-    of the sixty, so all of them count."""
+    clamped to the look-back, so the line showed five and a half hours of silence in it. Watched: quiet ticks read
+    every hour of the sixty, so all of them count."""
     db = db_with_migrations
     now = datetime.now(UTC)
     last = now - 60 * HOUR
@@ -583,13 +603,18 @@ async def test_a_tick_keeps_a_silence_only_over_time_the_stack_s_ticks_read(
     if watched:
         assert kept is not None and kept >= 59 * HOUR, f"sixty hours quiet ticks read were kept as {kept}"
     else:
-        assert kept is not None and kept <= LOOKBACK, f"sixty hours no tick read were kept as the line's: {kept}"
+        # The six minutes the last run claimed after the sighting, and the five and a half hours of this window
+        # before the line: the read time; the 54 hours between are not.
+        assert kept is not None and 5 * HOUR + 35 * MINUTE <= kept <= 5 * HOUR + 36 * MINUTE, (
+            f"sixty hours no tick read were kept as the line's, or this window's own read time was not: {kept}"
+        )
 
 
-async def test_a_tick_loki_cut_keeps_no_silence_from_before_its_cut(db_with_migrations: DatabasePool) -> None:
+async def test_a_tick_loki_cut_keeps_the_read_time_but_not_the_cut(db_with_migrations: DatabasePool) -> None:
     """A real tick whose window holds more lines than the cap: Loki returned the newest, from twenty minutes ago, and
     the line may have fired unseen before them. The line was last written three hours ago, and quiet ticks read the
-    time since; its silence counts from the cut, so none."""
+    two hours after it: those count, with the margin each claim leaves (2 h 08); the 32 minutes before the cut that
+    no tick read do not (2 h 40 between the sightings)."""
     db = db_with_migrations
     now = datetime.now(UTC)
     last = now - 3 * HOUR
@@ -619,6 +644,137 @@ async def test_a_tick_loki_cut_keeps_no_silence_from_before_its_cut(db_with_migr
     await svc.run_once()
     row = await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)
     assert row is not None and row.ticks_seen == 2, f"the tick did not write the line: {row}"
-    assert row.longest_silence == timedelta(0), (
-        f"a silence across the part of the window Loki never returned was kept: {row.longest_silence}"
+    assert row.longest_silence == 2 * HOUR + 8 * MINUTE, (
+        f"the line's silence around the part of the window Loki never returned was kept as {row.longest_silence}"
+    )
+
+
+def _hour_of_day(at: datetime) -> int:
+    """The hour of the business-hours tests' clock, on which DEPLOY - 9 h 5 min is 08:00."""
+    return int(((at - (DEPLOY - 9 * HOUR - 5 * MINUTE)) % DAY) / HOUR + 8) % 24
+
+
+def _cut_by_day(start: datetime, end: datetime) -> datetime | None:
+    """A stack that logs more matching lines than the cap each hour from 08:00 to 17:00: Loki returns the newest
+    twenty minutes of those windows."""
+    return end - 20 * MINUTE if 8 <= _hour_of_day(end - timedelta(microseconds=1)) < 17 else None
+
+
+def _cut_at_eight(start: datetime, end: datetime) -> datetime | None:
+    """Only the 08:00 to 09:00 window is cut (a morning batch)."""
+    return end - 20 * MINUTE if _hour_of_day(end - timedelta(microseconds=1)) == 8 else None
+
+
+@pytest.mark.parametrize("cut", [_cut_by_day, _cut_at_eight], ids=["busy-by-day", "morning-batch"])
+async def test_a_business_hours_line_whose_morning_window_is_cut_waits_out_its_night(
+    db_with_migrations: DatabasePool, cut: Callable[[datetime, datetime], datetime | None]
+) -> None:
+    """The third review's C1: every ten minutes from 08:00 to 17:00 for three days, on a stack busy enough by day that
+    Loki cuts the morning window at the line cap; every night read whole. The fix at 17:05 does nothing, and the line
+    is back at 08:00. Round 3 counted only the read stretch after the morning's cut, ten minutes, and read the case
+    healed at +6 h 30; the read time is summed between the sightings, so the night still counts."""
+    db = db_with_migrations
+    case_id = await _case(db, opened=DEPLOY - 3 * DAY)
+    first = DEPLOY - 2 * DAY - 9 * HOUR - 5 * MINUTE
+    lines = _bursts(first, DAY, 9 * HOUR, 10 * MINUTE, 3)
+    ticks = [first - 8 * HOUR + k * HOUR for k in range(1, 3 * 24 + 1)]
+    await _watched(
+        db, [at for at in lines if at <= DEPLOY], [tick for tick in ticks if tick <= DEPLOY], cut=cut, busy=True
+    )
+    healed = await _first_healed(db, case_id, 15 * HOUR - 5 * MINUTE)
+    assert healed is None, (
+        f"healed {healed} after the fix on the read stretch after a cut; the line is back at +14 h 55"
+    )
+
+
+async def test_a_moved_case_whose_ids_were_each_written_once_counts_the_gap_between_them(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's E1: the earlier id seen in one tick, the live id in one tick 14 h 50 later, the fix five
+    minutes after. Neither row was ever updated; the gap between the ids is the only silence known, and a new row
+    must keep one (none) for it to count: the case waits three times it."""
+    db = db_with_migrations
+    moved = normalize_line(f"{LINE} for tenant acme")
+    start = DEPLOY - 15 * HOUR - 15 * MINUTE
+    for template, at in ((TEMPLATE, start), (moved, start + 15 * HOUR)):
+        await LogSignaturesRepository(db).record_window(
+            [
+                LogCluster(
+                    signature_id=signature_id(template),
+                    template=template,
+                    count=5,
+                    first_seen=at,
+                    last_seen=at + 10 * MINUTE,
+                )
+            ],
+            repo=REPO,
+            observed_at=at,
+        )
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Order export fails",
+        signature=TEMPLATE,
+        signature_id=signature_id(TEMPLATE),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-1", "https://linear.test/ENG-1"),
+        at=start,
+    )
+    case_id = str(case["id"])
+    await service.rekey_signature(case_id, signature_id=signature_id(moved), signature=moved, at=start + 14 * HOUR)
+    await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=DEPLOY - HOUR)
+    await service.record_deploy(case_id, sha="d-1", marker_at=DEPLOY)
+    verdict = await _verdict_at(db, case_id, DAY)
+    assert verdict == "pending", f"a day after the fix, a moved case whose ids were 14 h 50 apart read {verdict!r}"
+
+
+async def test_a_row_older_than_the_columns_reports_no_silence(db_with_migrations: DatabasePool) -> None:
+    """The third review's E2: a row that keeps no silence (written before the columns) says so in the verdict's
+    evidence, not that the line never went unseen."""
+    db = db_with_migrations
+    for hour in range(24):
+        await _tick(db, lines=3, first=DEPLOY - 30 * HOUR + hour * HOUR, last=DEPLOY - 30 * HOUR + hour * HOUR + MINUTE)
+    await db.execute("UPDATE log_signatures SET longest_silence = NULL, longest_silence_before = NULL")
+    case_id = await _case(db, opened=DEPLOY - 31 * HOUR)
+    await _verdict_at(db, case_id, 7 * DAY + HOUR)
+    case = await _service(db).get(case_id)
+    assert case is not None
+    [event] = [e for e in case["events"] if e["event"] == "verdict_recorded"]
+    evidence = event["detail"]["updates"]["verdict_evidence"]
+    assert "longest_silence_s" in evidence and evidence["longest_silence_s"] is None, (
+        f"a row that keeps no silence reported one: {evidence.get('longest_silence_s', 'no field')!r}"
+    )
+
+
+@pytest.mark.parametrize("kind", ["watcher-stopped", "lines-lost"])
+async def test_a_case_too_rare_to_judge_with_no_recorded_time_is_inconclusive_after_the_week(
+    db_with_migrations: DatabasePool, kind: str
+) -> None:
+    """The third review's E3: too rare to judge, and the watcher recorded no time after the deploy (it stopped, or a
+    run a day in lost its lines). The week is counted on the clock, not on recorded time: inconclusive at 7 d + 1 h."""
+    from embry0.storage.repositories.watcher_runs import RecordedTime
+
+    db = db_with_migrations
+    case_id = await _case(db, opened=DEPLOY - 4 * DAY)
+    await _tick(db, lines=2, first=DEPLOY - 3 * DAY, last=DEPLOY - 3 * DAY + 5 * MINUTE)
+
+    async def spans(*, repo: str, since: datetime, until: datetime) -> RecordedTime:
+        if kind == "watcher-stopped":
+            return RecordedTime()
+        return RecordedTime([(since, until)], unrecorded_until=DEPLOY + DAY)
+
+    await ConfirmHealedSweep(
+        cases_repo=HealingCasesRepository(db),
+        cases_service=_service(db),
+        signatures_repo=LogSignaturesRepository(db),
+        config=SimpleNamespace(watcher_repo=REPO),
+        commenter=AsyncMock(),
+        clock=lambda: DEPLOY + 7 * DAY + HOUR,
+        recorded_spans=spans,
+    ).run_once()
+    case = await _service(db).get(case_id)
+    assert case is not None and case["healed_verdict"] == "inconclusive", (
+        f"a case too rare to judge, with no recorded time after its deploy, read {case and case['healed_verdict']!r} "
+        "a week and an hour after it"
     )

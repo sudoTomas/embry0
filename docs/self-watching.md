@@ -284,11 +284,12 @@ failed for record <record>: upstream timeout`.
   least three times each. So a line that fires in business hours, in a
   nightly loop, or in bursts that ticks shorter than an hour read as several
   episodes, waits out the silence it shows every day, and a line that had
-  already stopped days before the fix is too rare to judge. A silence counts
-  only over time the stack's ticks read (the spans they wrote and the
-  windows quiet ticks read), so the watcher or Loki down past the look-back,
-  a window Loki cut at the line cap or lines a tick could not keep are not
-  the line's silence; and it counts for 15 to 30 days after the sighting
+  already stopped days before the fix is too rare to judge. A silence is
+  the time the stack's ticks read between two sightings (the spans they
+  wrote and the windows quiet ticks read), summed, so the watcher or Loki
+  down past the look-back, the part of a window Loki cut at the line cap or
+  lines a tick could not keep are not the line's silence, and read time on
+  either side of them still is; and it counts for 15 to 30 days after the sighting
   that ended it (kept per 15-day period, the current one and the one
   before), so the days an earlier fix held do not keep a regression's next
   fix from being confirmed for good. A weekday-only line whose last 15 to

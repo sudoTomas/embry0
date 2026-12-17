@@ -4,7 +4,8 @@ Real Postgres: the behaviour under test is the upsert's SQL. The upsert keeps
 the longest silence per period of the line's sightings
 (``SILENCE_PERIOD``), the current one and the one before, and the reader
 takes the longer; a silence counts only from where the ticks' read time
-begins (``read_since``). The sweep's half is ``test_confirm_episodes_db.py``.
+read between two sightings, summed (``read_time``). The sweep's half is
+``test_confirm_episodes_db.py``.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ TEMPLATE = normalize_line(LINE)
 SID = signature_id(TEMPLATE)
 T0 = datetime(2026, 11, 2, tzinfo=UTC)
 HOUR = timedelta(hours=1)
+MINUTE = timedelta(minutes=1)
 DAY = timedelta(days=1)
 
 
@@ -37,15 +39,26 @@ def _period() -> timedelta:
     return period
 
 
-async def _rec(db: DatabasePool, first: datetime, last: datetime | None = None, **read: datetime | None) -> None:
-    """One tick's record of the line, from ``first`` to ``last``; ``read_since`` when given and the store takes it."""
-    if "read_since" not in inspect.signature(LogSignaturesRepository.record_window).parameters:
-        read = {}
+async def _rec(
+    db: DatabasePool,
+    first: datetime,
+    last: datetime | None = None,
+    *,
+    read: list[tuple[datetime, datetime]] | None = None,
+) -> None:
+    """One tick's record of the line, from ``first`` to ``last``, with the stack's read time when given. On a tree that
+    takes only where the read time begins (#838's round 3), the start of its last span."""
+    params = inspect.signature(LogSignaturesRepository.record_window).parameters
+    extra: dict[str, object] = {}
+    if read is not None and "read_time" in params:
+        extra["read_time"] = read
+    elif read is not None and "read_since" in params:
+        extra["read_since"] = read[-1][0]
     await LogSignaturesRepository(db).record_window(
         [LogCluster(signature_id=SID, template=TEMPLATE, count=1, first_seen=first, last_seen=last or first)],
         repo=REPO,
         observed_at=first,
-        **read,
+        **extra,
     )
 
 
@@ -58,13 +71,30 @@ async def _kept(db: DatabasePool) -> timedelta | None:
 # ---- only time the ticks read ------------------------------------------------------------------------------------
 
 
-async def test_a_silence_counts_only_from_where_the_ticks_read_time_begins(db_with_migrations: DatabasePool) -> None:
+async def test_a_silence_counts_only_the_time_the_ticks_read(db_with_migrations: DatabasePool) -> None:
     """Seen at T0, then no tick read the stack until six hours before the next sighting, sixty hours on: the line
     showed six hours of silence; the other 54 are the watcher's."""
     db = db_with_migrations
     await _rec(db, T0)
-    await _rec(db, T0 + 60 * HOUR, read_since=T0 + 54 * HOUR)
+    await _rec(db, T0 + 60 * HOUR, read=[(T0 + 54 * HOUR, T0 + 61 * HOUR)])
     assert await _kept(db) == 6 * HOUR, f"a silence across 54 hours no tick read was kept: {await _kept(db)}"
+
+
+async def test_a_hole_between_two_sightings_keeps_the_read_time_on_either_side(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's C1 in the store: a night read in full, then the morning window cut by Loki, then the
+    sighting. Read time before the hole is still the line's silence; only the hole is not."""
+    db = db_with_migrations
+    await _rec(db, T0)
+    await _rec(
+        db,
+        T0 + 15 * HOUR + 50 * MINUTE,
+        read=[(T0 - HOUR, T0 + 15 * HOUR + 3 * MINUTE), (T0 + 15 * HOUR + 40 * MINUTE, T0 + 16 * HOUR)],
+    )
+    assert await _kept(db) == 15 * HOUR + 13 * MINUTE, (
+        f"the night before a hole was dropped with it: kept {await _kept(db)}, read 15 h 13 between the sightings"
+    )
 
 
 async def test_read_time_that_begins_before_the_last_sighting_counts_from_the_sighting(
@@ -72,7 +102,7 @@ async def test_read_time_that_begins_before_the_last_sighting_counts_from_the_si
 ) -> None:
     db = db_with_migrations
     await _rec(db, T0)
-    await _rec(db, T0 + 9 * HOUR, read_since=T0 - 2 * HOUR)
+    await _rec(db, T0 + 9 * HOUR, read=[(T0 - 2 * HOUR, T0 + 10 * HOUR)])
     assert await _kept(db) == 9 * HOUR, f"nine hours of read silence kept as {await _kept(db)}"
 
 
@@ -87,7 +117,7 @@ async def test_a_silence_never_counts_below_nothing(db_with_migrations: Database
     """Read time that begins after the window's first sighting (a cut window): no silence, not a negative one."""
     db = db_with_migrations
     await _rec(db, T0)
-    await _rec(db, T0 + HOUR, read_since=T0 + 3 * HOUR)
+    await _rec(db, T0 + HOUR, read=[(T0 + 3 * HOUR, T0 + 4 * HOUR)])
     assert await _kept(db) == timedelta(0), f"a sighting before the read time began kept {await _kept(db)}"
 
 
@@ -184,7 +214,7 @@ async def test_a_silence_across_unread_time_counts_from_the_read_time_in_a_new_p
     db = db_with_migrations
     back = T0 + _period() + 2 * DAY
     await _rec(db, T0)
-    await _rec(db, back, read_since=back - 6 * HOUR)
+    await _rec(db, back, read=[(back - 6 * HOUR, back + HOUR)])
     assert await _kept(db) == 6 * HOUR, f"a silence across a period no tick read was kept: {await _kept(db)}"
 
 
@@ -213,5 +243,78 @@ async def test_a_silence_never_counts_below_nothing_in_a_new_period(db_with_migr
     db = db_with_migrations
     back = T0 + 2 * _period() + DAY
     await _rec(db, T0)
-    await _rec(db, back, read_since=back + HOUR)
+    await _rec(db, back, read=[(back + HOUR, back + 2 * HOUR)])
     assert await _kept(db) == timedelta(0), f"a sighting before the read time began kept {await _kept(db)}"
+
+
+async def test_a_period_skipped_without_a_read_silence_drops_what_the_one_before_kept(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Periods aligned on purpose. A 20-day silence ends in one period; the line is next seen two periods on, the
+    time between read only for its last six hours. The 20 days ended more than a period before: gone."""
+    db = db_with_migrations
+    period = _period()
+    epoch = getattr(log_signatures, "_SILENCE_EPOCH", datetime(2000, 1, 3, tzinfo=UTC))
+    start = epoch + ((T0 - epoch) // period) * period
+    await _rec(db, start - 20 * DAY + HOUR)
+    await _rec(db, start + HOUR)
+    await _rec(db, start + 2 * HOUR)
+    assert await _kept(db) == 20 * DAY, f"a 20-day silence was not kept: {await _kept(db)}"
+    back = start + 2 * period + HOUR
+    await _rec(db, back, read=[(back - 6 * HOUR, back + HOUR)])
+    assert await _kept(db) == 6 * HOUR, (
+        f"a silence that ended two periods before the line's last sighting still counts: {await _kept(db)}"
+    )
+
+
+async def test_a_silence_counts_for_fifteen_days_and_no_more_than_thirty(db_with_migrations: DatabasePool) -> None:
+    """The period, pinned on the spec's numbers: a four-day silence that ends at the start of a period, the line
+    hourly since, is still kept 29 days on and gone 30 days on. Another period drops it earlier or keeps it longer."""
+    db = db_with_migrations
+    period = timedelta(days=15)
+    epoch = getattr(log_signatures, "_SILENCE_EPOCH", datetime(2000, 1, 3, tzinfo=UTC))
+    start = epoch + ((T0 - epoch) // period) * period + HOUR
+    await _rec(db, start - 4 * DAY)
+    at = start
+    while at <= start + 29 * DAY:
+        await _rec(db, at)
+        kept = await _kept(db)
+        assert kept is not None and kept >= 4 * DAY, f"four days unseen were forgotten {at - start} after: {kept}"
+        at += HOUR
+    while at <= start + 30 * DAY:
+        await _rec(db, at)
+        at += HOUR
+    assert await _kept(db) == HOUR, f"four days unseen still counted 30 days after they ended: {await _kept(db)}"
+
+
+async def test_a_late_line_with_read_time_changes_nothing(db_with_migrations: DatabasePool) -> None:
+    """A tick writes a line older than the line's last sighting (a window re-read, a late line), with read time: no
+    silence between them, and no failed write."""
+    db = db_with_migrations
+    await _rec(db, T0)
+    await _rec(db, T0 + 5 * HOUR, read=[(T0 - HOUR, T0 + 6 * HOUR)])
+    await _rec(db, T0 + 2 * HOUR, read=[(T0 - HOUR, T0 + 6 * HOUR)])
+    row = await LogSignaturesRepository(db).get(SID, repo=REPO)
+    assert row is not None and row.ticks_seen == 3, f"a late line's write failed: {row and row.ticks_seen} writes"
+    assert row.longest_silence == 5 * HOUR, f"a late line moved the kept silence: {row.longest_silence}"
+
+
+async def test_a_read_span_that_runs_backwards_is_no_read_time(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _rec(db, T0)
+    await _rec(db, T0 + 10 * HOUR, read=[(T0 + 9 * HOUR, T0 + 2 * HOUR), (T0 + 7 * HOUR, T0 + 11 * HOUR)])
+    row = await LogSignaturesRepository(db).get(SID, repo=REPO)
+    assert row is not None and row.ticks_seen == 2, "a backwards span failed the write"
+    assert row.longest_silence == 3 * HOUR, f"a backwards span counted as read time: {row.longest_silence}"
+
+
+async def test_a_late_line_on_a_row_older_than_the_columns_keeps_no_negative_silence(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A row written before the columns, then a late line older than its last sighting, written with no read time:
+    the row keeps no silence, not a negative one."""
+    db = db_with_migrations
+    await _rec(db, T0 + 5 * HOUR)
+    await db.execute("UPDATE log_signatures SET longest_silence = NULL, longest_silence_before = NULL")
+    await _rec(db, T0 + 2 * HOUR)
+    assert await _kept(db) == timedelta(0), f"a late line left a negative silence: {await _kept(db)}"
