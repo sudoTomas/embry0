@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { parseDoneWhenLines } from "@/lib/doneWhen";
+import { formatDoneWhenLine, parseDoneWhenLines } from "@/lib/doneWhen";
 import type { DoneWhen } from "@/lib/types/jobs";
 import { DoneWhenList } from "../DoneWhenList";
 
@@ -150,6 +150,28 @@ describe("DoneWhenList keeps an item's own words that end like the mark", () => 
     // Only the dash a typed mark leaves goes: an unmarked line keeps its words as they were.
     expect(parseDoneWhenLines("The gate passes —", "").items).toEqual([{ done: "The gate passes —", shown_by: "" }]);
   });
+});
+
+describe("the editor's line keeps an item's own ends, saved once or twice", () => {
+  type Saved = { done: string; shown_by: string; checked_by?: "verification_run" };
+  const save = (item: Saved): Saved | undefined =>
+    parseDoneWhenLines(formatDoneWhenLine({ ...item, checked_by: item.checked_by ?? null }), "").items[0];
+  const BY_RUN = { checked_by: "verification_run" as const };
+  const cases: [string, Saved][] = [
+    ["a marked condition ending in a double dash", { done: "The CLI accepts --", shown_by: "", ...BY_RUN }],
+    ["a marked way shown ending in an em dash", { done: "Range is open", shown_by: "2020 —", ...BY_RUN }],
+    ["a marked way shown that is a dash", { done: "Gate passes", shown_by: "—", ...BY_RUN }],
+    ["a condition ending in a pipe before its way shown", { done: "Output goes to |", shown_by: "the log" }],
+    ["a marked condition that starts like a list bullet", { done: "- flags are parsed", shown_by: "", ...BY_RUN }],
+    ["a condition with the mark's words after backslashes", { done: "Docs show \\[verification run]", shown_by: "" }],
+  ];
+  for (const [name, item] of cases) {
+    it(`${name}: one save keeps it, and a second agrees`, () => {
+      const once = save(item);
+      expect(once).toEqual(item);
+      expect(once && save(once)).toEqual(once);
+    });
+  }
 });
 
 describe("parseDoneWhenLines", () => {
