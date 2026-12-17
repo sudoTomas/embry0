@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -208,9 +208,26 @@ def build_teams(
         connector=connector,
         channel=TeamsChannel(connector),
         graph=graph,
-        identity=IdentityMapper(people=people, lookup=member, tenant=tenant_id),
+        identity=IdentityMapper(
+            people=people,
+            lookup=member,
+            tenant=tenant_id,
+            app_id=app_id,
+            declined=_declines(conversations),
+        ),
         installer=PersonInstaller(graph, conversations, people),
     )
+
+
+def _declines(conversations: Any) -> Callable[[str, str], Awaitable[bool]] | None:
+    """Whether an admin took a Teams account from a person, read from ``conversations``; None without them."""
+    if conversations is None:
+        return None
+
+    async def declined(person_id: str, entra_object_id: str) -> bool:
+        return bool(await conversations.declined(person_id, entra_object_id, channel="teams"))
+
+    return declined
 
 
 @dataclass

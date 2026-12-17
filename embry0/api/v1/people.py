@@ -133,7 +133,6 @@ async def _teams_suggestions(request: Request) -> dict[str, Any]:
     from datetime import UTC, datetime
 
     from embry0.interactive.teams.installer import UNREACHABLE_AFTER, install_link
-    from embry0.storage.repositories.chat_conversations import is_thread_id
 
     conversations = request.app.state.chat_conversations_repo
     unlinked = await conversations.unlinked(channel="teams")
@@ -147,9 +146,9 @@ async def _teams_suggestions(request: Request) -> dict[str, Any]:
                 "email": row["account_email"],
                 "name": row["account_name"],
                 "role": row["account_role"],
-                # False when the chat's id is a thread's (a group chat, a meeting or a channel): never linked by
-                # itself, only when an admin gives a person this account's identity.
-                "personal_chat": not is_thread_id(str(row["conversation_id"] or "")),
+                # False when the account installed the app in a chat that is not its personal chat with the bot by
+                # its id: no object id is kept for it, so nothing links it; it is listed for an admin to see.
+                "personal_chat": row["entra_object_id"] is not None,
                 "installed_at": row["installed_at"],
             }
             for row in unlinked
@@ -168,11 +167,10 @@ async def _teams_suggestions(request: Request) -> dict[str, Any]:
     }
 
 
-async def _attach_teams(request: Request, person: Person, *, given: Iterable[str] = ()) -> Person:
-    """Link the unlinked Teams account that a person's ``teams`` identity or email now names to them, so an admin's
-    link takes effect at once rather than at their next card. An account whose chat's id is not a personal chat's
-    (a thread's) is linked only by an object id the admin ``given`` the person in this very write: by hand, never by
-    an email or an identity they already held. The person as they now are: linking gives them the account's
+async def _attach_teams(request: Request, person: Person) -> Person:
+    """Link the unlinked Teams account that a person's ``teams`` identity, or while they have none their email,
+    names to them, so an admin's link takes effect at once rather than at their next card. By email, an account an
+    admin took from them is never theirs again. The person as they now are: linking gives them the account's
     ``teams`` identity, so the version a client is answered with is read again."""
     from datetime import UTC, datetime
 
@@ -183,10 +181,9 @@ async def _attach_teams(request: Request, person: Person, *, given: Iterable[str
     if person.disabled:
         return person
     object_ids, email = account_of(person)
-    found = await conversations.unlinked_matching(channel="teams", entra_object_ids=object_ids, email=email)
-    newly = [object_id for object_id in given if object_id]
-    if found is None and newly:
-        found = await conversations.unlinked_matching(channel="teams", entra_object_ids=newly, email="", threads=True)
+    found = await conversations.unlinked_matching(
+        channel="teams", entra_object_ids=object_ids, email=email, person_id=person.id
+    )
     if found is None or not await link_account(
         conversations,
         _repo(request),
@@ -200,23 +197,19 @@ async def _attach_teams(request: Request, person: Person, *, given: Iterable[str
     return await _repo(request).get(person.id) or person
 
 
-async def _release_teams(request: Request, person: Person) -> None:
-    """Unlink the person's Teams conversation when its account is no longer their ``teams`` identity: an admin took
-    the identity from them, so a wrong link is undone, audited."""
+async def _release_teams(request: Request, person_id: str, removed: Iterable[str]) -> None:
+    """The ``teams`` identities an admin took from a person: each account's conversation is unlinked from them,
+    audited, so a wrong link is undone; and the admin's decision that the account is not theirs is kept, so no email
+    path links it to them again (giving them the identity again still does)."""
     from datetime import UTC, datetime
 
     conversations = request.app.state.chat_conversations_repo
-    found = await conversations.personal(person.id, channel="teams")
-    object_id = str((found or {}).get("entra_object_id") or "")
-    held = {identity.value.lower() for identity in person.identities if identity.kind == "teams"}
-    if object_id and object_id.lower() not in held:
+    actor = request_actor(request)
+    for object_id in dict.fromkeys(value.lower() for value in removed if value):
+        now = datetime.now(UTC)
+        await conversations.decline(person_id, object_id, channel="teams", actor=actor, now=now)
         await conversations.unlink_account(
-            person.id,
-            object_id,
-            channel="teams",
-            now=datetime.now(UTC),
-            actor=request_actor(request),
-            reason="identity_removed",
+            person_id, object_id, channel="teams", now=now, actor=actor, reason="identity_removed"
         )
 
 
@@ -238,14 +231,13 @@ async def add_person(request: Request, response: Response, payload: Any = Body(.
     try:
         values, checked = check_write(fields, identities, creating=True)
         person = await _repo(request).create(values, identities=checked or (), actor=request_actor(request))
-        given = [value for kind, value in checked or () if kind == "teams"]
     except PeopleInvalid as exc:
         raise _unprocessable(exc.problems) from None
     except PersonInvalid as exc:
         raise _unprocessable([((exc.field,), exc.problem)]) from None
     except PersonConflict as exc:
         raise _conflict(exc) from None
-    person = await _attach_teams(request, person, given=given)
+    person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
 
@@ -265,7 +257,7 @@ async def change_person(
     fields, identities = _split(payload)
     try:
         values, checked = check_write(fields, identities)
-        before = await _repo(request).get(person_id) if checked is not None else None
+        before = await _repo(request).get(person_id)
         person = await _repo(request).update(
             person_id, values, actor=request_actor(request), identities=checked, expect_updated_at=expected
         )
@@ -282,10 +274,10 @@ async def change_person(
         ) from None
     if person is None:
         raise _not_found()
-    await _release_teams(request, person)
-    held = {i.value.lower() for i in before.identities if i.kind == "teams"} if before is not None else set()
-    given = [i.value for i in person.identities if i.kind == "teams" and i.value.lower() not in held]
-    person = await _attach_teams(request, person, given=given)
+    now_held = {i.value.lower() for i in person.identities if i.kind == "teams"}
+    removed = [i.value for i in (before.identities if before else ()) if i.kind == "teams"]
+    await _release_teams(request, person.id, [value for value in removed if value.lower() not in now_held])
+    person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
 
@@ -309,7 +301,7 @@ async def add_identity(person_id: str, request: Request, payload: Any = Body(...
         raise _conflict(exc) from None
     if person is None:
         raise _not_found()
-    person = await _attach_teams(request, person, given=[value] if kind == "teams" else [])
+    person = await _attach_teams(request, person)
     return person_view(person)
 
 
@@ -323,7 +315,7 @@ async def remove_identity(person_id: str, kind: str, value: str, request: Reques
     person = await _repo(request).remove_identity(person_id, kind, value, actor=request_actor(request))
     if person is None:
         raise _not_found()
-    await _release_teams(request, person)
+    await _release_teams(request, person.id, [value] if kind == "teams" else [])
     return person_view(person)
 
 

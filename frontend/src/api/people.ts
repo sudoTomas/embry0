@@ -67,7 +67,7 @@ export interface UnlinkedTeamsAccount {
   name: string | null;
   /** The directory's role for the account: a member's (`user`) or a guest's. */
   role: "user" | "guest" | null;
-  /** False when the chat's id is a group chat's, a meeting's or a channel's: linked only by hand, by its identity. */
+  /** False when the chat is not the account's personal chat with the bot by its id: nothing links it. */
   personal_chat?: boolean;
   installed_at: string | null;
 }

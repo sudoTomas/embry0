@@ -660,23 +660,25 @@ it; a `Refusal` is words, and the card keeps its buttons.
      linked to no one and keeps nothing of its account (a conversation not stored yet is kept as a placeholder that
      nothing matches, which a group chat's own event takes over).
   3. An install naming another account than the one its conversation already holds changes nothing.
-  4. A personal chat is one by its id, not by the event's `conversationType`: Microsoft documents a bot's personal
-     chat id in the `a:` form and group chats', meeting chats' and channels' as thread ids (`@thread.v2`,
-     `@thread.tacv2`). An install whose conversation id is a thread id maps to no one and links nothing; its account is
-     listed, marked as not a personal chat, and only an admin giving a person that account's identity links it. The
-     member list is not checked: Microsoft does not document what it holds for a personal chat. The smoke test's
-     `check` verb shows, at the first real install, whether a personal chat's id passes.
+  4. A personal chat is one by its id, not by the event's `conversationType`: only the shapes Microsoft documents for
+     an account's personal chat with the bot pass, `a:…` or `19:<object id>_<app id>@unq.gbl.spaces`. A thread id
+     (a group chat's, a meeting chat's or a channel's: `@thread.v2`, `@thread.tacv2`) is never stored as a personal
+     chat. Any other install maps to no one and keeps no object id: its account is listed, marked as not a personal
+     chat, and nothing links it. The member list is not checked: Microsoft does not document what it holds for a
+     personal chat. The smoke test's `check` verb shows, at the first real install, whether a personal chat's id
+     passes.
 - **A checked account maps** to the enabled person holding its object id. **One no person holds:**
   1. is linked by its email to the one enabled person with that email, audited as `person.identity.added` (the
      people spec's action, actor `system`) with `via="teams-install"` in its details, only when the email is ASCII
-     (no database case folding can make another address of it), the account is a member of the directory
-     (`userRole` `user`; a guest's email is only the address it was invited with), and the person has no `teams`
-     identity yet;
+     on both sides (no database case folding can make another address of it), the account is a member of the
+     directory (`userRole` `user`; a guest's email is only the address it was invited with, and a role not given
+     counts as a guest's), the person has no `teams` identity yet, and no admin took this account from them;
   2. otherwise is listed as unlinked on the People page, with the email, name and role the lookup gave, for an
      admin to link: giving a person that `teams` identity, or that email when they have no `teams` identity and the
      account is a member's, links the account to them, unless it is another person's identity or they already
      have an active personal conversation. Such a link is audited as the admin's, with `via="teams-link"`. Taking
-     a `teams` identity from a person unlinks that account's conversation from them.
+     a `teams` identity from a person unlinks that account's conversation from them, and the decision is kept
+     (`chat_account_declines`): no email path links that account to them again.
 
   embry0 never creates a person by itself (people spec, D6). Each conversation linked, unlinked or dropped is
   audited (`chat_conversation.linked`, `.unlinked`, `.dropped`).
@@ -688,8 +690,8 @@ it; a `Refusal` is words, and the card keeps its buttons.
 Migrations take the next free numbers at merge time: `max+1` on main and on open pull requests, contiguous, because
 the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the two credential kinds), 167
 (`chat_conversations`) and 168 (`question_cards`), above the open pull requests that took 164 and 165. Step 3a adds
-`chat_conversations.account_email`, `account_name`, `account_role` and `install_problem` in the next free number at
-its merge.
+`chat_conversations.account_email`, `account_name`, `account_role` and `install_problem`, and the table
+`chat_account_declines`, in the next free number at its merge.
 
 **`question_cards`:**
 

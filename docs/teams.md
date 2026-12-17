@@ -102,17 +102,17 @@ A card for a person goes to their personal chat with the bot, so the app must be
 
 **Who an account is.** Teams names an account by its Entra object id, which embry0 keeps as the person's `teams` identity. An install event says which account installed the app in which chat, but a captured token lets anyone send one of their own making, so embry0 takes none of it as given. It looks the sender up through the bot, in that chat (no Graph permission is needed): the lookup fails unless the sender is a member of the chat, and the record it returns must have the object id the event names and the configured tenant. An install that does not pass is linked to no one and keeps nothing of its account; if the chat was not stored yet, a placeholder is kept that nothing matches (a group chat's own event takes it over).
 
-**A personal chat is one by its id, not by its label.** An event's `conversationType` is what the event says; the conversation id says what the chat is. Microsoft documents a bot's personal chat id in the `a:` form, and a group chat's, a meeting chat's and a channel's as thread ids (`19:…@thread.v2`, `19:…@thread.tacv2`). An install whose chat id is a thread id is never linked to anyone by itself, whatever it is labelled: its account is listed on the People page, marked as not a personal chat, and nothing else changes. If that ever happens to a genuine install (the smoke test's step 3 shows it), an admin links it by hand: giving a person that account's `teams` identity, or adding the person from the listed account, links it.
+**A personal chat is one by its id, not by its label.** An event's `conversationType` is what the event says; the conversation id says what the chat is. embry0 takes a chat for an account's personal chat with the bot only in the shapes Microsoft documents for it: `a:…`, or `19:<id>_<id>@unq.gbl.spaces` whose two ids are the account's object id and the bot's app id (Graph's name for a user's one-on-one chat with an app; two users' chat has that form too, with their two ids). A group chat's, a meeting chat's or a channel's id (`19:…@thread.v2`, `19:…@thread.tacv2`) is never stored as a personal chat. Any other install maps to no one and keeps no object id: the account is listed on the People page, marked as not a personal chat, with its email and name, and nothing links it. If that ever happens to a genuine install (the smoke test's step 3 shows it), report it; the person removing the app and adding it again for themselves sends a new install.
 
 A checked account is then mapped:
 
 - to the person holding its object id as their `teams` identity, unless that person is disabled;
-- else, by its email (only an ASCII one, so the database's case folding cannot turn another address into it), to the one enabled person with that email, when the account is a member of the directory and that person has no `teams` identity yet. A guest's email is only the address it was invited with, so a guest is never linked by it; an account whose role Teams does not give is a guest when its sign-in name is a guest's (`#EXT#`). The link is audited as `person.identity.added`, with the actor `system` and `"via": "teams-install"`;
+- else, by its email, to the one enabled person with that email, when the account is a member of the directory, both emails are ASCII (so the database's case folding cannot turn one address into another), that person has no `teams` identity yet, and no admin took this account from them. Teams names a member's role `user`; a guest's email is only the address it was invited with, and an account whose role Teams does not give counts as a guest, so neither is linked by email. The link is audited as `person.identity.added`, with the actor `system` and `"via": "teams-install"`;
 - else to no one: embry0 never makes a person by itself.
 
-**Accounts linked to no one** are listed on the People page under "Not people yet", with the email and name Teams gave, and in `GET /api/v1/people/suggestions` (`teams.unlinked`). Add the person from there, or give an existing person the account's `teams` identity, or its email when they have no `teams` identity yet and the account is a member's: the account is linked to them at once. It is not linked when it is another person's identity, or when they already have an active Teams chat with the bot, which they keep. Such a link and the identity it gives are audited as the admin's, with `"via": "teams-link"`. **Taking a `teams` identity from a person unlinks that account's chat from them**, so a wrong link is undone; the chat is listed again.
+**Accounts linked to no one** are listed on the People page under "Not people yet", with the email and name Teams gave, and in `GET /api/v1/people/suggestions` (`teams.unlinked`). Add the person from there, or give an existing person the account's `teams` identity, or its email when they have no `teams` identity yet and the account is a member's: the account is linked to them at once. It is not linked when it is another person's identity, or when they already have an active Teams chat with the bot, which they keep. Such a link and the identity it gives are audited as the admin's, with `"via": "teams-link"`. **Taking a `teams` identity from a person unlinks that account's chat from them** (`DELETE /people/{id}/identities/teams/<object id>`, or a `PATCH` whose `identities` leave it out), so a wrong link is undone; the chat is listed again. embry0 keeps that decision: the account is never linked to them by email again, by an install, a waiting card or an edit of the person. Giving them its `teams` identity again links it.
 
-**Installing the app for a person.** When a card is waiting for a person who has no chat with the bot, embry0 first links an account already installed for them (by their `teams` identity, else by their email as above), and otherwise asks Graph to install the app for them: by their `teams` identity's object id when they have one, else by their email. It asks at most once a day for each person, again after 15 minutes when Graph could not be reached, and never again for someone who removed the app or whose chat the bot was removed from. The install event that follows fills in the waiting chat, and the card goes out.
+**Installing the app for a person.** When a card is waiting for a person who has no chat with the bot, embry0 first links an account already installed for them (by their `teams` identity, else by their email as above), and otherwise asks Graph to install the app for them: by their `teams` identity's object id when they have one, else by their email. It asks at most once a day for each person, again after 15 minutes when Graph could not be reached, and never again for someone who removed the app or whose chat the bot was removed from. For someone an admin took an account from, it never installs by email (that email led to the wrong account): give them their own `teams` identity. The install event that follows fills in the waiting chat, and the card goes out.
 
 **Not reachable in Teams.** The People page lists, with the reason, each person whose install was refused (Teams does not know their email, a policy blocks the app, the catalog id is not set, or they have neither an email nor a `teams` identity), or was asked for an hour ago or more and never arrived. It also gives the app's own install link, `https://teams.microsoft.com/l/app/<catalog id>`, which they can open to install it themselves. When Graph says the app is already installed for them but embry0 never received the install event, removing the app and adding it again in Teams sends it. Their cards wait meanwhile.
 
@@ -124,7 +124,7 @@ Run it once on a development tenant after setting up, and again after a change t
 
 1. **The endpoint refuses what is not Microsoft's.** Step 4's `curl` answers 401 `no_token`. With a made-up token, `-H 'Authorization: Bearer x.y.z'`, it answers 401 `signature`.
 2. **The app signs in.** `signin` asks the tenant for the Connector's token and Graph's, and prints `connector: ok` and `graph: ok`, never a token. With a certificate this is the check that the tenant takes its PS256 client assertion; `teams_token_failed` in the log, with the HTTP status, means it did not.
-3. **Installing stores your conversation.** In Teams, open the uploaded app and **Add** it for yourself. The log shows `chat_conversation_recorded` with `kind=personal`, `state=active`; `status` below lists it, and `check <your email or object id>` (step 6) prints `chat <id>: personal, linked to …`. `NOT a personal chat by its id` there means your personal chat's id is not in the form Microsoft documents (`a:…`): embry0 then links it to no one by itself. Report it, and link it by hand meanwhile (below).
+3. **Installing stores your conversation.** In Teams, open the uploaded app and **Add** it for yourself. The log shows `chat_conversation_recorded` with `kind=personal`, `state=active`; `status` below lists it, and `check <your email or object id>` (step 6) prints `chat <id>: personal, linked to …`. `NOT a personal chat by its id` there means your personal chat's id is not in a form Microsoft documents (`a:…`, or `19:<your object id>_<app id>@unq.gbl.spaces`): embry0 then links it to no one. Report it.
 4. **A card reaches you and edits in place.** `send <chat id>` sends a test card to that conversation. Press **Yes**: Teams shows "embry0 cannot take answers from Teams yet. Answer this on the dashboard." and the card keeps its buttons. `answered <chat id> <message id>` edits it to say it was answered, with no buttons.
 5. **A group chat waits for its name.** Add the bot to a group chat (the chat's **Add people** or its apps). The log shows `kind=group`, `state=pending_name`. Remove it: `state=removed`.
 6. **Graph sees the app's own installation.** `check <your sign-in name>` asks Graph whether the app is installed for you, and prints `installed <installation id>`; for someone without it, `not installed`. It only reads: nothing is installed for anyone. `forbidden` means admin consent (step 1.3) is missing; `not installed` for yourself, with the app added, means the manifest's `webApplicationInfo` id is not the app id. It then prints each personal chat embry0 stored for that account (by its object id or email) with whether its id is a personal chat's, as step 3 says.
@@ -143,7 +143,7 @@ from embry0.interactive.card import Card, CardNote, CardOption
 from embry0.interactive.channel import Address, Delivery
 from embry0.interactive.teams.connector import CONNECTOR_SCOPE, GRAPH_SCOPE
 from embry0.interactive.teams.runtime import open_from_environment
-from embry0.storage.repositories.chat_conversations import is_thread_id
+from embry0.storage.repositories.chat_conversations import is_personal_chat_id
 
 CARD = Card(
     title="embry0 smoke test",
@@ -197,14 +197,19 @@ async def main(verb, *args, opened=None):
         elif verb == "check":
             installation = await opened.teams.graph.installation_id(args[0])
             print(f"installed {installation}" if installation else "not installed")
+            app_id = str((await opened.integration.get()).get("teams_app_id") or "")
             rows = await opened.db.fetch(
-                "SELECT id, conversation_id, person_id FROM chat_conversations WHERE channel = 'teams'"
-                " AND kind = 'personal' AND (LOWER(entra_object_id) = LOWER($1) OR LOWER(account_email) = LOWER($1))"
+                "SELECT id, conversation_id, entra_object_id, person_id FROM chat_conversations"
+                " WHERE channel = 'teams' AND kind = 'personal'"
+                " AND (LOWER(entra_object_id) = LOWER($1) OR LOWER(account_email) = LOWER($1))"
                 " ORDER BY updated_at DESC",
                 args[0],
             )
             for row in rows:
-                shape = "NOT a personal chat by its id" if is_thread_id(row["conversation_id"] or "") else "personal"
+                personal = is_personal_chat_id(
+                    row["conversation_id"] or "", object_id=row["entra_object_id"] or "", app_id=app_id
+                )
+                shape = "personal" if personal else "NOT a personal chat by its id"
                 print(f"chat {row['id']}: {shape}, linked to {row['person_id'] or 'no one'}")
         else:
             sys.exit(__doc__)

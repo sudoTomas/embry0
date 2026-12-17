@@ -198,3 +198,23 @@ async def test_a_group_s_install_asks_nobody_who_it_is() -> None:
     event = ChannelEvent(kind="added_to_chat", address=_address("group", "19:abc@thread.v2"), actor=PAT)
     await _record()(conversations, event, channel="teams", now=NOW, identify=identify)
     assert asked == [] and conversations.calls[0][0] == "record_group"
+
+
+async def test_a_checked_account_in_a_chat_no_personal_one_keeps_only_its_email_and_name() -> None:
+    Identified = _identified()  # noqa: N806 - the class, found once the step is there
+
+    async def identify(actor: Any, address: Any) -> Any:
+        return Identified(None, "pat@example.com", "Pat", checked=True, role="user", personal=False)
+
+    conversations = _Conversations()
+    event = ChannelEvent(kind="installed", address=_address("personal"), actor=PAT)
+    await _record()(conversations, event, channel="teams", now=NOW, identify=identify)
+    ((_, _, kwargs),) = conversations.calls
+    kept = {k: kwargs[k] for k in ("platform_user_id", "entra_object_id", "person_id", "account_email", "account_name")}
+    assert kept == {
+        "platform_user_id": "",
+        "entra_object_id": "",
+        "person_id": None,
+        "account_email": "pat@example.com",
+        "account_name": "Pat",
+    }, "no ids, no person: only what an admin sees"

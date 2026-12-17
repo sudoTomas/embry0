@@ -76,3 +76,24 @@ async def test_an_install_problem_is_one_embry0_knows(db_with_migrations: Databa
     await db_with_migrations.execute(insert, "chat-000000000001", "forbidden")
     with pytest.raises(asyncpg.CheckViolationError, match="chat_conversations_install_problem_known"):
         await db_with_migrations.execute(insert, "chat-000000000002", "something else")
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_an_admin_s_decision_that_an_account_is_not_a_person_s_is_kept(db_with_migrations: DatabasePool) -> None:
+    import asyncpg
+
+    table = await db_with_migrations.fetchval("SELECT to_regclass('chat_account_declines')")
+    assert table is not None, "chat_account_declines keeps the accounts an admin took from a person"
+    await db_with_migrations.execute("INSERT INTO people (id, name) VALUES ('per-0123456789ab', 'Pat')")
+    insert = (
+        "INSERT INTO chat_account_declines (channel, entra_object_id, person_id, declined_by) "
+        "VALUES ('teams', $1, 'per-0123456789ab', 'admin')"
+    )
+    await db_with_migrations.execute(insert, "00000000-aaaa-bbbb-cccc-000000000001")
+    with pytest.raises(asyncpg.CheckViolationError):
+        await db_with_migrations.execute(insert, "00000000-AAAA-bbbb-cccc-000000000002")
+    await db_with_migrations.execute("DELETE FROM people WHERE id = 'per-0123456789ab'")
+    assert await db_with_migrations.fetchval("SELECT count(*) FROM chat_account_declines") == 0, (
+        "a person's decisions go with them"
+    )

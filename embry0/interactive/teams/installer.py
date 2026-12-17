@@ -180,7 +180,8 @@ class InstallOutcome:
     - ``requested``: asked for now;
     - ``refused``: it cannot be asked for (``reason``, also kept on the person's waiting row): Graph refused, the
       app is installed but its install event never came (``installed_without_event``), or the person has no
-      address to install by (``no_address``).
+      address to install by (``no_address``); or, with no row, an admin took an account their email led to from
+      them and they have no ``teams`` identity to install by instead (``account_declined``).
     """
 
     status: Literal["active", "gone", "waiting", "requested", "refused"]
@@ -221,7 +222,7 @@ class PersonInstaller:
             return InstallOutcome("active")
         object_ids, email = account_of(person)
         found = await self._conversations.unlinked_matching(
-            channel=self._channel, entra_object_ids=object_ids, email=email
+            channel=self._channel, entra_object_ids=object_ids, email=email, person_id=person.id
         )
         if found is not None and await link_account(
             self._conversations,
@@ -236,6 +237,11 @@ class PersonInstaller:
             return InstallOutcome("active")
         if current is not None and current["state"] in ("removed", "uninstalled_by_user"):
             return InstallOutcome("gone")
+        if not object_ids and await self._conversations.has_declines(person_id, channel=self._channel):
+            # An admin took an account their email led to from them: installing by that email could reach the same
+            # account again. Giving them their own teams identity installs by that instead.
+            logger.info("teams_install_not_by_email", person_id=person_id)
+            return InstallOutcome("refused", "account_declined")
         now = self._now()
         claimed = await self._conversations.claim_install(
             person_id, channel=self._channel, now=now, every=INSTALL_EVERY, retry_every=RETRY_EVERY
@@ -267,9 +273,11 @@ class PersonInstaller:
 
 def account_of(person: Any) -> tuple[list[str], str]:
     """How an unlinked account is found for ``person``: by their ``teams`` identities' object ids, and by their email
-    only while they have no ``teams`` identity (an account whose email is theirs is then the one they would hold)."""
+    only while they have no ``teams`` identity (an account whose email is theirs is then the one they would hold),
+    and only an ASCII one, as an account's is (no case folding of the database can then make one of the other)."""
     object_ids = [i.value for i in person.identities if i.kind == "teams"]
-    return object_ids, "" if object_ids else (person.email or "")
+    email = person.email or ""
+    return object_ids, "" if object_ids or not email.isascii() else email
 
 
 async def link_account(

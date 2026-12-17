@@ -279,3 +279,18 @@ async def test_an_account_given_to_another_person_meanwhile_is_not_linked(db_wit
     )
     assert linked is False
     assert await world.conversations.personal(pat.id, channel="teams") is None, "the conversation is not theirs"
+
+
+async def test_nothing_is_installed_by_email_for_someone_an_account_was_taken_from(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Their email led to an account an admin said is not theirs: installing by that email could reach it again."""
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    await world.conversations.decline(pat, OID, channel="teams", actor="admin", now=START)
+    outcome = await world.installer.ensure(pat)
+    assert (outcome.status, outcome.reason, world.graph.asked) == ("refused", "account_declined", [])
+    assert await world.conversations.personal(pat, channel="teams") is None, "and nothing is left waiting"
+    await world.people.add_identity(pat, "teams", "00000000-aaaa-bbbb-cccc-0000000000ee", actor="admin")
+    assert (await world.installer.ensure(pat)).status == "requested", "their own identity installs"
+    assert world.graph.asked == ["00000000-aaaa-bbbb-cccc-0000000000ee"]

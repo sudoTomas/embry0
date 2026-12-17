@@ -5606,8 +5606,8 @@ deliverable under an "Assumptions" heading.$seed$
     ),
     (
         173,
-        "chat_conversations.account_email, account_name, account_role, install_problem: who a Teams account is, and "
-        "why an install has not arrived (question cards)",
+        "chat_conversations.account_email, account_name, account_role, install_problem, chat_account_declines: who a "
+        "Teams account is, why an install has not arrived, and accounts an admin took from a person (question cards)",
         # Question cards step 3 (spec 2026-12-10, sections 7.4 and 9): an
         # install event names an Entra object id; the Connector's member lookup
         # says whose it is. When no person has that email, the account is
@@ -5615,7 +5615,10 @@ deliverable under an "Assumptions" heading.$seed$
         # is a credential, and neither decides anything: the link goes through
         # a person's own email or an admin. account_role is the directory's
         # role for the account: only a member's ('user') email links it to a
-        # person by itself, never a guest's. install_problem says why an install
+        # person by itself, never a guest's. chat_account_declines keeps an
+        # admin's decision that an account is not a person's (its teams
+        # identity taken from them), which no email path then undoes.
+        # install_problem says why an install
         # embry0 asked for has not arrived, so the People page can say so at
         # once rather than after the hour it waits for the install event.
         """
@@ -5642,6 +5645,16 @@ deliverable under an "Assumptions" heading.$seed$
             'question cards: the account''s role in the directory, user (a member) or guest; only a member''s email links it to a person by itself';
         COMMENT ON COLUMN chat_conversations.install_problem IS
             'question cards: why the install embry0 last asked for has not arrived; NULL when none is known';
+        CREATE TABLE IF NOT EXISTS chat_account_declines (
+            channel         TEXT NOT NULL,
+            entra_object_id TEXT NOT NULL CHECK (entra_object_id = LOWER(entra_object_id)),
+            person_id       TEXT NOT NULL REFERENCES people (id) ON DELETE CASCADE,
+            declined_by     TEXT NOT NULL,
+            declined_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (channel, entra_object_id, person_id)
+        );
+        COMMENT ON TABLE chat_account_declines IS
+            'question cards: a chat account an admin took from a person (its teams identity removed): never linked to them again by email';
         """,
     ),
 ]

@@ -260,8 +260,8 @@ export function PeoplePage() {
                     </span>
                     {account.personal_chat === false ? (
                       <span className="block text-xs text-fg-muted" data-testid="not-a-personal-chat">
-                        Its chat is not a personal one by its id, so embry0 links it to no one by itself. Add it to a
-                        person only if you know the account is theirs.
+                        It installed the app in a chat that is not its personal chat with the bot, so embry0 links it
+                        to no one. If it should reach someone, they remove the app and add it again for themselves.
                       </span>
                     ) : null}
                   </span>

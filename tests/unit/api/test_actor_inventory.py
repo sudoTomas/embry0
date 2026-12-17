@@ -307,6 +307,8 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
         _VISIBLE,
         "who a Teams chat waits for, in the people not reachable in Teams: read as the people directory is",
     ),
+    "chat_account_declines.person_id": (_UNSERVED, "no route returns it: whom an admin took an account from"),
+    "chat_account_declines.declined_by": (_UNSERVED, "no route returns it: who took it; the audit log has the removal"),
     "chat_conversations.account_email": (
         _VISIBLE,
         "who a Teams account is, as Teams named it, so an admin links it to a person: read as the people directory is",

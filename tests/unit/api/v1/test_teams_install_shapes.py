@@ -114,8 +114,9 @@ async def test_an_install_labelled_personal_in_a_group_chat_links_no_one_and_rep
         "a:1Pat",
         "active",
     ), "Pat's cards still go to their own chat"
-    group = await conversations.by_conversation(GROUP, channel="teams")
-    assert group is not None and group["person_id"] is None, "the group chat is linked to no one"
+    assert await conversations.by_conversation(GROUP, channel="teams") is None, (
+        "the group chat is not stored as anyone's personal chat"
+    )
     held = await people.get(pat.id)
     assert held is not None and [(i.kind, i.value) for i in held.identities] == [("teams", PAT_OID)]
 
@@ -133,3 +134,38 @@ async def test_an_install_labelled_personal_in_a_group_chat_links_no_one_and_rep
     )
     assert (await installer.ensure(pat.id)).status == "gone"
     assert (await conversations.personal(pat.id, channel="teams"))["conversation_id"] == "a:1Pat"
+
+
+CHANNEL = "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
+
+
+async def test_an_edit_of_the_person_later_links_no_channel_labelled_personal(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same install for a channel: nothing is stored for it, so neither adding the person with their own identity
+    nor a later edit of them (a rename, which names no identities) links it."""
+    from tests.fixtures.repository_writes import MASTER, repository_writes_app
+
+    async with repository_writes_app(db_with_migrations, monkeypatch) as (people_app, _keys, _values):
+        directory = _Directory()
+        directory.add(CHANNEL, "29:1Pat", PAT_OID, "pat@example.com")
+        app, people, conversations = _app(db_with_migrations, directory)
+        sent = {"Authorization": f"Bearer {MASTER}", "X-Requested-With": "XMLHttpRequest"}
+        transport = ASGITransport(app=people_app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://t", headers=sent) as client:
+            made = await client.post(
+                "/api/v1/people",
+                json={"name": "Pat", "identities": [{"kind": "teams", "value": PAT_OID}]},
+            )
+            assert made.status_code == 201, made.text
+            assert await _install(app, CHANNEL, "29:1Pat", PAT_OID) == 200
+            assert await conversations.by_conversation(CHANNEL, channel="teams") is None
+            renamed = await client.patch(
+                f"/api/v1/people/{made.json()['id']}",
+                json={"name": "Pat P."},
+                headers={"If-Match": made.headers["ETag"]},
+            )
+            assert renamed.status_code == 200, renamed.text
+        assert await conversations.personal(made.json()["id"], channel="teams") is None, (
+            "no edit of the person links a channel as their personal chat"
+        )

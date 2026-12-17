@@ -490,7 +490,7 @@ async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_l
     from embry0.interactive.channel import Address, PlatformIdentity
 
     linked: list[tuple[str, str, str, str | None]] = []
-    person = SimpleNamespace(id="per-0123456789ab", disabled=False, identities=())
+    person = SimpleNamespace(id="per-0123456789ab", disabled=False, identities=(), email="pat@example.com")
 
     class People:
         async def by_identity(self, kind: str, value: str) -> Any:

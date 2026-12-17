@@ -474,49 +474,95 @@ async def test_an_account_that_is_another_person_s_identity_is_not_linked_by_ema
     )
 
 
-async def test_an_account_whose_chat_is_a_thread_is_linked_only_by_hand(people_app: tuple[Any, Any]) -> None:
-    """Its chat's id is not a personal chat's: it is listed, marked, and linked only when an admin gives a person
-    that account's identity in the very write; never by email, and never by an edit that gives nothing."""
+async def test_an_account_in_a_chat_no_personal_one_is_listed_and_never_linked(people_app: tuple[Any, Any]) -> None:
+    """An account that installed the app in a chat that is not its personal chat by its id keeps no object id: it is
+    listed, marked, and nothing an admin writes links it."""
+    from datetime import UTC, datetime
+
     app, _keys = people_app
-    account = await _teams_account(app, "19:approvals@thread.v2", email="dee@example.com")
+    shown = await app.state.chat_conversations_repo.record_personal(
+        f"19:{OID}_00000000-aaaa-bbbb-cccc-000000000002@unq.gbl.spaces",
+        channel="teams",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+        platform_user_id="",
+        entra_object_id="",
+        now=datetime.now(UTC),
+        account_email="dee@example.com",
+        account_name="Dee",
+        account_role="user",
+    )
+    assert shown is not None
     listed = (await _suggested(app)).get("teams", {}).get("unlinked", [])
-    assert [(a["conversation_ref"], a.get("personal_chat")) for a in listed] == [(account["id"], False)], (
+    assert [(a["conversation_ref"], a.get("personal_chat")) for a in listed] == [(shown["id"], False)], (
         "the account is listed, marked as not a personal chat"
     )
+    person = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})).json()
+    given = await _call(app, "POST", f"{PEOPLE}/{person['id']}/identities", MASTER, {"kind": "teams", "value": OID})
+    assert given.status_code == 200, given.text
+    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
+        "neither its email nor its object id links it"
+    )
+
+
+async def test_an_account_taken_from_a_person_is_not_linked_to_them_again_by_email(
+    people_app: tuple[Any, Any],
+) -> None:
+    """Taking the identity is the admin's decision that the account is not theirs: no edit, no waiting card and no
+    install links it back by email; giving the identity back does."""
+    from datetime import UTC, datetime, timedelta
+
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="dee@example.com")
     made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})
     person = made.json()
-    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, "not by email"
-    edited = await _call(
-        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"hours": "09-17"}, if_match=made.headers["ETag"]
+    conversations = app.state.chat_conversations_repo
+    assert (await conversations.personal(person["id"], channel="teams"))["id"] == account["id"]
+    read = await _call(app, "GET", f"{PEOPLE}/{person['id']}", MASTER)
+    taken = await _call(
+        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"identities": []}, if_match=read.headers["ETag"]
     )
-    assert edited.status_code == 200, edited.text
-    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
-        "not by an edit that gives no identity"
+    assert taken.status_code == 200, taken.text
+    assert taken.json()["identities"] == [], "the identity is not given back in the same write"
+    assert await conversations.personal(person["id"], channel="teams") is None, "nor the account linked again"
+
+    class _Graph:
+        async def install(self, user: str) -> str:
+            return "requested"
+
+    from embry0.interactive.teams.installer import PersonInstaller
+
+    later = datetime.now(UTC) + timedelta(days=2)
+    await PersonInstaller(_Graph(), conversations, app.state.people_repo, now=lambda: later).ensure(person["id"])
+    assert (await conversations.personal(person["id"], channel="teams") or {}).get("conversation_id") is None, (
+        "a waiting card does not link it back by email"
     )
     given = await _call(app, "POST", f"{PEOPLE}/{person['id']}/identities", MASTER, {"kind": "teams", "value": OID})
     assert given.status_code == 200, given.text
-    linked = await app.state.chat_conversations_repo.personal(person["id"], channel="teams")
-    assert linked is not None and linked["id"] == account["id"], "an admin giving the account's identity links it"
+    linked = await conversations.personal(person["id"], channel="teams")
+    assert linked is not None and linked["id"] == account["id"], "giving the identity back links it"
 
 
-async def test_an_identity_a_person_already_held_does_not_link_a_thread_s_account(
-    people_app: tuple[Any, Any],
-) -> None:
-    """Only an identity given in the very write links such an account: an edit of someone who already held it, as a
-    later install of a thread names it, links nothing."""
+async def test_deleting_an_identity_keeps_its_account_from_the_person_by_email(people_app: tuple[Any, Any]) -> None:
     app, _keys = people_app
-    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "identities": [{"kind": "teams", "value": OID}]})
-    person = made.json()
-    await _teams_account(app, "19:approvals@thread.v2", email="dee@example.com")
-    edited = await _call(
-        app,
-        "PATCH",
-        f"{PEOPLE}/{person['id']}",
-        MASTER,
-        {"hours": "09-17", "identities": [{"kind": "teams", "value": OID}]},
-        if_match=made.headers["ETag"],
+    await _teams_account(app, "a:1Dee", email="dee@example.com")
+    person = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})).json()
+    removed = await _call(app, "DELETE", f"{PEOPLE}/{person['id']}/identities/teams/{OID}", MASTER)
+    assert removed.status_code == 200, removed.text
+    read = await _call(app, "GET", f"{PEOPLE}/{person['id']}", MASTER)
+    again = await _call(
+        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"hours": "09-17"}, if_match=read.headers["ETag"]
     )
-    assert edited.status_code == 200, edited.text
+    assert again.status_code == 200, again.text
     assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
-        "an identity the person already held links no thread's account"
+        "an edit after the removal does not link it back by email"
     )
+
+
+async def test_a_person_whose_email_is_not_ascii_is_never_linked_by_email(people_app: tuple[Any, Any]) -> None:
+    """The database folds the Kelvin sign to k: such a person is not the ASCII account's."""
+    app, _keys = people_app
+    await _teams_account(app, "a:1Kate", email="kate@example.com")
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "K", "email": "\u212aate@example.com"})
+    assert made.status_code == 201, f"people are stored as they are given: {made.text}"
+    assert await app.state.chat_conversations_repo.personal(made.json()["id"], channel="teams") is None

@@ -11,16 +11,19 @@ of their own making (section 15), so nothing it says is taken as given:
 2. the record must be the sender's: its object id is the one the event
    names (case aside), and its tenant is the configured one. Otherwise, or
    when the lookup fails, the install is not checked, and links no one;
-3. an install whose conversation id is a group chat's, a meeting chat's or
-   a channel's (``@thread.``, whatever the event's ``conversationType`` says)
-   maps to no one and links nothing: a personal chat's id is never one;
+3. an install whose conversation id is not the account's personal chat with
+   the bot, by one of the shapes Microsoft documents for it (``a:...``, or
+   ``19:<object id>_<app id>@unq.gbl.spaces``), maps to no one and links
+   nothing, whatever the event's ``conversationType`` says;
    a checked account a person holds as an enabled person's ``teams``
    identity maps to them;
 4. a checked account no one holds is linked by its email, audited as
    ``person.identity.added`` with ``via="teams-install"``, only when its
    email is ASCII, it is a member of the directory (not a guest, whose email
-   is only the address it was invited with), exactly one enabled person has
-   that email, and that person has no ``teams`` identity yet;
+   is only the address it was invited with; an account whose role is not
+   given counts as one), exactly one enabled person has that email, it is
+   ASCII on their side too, that person has no ``teams`` identity yet, and
+   no admin took this account from them;
 5. otherwise nobody is linked: the account's conversation keeps the email,
    name and role it was given, and is listed on the People page for an
    admin to link.
@@ -60,8 +63,10 @@ Lookup = Callable[[Address, PlatformIdentity], Awaitable[Mapping[str, Any]]]
 @dataclass(frozen=True)
 class Identified:
     """Who an account is. ``checked``: the platform's record confirmed the account the event named, and the ids,
-    email, name and role are that record's; else nothing but ``person_id = None`` may be used. ``person_id``: the
-    person it maps to, None when it maps to nobody (yet)."""
+    email, name and role are that record's; else nothing but ``person_id = None`` may be used. ``personal``: the
+    event's conversation is that account's personal chat with the bot by its id; when it is not, the account maps to
+    no one and only its email, name and role may be kept, for an admin to see. ``person_id``: the person it maps to,
+    None when it maps to nobody (yet)."""
 
     person_id: str | None
     email: str = ""
@@ -70,6 +75,7 @@ class Identified:
     object_id: str = ""
     user_id: str = ""
     role: str = ""
+    personal: bool = True
 
 
 def email_of(account: Mapping[str, Any]) -> str:
@@ -85,13 +91,9 @@ def email_of(account: Mapping[str, Any]) -> str:
 
 
 def role_of(account: Mapping[str, Any]) -> str:
-    """The account's role in the directory: ``user`` (a member) or ``guest``. Teams names it (``userRole``); an
-    account whose role is not given is a guest when its sign-in name is a guest's (``#EXT#``), else a member."""
-    role = account.get("userRole")
-    if isinstance(role, str) and role:
-        return MEMBER if role == MEMBER else GUEST
-    upn = account.get("userPrincipalName")
-    return GUEST if isinstance(upn, str) and "#ext#" in upn.lower() else MEMBER
+    """The account's role in the directory: ``user`` (a member) only when Teams names it so (``userRole``); anything
+    else, a role not given included, counts as a guest's, whose email links nothing by itself."""
+    return MEMBER if account.get("userRole") == MEMBER else GUEST
 
 
 class IdentityMapper:
@@ -104,11 +106,15 @@ class IdentityMapper:
         people: Any,
         lookup: Lookup,
         tenant: Callable[[], Awaitable[str]] | None = None,
+        app_id: Callable[[], Awaitable[str]] | None = None,
+        declined: Callable[[str, str], Awaitable[bool]] | None = None,
         kind: str = "teams",
     ) -> None:
         self._people = people
         self._lookup = lookup
         self._tenant = tenant
+        self._app_id = app_id
+        self._declined = declined
         self._kind = kind
 
     async def identify(self, actor: PlatformIdentity | None, address: Address) -> Identified:
@@ -127,13 +133,14 @@ class IdentityMapper:
             user_id=actor.user_id,
             role=role_of(account),
         )
-        from embry0.storage.repositories.chat_conversations import is_thread_id
+        from embry0.storage.repositories.chat_conversations import is_personal_chat_id
 
-        if is_thread_id(address.conversation_id):
-            # A group chat, a meeting chat or a channel labelled personal: its member is checked, but it is nobody's own
-            # chat, so the account maps to no one and nothing is linked by it.
+        app_id = (await self._app_id()) if self._app_id is not None else ""
+        if not is_personal_chat_id(address.conversation_id, object_id=actor.value, app_id=app_id):
+            # Not this account's personal chat with the bot by its id, whatever the event calls it (a group chat, a
+            # channel, two users' chat): its member is checked, but the account maps to no one and links nothing.
             logger.warning("chat_identity_not_a_personal_chat", kind=self._kind)
-            return checked
+            return Identified(None, checked.email, checked.name, checked=True, role=checked.role, personal=False)
         held = await self._people.by_identity(self._kind, actor.value)
         if held is not None:
             return _for(checked, None if held.disabled else held.id)
@@ -168,6 +175,10 @@ class IdentityMapper:
         person = await self._people.by_email(account.email)
         if person is None or person.disabled or any(i.kind == self._kind for i in person.identities):
             return None
+        if not (person.email or "").isascii():
+            return None  # the database's case folding could have made the account's address of another one
+        if self._declined is not None and await self._declined(person.id, account.object_id):
+            return None  # an admin took this account from them
         from embry0.services.people import PersonInvalid
         from embry0.storage.repositories.people import PersonConflict
 
