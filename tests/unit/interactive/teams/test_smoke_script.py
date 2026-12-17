@@ -51,12 +51,14 @@ class _Connector:
         self.updated.append(args)
 
 
-def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: Any = ROW) -> Any:
+def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: Any = ROW, chats: Any = ()) -> Any:
     async def get(ref: str) -> dict[str, Any] | None:
         return dict(row) if row is not None and ref == row["id"] else None
 
-    async def fetch(query: str) -> list[dict[str, Any]]:
+    async def fetch(query: str, *args: Any) -> list[dict[str, Any]]:
         assert "FROM chat_conversations" in query
+        if args:  # check: the stored personal chats of the account named
+            return [dict(chat) for chat in chats]
         return [dict(ROW, state="active", name=None, platform_user_id="29:1Pat", updated_at=None)]
 
     async def installation_id(user: str) -> str | None:
@@ -119,6 +121,22 @@ async def test_status_signin_and_check_print_what_they_found(capsys: pytest.Capt
     assert capsys.readouterr().out.strip() == "installed inst-1"
     await script["main"]("check", "pat@example.com", opened=_opened(_Connector(), installation=None))
     assert capsys.readouterr().out.strip() == "not installed"
+
+
+async def test_check_says_whether_each_stored_chat_is_a_personal_one_by_its_id(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The first real install confirms that a personal chat's id is in the form Microsoft documents."""
+    chats = [
+        {"id": "chat-0123456789ab", "conversation_id": "a:1PersonalChat", "person_id": "per-0123456789ab"},
+        {"id": "chat-0123456789cd", "conversation_id": "19:abc@thread.v2", "person_id": None},
+    ]
+    await _script()["main"]("check", "pat@example.com", opened=_opened(_Connector(), chats=chats))
+    assert capsys.readouterr().out.splitlines() == [
+        "installed inst-1",
+        "chat chat-0123456789ab: personal, linked to per-0123456789ab",
+        "chat chat-0123456789cd: NOT a personal chat by its id, linked to no one",
+    ]
 
 
 async def test_the_script_installs_nothing() -> None:

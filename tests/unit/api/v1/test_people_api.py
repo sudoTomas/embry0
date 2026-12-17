@@ -472,3 +472,51 @@ async def test_an_account_that_is_another_person_s_identity_is_not_linked_by_ema
     assert await app.state.chat_conversations_repo.personal(other["id"], channel="teams") is None, (
         "an account that is another person's identity is never linked to someone else"
     )
+
+
+async def test_an_account_whose_chat_is_a_thread_is_linked_only_by_hand(people_app: tuple[Any, Any]) -> None:
+    """Its chat's id is not a personal chat's: it is listed, marked, and linked only when an admin gives a person
+    that account's identity in the very write; never by email, and never by an edit that gives nothing."""
+    app, _keys = people_app
+    account = await _teams_account(app, "19:approvals@thread.v2", email="dee@example.com")
+    listed = (await _suggested(app)).get("teams", {}).get("unlinked", [])
+    assert [(a["conversation_ref"], a.get("personal_chat")) for a in listed] == [(account["id"], False)], (
+        "the account is listed, marked as not a personal chat"
+    )
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})
+    person = made.json()
+    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, "not by email"
+    edited = await _call(
+        app, "PATCH", f"{PEOPLE}/{person['id']}", MASTER, {"hours": "09-17"}, if_match=made.headers["ETag"]
+    )
+    assert edited.status_code == 200, edited.text
+    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
+        "not by an edit that gives no identity"
+    )
+    given = await _call(app, "POST", f"{PEOPLE}/{person['id']}/identities", MASTER, {"kind": "teams", "value": OID})
+    assert given.status_code == 200, given.text
+    linked = await app.state.chat_conversations_repo.personal(person["id"], channel="teams")
+    assert linked is not None and linked["id"] == account["id"], "an admin giving the account's identity links it"
+
+
+async def test_an_identity_a_person_already_held_does_not_link_a_thread_s_account(
+    people_app: tuple[Any, Any],
+) -> None:
+    """Only an identity given in the very write links such an account: an edit of someone who already held it, as a
+    later install of a thread names it, links nothing."""
+    app, _keys = people_app
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "identities": [{"kind": "teams", "value": OID}]})
+    person = made.json()
+    await _teams_account(app, "19:approvals@thread.v2", email="dee@example.com")
+    edited = await _call(
+        app,
+        "PATCH",
+        f"{PEOPLE}/{person['id']}",
+        MASTER,
+        {"hours": "09-17", "identities": [{"kind": "teams", "value": OID}]},
+        if_match=made.headers["ETag"],
+    )
+    assert edited.status_code == 200, edited.text
+    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
+        "an identity the person already held links no thread's account"
+    )

@@ -102,6 +102,8 @@ A card for a person goes to their personal chat with the bot, so the app must be
 
 **Who an account is.** Teams names an account by its Entra object id, which embry0 keeps as the person's `teams` identity. An install event says which account installed the app in which chat, but a captured token lets anyone send one of their own making, so embry0 takes none of it as given. It looks the sender up through the bot, in that chat (no Graph permission is needed): the lookup fails unless the sender is a member of the chat, and the record it returns must have the object id the event names and the configured tenant. An install that does not pass is linked to no one and keeps nothing of its account; if the chat was not stored yet, a placeholder is kept that nothing matches (a group chat's own event takes it over).
 
+**A personal chat is one by its id, not by its label.** An event's `conversationType` is what the event says; the conversation id says what the chat is. Microsoft documents a bot's personal chat id in the `a:` form, and a group chat's, a meeting chat's and a channel's as thread ids (`19:…@thread.v2`, `19:…@thread.tacv2`). An install whose chat id is a thread id is never linked to anyone by itself, whatever it is labelled: its account is listed on the People page, marked as not a personal chat, and nothing else changes. If that ever happens to a genuine install (the smoke test's step 3 shows it), an admin links it by hand: giving a person that account's `teams` identity, or adding the person from the listed account, links it.
+
 A checked account is then mapped:
 
 - to the person holding its object id as their `teams` identity, unless that person is disabled;
@@ -122,10 +124,10 @@ Run it once on a development tenant after setting up, and again after a change t
 
 1. **The endpoint refuses what is not Microsoft's.** Step 4's `curl` answers 401 `no_token`. With a made-up token, `-H 'Authorization: Bearer x.y.z'`, it answers 401 `signature`.
 2. **The app signs in.** `signin` asks the tenant for the Connector's token and Graph's, and prints `connector: ok` and `graph: ok`, never a token. With a certificate this is the check that the tenant takes its PS256 client assertion; `teams_token_failed` in the log, with the HTTP status, means it did not.
-3. **Installing stores your conversation.** In Teams, open the uploaded app and **Add** it for yourself. The log shows `chat_conversation_recorded` with `kind=personal`, `state=active`; `status` below lists it.
+3. **Installing stores your conversation.** In Teams, open the uploaded app and **Add** it for yourself. The log shows `chat_conversation_recorded` with `kind=personal`, `state=active`; `status` below lists it, and `check <your email or object id>` (step 6) prints `chat <id>: personal, linked to …`. `NOT a personal chat by its id` there means your personal chat's id is not in the form Microsoft documents (`a:…`): embry0 then links it to no one by itself. Report it, and link it by hand meanwhile (below).
 4. **A card reaches you and edits in place.** `send <chat id>` sends a test card to that conversation. Press **Yes**: Teams shows "embry0 cannot take answers from Teams yet. Answer this on the dashboard." and the card keeps its buttons. `answered <chat id> <message id>` edits it to say it was answered, with no buttons.
 5. **A group chat waits for its name.** Add the bot to a group chat (the chat's **Add people** or its apps). The log shows `kind=group`, `state=pending_name`. Remove it: `state=removed`.
-6. **Graph sees the app's own installation.** `check <your sign-in name>` asks Graph whether the app is installed for you, and prints `installed <installation id>`; for someone without it, `not installed`. It only reads: nothing is installed for anyone. `forbidden` means admin consent (step 1.3) is missing; `not installed` for yourself, with the app added, means the manifest's `webApplicationInfo` id is not the app id. Installing the app for people comes with question cards step 3.
+6. **Graph sees the app's own installation.** `check <your sign-in name>` asks Graph whether the app is installed for you, and prints `installed <installation id>`; for someone without it, `not installed`. It only reads: nothing is installed for anyone. `forbidden` means admin consent (step 1.3) is missing; `not installed` for yourself, with the app added, means the manifest's `webApplicationInfo` id is not the app id. It then prints each personal chat embry0 stored for that account (by its object id or email) with whether its id is a personal chat's, as step 3 says.
 7. **Removing the app is recorded.** Remove the app in Teams: your conversation's `state` becomes `uninstalled_by_user`.
 
 The smoke script runs inside the orchestrator's container, with its environment: save it as `teams_smoke.py` and run, for example, `docker exec -i embry0-orchestrator python - status < teams_smoke.py`. It reads the same configuration and credential the bot does. It writes nothing in embry0, and sends nothing but the test card, to a chat you name: `send` refuses a chat id embry0 does not have, or whose conversation is not active.
@@ -141,6 +143,7 @@ from embry0.interactive.card import Card, CardNote, CardOption
 from embry0.interactive.channel import Address, Delivery
 from embry0.interactive.teams.connector import CONNECTOR_SCOPE, GRAPH_SCOPE
 from embry0.interactive.teams.runtime import open_from_environment
+from embry0.storage.repositories.chat_conversations import is_thread_id
 
 CARD = Card(
     title="embry0 smoke test",
@@ -194,6 +197,15 @@ async def main(verb, *args, opened=None):
         elif verb == "check":
             installation = await opened.teams.graph.installation_id(args[0])
             print(f"installed {installation}" if installation else "not installed")
+            rows = await opened.db.fetch(
+                "SELECT id, conversation_id, person_id FROM chat_conversations WHERE channel = 'teams'"
+                " AND kind = 'personal' AND (LOWER(entra_object_id) = LOWER($1) OR LOWER(account_email) = LOWER($1))"
+                " ORDER BY updated_at DESC",
+                args[0],
+            )
+            for row in rows:
+                shape = "NOT a personal chat by its id" if is_thread_id(row["conversation_id"] or "") else "personal"
+                print(f"chat {row['id']}: {shape}, linked to {row['person_id'] or 'no one'}")
         else:
             sys.exit(__doc__)
     finally:

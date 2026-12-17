@@ -258,6 +258,12 @@ export function PeoplePage() {
                       Teams {account.role === "guest" ? "guest account" : "account"}
                       {account.email ? ` ${account.email}` : ""}, installed the app, linked to no person
                     </span>
+                    {account.personal_chat === false ? (
+                      <span className="block text-xs text-fg-muted" data-testid="not-a-personal-chat">
+                        Its chat is not a personal one by its id, so embry0 links it to no one by itself. Add it to a
+                        person only if you know the account is theirs.
+                      </span>
+                    ) : null}
                   </span>
                   <AdminButton
                     type="button"

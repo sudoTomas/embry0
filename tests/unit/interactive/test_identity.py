@@ -250,3 +250,41 @@ async def test_an_account_with_no_ids_is_nobody(actor: Any) -> None:
     lookup, asked = _lookup(_record())
     who = await _identity().IdentityMapper(people=_People(), lookup=lookup).identify(actor, ADDRESS)
     assert (who.person_id, who.checked, asked) == (None, False, [])
+
+
+@pytest.mark.parametrize(
+    "conversation_id",
+    ["19:b8577894a63548969c5c92bb9c80c5e1@thread.v2", "19:meeting_abc@thread.v2", "19:channelId@thread.tacv2"],
+    ids=["group-chat", "meeting-chat", "channel"],
+)
+async def test_an_install_in_a_thread_labelled_personal_maps_to_no_one(conversation_id: str) -> None:
+    """The conversation id says what the chat is, whatever the event labels it: a thread is nobody's own chat."""
+    address = Address(
+        conversation_ref="",
+        channel="teams",
+        kind="personal",
+        conversation_id=conversation_id,
+        service_url=ADDRESS.service_url,
+        tenant_id=TENANT,
+    )
+    lookup, _ = _lookup(_record())
+    people = _People(held=_person(), by_email={"pat@example.com": _person()})
+    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, address)
+    assert (who.person_id, who.checked, who.object_id) == (None, True, OBJECT_ID), (
+        "a thread's member is checked but maps to no one"
+    )
+    assert people.added == [], "and nothing is linked by it"
+
+
+def test_only_a_thread_id_is_taken_for_a_group_s() -> None:
+    from embry0.storage.repositories import chat_conversations
+
+    is_thread_id = getattr(chat_conversations, "is_thread_id", None)
+    if is_thread_id is None:
+        pytest.fail("is_thread_id tells a group chat's, a meeting's or a channel's id from a personal chat's")
+
+    assert is_thread_id("19:B8577894A63548969c5c92bb9c80c5e1@Thread.V2")
+    assert not is_thread_id("a:1qhNLqpUtmuI6U35gzjsJn7uRnCkW8NiZALHfN8AMxdbprS1uta2aT")
+    assert not is_thread_id(
+        "19:0de69e5e-2da8-4cf2-821f-5e6585b2c65b_f32b83bb-4fc8-4db7-b7f5-76cdbbb8aa1c@unq.gbl.spaces"
+    ), "Graph's form of a user's one-on-one chat with an app starts with 19: too, and is no thread"

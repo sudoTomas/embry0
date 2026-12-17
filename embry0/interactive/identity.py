@@ -11,7 +11,10 @@ of their own making (section 15), so nothing it says is taken as given:
 2. the record must be the sender's: its object id is the one the event
    names (case aside), and its tenant is the configured one. Otherwise, or
    when the lookup fails, the install is not checked, and links no one;
-3. a checked account a person holds as an enabled person's ``teams``
+3. an install whose conversation id is a group chat's, a meeting chat's or
+   a channel's (``@thread.``, whatever the event's ``conversationType`` says)
+   maps to no one and links nothing: a personal chat's id is never one;
+   a checked account a person holds as an enabled person's ``teams``
    identity maps to them;
 4. a checked account no one holds is linked by its email, audited as
    ``person.identity.added`` with ``via="teams-install"``, only when its
@@ -124,6 +127,13 @@ class IdentityMapper:
             user_id=actor.user_id,
             role=role_of(account),
         )
+        from embry0.storage.repositories.chat_conversations import is_thread_id
+
+        if is_thread_id(address.conversation_id):
+            # A group chat, a meeting chat or a channel labelled personal: its member is checked, but it is nobody's own
+            # chat, so the account maps to no one and nothing is linked by it.
+            logger.warning("chat_identity_not_a_personal_chat", kind=self._kind)
+            return checked
         held = await self._people.by_identity(self._kind, actor.value)
         if held is not None:
             return _for(checked, None if held.disabled else held.id)

@@ -28,6 +28,24 @@ STATES: Final = ("installing", "active", "removed", "uninstalled_by_user", "pend
 GONE: Final = ("removed", "uninstalled_by_user")
 
 
+#: What a group chat's, a meeting chat's or a channel's conversation id holds, and a personal chat's never does.
+#: Microsoft documents a bot's personal chat id in the ``a:`` form ("This ID is the personal chat's unique
+#: conversation ID": ``a:1qhNLqpUtmuI6U35gzjsJn7uRnCkW8NiZALHfN8AMxdbprS1uta2aT-...``, Teams bot-v3 proactive
+#: messages, learn.microsoft.com/microsoftteams/platform/resources/bot-v3/bot-conversations/bots-conv-proactive),
+#: a group chat as ``19:b8577894a63548969c5c92bb9c80c5e1@thread.v2`` and a meeting chat as
+#: ``19:meeting_...@thread.v2`` (Microsoft Graph, "Get chat", learn.microsoft.com/graph/api/chat-get), and a channel
+#: as ``19:channelId@thread.tacv2`` (the same proactive messages page). A ``19:`` prefix alone is not a group's: Graph
+#: names the one-on-one chat between a user and an app ``19:<id>_<id>@unq.gbl.spaces`` ("Get chat between user and
+#: teamsApp", learn.microsoft.com/graph/api/userscopeteamsappinstallation-get-chat).
+THREAD_ID_MARK: Final = "@thread."
+
+
+def is_thread_id(conversation_id: str) -> bool:
+    """Whether ``conversation_id`` is a group chat's, a meeting chat's or a channel's, never a personal chat's, however
+    an event labels it."""
+    return THREAD_ID_MARK in conversation_id.lower()
+
+
 def new_conversation_ref() -> str:
     """A ``chat_conversations`` row's id."""
     return f"chat-{secrets.token_hex(6)}"
@@ -189,7 +207,9 @@ class ChatConversationsRepository:
         - a conversation of theirs elsewhere is replaced by this one only when both are the same account: it keeps
           its row, for the cards sent to it, unlinked and ``removed``. Another account's conversation is not theirs
           by itself: it stays unlinked, for an admin to link;
-        - a conversation already linked to a person keeps that person.
+        - a conversation already linked to a person keeps that person;
+        - a conversation whose id is a group chat's, a meeting chat's or a channel's (:func:`is_thread_id`) is never
+          linked to anyone by an install, whatever the event calls it: its account is kept, listed for an admin.
 
         Every link, unlinking and dropped row is audited. Two events for one install (Teams sends both an
         ``installationUpdate`` and a ``conversationUpdate``) may arrive at once: the one that loses the race reads
@@ -275,7 +295,11 @@ class ChatConversationsRepository:
                 if not _same_account(existing["entra_object_id"], entra_object_id):
                     logger.warning("chat_conversation_other_account", channel=channel, conversation_ref=existing["id"])
                     return dict(existing)
-            if existing is not None and existing["person_id"]:
+            if is_thread_id(conversation_id):
+                # A group chat, a meeting chat or a channel, whatever the event calls it: never anyone's own.
+                person_id = None
+                logger.warning("chat_conversation_not_personal", channel=channel)
+            elif existing is not None and existing["person_id"]:
                 person_id = str(existing["person_id"])
             target = existing
             if person_id and (existing is None or existing["person_id"] is None):
@@ -440,12 +464,13 @@ class ChatConversationsRepository:
         return [dict(r) for r in rows]
 
     async def unlinked_matching(
-        self, *, channel: str, entra_object_ids: Iterable[str], email: str
+        self, *, channel: str, entra_object_ids: Iterable[str], email: str, threads: bool = False
     ) -> dict[str, Any] | None:
         """The unlinked active personal conversation whose account is one of ``entra_object_ids``, else the one whose
         email is ``email`` and whose account is a member's (a guest's email is only the address it was invited
         with): the account a person's identity or email says is theirs. None when there is none, or several have
-        that email."""
+        that email. A conversation whose id is a thread's (:func:`is_thread_id`) is found only with ``threads``, by
+        an object id an admin gives a person, never by email."""
         ids = [i.lower() for i in entra_object_ids if i]
         if ids:
             row = await self._db.fetchrow(
@@ -453,11 +478,14 @@ class ChatConversationsRepository:
                 SELECT * FROM chat_conversations
                  WHERE channel = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
                    AND LOWER(entra_object_id) = ANY($2::text[])
+                   AND ($3 OR strpos(LOWER(conversation_id), $4) = 0)
                  ORDER BY installed_at DESC NULLS LAST, id
                  LIMIT 1
                 """,
                 channel,
                 ids,
+                threads,
+                THREAD_ID_MARK,
             )
             if row is not None:
                 return dict(row)
@@ -468,10 +496,12 @@ class ChatConversationsRepository:
             SELECT * FROM chat_conversations
              WHERE channel = $1 AND kind = 'personal' AND person_id IS NULL AND state = 'active'
                AND account_role = 'user' AND entra_object_id IS NOT NULL AND LOWER(account_email) = LOWER($2)
+               AND strpos(LOWER(conversation_id), $3) = 0
              LIMIT 2
             """,
             channel,
             email,
+            THREAD_ID_MARK,
         )
         return dict(rows[0]) if len(rows) == 1 else None
 

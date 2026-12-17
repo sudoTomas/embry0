@@ -660,6 +660,12 @@ it; a `Refusal` is words, and the card keeps its buttons.
      linked to no one and keeps nothing of its account (a conversation not stored yet is kept as a placeholder that
      nothing matches, which a group chat's own event takes over).
   3. An install naming another account than the one its conversation already holds changes nothing.
+  4. A personal chat is one by its id, not by the event's `conversationType`: Microsoft documents a bot's personal
+     chat id in the `a:` form and group chats', meeting chats' and channels' as thread ids (`@thread.v2`,
+     `@thread.tacv2`). An install whose conversation id is a thread id maps to no one and links nothing; its account is
+     listed, marked as not a personal chat, and only an admin giving a person that account's identity links it. The
+     member list is not checked: Microsoft does not document what it holds for a personal chat. The smoke test's
+     `check` verb shows, at the first real install, whether a personal chat's id passes.
 - **A checked account maps** to the enabled person holding its object id. **One no person holds:**
   1. is linked by its email to the one enabled person with that email, audited as `person.identity.added` (the
      people spec's action, actor `system`) with `via="teams-install"` in its details, only when the email is ASCII

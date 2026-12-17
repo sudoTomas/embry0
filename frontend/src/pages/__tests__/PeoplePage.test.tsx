@@ -140,6 +140,34 @@ describe("PeoplePage", () => {
     expect(screen.getByLabelText("Identity 1 value")).toHaveValue("00000000-aaaa-bbbb-cccc-000000000001");
   });
 
+  it("says when a Teams account's chat is not a personal one by its id", () => {
+    mockSuggestions.mockReturnValue(
+      ready({
+        ...SUGGESTED,
+        teams: {
+          unlinked: [
+            {
+              conversation_ref: "chat-0123456789ab",
+              entra_object_id: "00000000-aaaa-bbbb-cccc-000000000001",
+              email: "dee@example.test",
+              name: "Dee",
+              role: "user",
+              personal_chat: false,
+              installed_at: null,
+            },
+          ],
+          unreachable: [],
+          install_link: null,
+        },
+      }),
+    );
+    renderPage();
+    expect(
+      screen.queryByTestId("not-a-personal-chat"),
+      "the People page says an account's chat is not a personal one",
+    ).not.toBeNull();
+  });
+
   it("lists who is not reachable in Teams, with the app's install link", () => {
     mockSuggestions.mockReturnValue(
       ready({

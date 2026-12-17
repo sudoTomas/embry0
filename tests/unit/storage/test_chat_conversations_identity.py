@@ -427,3 +427,34 @@ async def test_unlinking_an_account_leaves_the_person_s_other_conversations(db_w
         == 0
     )
     assert (await repo.personal("per-pat", channel="teams")) is not None
+
+
+GROUP = "19:b8577894a63548969c5c92bb9c80c5e1@thread.v2"
+
+
+async def test_a_thread_labelled_personal_is_linked_to_no_one_and_takes_nothing(
+    db_with_migrations: DatabasePool,
+) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    theirs = await _install(repo, "a:1Pat", person_id="per-pat")
+    row = await _install(repo, GROUP, person_id="per-pat", now=NOW + DAY)
+    assert row["person_id"] is None, "a thread is nobody's own chat, whatever an install calls it"
+    kept = await repo.personal("per-pat", channel="teams")
+    assert kept is not None and (kept["id"], kept["state"]) == (theirs["id"], "active"), "and it replaces nothing"
+
+
+async def test_a_thread_s_account_is_found_only_by_an_identity_given_by_hand(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    assert "threads" in inspect.signature(repo.unlinked_matching).parameters, (
+        "unlinked_matching finds a thread's account only when asked to, by an identity given by hand"
+    )
+    await _install(repo, GROUP, account_email="dee@example.com")
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[PAT_OID], email="") is None
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="dee@example.com") is None
+    found = await repo.unlinked_matching(channel="teams", entra_object_ids=[PAT_OID], email="", threads=True)
+    assert found is not None and found["conversation_id"] == GROUP
+    assert (
+        await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="dee@example.com", threads=True)
+        is None
+    ), "never by email"
