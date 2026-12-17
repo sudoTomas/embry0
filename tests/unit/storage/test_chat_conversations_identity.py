@@ -166,7 +166,7 @@ async def test_an_admin_links_an_account_and_the_waiting_row_goes(db_with_migrat
     await _people(db_with_migrations, "pat")
     account = await _install(repo)
     await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER)
-    linked = await repo.attach(account["id"], "per-pat", now=NOW + QUARTER, actor="admin", via="teams-link")
+    linked = await repo.attach(account["id"], "per-pat", now=NOW + QUARTER, actor="admin", via="teams-link", held=False)
     assert linked is not None and linked["person_id"] == "per-pat"
     assert [(r["id"], r["person_id"]) for r in await _personal_rows(db_with_migrations)] == [(account["id"], "per-pat")]
     assert await repo.unlinked(channel="teams") == []
@@ -179,7 +179,7 @@ async def test_an_account_is_not_linked_to_someone_with_an_active_conversation(
     await _people(db_with_migrations, "pat")
     theirs = await _install(repo, "a:1Theirs", person_id="per-pat")
     other = await _install(repo, "a:1Other", entra_object_id=OID_2)
-    assert await repo.attach(other["id"], "per-pat", now=NOW, actor="admin", via="teams-link") is None
+    assert await repo.attach(other["id"], "per-pat", now=NOW, actor="admin", via="teams-link", held=False) is None
     assert (await repo.personal("per-pat", channel="teams"))["id"] == theirs["id"]
 
 
@@ -275,7 +275,7 @@ async def test_an_install_that_could_not_be_checked_keeps_a_placeholder_no_one_i
     placeholder = await _install(repo, "a:1Unchecked", entra_object_id="", platform_user_id="", person_id="per-pat")
     assert (placeholder["person_id"], placeholder["entra_object_id"], placeholder["state"]) == (None, None, "active")
     assert await repo.unlinked(channel="teams") == [], "a placeholder is not an account an admin could link"
-    assert await repo.attach(placeholder["id"], "per-pat", now=NOW, actor="admin", via="teams-link") is None
+    assert await repo.attach(placeholder["id"], "per-pat", now=NOW, actor="admin", via="teams-link", held=False) is None
     linked = await _install(repo, "a:1Linked", person_id="per-pat")
     again = await _install(repo, "a:1Linked", entra_object_id="", platform_user_id="", now=NOW + DAY)
     assert again == linked, "an install that could not be checked leaves a stored conversation as it is"
@@ -331,7 +331,7 @@ async def test_every_link_unlinking_and_dropped_row_is_audited(db_with_migration
     await _install(repo, "a:1Own", person_id="per-pat", now=NOW + QUARTER)  # the waiting row goes
     newer = await _install(repo, "a:1Newer", person_id="per-pat", now=NOW + DAY)  # replaces a:1Own
     lees = await _install(repo, "a:1Lee", entra_object_id=OID_2)
-    await repo.attach(lees["id"], "per-lee", now=NOW + DAY, actor="admin@example.com", via="teams-link")
+    await repo.attach(lees["id"], "per-lee", now=NOW + DAY, actor="admin@example.com", via="teams-link", held=False)
     await repo.unlink_account(
         "per-lee", OID_2, channel="teams", now=NOW + DAY, actor="admin@example.com", reason="identity_removed"
     )
@@ -377,7 +377,7 @@ async def test_attach_takes_only_an_unlinked_account(db_with_migrations: Databas
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat", "lee")
     pats = await _install(repo, person_id="per-pat")
-    assert await repo.attach(pats["id"], "per-lee", now=NOW, actor="admin", via="teams-link") is None, (
+    assert await repo.attach(pats["id"], "per-lee", now=NOW, actor="admin", via="teams-link", held=False) is None, (
         "a conversation linked to someone is never linked to someone else"
     )
     assert (await repo.get(pats["id"]))["person_id"] == "per-pat"
@@ -474,7 +474,7 @@ async def test_an_account_in_a_chat_no_personal_one_is_listed_and_never_matched(
     assert [r["id"] for r in listed] == [shown["id"]], "listed for an admin to see"
     assert await repo.unlinked_matching(channel="teams", entra_object_ids=[PAT_OID], email="dee@example.com") is None
     await _people(db_with_migrations, "dee")
-    assert await repo.attach(shown["id"], "per-dee", now=NOW, actor="admin", via="teams-link") is None
+    assert await repo.attach(shown["id"], "per-dee", now=NOW, actor="admin", via="teams-link", held=False) is None
 
 
 async def test_attach_refuses_a_thread_s_id_whatever_its_row_says(db_with_migrations: DatabasePool) -> None:
@@ -488,7 +488,9 @@ async def test_attach_refuses_a_thread_s_id_whatever_its_row_says(db_with_migrat
         PAT_OID,
         NOW,
     )
-    assert await repo.attach("chat-0000000000ff", "per-pat", now=NOW, actor="admin", via="teams-link") is None
+    assert (
+        await repo.attach("chat-0000000000ff", "per-pat", now=NOW, actor="admin", via="teams-link", held=False) is None
+    )
 
 
 async def test_a_person_identity_mapping_found_is_linked_only_while_they_hold_the_identity(
@@ -522,6 +524,7 @@ async def test_an_admin_s_decision_keeps_an_account_from_a_person_by_email(db_wi
     assert found is not None and found["id"] == account["id"]
     await repo.decline("per-pat", PAT_OID.upper(), channel="teams", actor="admin", now=NOW)
     assert await repo.declined("per-pat", PAT_OID, channel="teams")
+    assert await repo.declined("per-pat", PAT_OID.upper(), channel="teams"), "an object id is the same in any case"
     assert not await repo.declined("per-lee", PAT_OID, channel="teams")
     assert (
         await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="pat@example.com", person_id="per-pat")
@@ -547,3 +550,273 @@ async def test_a_person_never_unlinks_someone_else_s_chat(db_with_migrations: Da
     )
     kept = await repo.personal("per-lee", channel="teams")
     assert kept is not None and kept["id"] == lees["id"], "Lee's chat, of the same account, stays theirs"
+
+
+APP_ID = "0f0e0d0c-0000-1111-2222-333344445555"
+
+
+@pytest.mark.parametrize("chat", ["a:1Pat", f"19:{PAT_OID}_{APP_ID}@unq.gbl.spaces"], ids=["a", "unq"])
+async def test_a_group_is_stored_only_by_a_thread_id(db_with_migrations: DatabasePool, chat: str) -> None:
+    """An event calling a personal chat's id a group, before anything stored it, stores nothing: the person's own
+    install still makes it theirs."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    assert await repo.record_group(chat, channel="teams", service_url=URL, tenant_id=TENANT, now=NOW) is None, (
+        "a personal chat's id is never stored as a group"
+    )
+    assert await db_with_migrations.fetchval("SELECT count(*) FROM chat_conversations") == 0
+    theirs = await _install(repo, chat, person_id="per-pat", now=NOW + QUARTER)
+    assert (theirs["kind"], theirs["person_id"]) == ("personal", "per-pat")
+    group = await repo.record_group(GROUP, channel="teams", service_url=URL, tenant_id=TENANT, now=NOW)
+    assert group is not None and group["kind"] == "group", "a thread's id is"
+
+
+async def test_the_identity_checked_is_the_person_s_own(db_with_migrations: DatabasePool) -> None:
+    """Identity mapping found Pat, but the account's identity is Lee's by the time it is written."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee")
+    await db_with_migrations.execute(
+        "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-lee', 'teams', $1)", PAT_OID
+    )
+    row = await _install(repo, "a:1Pat", person_id="per-pat", holds=False)
+    assert row["person_id"] is None, "another person holding the identity does not make the account Pat's"
+
+
+async def test_attach_checks_again_what_the_account_was_found_by(db_with_migrations: DatabasePool) -> None:
+    """Found by a person's teams identity, it is linked only while they hold it; found by their email, only while no
+    admin has taken it from them; and never to a person disabled meanwhile."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee", "kim")
+    account = await _install(repo, "a:1X", entra_object_id=PAT_OID.upper(), account_email="pat@example.com")
+    await repo.decline("per-pat", PAT_OID, channel="teams", actor="admin", now=NOW)
+    assert await repo.attach(account["id"], "per-pat", now=NOW, actor="system", via="teams-install", held=False) is (
+        None
+    ), "an account an admin took from them is not linked by their email"
+    assert await repo.attach(account["id"], "per-kim", now=NOW, actor="system", via="teams-install", held=True) is (
+        None
+    ), "an identity they no longer hold does not link it"
+    await db_with_migrations.execute("UPDATE people SET disabled = true WHERE id = 'per-lee'")
+    assert await repo.attach(account["id"], "per-lee", now=NOW, actor="system", via="teams-install", held=False) is (
+        None
+    ), "a disabled person is not linked"
+    await db_with_migrations.execute(
+        "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-kim', 'teams', $1)", PAT_OID
+    )
+    linked = await repo.attach(account["id"], "per-kim", now=NOW, actor="system", via="teams-install", held=True)
+    assert linked is not None and linked["person_id"] == "per-kim", "held, it is linked"
+
+
+async def _held_account(db: DatabasePool) -> tuple[Any, ChatConversationsRepository, Any]:
+    from embry0.storage.repositories.people import PeopleRepository
+
+    people = PeopleRepository(db)
+    person = await people.create({"name": "Pat"}, identities=[("teams", PAT_OID)], actor="admin")
+    return people, ChatConversationsRepository(db), person
+
+
+async def test_an_edit_of_a_person_and_their_install_never_deadlock(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit locks the person, then their identities; an install linking them takes the same order. Here the
+    install checks the identity just after the edit locked the person and before it removes the identity."""
+    import asyncio
+
+    import asyncpg
+
+    from embry0.storage.repositories import chat_conversations as module
+    from embry0.storage.repositories.people import PeopleRepository
+
+    people, repo, pat = await _held_account(db_with_migrations)
+    checked, edit_locked = asyncio.Event(), asyncio.Event()
+    real_holds, real_replace = module._holds, PeopleRepository._replace_identities  # noqa: SLF001
+
+    async def holds(conn: Any, person_id: str, object_id: str) -> bool:
+        await edit_locked.wait()
+        held = await real_holds(conn, person_id, object_id)
+        checked.set()
+        await asyncio.sleep(0.3)  # the edit reaches its removal meanwhile
+        return held
+
+    async def replace(conn: Any, *args: Any, **kwargs: Any) -> None:
+        edit_locked.set()
+        try:  # the check waits for the edit to commit, so it may never get here first
+            await asyncio.wait_for(checked.wait(), 3)
+        except TimeoutError:
+            pass
+        await real_replace(conn, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_holds", holds)
+    monkeypatch.setattr(PeopleRepository, "_replace_identities", staticmethod(replace))
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            people.update(pat.id, {}, actor="admin", identities=[]),
+            repo.record_personal(
+                "a:1Pat",
+                channel="teams",
+                service_url=URL,
+                tenant_id=TENANT,
+                platform_user_id="29:1Pat",
+                entra_object_id=PAT_OID,
+                now=NOW,
+                person_id=pat.id,
+                account_role="user",
+            ),
+            return_exceptions=True,
+        ),
+        30,
+    )
+    deadlocked = [r for r in results if isinstance(r, asyncpg.exceptions.DeadlockDetectedError)]
+    assert not deadlocked, f"an edit of a person and their install deadlocked: {deadlocked}"
+    assert [type(r).__name__ for r in results if isinstance(r, BaseException)] == []
+    row = await repo.by_conversation("a:1Pat", channel="teams")
+    assert row is not None and row["person_id"] is None, "the identity was gone when the install was written"
+
+
+async def test_a_person_disabled_while_their_install_is_written_is_not_linked(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The install checks the person after the edit disabling them wrote it, before it commits."""
+    import asyncio
+
+    from embry0.storage.repositories import chat_conversations as module
+    from embry0.storage.repositories.people import PeopleRepository
+
+    people, repo, pat = await _held_account(db_with_migrations)
+    checked, edit_written = asyncio.Event(), asyncio.Event()
+    real_holds, real_replace = module._holds, PeopleRepository._replace_identities  # noqa: SLF001
+
+    async def holds(conn: Any, person_id: str, object_id: str) -> bool:
+        await edit_written.wait()
+        held = await real_holds(conn, person_id, object_id)
+        checked.set()
+        return held
+
+    async def replace(conn: Any, *args: Any, **kwargs: Any) -> None:
+        edit_written.set()  # disabled = true is written, not committed
+        try:
+            await asyncio.wait_for(checked.wait(), 3)
+        except TimeoutError:
+            pass
+        await real_replace(conn, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_holds", holds)
+    monkeypatch.setattr(PeopleRepository, "_replace_identities", staticmethod(replace))
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            people.update(pat.id, {"disabled": True}, actor="admin"),
+            repo.record_personal(
+                "a:1Pat",
+                channel="teams",
+                service_url=URL,
+                tenant_id=TENANT,
+                platform_user_id="29:1Pat",
+                entra_object_id=PAT_OID,
+                now=NOW,
+                person_id=pat.id,
+                account_role="user",
+            ),
+            return_exceptions=True,
+        ),
+        30,
+    )
+    assert [type(r).__name__ for r in results if isinstance(r, BaseException)] == []
+    row = await repo.by_conversation("a:1Pat", channel="teams")
+    assert (await people.get(pat.id)).disabled
+    assert row is not None and row["person_id"] is None, "a person disabled meanwhile was linked"
+
+
+@pytest.mark.parametrize("removal", ["edit", "remove"])
+async def test_removals_and_installs_racing_never_fail(db_with_migrations: DatabasePool, removal: str) -> None:
+    """Many rounds of an admin taking a person's teams identity (an edit, or the identity's own removal) while that
+    account's install is written, with no hooks: neither side fails (the two lock the person first, so they never
+    deadlock)."""
+    import asyncio
+    import random
+
+    from embry0.storage.repositories.people import PeopleRepository
+
+    people, repo = PeopleRepository(db_with_migrations), ChatConversationsRepository(db_with_migrations)
+    pace = random.Random(847)
+    failures: dict[str, int] = {}
+    for n in range(150):
+        object_id = f"00000000-0000-0000-0002-{n:012d}"
+        person = await people.create({"name": f"P{n}"}, identities=[("teams", object_id)], actor="admin")
+
+        async def take(person_id: str = person.id, object_id: str = object_id) -> Any:
+            await asyncio.sleep(pace.uniform(0, 0.004))
+            if removal == "edit":
+                return await people.update(person_id, {}, actor="admin", identities=[])
+            return await people.remove_identity(person_id, "teams", object_id, actor="admin")
+
+        async def install(person_id: str = person.id, object_id: str = object_id, n: int = n) -> Any:
+            await asyncio.sleep(pace.uniform(0, 0.004))
+            return await repo.record_personal(
+                f"a:1P{n}",
+                channel="teams",
+                service_url=URL,
+                tenant_id=TENANT,
+                platform_user_id=f"29:1P{n}",
+                entra_object_id=object_id,
+                now=NOW,
+                person_id=person_id,
+                account_role="user",
+            )
+
+        for result in await asyncio.gather(take(), install(), return_exceptions=True):
+            if isinstance(result, BaseException):
+                failures[type(result).__name__] = failures.get(type(result).__name__, 0) + 1
+    assert failures == {}, f"an identity's removal and its install raced into errors in 150 rounds: {failures}"
+
+
+async def test_someone_an_account_was_taken_from_is_listed_as_unreachable(db_with_migrations: DatabasePool) -> None:
+    """Nothing installs for them by email, so the People page says so until they have a teams identity or a chat."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee", "kim", "dee")
+    for name in ("pat", "lee", "kim", "dee"):
+        await repo.decline(f"per-{name}", PAT_OID, channel="teams", actor="admin", now=NOW)
+    await repo.decline("per-pat", OID_2, channel="teams", actor="admin", now=NOW + QUARTER)
+    await db_with_migrations.execute(
+        "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-lee', 'teams', $1)", OID_3
+    )
+    await db_with_migrations.execute("UPDATE people SET disabled = true WHERE id = 'per-kim'")
+    await _install(repo, "a:1Dee", entra_object_id=OID_3, person_id="per-dee", holds=False)
+    await db_with_migrations.execute(
+        "UPDATE chat_conversations SET person_id = 'per-dee' WHERE conversation_id = 'a:1Dee'"
+    )
+    listed = await repo.unreachable(channel="teams", now=NOW + DAY, after=timedelta(hours=1))
+    assert [(r["person_id"], r["install_problem"], r["name"], r["install_attempted_at"]) for r in listed] == [
+        ("per-pat", "account_declined", "Pat", NOW + QUARTER)
+    ], "listed once, when last taken; not with a teams identity, disabled, or with a chat of their own"
+
+
+async def test_an_identity_being_removed_is_waited_for_even_without_its_person_locked(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The install locks the identity it checks as well as the person. Every removal in the people repository locks
+    the person first, so this lock is what holds should a removal not: here one deletes the identity on a connection
+    of its own and commits a moment later, and the install waits for it rather than read the identity still there."""
+    import asyncio
+
+    people, repo, pat = await _held_account(db_with_migrations)
+    async with db_with_migrations.pool.acquire() as removal:
+        transaction = removal.transaction()
+        await transaction.start()
+        await removal.execute("DELETE FROM person_identities WHERE person_id = $1", pat.id)
+        install = asyncio.ensure_future(
+            repo.record_personal(
+                "a:1Pat",
+                channel="teams",
+                service_url=URL,
+                tenant_id=TENANT,
+                platform_user_id="29:1Pat",
+                entra_object_id=PAT_OID,
+                now=NOW,
+                person_id=pat.id,
+                account_role="user",
+            )
+        )
+        await asyncio.sleep(0.5)
+        await transaction.commit()
+        row = await asyncio.wait_for(install, 30)
+    assert (await people.get(pat.id)).identities == ()
+    assert row is not None and row["person_id"] is None, "the install linked an identity being removed"

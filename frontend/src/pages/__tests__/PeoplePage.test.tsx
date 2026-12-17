@@ -168,6 +168,27 @@ describe("PeoplePage", () => {
     ).not.toBeNull();
   });
 
+  it("tells an admin to give someone an account was taken from their own Teams identity", () => {
+    mockSuggestions.mockReturnValue(
+      ready({
+        ...SUGGESTED,
+        teams: {
+          unlinked: [],
+          unreachable: [
+            { person_id: "per-pat", name: "Pat", email: "pat@example.test", asked_at: null, problem: "account_declined" },
+          ],
+          install_link: null,
+        },
+      }),
+    );
+    renderPage();
+    expect(
+      screen.queryByTestId("unreachable-in-teams"),
+      "the People page lists someone an account was taken from as not reachable",
+    ).not.toBeNull();
+    expect(screen.getByTestId("unreachable-in-teams")).toHaveTextContent("Give them their own Teams identity.");
+  });
+
   it("lists who is not reachable in Teams, with the app's install link", () => {
     mockSuggestions.mockReturnValue(
       ready({

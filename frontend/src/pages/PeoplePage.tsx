@@ -48,6 +48,8 @@ const INSTALL_PROBLEMS: Record<InstallProblem | "none", string> = {
   no_address: "They have no email or Teams identity to install by.",
   installed_without_event:
     "The app is installed for them, but its install event never reached embry0. Removing and adding the app again sends it.",
+  account_declined:
+    "An account their email led to was taken from them, so nothing installs for them by email. Give them their own Teams identity.",
 };
 
 export function PeoplePage() {

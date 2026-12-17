@@ -97,6 +97,21 @@ async def _audit(conn: Any, action: AuditAction, *, actor: str, details: dict[st
     into.append((action, actor or "system", details))
 
 
+async def _declined(conn: Any, person_id: str, kind: str, value: str, *, actor: str, into: Written) -> None:
+    """A ``teams`` identity taken from a person is an admin's decision that its chat account is not theirs: kept in
+    the same transaction (:func:`~embry0.storage.repositories.chat_conversations.decline_on`), so no install can link
+    the account back to them by email before it is."""
+    if kind != "teams":
+        return
+    from datetime import UTC, datetime
+
+    from embry0.storage.repositories.chat_conversations import decline_on
+
+    await decline_on(
+        conn, channel="teams", entra_object_id=value, person_id=person_id, actor=actor, now=datetime.now(UTC), into=into
+    )
+
+
 def append_audit_file(written: Written, audit_log_path: str | Path | None) -> None:
     """The events a committed transaction wrote, appended to the audit file (and logged), as ``emit_audit`` does
     for every other audited write."""
@@ -312,6 +327,7 @@ class PeopleRepository:
                 details={"person_id": person_id, "kind": key[0], "value": held[key]},
                 into=into,
             )
+            await _declined(conn, person_id, key[0], held[key], actor=actor, into=into)
         for key in [key for key in want if key not in held]:
             kind, value = key[0], want[key]
             await conn.execute(
@@ -390,6 +406,9 @@ class PeopleRepository:
         written: Written = []
         try:
             async with self._db.transaction() as conn:
+                # The person's row first, as every write to a person takes it: an install linking them locks it
+                # before their identity, and the two never wait on each other in opposite orders.
+                await conn.execute("SELECT 1 FROM people WHERE id = $1 FOR UPDATE", person_id)
                 removed = await conn.fetchval(
                     "DELETE FROM person_identities WHERE person_id = $1 AND kind = $2 AND LOWER(value) = LOWER($3) "
                     "RETURNING value",
@@ -407,6 +426,7 @@ class PeopleRepository:
                     details={"person_id": person_id, "kind": kind, "value": removed},
                     into=written,
                 )
+                await _declined(conn, person_id, kind, removed, actor=actor, into=written)
                 person = await _one(conn, person_id)
         except asyncpg.UniqueViolationError as exc:
             raise _conflict(exc) from None

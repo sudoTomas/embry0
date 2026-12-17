@@ -520,6 +520,9 @@ Uniqueness: `(channel, conversation_id)`, and `(channel, person_id)` for persona
    - the person is shown on the People page as "not reachable in Teams", with the reason when one is known and the
      app's deep link in the catalog (`https://teams.microsoft.com/l/app/{teams_catalog_app_id}`) to install it
      themselves;
+   - a person an admin took an account from, with no `teams` identity, is never installed for by email (that email
+     led to the wrong account), and is shown there too (`account_declined`), for an admin to give them their own
+     `teams` identity;
    - their cards wait;
    - opening the link and adding the app produces the same install event. An app installed whose install event never
      reached embry0 is removed and added again for it to be sent.
@@ -540,7 +543,8 @@ What the narrower permission costs:
 
 **Group chats:**
 - The bot is added to a chat by one of its members. Teams sends `conversationUpdate` with the bot in `membersAdded`,
-  and embry0 stores the chat as `pending_name`.
+  and embry0 stores the chat as `pending_name`. Only a thread id (`@thread.`) is stored as a group, whatever the
+  event calls the chat: a personal chat's id never is.
 - An admin names it on the dashboard's Chats panel, and settings can then point `group` or `approval_group` at it.
 - Removing the bot (`membersRemoved`) marks the row removed. The settings referring to it then fail their check,
   loudly, in the panel and the metrics.
@@ -678,7 +682,11 @@ it; a `Refusal` is words, and the card keeps its buttons.
      account is a member's, links the account to them, unless it is another person's identity or they already
      have an active personal conversation. Such a link is audited as the admin's, with `via="teams-link"`. Taking
      a `teams` identity from a person unlinks that account's conversation from them, and the decision is kept
-     (`chat_account_declines`): no email path links that account to them again.
+     (`chat_account_declines`, written in the transaction that removes the identity and audited as
+     `chat_account.declined`): no email path links that account to them again. Every link re-checks, in the
+     transaction that writes it, what it was found by (the person still holds the identity; no admin took the
+     account from them) and that the person is enabled, locking the person's row before their identity's, the
+     order every write to a person takes.
 
   embry0 never creates a person by itself (people spec, D6). Each conversation linked, unlinked or dropped is
   audited (`chat_conversation.linked`, `.unlinked`, `.dropped`).

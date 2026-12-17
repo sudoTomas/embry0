@@ -199,17 +199,16 @@ async def _attach_teams(request: Request, person: Person) -> Person:
 
 async def _release_teams(request: Request, person_id: str, removed: Iterable[str]) -> None:
     """The ``teams`` identities an admin took from a person: each account's conversation is unlinked from them,
-    audited, so a wrong link is undone; and the admin's decision that the account is not theirs is kept, so no email
-    path links it to them again (giving them the identity again still does)."""
+    audited, so a wrong link is undone. The admin's decision that the account is not theirs was kept with the removal
+    itself (the people repository writes it in the same transaction), so no email path links it to them again;
+    giving them the identity again still does."""
     from datetime import UTC, datetime
 
     conversations = request.app.state.chat_conversations_repo
     actor = request_actor(request)
     for object_id in dict.fromkeys(value.lower() for value in removed if value):
-        now = datetime.now(UTC)
-        await conversations.decline(person_id, object_id, channel="teams", actor=actor, now=now)
         await conversations.unlink_account(
-            person_id, object_id, channel="teams", now=now, actor=actor, reason="identity_removed"
+            person_id, object_id, channel="teams", now=datetime.now(UTC), actor=actor, reason="identity_removed"
         )
 
 

@@ -203,6 +203,7 @@ AUDIT_ACTION_SUBJECTS: Final[dict[AuditAction, Subject]] = {
     "chat_conversation.linked": DEPLOYMENT,
     "chat_conversation.unlinked": DEPLOYMENT,
     "chat_conversation.dropped": DEPLOYMENT,
+    "chat_account.declined": DEPLOYMENT,
     "user.github_login_retired": DEPLOYMENT,
 }
 

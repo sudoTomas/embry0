@@ -550,3 +550,69 @@ async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_l
     assert len(lookup) == 1 and str(lookup[0].url).endswith("/v3/conversations/a:1PersonalChat/members/29:1Pat")
     assert runtime.installer is not None
     await runtime.aclose()
+
+
+@pytest.mark.requires_postgres
+async def test_the_identity_mapper_checks_the_app_s_own_chats_and_the_declines_as_built(
+    db_with_migrations: Any,
+) -> None:
+    """Built over the real conversations, the mapper reads the configured app id (a chat named by the account's and
+    the app's ids is the account's personal chat) and the admins' decisions (an account taken from a person is not
+    linked to them by email again). Each would construct without the other."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.channel import Address, PlatformIdentity
+    from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+    from embry0.storage.repositories.people import PeopleRepository
+
+    taken, own = "00000000-aaaa-bbbb-cccc-000000000002", "00000000-aaaa-bbbb-cccc-000000000001"
+
+    class Microsoft(_Microsoft):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/members/" in url:
+                user = url.rsplit("/", 1)[-1]
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": user,
+                        "aadObjectId": taken if user == "29:1Taken" else own,
+                        "tenantId": botframework.TENANT,
+                        "email": "pat@example.com",
+                        "name": "Pat",
+                        "userRole": "user",
+                    },
+                )
+            return super().__call__(request)
+
+    people, conversations = PeopleRepository(db_with_migrations), ChatConversationsRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
+    await conversations.decline(pat.id, taken, channel="teams", actor="admin", now=datetime.now(UTC))
+    runtime = teams("runtime").build_teams(
+        integration=_Integration(),
+        credentials=_Credentials(keys.client_secret()),
+        secrets=_Secrets(),
+        people=people,
+        conversations=conversations,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(Microsoft())),
+    )
+
+    def address(conversation_id: str) -> Address:
+        return Address(
+            conversation_ref="",
+            channel="teams",
+            kind="personal",
+            conversation_id=conversation_id,
+            service_url="https://smba.trafficmanager.net/emea/",
+            tenant_id=botframework.TENANT,
+        )
+
+    declined = await runtime.identity.identify(
+        PlatformIdentity(kind="teams", value=taken, user_id="29:1Taken"), address("a:1Taken")
+    )
+    assert declined.person_id is None, "an account an admin took from Pat was linked to them by email again"
+    by_ids = f"19:{own}_{botframework.APP_ID}@unq.gbl.spaces"
+    who = await runtime.identity.identify(PlatformIdentity(kind="teams", value=own, user_id="29:1Own"), address(by_ids))
+    assert (who.person_id, who.personal) == (pat.id, True), "the account's chat with the configured app is personal"
+    assert [(i.kind, i.value) for i in (await people.get(pat.id)).identities] == [("teams", own)]
+    await runtime.aclose()

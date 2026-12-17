@@ -80,7 +80,8 @@ export type InstallProblem =
   | "bad_request"
   | "not_configured"
   | "no_address"
-  | "installed_without_event";
+  | "installed_without_event"
+  | "account_declined";
 
 /** A person not reachable in Teams: the install was refused, or asked for an hour ago or more and never arrived. */
 export interface UnreachableInTeams {

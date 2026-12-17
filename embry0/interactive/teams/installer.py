@@ -224,17 +224,24 @@ class PersonInstaller:
         found = await self._conversations.unlinked_matching(
             channel=self._channel, entra_object_ids=object_ids, email=email, person_id=person.id
         )
-        if found is not None and await link_account(
-            self._conversations,
-            self._people,
-            person,
-            found,
-            now=self._now(),
-            actor=SYSTEM_ACTOR,
-            via=VIA_INSTALL,
-            channel=self._channel,
-        ):
-            return InstallOutcome("active")
+        if found is not None:
+            if await link_account(
+                self._conversations,
+                self._people,
+                person,
+                found,
+                now=self._now(),
+                actor=SYSTEM_ACTOR,
+                via=VIA_INSTALL,
+                channel=self._channel,
+            ):
+                return InstallOutcome("active")
+            # Not linked: the person may have changed since they were read (an admin took the account's identity from
+            # them, or disabled them), so what to install by is read again rather than taken from before.
+            person = await self._people.get(person_id)
+            if person is None or person.disabled:
+                return InstallOutcome("refused", "no_such_person")
+            object_ids, email = account_of(person)
         if current is not None and current["state"] in ("removed", "uninstalled_by_user"):
             return InstallOutcome("gone")
         if not object_ids and await self._conversations.has_declines(person_id, channel=self._channel):
@@ -304,7 +311,9 @@ async def link_account(
     if holder is not None and holder.id != person.id:
         logger.warning("teams_account_held_by_another", person_id=person.id)
         return False
-    linked = await conversations.attach(str(found["id"]), person.id, now=now, actor=actor, via=via)
+    linked = await conversations.attach(
+        str(found["id"]), person.id, now=now, actor=actor, via=via, held=holder is not None
+    )
     if linked is None:
         return False
     if holder is None:

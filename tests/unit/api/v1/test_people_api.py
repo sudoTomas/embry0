@@ -566,3 +566,97 @@ async def test_a_person_whose_email_is_not_ascii_is_never_linked_by_email(people
     made = await _call(app, "POST", PEOPLE, MASTER, {"name": "K", "email": "\u212aate@example.com"})
     assert made.status_code == 201, f"people are stored as they are given: {made.text}"
     assert await app.state.chat_conversations_repo.personal(made.json()["id"], channel="teams") is None
+
+
+@pytest.mark.parametrize("taken_by", ["delete", "patch"])
+async def test_an_install_right_after_an_identity_is_taken_does_not_link_it_back(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, taken_by: str
+) -> None:
+    """The account's install event arrives the moment the removal has committed: the admin's decision is already
+    kept, so the account is not linked to the person by their email again, nor installed for by it afterwards."""
+    from datetime import UTC, datetime, timedelta
+
+    from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
+    from embry0.interactive.conversations import record_event
+    from embry0.interactive.identity import IdentityMapper
+    from embry0.interactive.teams.installer import PersonInstaller
+    from embry0.storage.repositories.people import PeopleRepository
+
+    app, _keys = people_app
+    people, conversations = app.state.people_repo, app.state.chat_conversations_repo
+
+    async def lookup(address: Address, actor: PlatformIdentity) -> dict[str, Any]:
+        return {
+            "id": actor.user_id,
+            "aadObjectId": OID,
+            "email": "pat@example.com",
+            "name": "Not Pat",
+            "userRole": "user",
+            "tenantId": address.tenant_id,
+        }
+
+    async def declined(person_id: str, object_id: str) -> bool:
+        return bool(await conversations.declined(person_id, object_id, channel="teams"))
+
+    mapper = IdentityMapper(people=people, lookup=lookup, declined=declined)
+    now = datetime.now(UTC)
+
+    async def install(at: datetime) -> Any:
+        address = Address(
+            conversation_ref="",
+            channel="teams",
+            kind="personal",
+            conversation_id="a:1X",
+            service_url="https://smba.trafficmanager.net/emea/",
+            tenant_id="11111111-2222-3333-4444-555555555555",
+        )
+        actor = PlatformIdentity(kind="teams", value=OID, user_id="29:1X")
+        event = ChannelEvent(kind="installed", address=address, actor=actor, background=True)
+        return await record_event(conversations, event, channel="teams", now=at, identify=mapper.identify)
+
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Pat", "email": "pat@example.com"})
+    pat = made.json()["id"]
+    assert (await install(now))["person_id"] == pat, "the account was linked to Pat by email"
+    real_remove, real_update = PeopleRepository.remove_identity, PeopleRepository.update
+    raced: list[Any] = []
+
+    async def remove_identity(self: Any, *args: Any, **kwargs: Any) -> Any:
+        removed = await real_remove(self, *args, **kwargs)
+        raced.append(await install(now + timedelta(minutes=1)))
+        return removed
+
+    async def update(self: Any, *args: Any, **kwargs: Any) -> Any:
+        changed = await real_update(self, *args, **kwargs)
+        raced.append(await install(now + timedelta(minutes=1)))
+        return changed
+
+    monkeypatch.setattr(PeopleRepository, "remove_identity", remove_identity)
+    monkeypatch.setattr(PeopleRepository, "update", update)
+    if taken_by == "delete":
+        taken = await _call(app, "DELETE", f"{PEOPLE}/{pat}/identities/teams/{OID}", MASTER)
+    else:
+        read = await _call(app, "GET", f"{PEOPLE}/{pat}", MASTER)
+        taken = await _call(app, "PATCH", f"{PEOPLE}/{pat}", MASTER, {"identities": []}, if_match=read.headers["ETag"])
+    assert taken.status_code == 200 and raced, taken.text
+    held = [(i.kind, i.value) for i in (await people.get(pat)).identities]
+    assert held == [], f"an install right after the removal gave the identity back: {held}"
+    graph_asked: list[str] = []
+
+    class Graph:
+        async def install(self, user: str) -> str:
+            graph_asked.append(user)
+            return "requested"
+
+    outcome = await PersonInstaller(Graph(), conversations, people, now=lambda: now + timedelta(hours=2)).ensure(pat)
+    assert await conversations.personal(pat, channel="teams") is None, "the account is not Pat's again"
+    assert (outcome.status, outcome.reason, graph_asked) == ("refused", "account_declined", [])
+    declines = await app.state.db.fetch(
+        "SELECT actor, details->>'entra_object_id' AS oid, details->>'person_id' AS person FROM audit_log"
+        " WHERE action = 'chat_account.declined'"
+    )
+    assert [(r["oid"], r["person"]) for r in declines] == [(OID, pat)], "the decision is audited"
+    assert declines[0]["actor"] != "system", "as the admin's"
+    unreachable = (await _suggested(app))["teams"]["unreachable"]
+    assert [(u["person_id"], u["problem"]) for u in unreachable] == [(pat, "account_declined")], (
+        "the People page says nothing installs for Pat by email"
+    )

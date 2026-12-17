@@ -294,3 +294,67 @@ async def test_nothing_is_installed_by_email_for_someone_an_account_was_taken_fr
     await world.people.add_identity(pat, "teams", "00000000-aaaa-bbbb-cccc-0000000000ee", actor="admin")
     assert (await world.installer.ensure(pat)).status == "requested", "their own identity installs"
     assert world.graph.asked == ["00000000-aaaa-bbbb-cccc-0000000000ee"]
+
+
+async def test_an_identity_taken_while_its_account_is_linked_is_neither_linked_nor_installed_for(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The installer found the unlinked account of Pat's teams identity; an admin took that identity from Pat before
+    it was linked. The link is not made, the identity is not given back, and nothing is installed by it."""
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    await world.people.add_identity(pat, "teams", OID, actor="admin")
+    await world.conversations.record_personal(
+        "a:1X",
+        channel="teams",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+        platform_user_id="29:1X",
+        entra_object_id=OID,
+        now=START,
+        account_email="x@example.com",
+        account_role="user",
+    )
+    real = ChatConversationsRepository.unlinked_matching
+    taken: list[Any] = []
+
+    async def unlinked_matching(self: Any, **kwargs: Any) -> Any:
+        found = await real(self, **kwargs)
+        if not taken:
+            taken.append(await world.people.remove_identity(pat, "teams", OID, actor="admin"))
+        return found
+
+    monkeypatch.setattr(ChatConversationsRepository, "unlinked_matching", unlinked_matching)
+    outcome = await world.installer.ensure(pat)
+    assert taken and taken[0] is not None, "the identity was taken meanwhile"
+    held = [(i.kind, i.value) for i in (await world.people.get(pat)).identities]
+    assert held == [], f"the installer gave back an identity an admin took: {held}"
+    assert await world.conversations.personal(pat, channel="teams") is None, "nothing is theirs, nothing waits"
+    assert (outcome.status, outcome.reason, world.graph.asked) == ("refused", "account_declined", []), (
+        "nothing is installed by the identity they no longer hold, nor by their email"
+    )
+
+
+async def test_an_account_whose_identity_was_given_back_is_linked_by_it(db_with_migrations: DatabasePool) -> None:
+    """An admin took the account's identity from Pat, then gave it back: the account is found by that identity and
+    linked, though their email would not link it."""
+    world = _World(db_with_migrations, _Graph())
+    pat = await _pat(world)
+    await world.people.add_identity(pat, "teams", OID, actor="admin")
+    await world.people.remove_identity(pat, "teams", OID, actor="admin")
+    await world.people.add_identity(pat, "teams", OID, actor="admin")
+    row = await world.conversations.record_personal(
+        "a:1X",
+        channel="teams",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+        platform_user_id="29:1X",
+        entra_object_id=OID,
+        now=START,
+        account_email="x@example.com",
+        account_role="user",
+    )
+    assert row is not None and row["person_id"] is None, "recorded unlinked, as before the identity was given back"
+    outcome = await world.installer.ensure(pat)
+    assert (outcome.status, world.graph.asked) == ("active", []), "the account given back by identity is linked"
+    assert (await world.conversations.personal(pat, channel="teams"))["id"] == row["id"]
