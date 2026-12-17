@@ -776,6 +776,7 @@ async def test_a_waiter_whose_run_a_refused_start_gave_back_goes_on_to_its_verdi
     await _job(db, "job-B")
     backend = FakeBackend()
     engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick  # the clock stands still: A's deadline never passes while B's start is in flight
     a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
     released, b_asked = asyncio.Event(), asyncio.Event()
     real_start = backend.start
