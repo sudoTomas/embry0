@@ -212,10 +212,12 @@ class VerificationRunsRepository:
 
     async def abandon_job(self, job_id: str) -> None:
         """Every run of a cancelled job still stopping, marked as :meth:`abandon` marks one: its waiter is gone with
-        its job, so a refusal of the start that asked it to stop must stop it, never give it back."""
+        its job, so a refusal of the start that asked it to stop must stop it, never give it back. The rows are locked
+        in id order, as :meth:`end_unstarted` locks its own: in the order they are found, a give-back holding one of
+        them and waiting for another would deadlock with this."""
         await self._db.execute(
             "UPDATE verification_runs SET report = jsonb_set(report, '{stopping,abandoned}', 'true'::jsonb) "
-            "WHERE job_id = $1 AND status = 'stopping'",
+            "WHERE id IN (SELECT id FROM verification_runs WHERE job_id = $1 AND status = 'stopping' ORDER BY id FOR UPDATE)",
             job_id,
         )
 

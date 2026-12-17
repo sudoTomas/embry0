@@ -199,6 +199,71 @@ async def test_give_backs_over_the_same_runs_in_any_order_never_deadlock(db_with
     assert deadlocks == 0, f"{deadlocks} of 10 pairs of give-backs deadlocked"
 
 
+async def test_a_job_s_runs_are_marked_in_the_give_back_s_lock_order(db_with_migrations: DatabasePool) -> None:
+    """``abandon_job`` marks a job's stopping runs in one statement, so it locks several rows: it locks them in id
+    order, as a give-back does, so the two never wait on each other. Here the job's runs are found in the reverse
+    order (the later id written first); locked in the order they are found, the mark takes the later one first,
+    and a give-back holding the earlier one and waiting for the later one deadlocks with it."""
+    import asyncpg
+
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    earlier, later = sorted([new_run_id(), new_run_id()])
+    for run_id, branch in ((later, "later"), (earlier, "earlier")):  # the later id is written first
+        await _run(db, job_id="job-A", branch=branch, run_id=run_id)
+    for run_id in (later, earlier):
+        assert await repo.stopping(run_id, {"status": "superseded", "reason": None})
+    async with db.transaction() as holder:
+        await holder.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR UPDATE", later)
+        mark = asyncio.create_task(repo.abandon_job("job-A"))
+        await asyncio.sleep(0.3)  # the mark is waiting for the later run now
+        try:
+            async with db.transaction() as probe:
+                await probe.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR UPDATE NOWAIT", earlier)
+            earlier_held = False
+        except asyncpg.LockNotAvailableError:
+            earlier_held = True
+    await asyncio.wait_for(mark, 10)
+    marked = [
+        ((await repo.get(r)) or {}).get("report", {}).get("stopping", {}).get("abandoned") for r in (earlier, later)
+    ]
+    assert earlier_held, "the mark waited for the later run before it locked the earlier one: not in id order"
+    assert marked == [True, True], marked
+
+
+@pytest.mark.parametrize("refused", ["earlier", "later"])
+async def test_a_give_back_locks_its_runs_in_id_order(db_with_migrations: DatabasePool, refused: str) -> None:
+    """A give-back locks every run it writes before it writes any, in id order: the order a job's cancel marks its
+    stopping runs in, so the two never wait on each other. While it waits for one run (held here by another
+    transaction), it holds every run with an earlier id and none with a later one, its own run included."""
+    import asyncpg
+
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    earlier, later = sorted([new_run_id(), new_run_id()])
+    run_id, given_back = (earlier, later) if refused == "earlier" else (later, earlier)
+    await _run(db, job_id="job-A", branch="refused", run_id=run_id)
+    await _run(db, job_id="job-A", branch="given-back", run_id=given_back)
+    assert await repo.stopping(given_back, {"status": "superseded", "reason": None, "by": run_id})
+    async with db.transaction() as holder:
+        await holder.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR UPDATE", given_back)
+        give_back = asyncio.create_task(
+            repo.end_unstarted(run_id, reason="backend_down", finished_at=NOW, report={}, restore=[given_back])
+        )
+        await asyncio.sleep(0.3)  # the give-back is waiting for the run held above now
+        try:
+            async with db.transaction() as probe:
+                await probe.execute("SELECT 1 FROM verification_runs WHERE id = $1 FOR UPDATE NOWAIT", run_id)
+            held = False
+        except asyncpg.LockNotAvailableError:
+            held = True
+    assert await asyncio.wait_for(give_back, 10) == [given_back]
+    assert held == (refused == "earlier"), (
+        f"waiting for the {'later' if refused == 'earlier' else 'earlier'} run, the give-back "
+        f"{'held' if held else 'had not locked'} its own {refused} one: not in id order"
+    )
+
+
 @pytest.mark.parametrize("seed", range(3))
 async def test_every_writer_at_once_never_deadlocks(db_with_migrations: DatabasePool, seed: int) -> None:
     """Chains of runs on a few branches (each stopping for the next, the newest active), then every writer the
