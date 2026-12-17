@@ -834,6 +834,9 @@ class VerificationRunEngine:
 
     async def _cancel_job(self, job_id: str) -> None:
         try:
+            # A run of the job stopping for a newer run whose start is in flight has no waiter now: marked, a refusal
+            # of that start stops it instead of giving it back (end_unstarted refuses a marked run).
+            await self.repo.abandon_job(job_id)
             for row in await self.repo.active_of_job(job_id):
                 await self._ask_to_stop(row, Ending("cancelled", None, "its job was cancelled"))
         except Exception:  # noqa: BLE001 - the reconcile finds what is left

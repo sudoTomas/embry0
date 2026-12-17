@@ -1443,6 +1443,37 @@ async def test_two_refusals_at_once_leave_no_refused_run_live(db_with_migrations
     assert statuses["A"] not in ACTIVE_STATUSES or a_waiting, f"A is live with nobody waiting on it: {statuses}"
 
 
+async def test_a_cancelled_job_s_run_is_never_given_back_by_a_late_refusal(db_with_migrations: DatabasePool) -> None:
+    """Job A is cancelled while job B's start, which superseded A's run, is in flight: its waiter is cancelled, then
+    its runs are. A, stopping for B, has no waiter now, so B's refusal stops it instead of giving it back, live with
+    its job cancelled until the reconcile."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    hold, asked = _held_refusals(backend, b)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    a_task.cancel()  # the job's cancel: its waiter first, then its runs
+    await asyncio.gather(a_task, return_exceptions=True)
+    await asyncio.wait_for(engine.cancel_job("job-A"), 10)
+    hold[b.run_id].set()
+    await asyncio.wait_for(b_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping") and a.run_id in backend.cancelled, (
+        f"job A was cancelled; B's refusal left A {row and row['status']} (cancelled at its backend: "
+        f"{a.run_id in backend.cancelled}), with nobody waiting on it"
+    )
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:

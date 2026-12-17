@@ -210,6 +210,15 @@ class VerificationRunsRepository:
         )
         return result.endswith(" 1")
 
+    async def abandon_job(self, job_id: str) -> None:
+        """Every run of a cancelled job still stopping, marked as :meth:`abandon` marks one: its waiter is gone with
+        its job, so a refusal of the start that asked it to stop must stop it, never give it back."""
+        await self._db.execute(
+            "UPDATE verification_runs SET report = jsonb_set(report, '{stopping,abandoned}', 'true'::jsonb) "
+            "WHERE job_id = $1 AND status = 'stopping'",
+            job_id,
+        )
+
     async def stopping_for(self, run_id: str) -> list[dict[str, Any]]:
         """The runs stopping because ``run_id`` superseded them (``report.superseded_by``): what a start that failed
         asked to stop, its own list of them lost with the failure."""
