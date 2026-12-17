@@ -1522,6 +1522,46 @@ async def test_a_start_cancelled_before_its_backend_was_asked_gives_back_what_it
     assert rows["B"] is not None and rows["B"]["status"] == "cancelled", rows["B"] and rows["B"]["status"]
 
 
+async def test_settle_waits_for_what_a_cancelled_start_does_after_it(db_with_migrations: DatabasePool) -> None:
+    """What a start cancelled in flight does after the cancel runs in the background, kept by the engine: settle
+    waits for it, and it is never left without a reference."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    _hold, asked = _held_refusals(backend, b)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    looked_up = asyncio.Event()
+    real_lookup = engine.repo.stopping_for
+
+    async def slow_lookup(run_id: str) -> Any:
+        await looked_up.wait()
+        return await real_lookup(run_id)
+
+    engine.repo.stopping_for = slow_lookup  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    try:
+        await asyncio.wait_for(engine.settle(), 0.2)
+        settled_early = True
+    except TimeoutError:
+        settled_early = False
+    looked_up.set()
+    await asyncio.wait_for(engine.settle(), 10)
+    await asyncio.wait_for(a_task, 10)
+    row = await engine.repo.get(a.run_id)
+    assert not settled_early, "settle returned while the cancelled start's background work was still running"
+    assert row is not None and row["status"] == "superseded" and a.run_id in backend.cancelled, row and row["status"]
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:

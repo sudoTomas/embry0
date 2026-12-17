@@ -897,9 +897,10 @@ class VerificationRunEngine:
         """Wait for every background stop to end, for a test. A shutdown does not wait for them (a stop may last
         until its run's deadline): the reconcile resumes a stopping run after the restart."""
         # Only the tasks not done: gathering tasks that are all done returns a finished future, and awaiting it never
-        # yields, so a done task whose discard callback is still queued would keep this loop spinning for good.
+        # yields, so a done task whose discard callback is still queued would keep this loop spinning for good. And
+        # wait, not gather: a settle cancelled (a test's timeout) must not cancel the stops it was waiting for.
         while pending := [task for task in self._tasks if not task.done()]:
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait(pending)
 
     # ---- recording -------------------------------------------------------------------------------------------
 
