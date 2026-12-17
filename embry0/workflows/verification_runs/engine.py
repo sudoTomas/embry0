@@ -345,6 +345,13 @@ class VerificationRunEngine:
             )
         except StoredValueTooDeep:
             raise  # a row embry0 cannot read is never given back or stopped on a guess (#527)
+        except asyncio.CancelledError:
+            # Cancelled (its job's cancel, a shutdown) while it asked for the start, which its backend may have taken:
+            # the runs it asked to stop are stopped, never left stopping with no stop until the reconcile. They are
+            # found by what superseded them, a cancelled write's included, and stopped in the background, with nothing
+            # awaited in a task being cancelled.
+            self._track(self._stop_what_it_superseded(request.run_id))
+            raise
         except Exception:
             # embry0's own failure (its database) while it asked for the start. Before the backend was asked, the
             # start ran nothing: the runs it asked to stop are given back, as a refusal gives them back. Any of them
@@ -478,6 +485,23 @@ class VerificationRunEngine:
             logger.warning("verification_run_superseded_unread", run_id=run_id, exc_info=True)
             return list(known)
         return [(kept, row) for row in rows if (kept := request_of(row)) is not None]
+
+    async def _stop_what_it_superseded(self, run_id: str) -> None:
+        """Stop every run still stopping because ``run_id`` superseded it, in the background: for a start cancelled
+        while it asked for its run."""
+        try:
+            for old_request, old_row in await self._asked_to_stop(run_id, ()):
+                self._spawn_stop(old_request, old_row)
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - the reconcile finds the rest
+            logger.warning("verification_run_superseded_stop_failed", run_id=run_id, exc_info=True)
+
+    def _track(self, coroutine: Any) -> asyncio.Task[None]:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def _give_back_unasked(
         self, request: RunRequest, superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]]

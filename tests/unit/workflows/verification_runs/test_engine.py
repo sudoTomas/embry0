@@ -1280,6 +1280,86 @@ async def test_a_failure_inside_the_supersede_gives_back_what_it_asked_to_stop(
     )
 
 
+async def test_a_start_cancelled_in_flight_stops_what_it_superseded(db_with_migrations: DatabasePool) -> None:
+    """Job B's task is cancelled (its job's cancel, a shutdown) while B's start is in flight, which its backend may
+    have taken: the run B asked to stop is stopped at once, never left stopping with no stop, and the cancel goes
+    on."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    b_in_start = asyncio.Event()
+    real_start = backend.start
+
+    async def start(request: Any) -> Any:
+        if request.run_id == b.run_id:
+            b_in_start.set()
+            await asyncio.Event().wait()
+        return await real_start(request)
+
+    backend.start = start  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await b_in_start.wait()
+    b_task.cancel()
+    (outcome,) = await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert isinstance(outcome, asyncio.CancelledError), f"the cancel was swallowed: {outcome!r}"
+    assert a.run_id in backend.cancelled and row is not None and row["status"] == "superseded", (
+        f"B's start was cancelled in flight; A's row is {row and row['status']}, stopped: {a.run_id in backend.cancelled}"
+    )
+
+
+async def test_a_start_cancelled_inside_its_supersede_stops_the_run_it_asked_to_stop(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B's task is cancelled while the supersede's write that asked job A's run to stop is in flight, after it
+    landed: no list of A reached the start. A, stopping for B, is found by what superseded it, and stopped."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    written = asyncio.Event()
+    real_stopping = engine.repo.stopping
+
+    async def stopping(run_id: str, end: Any) -> Any:
+        done = await real_stopping(run_id, end)
+        if run_id == a.run_id:
+            written.set()
+            await asyncio.Event().wait()  # the answer is still on its way when the cancel comes
+        return done
+
+    engine.repo.stopping = stopping  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await written.wait()
+    b_task.cancel()
+    (outcome,) = await asyncio.gather(b_task, return_exceptions=True)
+    engine.repo.stopping = real_stopping  # type: ignore[method-assign]
+    await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert isinstance(outcome, asyncio.CancelledError), f"the cancel was swallowed: {outcome!r}"
+    assert a.run_id in backend.cancelled and row is not None and row["status"] == "superseded", (
+        f"B was cancelled inside its supersede; A's row is {row and row['status']}, stopped: "
+        f"{a.run_id in backend.cancelled}"
+    )
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:
