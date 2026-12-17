@@ -1197,7 +1197,6 @@ async def developer_node(state: dict[str, Any], config: RunnableConfig) -> Comma
     # a person's edit counts from the next run on, as this run's contract.
     from embry0.services.done_when import contract as done_when_contract
     from embry0.services.done_when import current as current_done_when
-    from embry0.services.done_when import mark_covered
     from embry0.services.job_settings import job_section
     from embry0.settings.sections.done_when import DONE_WHEN
     from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
@@ -1206,14 +1205,14 @@ async def developer_node(state: dict[str, Any], config: RunnableConfig) -> Comma
     from embry0.workflows.verification_runs.guidance import developer_note
 
     # Verification runs (spec 2026-12-10): whether the job's check runs on the head this run pushes, as the job read
-    # its section at start (D13). A person's list is marked by the section's covers phrases as it is read (9.3).
+    # its section at start (D13). The stored list says which items the run checks: the section's covers phrases
+    # marked it once, when plan_route stored it, and a person's list keeps exactly the marks the person gave it, so
+    # an item a person took back is never marked again here (9.3). The run's check compares with that same list.
     verification = job_section(state, VERIFICATION_RUNS)
     verified = await runs_on(state, configurable)
     done_when = await current_done_when(
         configurable.get("jobs_repo"), str(state.get("job_id") or ""), state.get("done_when")
     )
-    if done_when and verified:
-        done_when = mark_covered(done_when, verification.covers)
     if done_when:
         terms = done_when_contract(
             done_when,

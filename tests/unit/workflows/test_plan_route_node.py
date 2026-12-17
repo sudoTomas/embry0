@@ -581,3 +581,22 @@ async def test_a_stored_list_is_marked_by_the_covers_phrases_while_the_runs_are_
     off = {**on, "job_settings": {"verification_runs": {**section, "command": ""}}}
     out = await plan_route_node(off, _config(_repo(), _RowJobs()))
     assert [i.get("checked_by") for i in out["done_when"]["items"]] == [None, None], "with the runs off: unmarked"
+
+
+@pytest.mark.asyncio
+async def test_a_person_s_list_is_stored_as_the_person_wrote_it_whatever_covers_say():
+    """Spec 2026-12-10, 9.3: covers mark only the list triage drafted or the ticket gave, as it is stored. A list a
+    person set keeps exactly the marks the person gave it: an item naming a covers phrase that the person left
+    unmarked is the developer's to report."""
+    mine = {
+        "items": [{"id": "d1", "done": "The Gate passes", "shown_by": "ci"}, {"id": "d2", "done": "The cause is told"}],
+        "out_of_scope": [],
+        "source": "person",
+    }
+    section = {"command": "bash gate.sh", "workflow_repository": "o/verify", "covers": ["gate passes"]}
+    state = {**_state(job_kind="code", done_when=_LIST), "repo": "o/r", "job_settings": {"verification_runs": section}}
+    out = await plan_route_node(state, _config(_repo(), _RowJobs({"done_when": mine})))
+    assert out["done_when"]["source"] == "person", out["done_when"]
+    assert [i.get("checked_by") for i in out["done_when"]["items"]] == [None, None], (
+        f"covers marked an item of a person's list: {out['done_when']['items']}"
+    )

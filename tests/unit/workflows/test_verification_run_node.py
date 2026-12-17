@@ -117,7 +117,7 @@ def _developer_result(report: Any) -> dict[str, Any]:
     return {"agent_outputs": [out], "events": [], "total_cost_usd": 0.05}
 
 
-async def _developer(state: dict[str, Any], report: Any) -> tuple[Any, str]:
+async def _developer(state: dict[str, Any], report: Any, *, jobs_repo: Any = None) -> tuple[Any, str]:
     from embry0.workflows.issue_to_pr.nodes import developer_node
 
     run = AsyncMock(return_value=_developer_result(report))
@@ -132,10 +132,37 @@ async def _developer(state: dict[str, Any], report: Any) -> tuple[Any, str]:
                     "agent_runner": object(),
                     "credentials": {},
                     "docker": _Sandbox(dirty=False, on_origin=True),
+                    **({"jobs_repo": jobs_repo} if jobs_repo is not None else {}),
                 }
             },
         )
     return cmd, str(run.await_args.kwargs["prompt"])
+
+
+class _StoredRow:
+    """One job row's ``done_when``, read, swapped and updated as the jobs repository does."""
+
+    def __init__(self, value: Any) -> None:
+        import copy
+
+        self.value = copy.deepcopy(value)
+
+    async def get(self, job_id: str) -> dict[str, Any]:
+        import copy
+
+        return {"job_id": job_id, "status": "running", "done_when": copy.deepcopy(self.value)}
+
+    async def replace_done_when(self, job_id: str, done_when: Any, *, expected: Any) -> bool:
+        import copy
+
+        if expected != self.value:
+            return False
+        self.value = copy.deepcopy(done_when)
+        return True
+
+    async def update(self, job_id: str, **fields: Any) -> None:
+        if "done_when" in fields:
+            self.value = fields["done_when"]
 
 
 ONLY_D1 = [{"id": "d1", "met": True, "evidence": "test_login_logs_cause passes"}]
@@ -166,6 +193,58 @@ def test_with_the_runs_off_an_item_marked_for_them_is_the_developer_s_to_report(
     cmd, prompt = asyncio.run(_developer(state, ONLY_D1))
     assert cmd.goto == "developer", "with no run to show it, an unreported item is unmet like any other"
     assert "verification_run_next" not in cmd.update and "cannot run in your sandbox" not in prompt
+
+
+COVERS = ["the integration test gate passes"]
+
+
+def _taken_back() -> Any:
+    """A person removed d2's mark on the job page: the editor saves the same items, d2 unmarked."""
+    from embry0.services.done_when import edited
+
+    return edited({"items": [{k: v for k, v in i.items() if k in ("done", "shown_by")} for i in LIST["items"]]}, by="p")
+
+
+def _saved_without_marks() -> Any:
+    """An API client saved a list naming the covers phrase and sent no checked_by."""
+    from embry0.services.done_when import edited
+
+    return edited(
+        {
+            "items": [
+                {"done": "The login error is logged with its cause", "shown_by": "a unit test"},
+                {"done": "The integration test gate passes", "shown_by": "bash scripts/gate.sh"},
+            ]
+        },
+        by="api-client",
+    )
+
+
+@pytest.mark.parametrize("stored", [_taken_back, _saved_without_marks], ids=["taken-back", "saved-without-marks"])
+def test_a_covered_item_a_person_took_back_stays_theirs_across_runs(stored: Any) -> None:
+    """Spec 2026-12-10, 9.3: covers mark the list once, as plan_route stores it; the stored list decides after that.
+    A person's list that leaves the covered item unmarked keeps it the developer's: every coding run is asked to
+    report it, and the check reads that report, never "not checked: the list changed while this run ran"."""
+    row = _StoredRow(stored())
+    section = _section(covers=COVERS)
+    both = [*ONLY_D1, {"id": "d2", "met": True, "evidence": "the gate passed in the sandbox's compose"}]
+    for retry in range(3):
+        state = _state(
+            section=section,
+            done_when=row.value,
+            done_when_retries=retry,
+            verification_run_next=None,
+            route_cursor=0,
+        )
+        cmd, prompt = asyncio.run(_developer(state, both, jobs_repo=row))
+        assert "do not report it" not in prompt, f"run {retry + 1}: covers marked an item a person left unmarked"
+        report = row.value["report"]
+        entry = {e["id"]: e for e in report["items"]}["d2"]
+        assert entry["met"] is True and report["unmet"] == [], (
+            f"run {retry + 1}: the developer's report on d2 was not read, nobody edited the list: {report}"
+        )
+        assert cmd.goto != "developer", f"run {retry + 1} went back to the developer"
+    assert row.value["items"][1].get("checked_by") is None, "nothing marks the item again"
 
 
 def test_a_command_with_no_place_to_run_is_verification_off() -> None:

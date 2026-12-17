@@ -190,7 +190,9 @@ class VerificationRunsSettings(SectionModel):
             "clauses (split at commas, semicolons, colons, brackets, 'and', 'or' or a dash), is one of these "
             "phrases, compared without case, a leading article or closing punctuation, is shown by the run: its "
             "passing meets the item. A phrase that is only a word inside an item does not mark it: covers: [tests] "
-            "leaves 'Add tests for the parser' alone."
+            "leaves 'Add tests for the parser' alone. The phrases mark the list triage drafted or the ticket gave, "
+            "once, as it is stored; a person's list keeps the marks the person gave it, so an item a person took "
+            "back stays theirs."
         ),
     )
     timeout_minutes_max: int = Field(

@@ -24,8 +24,10 @@ The list is one JSON object, on ``jobs.done_when`` (migration 120) and on
 
 Verification runs (spec 2026-12-10, section 9.3): an item may carry
 ``"checked_by": "verification_run"``, set by triage, by a person, or by the
-repository's ``verification_runs.covers`` phrases (:func:`mark_covered`).
-While the job's verification runs are on, the developer does not report
+repository's ``verification_runs.covers`` phrases (:func:`mark_covered`), once,
+when ``plan_route`` stores a list no person wrote. The stored list decides
+from then on: a person who removes the mark takes the item back, and nothing
+marks it again. While the job's verification runs are on, the developer does not report
 such an item: :func:`check_report` leaves it out of ``unmet`` and records it
 in ``pending_verification``, and the run's verdict decides it
 (:func:`apply_verdict`). With them off, it is an item like any other.
@@ -282,6 +284,8 @@ def mark_covered(done_when: Any, covers: Sequence[str]) -> dict[str, Any] | None
     chose).
 
     The repository's ``verification_runs.covers``, as the job read it when it started (spec 2026-12-10, 9.3).
+    ``plan_route`` applies it once, to the list triage drafted or the ticket gave, as it stores it; never to a
+    person's list, nor to a list as a run reads it, so an item a person took back stays theirs.
     """
     listed = as_list(done_when) if not isinstance(done_when, Mapping) else dict(done_when)
     items = items_of(listed)
