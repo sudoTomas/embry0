@@ -5584,7 +5584,7 @@ deliverable under an "Assumptions" heading.$seed$
     ),
     (
         172,
-        "log_signatures.longest_silence: the longest a line went unseen between two ticks that recorded it (#838)",
+        "log_signatures.longest_silence, longest_silence_before: a line's longest recent silence (#838)",
         # #838: confirm-healed sizes a case's window from its line's rate
         # before the fix, counted in episodes. A line that fires in bursts with
         # long silences between them (business hours, a nightly loop, a burst
@@ -5592,10 +5592,16 @@ deliverable under an "Assumptions" heading.$seed$
         # short window, which a silence it shows every day outlasts. The
         # longest silence between two recordings of the line caps its rate
         # at once per that silence, so its window is at least three times it.
-        # The upsert keeps it; NULL on a row older than this migration, which
-        # falls back to the rule without it until its next recording.
+        #
+        # Only time the stack's ticks read counts, and a silence ages out: the
+        # upsert keeps the longest per 15-day period of the line's sightings
+        # (longest_silence, the current period; longest_silence_before, the one
+        # before), and the reader takes the longer, so a silence counts for 15
+        # to 30 days after it ended. NULL on a row older than this migration,
+        # which falls back to the rule without it until its next recording.
         """
         ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS longest_silence INTERVAL;
+        ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS longest_silence_before INTERVAL;
         """,
     ),
 ]

@@ -178,6 +178,17 @@ def test_a_silence_one_row_keeps_counts_though_an_older_row_keeps_none() -> None
     )
 
 
+def test_a_silence_an_earlier_id_keeps_counts_though_the_live_one_keeps_a_short_one() -> None:
+    """The second review's gap: a business-hours line moved this morning; its earlier id went fifteen hours unseen
+    each night, its live id an hour at most, and the two ids' sightings meet, so no gap between them says it."""
+    before = _row(lines=200, ticks=30, first=80 * HOUR, last=7 * HOUR, silence=15 * HOUR)
+    after = _row(lines=40, ticks=7, first=7 * HOUR, last=timedelta(minutes=5), silence=HOUR)
+    rate = _rate(after, [before], rekeyed=True)
+    assert rate.basis == "longest_silence" and abs(rate.per_hour - 1 / 15) < 1e-9, (
+        f"the fifteen hours the earlier id kept were dropped for the live id's hour: {rate.per_hour}/h ({rate.basis})"
+    )
+
+
 def test_a_moved_case_with_no_earlier_row_is_at_most_the_longest_window() -> None:
     rate = _rate(_row(lines=300, ticks=10, first=10 * HOUR, last=timedelta(minutes=5)), rekeyed=True)
     assert rate.per_hour is not None and rate.per_hour <= MIN_JUDGEABLE_RATE_PER_HOUR, (

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import structlog
@@ -355,6 +355,50 @@ class WatcherRunsRepository:
             (QuietSighting(row["signature_id"], row["template"], row["seen_at"]) for row in sightings),
             unrecorded_until,
         )
+
+    async def read_since(self, *, repo: str, at: datetime, horizon: datetime, slack: timedelta) -> datetime | None:
+        """Where the time the stack's ticks read without a hole begins, back from ``at`` (#838): a line's silence
+        counts only over it. ``at`` itself when no tick read the time just before it; None when the read time
+        reaches back past ``horizon``.
+
+        Read time is the spans whose lines ticks wrote to the signature
+        memory, and the windows of quiet ticks (and of ticks that held no
+        line) that kept what they saw. A quiet tick reads the time an analysed
+        tick's clamped window leaves out (``unanalysed_seconds``), so a stack
+        quiet for a night has no hole. A hole is time no tick read: no tick
+        for longer than the look-back (the watcher or Loki down), the part of
+        a window Loki cut at the line cap, a window whose lines a tick could
+        not keep. Gaps up to ``slack`` are the margin each tick leaves
+        unclaimed, not holes.
+        """
+        start = await self._db.fetchval(
+            """
+            SELECT lower(span)
+              FROM unnest((
+                   SELECT range_agg(tstzrange(start, stop + $4::interval))
+                     FROM (
+                          SELECT recorded_from AS start, recorded_to AS stop
+                            FROM watcher_runs
+                           WHERE repo = $1 AND recorded_to IS NOT NULL AND recorded_to > $3 AND recorded_from <= $2
+                          UNION ALL
+                          SELECT window_start, window_end
+                            FROM watcher_runs
+                           WHERE repo = $1 AND action = ANY($5::text[]) AND NOT lines_unrecorded
+                             AND (action = 'skipped_quiet' OR log_lines = 0)
+                             AND window_start < window_end AND window_end > $3 AND window_start <= $2
+                          ) AS read
+                   )) AS span
+             WHERE lower(span) <= $2 AND upper(span) >= $2
+            """,
+            repo,
+            at,
+            horizon,
+            slack,
+            sorted(VERDICT_ACTIONS),
+        )
+        if start is None:
+            return at
+        return None if start <= horizon else cast("datetime", start)
 
     async def forget_kept(self, *, repo: str, before: datetime) -> int:
         """Drop the stack's live time and quiet sightings that end before ``before`` (``confirm.KEPT_FOR`` behind the

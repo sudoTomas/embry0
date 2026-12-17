@@ -109,7 +109,8 @@ class PriorRate:
 
 def _longest_silence(rows: Sequence[Any]) -> timedelta | None:
     """The longest the line went unseen before the fix: the longest silence each row keeps between two of its
-    recordings, and between rows (a moved case's earlier ids and its live one). None when no row keeps one: rows
+    recordings, and between rows (a moved case's earlier ids and its live one). Every row's, an earlier id's
+    included: a line moved this morning has shown its nights under its old id. None when no row keeps one: rows
     older than ``log_signatures.longest_silence``."""
     kept: list[timedelta] = [
         silence for each in rows if (silence := getattr(each, "longest_silence", None)) is not None
@@ -142,8 +143,10 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     the line went unseen between two recordings, kept by the store
     (``log_signatures.longest_silence``). A line that fires in business
     hours, in a nightly loop or in bursts hours apart has shown a silence that
-    long without any fix, so its window is at least three times it. Rows
-    older than that column fall back to the bounds without it.
+    long without any fix, so its window is at least three times it. The store
+    counts a silence only over time the stack's ticks read, and for 15 to 30
+    days after it ended (:data:`~embry0.storage.repositories.log_signatures.SILENCE_PERIOD`).
+    Rows older than that column fall back to the bounds without it.
 
     **The span ends at the deploy:** the silence before the fix is part of
     how often the line fires. And the rate is never faster than once per the

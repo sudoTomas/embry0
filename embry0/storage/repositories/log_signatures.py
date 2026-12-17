@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -43,6 +43,20 @@ MAX_STORED_SAMPLES = 3
 #: signature somehow appears across a large fleet.
 MAX_STORED_SERVICES = 12
 
+#: How a line's longest silence ages out (#838). The upsert keeps the longest
+#: per period of this length, by the period of the line's last sighting:
+#: ``longest_silence`` for the current one, ``longest_silence_before`` for the
+#: one before; a sighting in a later period moves the current one back, or
+#: drops both after a whole period without one. The reader takes the longer of
+#: the two, so a silence counts for at least one period after the sighting that
+#: ended it and at most two, then the line is judged by the silences it shows
+#: since: a regression after a fix that held a week can be confirmed healed
+#: again. Two periods, not one value with a date: one value dropped when old
+#: would forget every shorter silence of the same days with it.
+SILENCE_PERIOD = timedelta(days=15)
+#: Where the periods start counting (a Monday). Any fixed instant would do.
+_SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
+
 
 @dataclass(frozen=True)
 class SignatureRow:
@@ -58,8 +72,9 @@ class SignatureRow:
     last_window_count: int
     services: list[str]
     sample_lines: list[str]
-    #: The longest the line went unseen between two ticks that recorded it (#838); None on a row older than the
-    #: column, until its next recording.
+    #: The longest the line went unseen between two ticks that recorded it, over time the stack's ticks read, in
+    #: the last 15 to 30 days of its sightings (#838, :data:`SILENCE_PERIOD`); None on a row older than the column,
+    #: until its next recording.
     longest_silence: timedelta | None = None
 
     @property
@@ -108,6 +123,7 @@ class LogSignaturesRepository:
         *,
         repo: str | None = None,
         observed_at: datetime | None = None,
+        read_since: datetime | None = None,
     ) -> int:
         """Fold one tick's clusters into the table. Returns rows written.
 
@@ -122,6 +138,13 @@ class LogSignaturesRepository:
         Services union rather than overwrite. Samples are only replaced when the
         row has none, so the first concrete examples of a signature survive the
         churn of later windows.
+
+        ``read_since`` (#838): where the time the stack's ticks read without a
+        hole begins, up to this window (``WatcherRunsRepository.read_since``).
+        A line's silence counts only from it: time no tick read (the watcher
+        or Loki down past the look-back, a window Loki cut, lines a tick could
+        not keep) is not the line's silence. None counts from the line's last
+        sighting. The longest silence is kept per :data:`SILENCE_PERIOD`.
         """
         if not clusters:
             return 0
@@ -160,13 +183,36 @@ class LogSignaturesRepository:
                 ON CONFLICT (signature_id, repo) DO UPDATE SET
                     template          = EXCLUDED.template,
                     -- #838: the silence between the line's last recording and
-                    -- this one, kept if the longest; computed before
+                    -- this one, from where the ticks' read time begins at the
+                    -- earliest ($12), kept if the longest of the period of the
+                    -- line's last sighting ($10 long, from $11); a later period
+                    -- moves it to longest_silence_before, or drops both after a
+                    -- whole period without a sighting. Computed before
                     -- last_seen_at moves on (every SET reads the old row).
-                    longest_silence   = GREATEST(
-                        log_signatures.longest_silence,
-                        EXCLUDED.first_seen_at - log_signatures.last_seen_at,
-                        INTERVAL '0'
-                    ),
+                    longest_silence   = CASE
+                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                                      $11::timestamptz)
+                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
+                        THEN GREATEST(
+                            log_signatures.longest_silence,
+                            EXCLUDED.first_seen_at - GREATEST(log_signatures.last_seen_at, $12::timestamptz),
+                            INTERVAL '0'
+                        )
+                        ELSE GREATEST(
+                            EXCLUDED.first_seen_at - GREATEST(log_signatures.last_seen_at, $12::timestamptz),
+                            INTERVAL '0'
+                        )
+                    END,
+                    longest_silence_before = CASE
+                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                                      $11::timestamptz)
+                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz)
+                        THEN log_signatures.longest_silence_before
+                        WHEN date_bin($10::interval, GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
+                                      $11::timestamptz)
+                           = date_bin($10::interval, log_signatures.last_seen_at, $11::timestamptz) + $10::interval
+                        THEN log_signatures.longest_silence
+                    END,
                     first_seen_at     = LEAST(log_signatures.first_seen_at, EXCLUDED.first_seen_at),
                     last_seen_at      = GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
                     occurrence_count  = log_signatures.occurrence_count + EXCLUDED.occurrence_count,
@@ -191,6 +237,9 @@ class LogSignaturesRepository:
                 cluster.count,  # $7 last_window_count (INTEGER) — see the note above
                 services,
                 samples,
+                SILENCE_PERIOD,
+                _SILENCE_EPOCH,
+                read_since,
             )
             written += 1
         return written
@@ -384,5 +433,12 @@ def _row(row: Any) -> SignatureRow:
         last_window_count=int(row["last_window_count"]),
         services=list(row["services"] or []),
         sample_lines=[str(s) for s in samples],
-        longest_silence=row.get("longest_silence"),
+        longest_silence=_longest(row.get("longest_silence"), row.get("longest_silence_before")),
     )
+
+
+def _longest(*silences: timedelta | None) -> timedelta | None:
+    """The longest of the silences a row keeps for its current period and the one before (#838); None when it keeps
+    none."""
+    kept = [silence for silence in silences if silence is not None]
+    return max(kept) if kept else None
