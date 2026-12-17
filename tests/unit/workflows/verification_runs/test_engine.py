@@ -1906,15 +1906,17 @@ async def test_a_refusal_during_a_job_s_cancel_never_gives_its_run_back(db_with_
 
 
 @pytest.mark.parametrize("ends", ["refused", "failed"])
-@pytest.mark.parametrize("lands", ["after_the_first_mark", "after_the_read"])
+@pytest.mark.parametrize("lands", ["inside_the_first_mark", "after_the_first_mark", "after_the_read"])
 async def test_a_newer_start_ending_inside_a_job_s_cancel_never_gives_its_run_back(
     db_with_migrations: DatabasePool, lands: str, ends: str
 ) -> None:
     """Job A is cancelled: the cancel marks the job's stopping runs, reads its active ones, asks them to stop, and
     marks again. Job B's supersede of A's run lands inside it, after the first mark or after the read (so the
     cancel's own stopping write loses), and B ends before the second mark: refused, or failed before its backend
-    was asked. Neither mark nor the read saw A as B left it, yet B never gives it back: its job is cancelled, so A
-    is stopped, never live with nobody waiting on it until the reconcile."""
+    was asked. Or it lands inside the first mark, after the mark's snapshot, and B ends before the mark returns:
+    its give-back takes its list then and writes it after the read, so only a note taken before the first mark
+    keeps A out. Neither mark nor the read saw A as B left it, yet B never gives it back: its job is cancelled, so
+    A is stopped, never live with nobody waiting on it until the reconcile."""
     db = db_with_migrations
     await _job(db, "job-A")
     await _job(db, "job-B")
@@ -1947,6 +1949,14 @@ async def test_a_newer_start_ending_inside_a_job_s_cancel_never_gives_its_run_ba
     )
     b_tasks: list[asyncio.Task[Any]] = []
     marks = 0
+    real_end_unstarted = engine.repo.end_unstarted
+    listed, write = asyncio.Event(), asyncio.Event()
+
+    async def end_unstarted(run_id: str, **kwargs: Any) -> Any:
+        if run_id == b.run_id and lands == "inside_the_first_mark":
+            listed.set()  # B's give-back has taken its list
+            await write.wait()  # and writes it after the cancel's read
+        return await real_end_unstarted(run_id, **kwargs)
 
     async def supersede_now() -> None:
         b_tasks.append(asyncio.create_task(engine.run(b, round=0, attempt=1)))
@@ -1965,8 +1975,15 @@ async def test_a_newer_start_ending_inside_a_job_s_cancel_never_gives_its_run_ba
     async def abandon_job(job_id: str) -> None:
         nonlocal marks
         marks += 1
+        if job_id == "job-A" and marks == 1 and lands == "inside_the_first_mark":
+            await real_abandon_job(job_id)  # the mark's snapshot: A is active, nothing to mark
+            await supersede_now()
+            release.set()
+            await listed.wait()  # B ended, and its give-back took its list, before the mark returns
+            return
         if job_id == "job-A" and marks == 2:  # B ends just before the second mark
             release.set()
+            write.set()
             await asyncio.gather(asyncio.shield(b_tasks[0]), return_exceptions=True)
         await real_abandon_job(job_id)
 
@@ -1975,6 +1992,7 @@ async def test_a_newer_start_ending_inside_a_job_s_cancel_never_gives_its_run_ba
         stopping,
         abandon_job,
     )
+    engine.repo.end_unstarted = end_unstarted  # type: ignore[method-assign]
     a_task.cancel()  # as the executor cancels a job: its waiter, then its runs
     await asyncio.gather(a_task, return_exceptions=True)
     await asyncio.wait_for(engine.cancel_job("job-A"), 10)
