@@ -1075,6 +1075,54 @@ async def test_a_start_that_fails_before_its_backend_stops_what_it_cannot_give_b
     )
 
 
+async def test_a_start_its_backend_took_stops_what_it_superseded_whatever_fails_after(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Once the backend took the new run's start, the new run is live: if embry0 then fails to record it, the run it
+    superseded stays stopping, its stop running, never given back, or two runs of the branch would be live at once.
+    Its backend never confirms the stop here, so a give-back could not hide behind a stop that ended first."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    real_cancel = backend.cancel
+
+    async def cancel_unconfirmed(request: Any, handle: Any) -> bool:  # A's stop never sees A end
+        return False if request.run_id == a.run_id else await real_cancel(request, handle)
+
+    backend.cancel = cancel_unconfirmed  # type: ignore[method-assign]
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    real_dispatched = engine.repo.dispatched
+
+    async def dispatched(run_id: str, **kwargs: Any) -> Any:
+        if run_id == b.run_id:
+            raise ConnectionError("the database went away")
+        return await real_dispatched(run_id, **kwargs)
+
+    engine.repo.dispatched = dispatched  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConnectionError):
+            await engine.run(b, round=0, attempt=1)
+        await asyncio.sleep(0.05)
+        row = await engine.repo.get(a.run_id)
+        stopping = a.run_id in engine._stops
+    finally:
+        engine.repo.dispatched = real_dispatched  # type: ignore[method-assign]
+        for task in [a_task, *engine._tasks]:
+            task.cancel()
+        await asyncio.gather(a_task, *engine._tasks, return_exceptions=True)
+    assert row is not None and row["status"] == "stopping" and stopping, (
+        f"B's backend took its start, yet A's row is {row and row['status']} (its stop running: {stopping}): "
+        "two runs of the branch live at once"
+    )
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:
