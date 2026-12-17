@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -17,14 +20,19 @@ NOW = datetime.now(UTC)
 
 
 async def _run(
-    db: DatabasePool, *, job_id: str = "job-1", branch: str = "feature", deadline: datetime | None = None
+    db: DatabasePool,
+    *,
+    job_id: str = "job-1",
+    branch: str = "feature",
+    deadline: datetime | None = None,
+    run_id: str | None = None,
 ) -> str:
     await db.execute(
         "INSERT INTO jobs (job_id, repo, task, status) VALUES ($1, 'acme/backend', 'fix', 'running') "
         "ON CONFLICT (job_id) DO NOTHING",
         job_id,
     )
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
     await VerificationRunsRepository(db).insert(
         NewRun(
             id=run_id,
@@ -159,3 +167,87 @@ async def test_the_runs_a_start_asked_to_stop_are_its_own_only(db_with_migration
     assert await repo.finish(ended, status="superseded", finished_at=NOW, from_statuses=("stopping",))
     found = [r["id"] for r in await repo.stopping_for("vr_mine")]
     assert found == [mine], f"stopping_for found {found}; only {mine} is stopping because vr_mine asked it to"
+
+
+async def _stopping_run(db: DatabasePool, branch: str) -> str:
+    run_id = await _run(db, job_id="job-A", branch=branch)
+    assert await VerificationRunsRepository(db).stopping(run_id, {"status": "superseded", "reason": None})
+    return run_id
+
+
+async def test_give_backs_over_the_same_runs_in_any_order_never_deadlock(db_with_migrations: DatabasePool) -> None:
+    """Two give-backs at once whose lists hold the same runs in opposite orders take every lock they need first, in
+    one order, so one waits for the other and neither deadlocks. Locked one by one in each list's order, the first
+    locks one run and the second the other, then each waits for the run the other holds."""
+    import asyncpg
+
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    deadlocks = 0
+    for n in range(10):
+        first, second = await _run(db, branch=f"first-{n}"), await _run(db, branch=f"second-{n}")
+        p, q = await _stopping_run(db, f"p-{n}"), await _stopping_run(db, f"q-{n}")
+
+        async def give_back(run_id: str, restore: list[str]) -> None:
+            await repo.end_unstarted(run_id, reason="backend_down", finished_at=NOW, report={}, restore=restore)
+
+        outcomes = await asyncio.gather(give_back(first, [p, q]), give_back(second, [q, p]), return_exceptions=True)
+        deadlocks += sum(isinstance(o, asyncpg.DeadlockDetectedError) for o in outcomes)
+        assert not [
+            o for o in outcomes if isinstance(o, Exception) and not isinstance(o, asyncpg.DeadlockDetectedError)
+        ]
+    assert deadlocks == 0, f"{deadlocks} of 10 pairs of give-backs deadlocked"
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_every_writer_at_once_never_deadlocks(db_with_migrations: DatabasePool, seed: int) -> None:
+    """Chains of runs on a few branches (each stopping for the next, the newest active), then every writer the
+    engine has, all at once on their own connections and in a random order: give-backs of each run of a chain
+    (refused, cancelled, failed), a waiter's mark, a job cancel's mark, stopping, ending from active and from
+    stopping, dispatched, started, notes. None of them deadlocks."""
+    import asyncpg
+
+    db = db_with_migrations
+    rnd = random.Random(seed)
+    repo = VerificationRunsRepository(db)
+    jobs = [f"job-{i}" for i in range(6)]
+    ops: list[Any] = []
+    for branch in range(4):
+        chain: list[str] = []
+        for _k in range(rnd.randint(2, 5)):
+            run_id = new_run_id()
+            if chain:  # the branch's active run is asked to stop for the newer one, as a supersede asks it
+                assert await repo.stopping(chain[-1], {"status": "superseded", "reason": None, "by": run_id})
+            chain.append(await _run(db, job_id=rnd.choice(jobs), branch=f"b{branch}", run_id=run_id))
+        for i, run_id in enumerate(chain):
+            restore = [] if i == 0 else rnd.choice([[chain[i - 1]], rnd.sample(chain[:i], k=i)])
+            status, reason = rnd.choice([("error", "backend_down"), ("cancelled", None), ("error", "engine_error")])
+            ops.append(
+                lambda r=run_id, rs=restore, st=status, re=reason: repo.end_unstarted(
+                    r, reason=re, status=st, finished_at=NOW, report={}, restore=rs
+                )
+            )
+            ops.append(lambda r=run_id: repo.abandon(r))
+            ops.append(lambda r=run_id: repo.stopping(r, {"status": "cancelled", "reason": None, "detail": "job"}))
+            ops.append(
+                lambda r=run_id: repo.finish(r, status="superseded", finished_at=NOW, from_statuses=("stopping",))
+            )
+            ops.append(lambda r=run_id: repo.finish(r, status="passed", exit_code=0, finished_at=NOW))
+            ops.append(lambda r=run_id: repo.dispatched(r, external_id=f"ext-{r}", external_url=""))
+            ops.append(lambda r=run_id: repo.started(r, started_at=NOW))
+            ops.append(lambda r=run_id: repo.note(r, {"seen": True}))
+    ops.extend(lambda j=job: repo.abandon_job(j) for job in jobs)
+    rnd.shuffle(ops)
+
+    async def go(op: Any) -> BaseException | None:
+        await asyncio.sleep(rnd.random() * 0.002)
+        try:
+            await op()
+        except asyncpg.UniqueViolationError:
+            return None  # a give-back onto a branch another give-back took: refused, as it should be
+        except Exception as exc:  # noqa: BLE001 - every other error is counted
+            return exc
+        return None
+
+    errors = [e for e in await asyncio.gather(*(go(op) for op in ops)) if e is not None]
+    assert errors == [], f"{len(ops)} writes at once raised {[type(e).__name__ for e in errors]}"
