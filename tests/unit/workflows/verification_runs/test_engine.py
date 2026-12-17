@@ -1123,6 +1123,24 @@ async def test_a_start_its_backend_took_stops_what_it_superseded_whatever_fails_
     )
 
 
+@pytest.mark.timeout(15)
+async def test_settle_returns_when_a_stop_has_just_ended(db_with_migrations: DatabasePool) -> None:
+    """``settle`` waits on the stops not done yet. A stop that has just ended, its discard callback still queued,
+    never keeps it spinning: gathering only done tasks never yields to the loop, so the callback never ran and no
+    timer could end the wait (only this test's timeout would)."""
+    engine, _clock, _counted = _engine(db_with_migrations, FakeBackend())
+
+    async def ended() -> None:
+        return None
+
+    task = asyncio.create_task(ended())
+    engine._tasks.add(task)  # as a stop is tracked
+    task.add_done_callback(engine._tasks.discard)
+    await asyncio.sleep(0)  # the stop runs and ends; its discard callback waits for the loop's next turn
+    assert task.done() and task in engine._tasks
+    await asyncio.wait_for(engine.settle(), 5)
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:
