@@ -281,8 +281,13 @@ class VerificationRunEngine:
     #: The runs whose start this process is asking for now: from their supersede until the start answers.
     _starting: set[str] = field(default_factory=set)
     #: The jobs this process was asked to cancel: a give-back never makes one of their runs live again, whatever
-    #: the cancel's marks and stops have reached when it lands. Never pruned: a cancelled job is terminal (only a
-    #: paused job resumes), so it never runs again, and the set holds one id per job cancelled in this process.
+    #: the cancel's marks and stops have reached when it lands, and stops it instead. A job goes in when its cancel
+    #: is asked for, whether or not the cancel's status write lands (a lost compare-and-set, a write error that is
+    #: only logged, the issue-closed path putting the job back to waiting when the cancel raises). Such a job that
+    #: goes on later may have a run stopped where it would have been given back: the run reads ``superseded`` and
+    #: the job spends a retry, but no run is left live with nobody waiting. Never pruned, safely: job ids are never
+    #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
+    #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
