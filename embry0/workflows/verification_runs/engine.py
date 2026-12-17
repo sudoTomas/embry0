@@ -862,6 +862,9 @@ class VerificationRunEngine:
             await self.repo.abandon_job(job_id)
             for row in await self.repo.active_of_job(job_id):
                 await self._ask_to_stop(row, Ending("cancelled", None, "its job was cancelled"))
+            # And again: a newer run's supersede that landed after the first mark took a run of the job out of
+            # the active ones before its stop was asked for.
+            await self.repo.abandon_job(job_id)
         except Exception:  # noqa: BLE001 - the reconcile finds what is left
             logger.warning("verification_run_cancel_failed", job_id=job_id, exc_info=True)
 

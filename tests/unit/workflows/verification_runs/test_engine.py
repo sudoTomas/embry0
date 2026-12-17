@@ -1812,6 +1812,85 @@ async def test_a_waiter_s_own_stop_is_never_undone_by_a_start_that_ran_nothing(
     )
 
 
+async def test_a_supersede_between_a_job_s_cancel_and_its_stops_never_gives_its_run_back(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job A is cancelled. Job B's supersede of A's run lands after the cancel marked the job's stopping runs and
+    before it read its active ones, so A is neither: B's refusal must still not give A back, live with its job
+    cancelled and nobody waiting on it. The cancel marks the job's stopping runs again once it has asked for the
+    stops."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    hold, asked = _held_refusals(backend, b)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    real_active_of_job = engine.repo.active_of_job
+    b_tasks: list[asyncio.Task[Any]] = []
+
+    async def active_of_job(job_id: str) -> Any:
+        if job_id == "job-A" and not b_tasks:
+            b_tasks.append(asyncio.create_task(engine.run(b, round=0, attempt=1)))
+            await asked[b.run_id].wait()  # B superseded A after the cancel's first mark
+        return await real_active_of_job(job_id)
+
+    engine.repo.active_of_job = active_of_job  # type: ignore[method-assign]
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    await asyncio.wait_for(engine.cancel_job("job-A"), 10)
+    hold[b.run_id].set()
+    await asyncio.wait_for(b_tasks[0], 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping") and a.run_id in backend.cancelled, (
+        f"job A was cancelled; B's supersede landed between the cancel's mark and its stops, and B's refusal left A "
+        f"{row and row['status']} (cancelled at its backend: {a.run_id in backend.cancelled})"
+    )
+
+
+async def test_a_refusal_during_a_job_s_cancel_never_gives_its_run_back(db_with_migrations: DatabasePool) -> None:
+    """Job A's run is stopping for job B's start in flight when job A is cancelled, and B's refusal lands while the
+    cancel is asking for its job's stops, after it read the active ones. The cancel marked the stopping run before
+    reading them, so the refusal stops it instead of giving it back unseen by the cancel."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    hold, asked = _held_refusals(backend, b)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    real_active_of_job = engine.repo.active_of_job
+
+    async def active_of_job(job_id: str) -> Any:
+        rows = await real_active_of_job(job_id)
+        if job_id == "job-A":
+            hold[b.run_id].set()  # B is refused now, after the cancel read the job's active runs
+            await asyncio.wait_for(asyncio.shield(b_task), 10)
+        return rows
+
+    engine.repo.active_of_job = active_of_job  # type: ignore[method-assign]
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    await asyncio.wait_for(engine.cancel_job("job-A"), 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping") and a.run_id in backend.cancelled, (
+        f"job A was cancelled; B's refusal during the cancel left A {row and row['status']} (cancelled at its "
+        f"backend: {a.run_id in backend.cancelled})"
+    )
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:
