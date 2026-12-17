@@ -54,10 +54,12 @@ from embry0.json_text import json_objects_in
 from embry0.metrics import NULL_METRICS, LoopMetrics
 from embry0.orchestration import dispatch_actors
 from embry0.safety.redaction import redact_bounded, redact_log_text
+from embry0.services.healing.confirm import KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
+from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, services_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
     LogCluster,
@@ -69,6 +71,7 @@ from embry0.services.log_signatures import (
     format_cluster_table,
     normalize_line,
     signature_id,
+    storable,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -94,7 +97,7 @@ from embry0.services.watcher_stacks import StackConfig, WatcherStack
 from embry0.settings.sections.slop_policy import DEFAULT_KINDS, SLOP_POLICY, SlopPolicySettings
 from embry0.settings.sections.watcher import WATCHER, WatcherSettings
 from embry0.storage.repositories.jobs import OrganizationRemoved
-from embry0.storage.repositories.watcher_runs import ANALYSED_ACTIONS, UNPARSEABLE_DETAIL_PREFIX
+from embry0.storage.repositories.watcher_runs import ANALYSED_ACTIONS, UNPARSEABLE_DETAIL_PREFIX, QuietSighting
 from embry0.trackers.filing import DRAFT_TITLE_PREFIX
 
 logger = structlog.get_logger(__name__)
@@ -508,6 +511,11 @@ def _known_issue_lines(open_cases: Sequence[dict[str, Any]] | None, recent_title
     return lines
 
 
+#: How much of a window's end a tick does not claim as recorded (#841): a line stamped then may reach Loki after the
+#: tick read the window, through a shipper's batching or a clock ahead of the orchestrator's, and the next window
+#: starts where this one ended, so it would never be read. Two minutes of each tick, about 3 % of an hour's window,
+#: go unclaimed; a skew or a delay longer than that still reads as silence, about skew / interval of a tick's time.
+_RECORDED_MARGIN = timedelta(minutes=2)
 #: How far back the watcher looks for the lines a case's template fits before it moves the case to one of them.
 _REKEY_MEMORY_DAYS = 30
 #: Closed cases read for the one a regression links back to by its template (:meth:`WatcherService._closed_case_holding`).
@@ -631,6 +639,9 @@ class WatcherService:
         self._masks: SignatureMasks = _compiled_masks(
             getattr(config, "watcher_signature_masks", ()), stack=str(getattr(config, "watcher_repo", "") or "")
         )
+        # #841: where the last fetch's lines start when Loki cut it at the line cap (its oldest line), None when it
+        # did not. A cut window's older lines are never fetched, so only the time after the cut is recorded.
+        self._fetch_cut_at: datetime | None = None
         self._local_first_model = local_first_model
         self._auto_acceptor = auto_acceptor
         self._credential_resolver = credential_resolver
@@ -837,6 +848,7 @@ class WatcherService:
         into the line, so the service never lands in a signature template where
         a replica number would fragment it.
         """
+        self._fetch_cut_at = None
         params = {
             "query": self._config.watcher_logql,
             "start": str(int(start.timestamp() * 1e9)),
@@ -855,9 +867,11 @@ class WatcherService:
 
         entries: list[tuple[str, LogEntry]] = []  # (raw ns ts, entry)
         dropped = 0
+        fetched: list[datetime | None] = []  # every line Loki returned, noise included: where its cut fell
         for stream in (body.get("data") or {}).get("result") or []:
-            container = (stream.get("stream") or {}).get("container_name", "?")
+            container = (stream.get("stream") or {}).get(SERVICE_LABEL, UNKNOWN_SERVICE)
             for ts, line in stream.get("values") or []:
+                fetched.append(_loki_ts(ts))
                 stripped = line.strip()
                 # #368: a DEBUG/INFO/TRACE line that matched only because its
                 # body contains the word "error" must not reach the prompt.
@@ -875,7 +889,46 @@ class WatcherService:
         # Sort on the RAW nanosecond string, as before: it sorts identically to
         # the parsed value and cannot be thrown off by an unparseable stamp.
         entries.sort(key=lambda e: e[0], reverse=True)
+        # #841: Loki returns the newest ``limit`` lines of the window, so a full answer leaves out its oldest lines,
+        # and the next window starts where this one ends: they are never fetched. A stamp that cannot be read
+        # cannot place the cut, so then nothing of the window counts as recorded.
+        if len(fetched) >= self._config.watcher_max_log_lines:
+            self._fetch_cut_at = end if any(at is None for at in fetched) else min(at for at in fetched if at)
         return [entry for _, entry in entries[: self._config.watcher_max_log_lines]]
+
+    def _recorded_from(self, entries: Sequence[LogEntry], window_start: datetime, window_end: datetime) -> datetime:
+        """Where this window's lines are all in hand (#841): its start, or where Loki cut it at the line cap.
+
+        The fetch notes the cut (:attr:`_fetch_cut_at`). A window of as many
+        lines as the cap whose fetch noted none (a source other than Loki) is
+        read as cut at its oldest line, and one with a line it cannot place in
+        time as holding nothing: ``window_end``, an empty span.
+        """
+        cut = self._fetch_cut_at
+        if cut is None and len(entries) >= self._config.watcher_max_log_lines:
+            stamps = [entry.timestamp for entry in entries]
+            cut = window_end if any(at is None for at in stamps) else min(at for at in stamps if at is not None)
+        return window_start if cut is None else min(max(cut, window_start), window_end)
+
+    def _records_windows(self) -> bool:
+        """Whether a tick writes its window's lines to the signature memory at all: it has one, and clustering is on."""
+        return self._signatures is not None and self._clustering_mode() != "off"
+
+    async def _services_logged(self, start: datetime, end: datetime) -> dict[str, Span]:
+        """For each of the stack's services, the time from ``start`` to ``end`` Loki saw it log, whatever it said
+        (#841): the newest run of five-minute buckets that each hold one of its lines.
+
+        One count from Loki over the stream selector the stack's LogQL starts
+        with (:mod:`embry0.services.log_liveness`). No selector, no answer, or
+        no line claims nothing.
+        """
+        selector = stream_selector(self._config.watcher_logql)
+        if selector is None:
+            logger.warning("watcher_liveness_no_selector", stack=self._repo)
+            return {}
+        claims = await services_logged(self._config.watcher_loki_url, selector, start, end, http_client=self._http)
+        logger.info("watcher_liveness_checked", stack=self._repo, services=None if claims is None else len(claims))
+        return claims or {}
 
     # ---- log-signature clustering (#289, SH-P3.1) --------------------------
 
@@ -1132,19 +1185,45 @@ class WatcherService:
             self._masks = _compiled_masks(stored, stack=self._repo)
         return self._masks
 
+    async def _quiet_sightings(self, entries: Sequence[LogEntry], window_end: datetime) -> list[QuietSighting]:
+        """A quiet window's signatures, each at its last line (#841): what it fetched and will not write.
+
+        Made with the stack's masks, as the memory would have them. A line
+        whose time cannot be read is taken as seen at the window's end, the
+        latest it can be. Clustering that fails keeps nothing, as it records
+        nothing for a window that fills.
+        """
+        masks = await self._read_signature_masks()
+        try:
+            clusters = cluster_entries(entries, masks=masks)
+        except Exception:
+            logger.warning("log_clustering_failed", stack=self._repo, exc_info=True)
+            return []
+        return [QuietSighting(c.signature_id, c.template, c.last_seen or window_end) for c in clusters]
+
+    async def _forget_kept(self, now: datetime) -> None:
+        """Drop the stack's live time and quiet sightings no case can count any more (``KEPT_FOR``). Best effort:
+        keeping them costs only room."""
+        try:
+            await self._runs.forget_kept(repo=self._repo, before=now - KEPT_FOR)
+        except Exception:  # noqa: BLE001 - a prune never costs a tick
+            logger.warning("watcher_kept_time_unforgotten", stack=self._repo, exc_info=True)
+
     async def _record_log_signatures(
         self,
         entries: Sequence[LogEntry],
         *,
         window_start: datetime,
         masks: SignatureMasks,
-    ) -> tuple[list[LogCluster], WindowDelta | None]:
+    ) -> tuple[list[LogCluster], WindowDelta | None, bool]:
         """Cluster the window, persist it, and classify what changed.
 
-        Returns the ranked clusters (empty when clustering is off) and the
+        Returns the ranked clusters (empty when clustering is off), the
         per-signature delta (``None`` when there is no durable memory to
-        compare against). The caller decides whether the clusters reach the
-        prompt and whether the delta decides anything.
+        compare against), and whether the window's lines are now all in the
+        signature memory (#841): false when clustering is off, there is no
+        memory, or clustering or the write failed. The caller decides whether
+        the clusters reach the prompt and whether the delta decides anything.
 
         Every failure here is swallowed: clustering is an observation, and a
         broken observation must never cost a tick its analysis — the one paid
@@ -1152,18 +1231,22 @@ class WatcherService:
         rather than refusing to work. ``masks`` are the stack's own
         (:meth:`_read_signature_masks`).
         """
-        if self._clustering_mode() == "off" or not entries:
-            return [], None
+        if self._clustering_mode() == "off":
+            return [], None, False
+        if not entries:
+            # Nothing logged: the memory holds the whole window, as far as there is one.
+            return [], None, self._signatures is not None
         try:
             clusters = cluster_entries(entries, masks=masks)
         except Exception:
             logger.warning("log_clustering_failed", exc_info=True)
-            return [], None
+            return [], None, False
 
         stats = cluster_stats(clusters)
         repo = self._repo or None
         new_ids: set[str] = set()
         delta: WindowDelta | None = None
+        recorded = False
         if self._signatures is not None:
             try:
                 # Ask BEFORE writing, or this window's own insert makes every
@@ -1197,6 +1280,7 @@ class WatcherService:
                     await self._signatures.record_window(
                         cluster_entries(fresh, masks=masks), repo=repo, observed_at=window_start
                     )
+                recorded = True
             except Exception:
                 logger.warning("log_signatures_persist_failed", exc_info=True)
                 delta = None
@@ -1219,7 +1303,7 @@ class WatcherService:
             top_count=top.count if top else 0,
             top_share=round(top.count / stats["lines"], 3) if top and stats["lines"] else 0.0,
         )
-        return clusters, delta
+        return clusters, delta, recorded
 
     # ---- briefing context (RAV-1106/1138/1139) ----------------------------
 
@@ -1796,8 +1880,10 @@ class WatcherService:
         """Dispatch an issue-less analysis job and poll it to a terminal state."""
         # #294: this text is the prompt, and the job row stores it. The items
         # cut to a length were redacted before the cut; this pass covers the
-        # whole of it — the raw excerpt lines above all.
-        task = redact_log_text(task)
+        # whole of it — the raw excerpt lines above all. A character the
+        # database refuses (a NUL in a raw line) would fail the job's insert on
+        # every tick of the window, so it is read as U+FFFD (#841).
+        task = storable(redact_log_text(task))
         trace_id = f"trc-{uuid.uuid4().hex[:12]}"
         # RAV-1140: the context dict is the one job-creation channel that is
         # watcher-writable but not user-spoofable (JobContext is extra="forbid",
@@ -2067,6 +2153,7 @@ class WatcherService:
                 run_id = await self._runs.create(
                     window_start=window_start, window_end=window_end, action=action, repo=self._repo, **fields
                 )
+                await self._forget_kept(window_end)
                 self._metrics.watcher_tick(
                     action,
                     stack=self._repo,
@@ -2135,7 +2222,9 @@ class WatcherService:
                 open_proposals += int(filed_deferred)
                 cap_full = open_proposals >= max_open
 
+                self._fetch_cut_at = None  # a window source other than the fetch below notes no cut
                 entries = await self._fetch_log_entries(window_start, window_end)
+                recorded_from = self._recorded_from(entries, window_start, window_end)
                 # #378 recursion guard: a stack whose logs include embry0's
                 # own sees this watcher's tick failures. They never reach the
                 # count, the signature memory or the prompt — a watcher that
@@ -2148,7 +2237,25 @@ class WatcherService:
                 # Loki returns newest-first up to the cap, so a full excerpt
                 # means the OLDEST matches of the window were dropped.
                 tick_fields["log_lines_truncated"] = len(lines) >= self._config.watcher_max_log_lines
+                recorded_to = window_end - _RECORDED_MARGIN
+                if not entries and self._records_windows() and recorded_from < recorded_to:
+                    # #841: a window with no matching line holds nothing to write, but is silence only where a
+                    # service was seen logging: a service or a shipper that stopped matches nothing too. Claimed per
+                    # service, for the time Loki saw it log, on every row this tick writes; confirm-healed counts
+                    # it only for a case whose lines came from that service. A quiet window with a few lines claims
+                    # nothing and asks nothing: they are recorded once it fills.
+                    live = await self._services_logged(recorded_from, recorded_to)
+                    if live:
+                        tick_fields["live_spans"] = live
                 if len(lines) < self._config.watcher_min_log_lines:
+                    if entries and self._records_windows():
+                        # #841: a quiet window writes nothing and is read again, until its lines fall past the
+                        # look-back unwritten. Its signatures are kept apart from the memory, so confirm-healed
+                        # sees a case's line that fired in it, while the time around it is claimed as live. Lines
+                        # it could not turn into signatures are lines it cannot keep: the run says so.
+                        sightings = await self._quiet_sightings(entries, window_end)
+                        tick_fields["quiet_sightings"] = sightings
+                        tick_fields["lines_unrecorded"] = not sightings
                     return await record("skipped_quiet", log_lines=len(lines))
 
                 # #289: deterministic clustering. In `shadow` the ranked table is
@@ -2169,7 +2276,19 @@ class WatcherService:
                 # #172: the stack's own masks, read once for the tick; the
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
-                clusters, delta = await self._record_log_signatures(entries, window_start=window_start, masks=masks)
+                clusters, delta, recorded = await self._record_log_signatures(
+                    entries, window_start=window_start, masks=masks
+                )
+                if recorded and entries and recorded_from < recorded_to:
+                    # #841: the time whose lines the signature memory now holds, on every row this tick writes.
+                    # Confirm-healed counts only this time as observed after a deploy.
+                    tick_fields["recorded_from"] = recorded_from
+                    tick_fields["recorded_to"] = recorded_to
+                if entries and not recorded and self._records_windows():
+                    # #841: the window's lines could not be written (clustering or the write failed), and the
+                    # window may still move on: a case's line among them is unseen while later time counts as
+                    # observed. The run says so, and a case deployed before it counts no observed time.
+                    tick_fields["lines_unrecorded"] = True
                 # Before anything reads a case by its signature id this tick.
                 await self._rekey_held_cases(clusters, masks)
 

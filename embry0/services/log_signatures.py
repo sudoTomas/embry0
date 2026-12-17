@@ -421,11 +421,27 @@ def compile_masks(masks: Iterable[Mapping[str, str]] | None) -> SignatureMasks:
     return tuple((compile_linear(str(mask["pattern"])), str(mask["replacement"])) for mask in masks or ())
 
 
+#: What a Postgres TEXT or JSONB value cannot hold: NUL, and a lone UTF-16 surrogate, which UTF-8 cannot encode.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def storable(text: str) -> str:
+    """``text`` with every character the database refuses (NUL, a lone surrogate) read as U+FFFD (#841).
+
+    A log line may hold one: Loki returns NUL as ``\\u0000``. Stored as it
+    is, the write of its signature fails, and with it every line written in
+    the same statement or transaction, the case's own line among them.
+    """
+    return _UNSTORABLE.sub("\ufffd", text)
+
+
 def normalize_line(line: str, masks: SignatureMasks = ()) -> str:
     """One raw log line -> its template, with variable parts masked.
 
     Deterministic and side-effect free: the same line always yields the same
-    template, which is what makes the signature id stable across ticks.
+    template, which is what makes the signature id stable across ticks. A
+    character the database refuses is read as U+FFFD first (:func:`storable`),
+    so a template can always be stored.
     ``masks`` are the stack's own (:func:`compile_masks`), applied to the raw
     line first, its first :data:`MASKED_TEXT_MAX_CHARS` characters only. Each
     replacement is literal: a placeholder, never a template with group
@@ -433,7 +449,7 @@ def normalize_line(line: str, masks: SignatureMasks = ()) -> str:
     :data:`RULES_LINE_MAX_CHARS` characters of what the masks leave (of the
     line, for a stack without masks).
     """
-    out = line if isinstance(line, str) else ""
+    out = storable(line) if isinstance(line, str) else ""
     if masks:
         out = out[:MASKED_TEXT_MAX_CHARS]
     for mask, placeholder in masks:

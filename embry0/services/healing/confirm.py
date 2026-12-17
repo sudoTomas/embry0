@@ -56,6 +56,20 @@ MAX_WINDOW = timedelta(days=7)
 #: One per day over MAX_WINDOW is 7 occurrences — already marginal.
 MIN_JUDGEABLE_RATE_PER_HOUR = EXPECTED_OCCURRENCES / MAX_WINDOW.total_seconds() * 3600.0
 
+#: How long after its deploy a case waits for the watcher to have recorded its
+#: window (#841). The window is counted in recorded time only, which runs
+#: behind the clock by up to a tick and stops while the watcher is down; a case
+#: not observed for its window this long after the deploy is ``inconclusive``,
+#: so a stack whose watcher stopped cannot hold its cases pending for good. A
+#: day past the longest window, so the longest one still fits behind a late tick.
+UNOBSERVED_AFTER = MAX_WINDOW + timedelta(days=1)
+
+#: How long the watcher keeps what a tick saw outside the signature memory (#841): the live time of windows with no
+#: matching line, and the sightings of quiet windows. A case is decided within :data:`UNOBSERVED_AFTER` of its
+#: deploy; the longest window again is room for a sweep that ran late. Past it, a case's observed time is not
+#: counted (its quiet sightings may be gone), so it can be ``inconclusive``, never ``healed``.
+KEPT_FOR = UNOBSERVED_AFTER + MAX_WINDOW
+
 
 class Readiness(StrEnum):
     """Whether a case can be judged yet."""
@@ -63,6 +77,7 @@ class Readiness(StrEnum):
     READY = "ready"  # the window has elapsed; judge it
     TOO_EARLY = "too_early"  # come back later
     UNJUDGEABLE = "unjudgeable"  # too rare to ever settle
+    UNOBSERVED = "unobserved"  # the watcher did not record the window in time (#841)
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,8 @@ class VerificationPlan:
     elapsed: timedelta
     prior_rate_per_hour: float | None
     reason: str
+    #: The part of ``elapsed`` whose lines the watcher recorded (#841); ``elapsed`` when not known.
+    observed: timedelta | None = None
 
     @property
     def ready(self) -> bool:
@@ -98,9 +115,19 @@ def plan_verification(
     deployed_at: datetime,
     now: datetime,
     prior_rate_per_hour: float | None,
+    observed: timedelta | None = None,
 ) -> VerificationPlan:
-    """Can this case be judged yet?"""
+    """Can this case be judged yet?
+
+    ``observed`` is the part of the time since the deploy whose lines the
+    watcher has recorded (#841); None counts all of it. Silence is evidence
+    only where somebody looked: a window is complete when that much recorded
+    time has passed, not that much clock time. A case whose window is not
+    recorded :data:`UNOBSERVED_AFTER` after the deploy is
+    :attr:`Readiness.UNOBSERVED`.
+    """
     elapsed = max(now - deployed_at, timedelta(0))
+    seen_for = elapsed if observed is None else min(max(observed, timedelta(0)), elapsed)
     window = observation_window(prior_rate_per_hour)
 
     if prior_rate_per_hour is not None and 0 < prior_rate_per_hour < MIN_JUDGEABLE_RATE_PER_HOUR:
@@ -113,21 +140,34 @@ def plan_verification(
                 f"signature ran at {prior_rate_per_hour:.4f}/h before the fix; "
                 f"even {MAX_WINDOW.days} days would not expect {EXPECTED_OCCURRENCES:.0f} occurrences"
             ),
+            seen_for,
         )
-    if elapsed < window:
+    recorded = "" if observed is None else f", {_hms(seen_for)} of it recorded by the watcher"
+    if seen_for < window:
+        if elapsed >= UNOBSERVED_AFTER:
+            return VerificationPlan(
+                Readiness.UNOBSERVED,
+                window,
+                elapsed,
+                prior_rate_per_hour,
+                f"{_hms(elapsed)} since the deploy{recorded}, short of the {_hms(window)} its silence needs",
+                seen_for,
+            )
         return VerificationPlan(
             Readiness.TOO_EARLY,
             window,
             elapsed,
             prior_rate_per_hour,
-            f"{_hms(elapsed)} since the deploy, need {_hms(window)}",
+            f"{_hms(elapsed)} since the deploy{recorded}, need {_hms(window)}",
+            seen_for,
         )
     return VerificationPlan(
         Readiness.READY,
         window,
         elapsed,
         prior_rate_per_hour,
-        f"{_hms(elapsed)} since the deploy, window {_hms(window)}",
+        f"{_hms(elapsed)} since the deploy{recorded}, window {_hms(window)}",
+        seen_for,
     )
 
 
@@ -172,6 +212,11 @@ def judge(
     signature was before it: a rate decides how long silence must last, never
     whether a sighting counts.
 
+    Silence is read over the time the watcher recorded (#841): a plan that is
+    :attr:`Readiness.UNOBSERVED`, its window not recorded within
+    :data:`UNOBSERVED_AFTER` of the deploy, is ``inconclusive`` without a
+    sighting. The evidence names the recorded time (``observed_s``).
+
     ``settled`` is False when today's rules would change the case's stored
     template (a rule or mask was added since the case was opened, and the
     watcher has not moved the case to its line's id): its id may not be its
@@ -195,6 +240,8 @@ def judge(
         "repo": repo,
         "window_s": int(plan.window.total_seconds()),
         "elapsed_s": int(plan.elapsed.total_seconds()),
+        # The part of elapsed_s the watcher recorded (#841): the time a silence was actually read over.
+        "observed_s": int((plan.observed if plan.observed is not None else plan.elapsed).total_seconds()),
         "before_rate_per_hour": round(prior_rate_per_hour, 4) if prior_rate_per_hour else None,
         "expected_if_unfixed": round(expected, 2),
         "seen_since_deploy": seen_since_deploy,
@@ -237,6 +284,11 @@ def judge(
     if plan.readiness is Readiness.UNJUDGEABLE:
         evidence["reason"] = plan.reason
         return Judgement(Verdict.INCONCLUSIVE, evidence, f"too rare to verify: {plan.reason}")
+    if plan.readiness is Readiness.UNOBSERVED:
+        evidence["reason"] = plan.reason
+        return Judgement(
+            Verdict.INCONCLUSIVE, evidence, f"the watcher did not record enough time since the deploy: {plan.reason}"
+        )
     return Judgement(
         Verdict.HEALED,
         evidence,

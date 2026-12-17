@@ -297,6 +297,127 @@ rest counted), then the titles filed in the proposal window. The tracker's
 own list of open tickets is its most recently updated, so a draft nobody
 touched for a while is not on it.
 
+
+## What confirm-healed counts as observed
+
+Confirm-healed reads a case's silence from the signature memory
+(`log_signatures`), which a tick fills with the lines of its window. So a
+silence counts only over time a tick recorded, not over all the time since
+the deploy (#841):
+
+- **A tick says which time it recorded.** A tick that wrote its window's
+  lines to the signature memory stores that span on its run row
+  (`watcher_runs.recorded_from`, `recorded_to`). It starts at the window's
+  start, or, when Loki answered with as many lines as
+  `watcher_max_log_lines` and so left out the window's oldest ones, at its
+  oldest returned line. It ends two minutes before the tick's own clock: a
+  line stamped in those two minutes may reach Loki after the tick read the
+  window (a shipper's batching, a source's clock ahead of the
+  orchestrator's), and the next window starts where this one ended. A tick
+  with clustering off, or whose write failed, stores no span. The table
+  refuses half a span or one that runs backwards.
+- **A window with no matching line** holds nothing to write, but is
+  silence only where a service was seen logging in it: a stopped service or
+  log shipper matches nothing too. The tick asks Loki one question, with a
+  10-second timeout for the whole call: for each service (the
+  `container_name` label, as a signature's `services` are read), in which
+  five-minute buckets of the time the tick may claim did it log any line at
+  all (`sum by (container_name) (count_over_time(… [300s]))`, stepped at the
+  buckets' ends, over the `{…}` the stack's LogQL starts with). The count
+  leaves out the watcher's own events and the log-query route's lines, as
+  every watcher query does, so on the stack that watches embry0 the last
+  tick's own lines never make it read alive. Each service claims the newest
+  run of consecutive buckets that each hold one of its lines
+  (`watcher_live_spans`, per run and service). No answer, or no line,
+  claims nothing. A service that died after its last line is claimed for
+  less than a bucket past it, and one line vouches for no more than its own
+  bucket, under the shortest window (15 minutes), however often a quiet
+  tick reads the window again.
+- **Whose silence that is.** Confirm-healed counts a service's live time
+  only for a case whose lines came from that service: the services its
+  signature rows name (its own and each it had before a re-key), every one
+  of which must have been seen logging. Another service that went on
+  logging says nothing about a dead one. A case whose rows name no service,
+  or one whose list is full (12) and may have dropped some, counts recorded
+  windows only.
+- **What quiet stacks get.** A quiet tick (fewer lines than
+  `watcher_min_log_lines`) that matched nothing claims its services' live
+  time, and a fix that silences its stack is confirmed once its window has
+  passed in time its service was seen logging. A stack whose minimum is 0
+  follows the same rule for an empty window. A stack with clustering off
+  claims nothing.
+- **A quiet window's lines.** A quiet window with a few matching lines
+  claims nothing and asks Loki nothing. Its lines are not written to the
+  memory, and quiet ticks do not move the window on, so on a quiet stack
+  they can fall past the look-back unwritten while the empty windows around
+  them claim live time. So the tick keeps each of their signatures, at its
+  last line (`watcher_quiet_sightings`; a line whose time cannot be read, at
+  the window's end), and confirm-healed reads them as sightings: under the
+  case's own id, one it had before a re-key, or a line one of its templates
+  fits, since the deploy, is `not_healed`. Another fault's line is not the
+  case's and holds nothing back. They are kept apart from `log_signatures`
+  on purpose: a line counted there is never counted again (its
+  `last_seen_at`), and the window's change read (new, regressed) is made
+  from it, so writing a sighting there would lose the line's count when the
+  window fills and hide it from the analysis.
+- **Written after the run row.** Live time and sightings are written after
+  the tick's run row, each on its own, so a database that refuses them costs
+  them and never the row (#347). Losing live time only leaves less time
+  observed. Losing sightings would leave a case's line unseen while the empty
+  windows after it count, so the row is written with `lines_unrecorded` set,
+  and it is cleared only once they commit.
+- **Lines a tick could not keep.** A run says `lines_unrecorded` when its
+  sightings were not written, a quiet window's lines could not be clustered,
+  or a window's lines could not be written to the memory (clustering or the
+  write failed). A case deployed before such a run counts no observed time:
+  it waits, and is `inconclusive` at eight days unless a sighting says
+  `not_healed`. A character the database refuses (a NUL byte, a lone
+  surrogate) is read as U+FFFD in every template, sample and service name
+  first, so one odd line cannot fail the write of the lines beside it.
+- **Kept for fifteen days** (`KEPT_FOR`, the eight days within which a case
+  is decided plus the longest window). Each tick drops its stack's older
+  live time and sightings; the sweep reads no further back, and a case judged
+  later than that counts no observed time, so it reads `inconclusive`, never
+  `healed`.
+- **A case's window is recorded time.** The sweep reads each stack's spans
+  once per sweep and measures, for each case with a signature, how much of the
+  time since its deploy they cover. The window sized from the line's rate
+  must pass in that time. Until then the case waits: up to a tick behind the
+  clock, longer across a gap (a window clamped to `watcher_max_lookback_seconds`,
+  a window cut at the line cap, the watcher stopped).
+- **A case whose window is not recorded within eight days of its deploy is
+  `inconclusive`**, the longest window and a day, so a stack whose watcher
+  stopped holds no case pending for good and calls none healed. A sighting
+  since the deploy is `not_healed` whatever was recorded.
+- **The verdict says how much was recorded.** Its evidence carries
+  `observed_s` beside `elapsed_s`, and the ticket comment both.
+- **Before this change no tick stored a span,** so a case deployed before it
+  counts only the time recorded after it, and waits or reads `inconclusive`
+  rather than being judged on time that cannot be told apart from a gap.
+- **What it still cannot see:**
+  - a line Loki takes in more than two minutes after it was stamped, or a
+    log source whose clock runs more than two minutes ahead of the
+    orchestrator's. The next window starts where the one that missed it
+    ended, so the line is never recorded; each such delay costs about its
+    length ÷ the interval of a tick's time as false silence;
+  - a window with matching lines is recorded for every service: if the
+    case's service died while another service's errors filled the window,
+    its silence there reads as observed, as on `main`;
+  - a fault that goes on in a form the stack's LogQL does not match: a fix
+    that also changes the log format (`level=error msg=…` where the filter
+    reads `ERROR`) leaves every window quiet while the service keeps
+    logging, and the case reads `healed`. Any watcher that reads text has
+    this limit, `main` included;
+  - a service that logs but has stopped doing the work that failed (hung
+    behind a lock, heartbeats only) is live to the count;
+  - a case whose service's name changes after the deploy (a container
+    renamed) is never confirmed on quiet time, and ends `inconclusive`;
+  - every stream without a `container_name` label is the service `?`,
+    both in a signature's `services` and in the count. On a stack where no
+    stream carries it, the live time is the whole stack's; on a mixed stack,
+    the unlabelled streams share one: any of them that logs keeps the
+    silence of every case whose lines came from one of them observed.
+
 ## What the analysis job carries
 
 Since #378 an analysis job carries its stack's `repo` (before, `NULL`). That

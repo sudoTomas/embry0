@@ -1,0 +1,440 @@
+# Confirm-healed follow-ups: recorded time, episodes, a case's line today, pod names, and ids learned from how parts vary
+
+Issues: #841, #838, #835, #833, #832. Follows #792 and #793.
+
+**Goal.** #793 stopped a recurring warning being filed as a new draft each time, moved open cases to their line's new signature id when a rule change gave it one, and hardened confirm-healed. Five gaps remain, and each one lets confirm-healed read a live problem as healed:
+
+| Issue | What goes wrong | What this spec changes |
+|---|---|---|
+| #841 | Silence is measured to the sweep's clock, while the signature memory is only as fresh as the last window a tick recorded. | A tick stores the time it recorded; a case's window passes in recorded time only. |
+| #838 | A burst seen once gets a rate, so a short silence after the fix reads as healed. | The rate counts episodes, not lines, and is never faster than once per the silence that came before the fix. |
+| #835 | A stack mask removed or renamed after a case opened leaves its template looking unchanged while its line has a new id. | Confirm-healed and the watcher read the case's own raw sample lines again under today's rules. |
+| #833 | A deploy renames pods, and a pod name in a JSON line gives every pod its own signature. | A built-in rule masks the Kubernetes pod name. Confirm-healed also reads lines that differ from the case's only in id-like tokens. |
+| #832 | A correlation id is told from a name by its characters, which gets some wrong both ways. | The watcher learns, per stack, which parts vary between otherwise identical lines. |
+
+## The rule every change here serves
+
+Confirm-healed must never call a case healed when it cannot be sure. The four outcomes are not equally costly:
+
+- **`healed`** closes a live problem if it is wrong.
+- **`inconclusive`** asks a person.
+- **`not_healed`** offers a retry that a person accepts or declines.
+- **A late verdict** costs only time.
+
+So every change below may make a verdict later, or turn `healed` into `inconclusive` or `not_healed`. None may do the reverse.
+
+The review rounds of #793 showed how this goes wrong. Each round, a change to the rate or to the move logic opened a new path to `healed` that no example in the tests covered. So, for every change, this spec states the property that shows it cannot open such a path. A test then holds that property over generated histories, not over a handful of examples. The reviewers' probe suites from those rounds are run again on every pull request of this series.
+
+## What a watcher case reads today
+
+For reference; all of it is on `main`.
+
+- **The signature memory.** A case keys on a signature id: the hash of its line's template. `log_signatures` keeps one row per id and stack: the first and last sighting, the number of lines, the number of ticks that recorded fresh lines (`ticks_seen`), and the first two or three raw lines (`sample_lines`). Rows are never deleted, and a row's samples never change once written.
+- **The rate.** The case's prior rate is its lines before the fix divided by the time from the first sighting to the deploy (`_prior_rate`). A history whose last sighting is no later than its first has no rate. With no rate, the window is the longest: 7 days. The window is the time in which three sightings would be expected, clamped to 15 minutes to 7 days. A rate under three a week is too rare to judge, which gives `inconclusive`.
+- **The lines it holds.** Confirm-healed reads every line one of the case's templates fits under today's rules (`EarlierTemplate`), not only the case's own id. A sighting of any of them since the deploy is `not_healed`.
+- **Settled.** A case is settled when re-normalizing its stored template with today's rules leaves it as it is. An unsettled case is `inconclusive` on silence.
+- **The move.** The watcher moves an open case to its line's new id when today's rules change its stored template and it fits exactly one line (`signature_rekeyed`).
+
+## 1. #841: silence counts only over recorded time
+
+### Root cause
+
+The sweep reads a case's sightings from the signature memory, but it measured the case's silence from the deploy to its own clock. The memory is only as fresh as the last window a tick recorded: up to an hour behind with the default interval. It also has gaps:
+
+- **a quiet tick** (fewer lines than `watcher_min_log_lines`) records nothing, and its window is read again later;
+- **a window clamped** to the look-back (`watcher_max_lookback_seconds`) leaves the time before the clamp unread;
+- **a window cut at the line cap**: Loki answers with the newest `watcher_max_log_lines` lines, and the next window starts where this one ended, so the window's older lines are never fetched.
+
+Reproduced on `main`: a case whose line fires 24 times an hour (a 15-minute window), the last recorded window ending five minutes before the deploy, swept twenty minutes after it, reads `healed`. When the next tick records the line firing throughout, the verdict stands, since the sweep reads only pending cases.
+
+### Design
+
+- **A tick says which time it recorded.** A tick that wrote its window's lines to the signature memory stores the span on its run row (`watcher_runs.recorded_from`, `recorded_to`; one migration).
+  - **Where the span starts:** its window's start, or, when Loki's answer filled the line cap, the oldest line Loki returned. That count includes noise lines the watcher then drops, since they took a place in Loki's answer. A cut whose line cannot be placed in time claims nothing.
+  - **Where it ends:** two minutes before the tick's own clock (see Limits).
+  - **No span:** a tick that recorded nothing stores none: clustering off, a write that failed.
+  - **Two columns, one rule.** The table refuses half a span or one that runs backwards (a CHECK). Half a span would read as an unbounded range, so all time recorded; an inverted one makes `range_agg` raise, which would leave the stack's cases waiting for good.
+- **A window with no matching line.** It holds nothing to write, so it is all in the memory, but it is silence only where a service was seen logging in it: a stopped service or log shipper also matches nothing. The first design (one count of every line over the whole window) failed review: a single line, a startup line before a hang included, claimed a window that quiet ticks grow to the six-hour look-back; a line in the unclaimed margin vouched for the claimed span; the self stack read alive on the watcher's own lines; a sibling service kept a dead one's stack alive. So:
+  - **One stepped count per service.** The tick asks Loki one `query_range`, `sum by (container_name) (count_over_time(<selector> <exclusions> [300s]))`, stepped at the ends of the five-minute buckets that fit whole in the time it may claim (from the span's start to its end, two minutes before the clock), with a 10-second timeout for the whole call. The buckets end on whole multiples of five minutes since the epoch, so a Loki that aligns a query to its step answers at the same times, and a point at any other time is not read.
+  - **The exclusions.** The count leaves out the watcher's own events and the log-query route's lines (`LOGQL_OWN_EVENTS_EXCLUSION`, `LOGQL_LOG_QUERY_EXCLUSION`), as every watcher query does: the selector is cut off the stack's LogQL before its own filters.
+  - **The claim.** Each service claims the newest run of consecutive buckets that each hold one of its lines, on its own row of `watcher_live_spans` (run, stack, service, span). A service that died after its last line is claimed for less than a bucket past it; one line vouches for its own bucket only, and every tick's buckets fall on the same grid, so however often quiet ticks read a grown window again, a lone line claims five minutes, under the shortest window (15 minutes).
+  - **Zero, or no answer:** nothing is claimed.
+  - **Whose silence it is.** The sweep counts a service's live time only for a case whose lines came from it: the services its signature rows name (`log_signatures.services`, kept since the table began), every one of which must have been seen logging (an intersection, as a line from either may be the fault). A case whose rows name none, or whose list is full and may have dropped some, counts recorded windows only.
+  - **Both kinds of tick:** this holds for a quiet tick (fewer lines than `watcher_min_log_lines`) and for a stack whose minimum is 0, which on `main` claimed every empty window, a dead pipeline's included. A stack with clustering off claims nothing, as its sightings are never recorded.
+  - **A quiet window with a few matching lines** claims nothing and asks nothing. Its lines are not written to the memory, and quiet ticks do not move the window on, so on a quiet stack they fall past the look-back unwritten while the empty windows around them claim live time: a fault that fires fewer times than the minimum per look-back is never seen (the third review's Q1). So the tick keeps each of their signatures, at its last line, in `watcher_quiet_sightings` (run, signature, template, time). The sweep reads them with the stack's recorded time and counts one as a sighting when it is under the case's id or an earlier one, or its template is held by one of the case's (the memory's lines are matched the same way): `not_healed`. Another fault's line holds nothing back.
+    - **Why not in `log_signatures`.** The memory counts a line once: a line older than or equal to its signature's `last_seen_at` is taken as counted, and the window's change read (new, spiking, regressed) is made from the rows before the window is written. A sighting written there, even without a count, would make the window's lines read as counted when it fills, and a new or regressed fault read as known. A separate table changes nothing the memory does.
+    - **Refusing live time instead** (no live time for a case once a quiet tick since its deploy saw an unwritten line) would read `inconclusive` where the line is plainly the case's, and, without the line's signature, would stop every case on a stack with an occasional unrelated error.
+  - **Written after the run row**, each on its own: a database that refuses live time or sightings costs them, never the row (#347). Losing live time only leaves less time observed. Losing sightings would leave a case's line unseen while the empty windows after it count (the fourth review's e1 and e2), so the run is written with `lines_unrecorded` set and cleared only once they commit: a refusal, or a crash between the two writes, leaves it set.
+  - **Lines a tick could not keep fail safe.** `lines_unrecorded` is also set when a quiet window's lines could not be clustered, and when a window's lines could not be written to the memory (clustering or the write failed; the fourth review's e3 on the memory's path). The sweep reads the latest such run's window end with the stack's recorded time, and a case deployed before it counts no observed time. This is the "refuse live time" fallback, used only when a write fails: it never stops a case for another fault's line.
+  - **What the database refuses.** A NUL byte (Loki returns it as `\u0000`) or a lone surrogate in a line failed its signature's write, and every line written in the same statement or transaction with it. `normalize_line` reads each as U+FFFD first, and the stores do the same for samples and service names, so templates and their ids never hold one.
+  - **Kept for `KEPT_FOR`** (`UNOBSERVED_AFTER` plus `MAX_WINDOW`, fifteen days). Each tick drops its stack's older rows (both tables carry the stack, indexed with the time); the sweep reads no further back; a case judged later counts no observed time, so a sighting that was dropped cannot let it read `healed`.
+  - **What quiet stacks get.** A fix that silences its stack is confirmed once its window has passed in time its service was seen logging. A service that stopped, or whose shipper did, records nothing, and its cases end `inconclusive` at eight days.
+- **A case's window passes in recorded time.** The sweep reads each stack's spans once per sweep, merged by the database (`range_agg`), from the earliest deploy among its cases with a signature. For each case it measures how much of the time since the deploy they cover. The plan is ready when that recorded time reaches the window; until then it is too early.
+- **A bound on waiting.** A case whose window is not recorded eight days after its deploy (the longest window and a day, `UNOBSERVED_AFTER`) is `inconclusive`. So a stack whose watcher stopped neither holds its cases pending for good nor lets them read healed. A sighting since the deploy is `not_healed` whatever was recorded.
+- **Evidence.** The verdict carries `observed_s` beside `elapsed_s`, and the ticket comment says how many minutes were recorded.
+- **Rows before the migration have no span**, so a case deployed before it counts only time recorded after it: it waits, or reads `inconclusive`.
+
+### Why it cannot read healed sooner than `main`
+
+Recorded time is at most the time since the deploy, so a window passes no sooner than on `main`. The bound on waiting only gives `inconclusive`, where `main` would already have judged. A property test over generated cases holds this: a rate or none, a deploy's age, a recorded share, a sighting or none, settled or not. Wherever the verdict on recorded time is `healed`, `main`'s is too.
+
+### Limits
+
+- **Late lines and clock skew.** A line stamped before a tick's clock but taken in by Loki after the tick read its window is never read: the next window starts where this one ended. That is the same for a shipper's batching delay and for a log source whose clock runs ahead of the orchestrator's. Each costs about the delay ÷ the interval of a tick's time as false silence.
+- **The margin.** So a span ends two minutes before the tick's clock (`_RECORDED_MARGIN`). Those two minutes of each window are never claimed, about 3 % of an hourly tick's time, which the eight-day bound has room for. A delay or a skew longer than that still reads as silence, as on `main`.
+- **A window with matching lines is recorded for every service.** If the case's service died while another service's errors filled the window, its silence there reads as observed, as on `main`. Scoping it would take a per-service count on busy windows too, a second Loki query per tick.
+- **A fault the LogQL stops matching.** A fix that also changes the log format (`level=error msg=…` where the stack's filter reads `ERROR`) leaves every window quiet while the service keeps logging the fault, and the case reads `healed`. Any watcher that reads text has this limit; `main` too.
+- **Logging is not working.** A service hung behind a lock that still logs heartbeats is live to the count.
+- **A renamed service** (its container's name changed by the deploy) is never seen logging under the case's names, so its case ends `inconclusive`.
+- **Streams with no `container_name` label** read every line as the service `?`, in signatures and in the count alike. On a stack where no stream carries the label its live time is the whole stack's, siblings included; on a mixed stack the unlabelled streams share one service. Scoping them would need the label such a stack does carry, a setting per stack.
+
+## 2. #838: the rate counts episodes, not lines
+
+### Root cause
+
+The window is meant to be long enough that, if the fault were still live, several sightings would have come. That reasoning holds for independent sightings. Log lines are not independent: a burst, a retry loop or a stack trace's lines arrive together. Counting lines overstates how often the fault happens, and most of all when the history is short.
+
+#793 caught only the degenerate case, every line at one timestamp. A burst whose lines are a second apart still gets a rate of lines ÷ (deploy − first sighting).
+
+The issue's rows are one instance. The same cause reaches multi-burst histories, which #838 does not list. Measured with `main`'s `_prior_rate` and `observation_window` on generated histories, for a case that never moved:
+
+| The line's history before the fix | `main` | This design |
+|---|---|---|
+| 50 lines in one tick, a second apart, 2 h before | healed after 15 min | 7-day window |
+| 2 lines in one tick, 2 h before | healed after 3 h | 7-day window |
+| 50 lines at one timestamp, 2 h before | 7-day window | 7-day window |
+| one 500-line burst, 30 days before | healed after 4 h 19 min | inconclusive (too rare) |
+| two 500-line bursts, 10 and 9 days before | healed after 43 min | inconclusive |
+| three daily bursts of 50, the last 1 h before | healed after 59 min | 2-day window |
+| 48 hourly ticks of 10 lines, the last 8 h before | healed after 21 min | 1-day window |
+| 48 hourly ticks, then quiet for 8 days before the fix | healed after 15 h | inconclusive |
+| 500 an hour for 48 h, the last a minute before | healed after 15 min | 3-hour window |
+| one line, 30 days before | 7-day window, then healed | inconclusive |
+
+"Healed after X" means a silent case is first judged healed once X has passed since the deploy. The sweep runs every 30 minutes, so the verdict lands up to 30 minutes later.
+
+### What makes a history "one moment"
+
+The watcher looks once per tick, an hour by default. Lines it saw in one look, or within an hour of each other, cannot be told apart as separate occurrences of the fault. So the unit is the **episode**: at most one per tick that recorded the line, and at most one per hour of the history's span.
+
+`ticks_seen` alone counts writes, not time. A long first window, a catch-up after an outage (up to `watcher_max_lookback_seconds`), or a test fixture can put a long history in one tick, and two ticks can split one burst that straddles their boundary. The hour bound handles the straddle. It also bounds a moved case whose earlier per-request ids were each seen once, in the same tick: their `ticks_seen` add up although they were one look.
+
+A history of one episode is **one moment**. One episode says nothing about how often the line fires, so it never gets a rate faster than the longest window's.
+
+### Options
+
+| Option | What it does | Trade-off |
+|---|---|---|
+| **A. Episodes and the silence before the fix** (recommended) | Rate = episodes ÷ span to the deploy, never faster than once per the silence that preceded the fix, and one episode at most the longest window's rate. | Closes every row above. A loud, steady line waits about three hours instead of 15 minutes, since it counts one episode an hour. Two fixtures are rewritten (below). |
+| B. One tick is one moment (#838's candidate) | `sum(ticks_seen) <= 1` gives no rate. | Fixes the issue's four rows only; the multi-burst rows above stay healed within the hour. As written, "no rate" turns some histories that are too rare to judge today into healed after 7 days: two lines a second apart, 30 days before the fix, read `inconclusive` on `main` and `healed` at +7 days with B. Not monotone. |
+| C. A minimum span | A history shorter than an hour gives no rate. | Same gaps as B, and the same non-monotone "no rate". |
+
+### Recommendation
+
+Per hour, over every row the case's rate reads (its live id and every id it had before a move):
+
+```
+E = min(sum of ticks_seen, whole hours from the first sighting to the last + 1)   # episodes
+D = max(deploy, last sighting) − first sighting                                   # span to the deploy
+Q = deploy − last sighting                                                        # silence before the fix
+rate = E / D
+if Q > 0:                                    rate = min(rate, 1 / Q)
+if E ≤ 1, or a moved case with no earlier row: rate = min(rate, MIN_JUDGEABLE_RATE_PER_HOUR)
+```
+
+- **The silence before the fix.** `rate ≤ 1/Q` makes the window at least three times the silence that preceded the fix. A fix gets no credit for a silence the line had already shown without it. When three times that silence exceeds 7 days, the case is too rare to judge, which gives `inconclusive`. For a line firing at random this bound seldom bites: a steady line's last sighting before the fix is usually recent. It always bites for a line that had stopped, or bursts, before the fix.
+- **One episode.** `MIN_JUDGEABLE_RATE_PER_HOUR` is exactly the rate whose window is 7 days, so a single episode waits the longest window. When one episode over its span to the deploy is already rarer than that, it is too rare to judge, which gives `inconclusive`. Today such a history has "no rate", which waits the same 7 days but then reads `healed` however old the episode was.
+- **A moved case with no earlier row.** Its history starts at the move, so its span is not the line's. It gets the same cap. Today it has no rate.
+- **What a sighting since the deploy means does not change:** it is `not_healed` before the rate is read.
+
+### Why it cannot read healed sooner than `main`
+
+- On every row `ticks_seen ≤ occurrence_count`, since each tick adds at least one line, so `E ≤ lines` and `E/D` is at most today's rate.
+- The two caps only lower it.
+- Where today has no rate, the window is 7 days, which is exactly the rate `MIN_JUDGEABLE_RATE_PER_HOUR`. The new rate there is at most that.
+- A lower rate gives a longer window, or "too rare", which gives `inconclusive`. It never gives `healed` sooner, and never `healed` where `main` gave `inconclusive`.
+
+**Property test.** Over at least 100,000 generated histories, the new rate is at most `main`'s, with "no rate" read as `MIN_JUDGEABLE_RATE_PER_HOUR`. The histories cover one row or several, moved or not, `ticks ≤ count`, sightings at one instant, and a deploy before, at and after the last sighting. The test also shows that a sweep over each history never gives `healed` where `main` does not, at the same clock.
+
+### Cost
+
+- **Pure arithmetic** on the rows the sweep already reads. No query, migration or setting.
+- **The verdict evidence gains three fields:** `episodes`, `rate_basis` (`episodes`, `silence_before_fix` or `one_episode`), and `line_rate_per_hour`, today's rate from lines, for reference. `before_rate_per_hour` is the rate the window was sized from.
+
+### Tests that change
+
+- `test_a_case_on_an_id_its_line_no_longer_has_is_not_judged_healed_on_silence` and `test_a_case_on_an_id_a_stack_mask_took_from_its_line_is_not_healed_on_silence` write 48 sightings over 56 hours in one call: one tick, so one episode, so a 7-day wait. They expect `inconclusive` six hours after the fix because the case is unsettled, not because of the rate. They are rewritten as the 48 hourly ticks they stand for, and keep their verdict: 48 episodes over 50 hours, capped by a two-hour silence, gives a 6-hour window.
+- Any other test that writes a long history in one call and expects a verdict within hours is rewritten the same way and named in the pull request.
+
+## 3. #835: a case's line today
+
+### Root cause
+
+Every rule leaves a placeholder as it is. So re-normalizing a stored template with today's rules sees a rule that masks more: the case's raw token gets folded. It cannot see a rule that masks less, or writes a different placeholder:
+
+- **A mask removed.** The case's template still carries `<record>`; the line now carries raw record ids, one signature per record.
+- **A placeholder renamed** (`<record>` → `<settlement>`).
+- **A mask narrowed**, so that some ids no longer match it.
+
+Each time, the stored template looks unchanged, the case counts as settled, nothing it fits is seen after the deploy, and silence reads `healed`. The watcher does not move the case either.
+
+Checked on #835's line: re-normalizing the stored template changes nothing whether the mask is removed or renamed. Re-normalizing one of the case's raw sample lines gives the raw-id template when the mask is removed. When it is renamed, it gives exactly the template the live line now has.
+
+#832 makes this a design requirement, not one issue. A learned decision that a part is a name unmasks it, the same direction as removing a mask (section 5).
+
+### Options
+
+| Option | What it does | Trade-off |
+|---|---|---|
+| **A. Re-read the case's raw samples** (recommended) | Normalize the raw sample lines of the case's own signature rows with today's rules. They are the case's line, and their templates today are what it holds. | No migration. Sees every kind of rule change: added, removed, renamed or narrowed masks, built-in rule edits, learned decisions. Follows a rename to the live line. It needs the case's row and its samples, and rows are never deleted. |
+| B. Store the masks a case was opened under | A column with the stack's masks (or a digest) at opening and at each move. A case whose stack masks differ now is unsettled. | A migration. Covers stack masks only, not built-in rules or learned decisions. Detects a change but cannot follow a rename, so the case reads `inconclusive` where A finds `not_healed`. A digest makes every open case unsettled whenever any mask changes. |
+| C. Keep retired masks on the stack | Placeholders of removed or renamed masks stay known for a while, so a template carrying one reads as changed. | Needs a history of the stack row. Detects but cannot follow. Does nothing for learned decisions. |
+
+### Recommendation: A
+
+**The case's line today.** Take every id the case has had (its signature id and each id it was moved from) and the raw sample lines of each one's `log_signatures` row. Normalize each sample with today's built-in rules, the stack's masks as they are now and, once section 5 lands, the stack's learned decisions. The templates that come out are the case's line today.
+
+- **Settled** when every sample's template today is the case's stored template, or one the stored template holds (a cut template's head opens it, as #793 matches long lines), and today's rules leave the stored template as it is (the check on `main`). Anything else is unsettled.
+- **What confirm-healed reads.** The lines it holds gain the samples' templates today, matched exactly through `lines_like`'s `templates` input, which needs no change to its query. A sighting of one since the deploy is `not_healed`. On silence, an unsettled case is `inconclusive`, as today.
+  - **A renamed placeholder:** the live line is among those it holds, so the case reads `not_healed` when the error goes on.
+  - **A removed mask:** the samples give one raw-id template each. They will not recur, so the case reads `inconclusive`, never `healed`.
+- **No row, or no samples.** A watcher case whose signature id has no row was never recorded, so its silence means nothing: it is unsettled. Today it has no rate and reads `healed` after 7 days.
+- **The move.** The watcher's move candidates gain the open cases whose samples' templates today differ from their stored one. A case moves when the samples' templates today are one line's (for a long line, as #793's head match decides) and that line is in the window, under the same conditions as #793: one line among those of the last 30 days, and not its own. Samples that disagree leave the case where it is, and confirm-healed reads all their templates.
+- **The dedupe.** A proposal anchored on a line that is an open case's line today, but whose case could not be moved (its samples disagree), is a recurrence of that case, not a new draft.
+
+### Why it cannot add a path to `healed`
+
+It only adds lines a case holds, which can only add `not_healed` sightings, and only turns settled cases unsettled, which can only turn `healed` into `inconclusive`.
+
+The one new write is a move. Its target is the template the case's own raw line has today, which is stronger evidence than #793's prefix match on templates. It is held to #793's conditions.
+
+**Property test.** Over generated lines and rule changes (masks added, removed, renamed, narrowed; built-in rules dropped), a case whose line goes on firing after the deploy is never `healed`.
+
+### Cost
+
+- **Reads.** The samples of every id of the waiting cases, once per stack per sweep, and of the open watcher cases once per tick. Rows' samples never change after they are written, so the watcher keeps them in memory by id.
+- **Payload.** Each sample is read cut to 16,384 characters in SQL, the most `normalize_line` reads of a line anyway. At most 50 waiting cases × 3 samples × 16 KiB, about 2.4 MB in the worst case; usually a few kilobytes.
+- **Privacy.** The samples are raw lines, as the signature memory already holds them. They are read in process only. The verdict evidence still carries ids and counts only.
+
+### Limits
+
+A rule change that narrows a mask so that the row's samples no longer give the case's template, while other lines still do, makes the case unsettled. It reads `inconclusive` where `healed` may have been right: the safe direction, and only after such a change.
+
+## 4. #833: pod names
+
+### Root cause
+
+Many JSON loggers write the host name into every line; on Kubernetes that is the pod name. A Deployment's pod is named `<workload>-<pod-template hash>-<suffix>`. Two facts from the Kubernetes source:
+
+- **The hash** is `SafeEncodeString` of a decimal 32-bit number, so it is 1 to 10 characters from only ten (`4`–`9`, `b`, `c`, `d`, `f`). The hex rule folds it when it is 8 or longer.
+- **The suffix** is five characters from the 27-letter alphabet `bcdfghjklmnpqrstvwxz2456789`, which has no vowels.
+
+The suffix is below the correlation-id rule's 6-character minimum, so it stays in the template. Measured over 20,000 generated Deployment pod names in a JSON line, 99.6 % keep their suffix in the template. 2,000 generated DaemonSet pod names (`<name>-<suffix>`) give 1,996 templates.
+
+A deploy renames every pod, so the fix's own deploy silences the case's id while the error goes on under new ids. The line's new id is also new to the signature memory, so the watcher files a new draft after each deploy.
+
+### Options
+
+| Option | What it does | Trade-off |
+|---|---|---|
+| **A. A built-in rule for the Deployment pod name** (recommended) | `<workload>-<hash>-<suffix>` → `<workload>-<pod>`. The hash is up to 10 characters of the alphabet, a decimal number, or a part the hex rule folded; the suffix is exactly 5 characters of the alphabet; the token stands alone. | Fixes both symptoms for the common case, from the first line, with no learning. The workload name is kept. A name of that exact shape would fold with its siblings, but five letters with no vowel after a hash-like part is not how names are made. |
+| B. Also the DaemonSet and Job form `<name>-<suffix>` | Same rule without the hash part. | Five vowel-less characters after any name also match `proxy-https`, `db-pgsql`, `render-html5`. Better left to learning (section 5) and to the similar-lines check below. |
+| C. Leave out host fields of JSON lines | Drop `hostname`, `host`, `pod` values before templating. | Covers any host naming, but which keys is a policy, and a stack can already do it with a mask of its own (#172), e.g. `"hostname":"[^"]*"` → `<host>`. |
+| D. Learning only (#832) | The suffix is learned to vary after enough pods. | Too slow for the case that matters: a single-replica workload shows one new pod per deploy, so the fix's own deploy is the second value at most. |
+
+**The pod rule.**
+
+- **Where it runs:** after the hex rule and before the record-id, duration and number rules. That way a hash the hex rule folded is read as `<hex>`, and an all-digit suffix is not first read as a negative number (`-24567` → `<n>`).
+- **Cost:** linear in the line, like the other rules, which the CPU-cost test holds.
+- **The forms it covers:** StatefulSet pods (`<name>-<ordinal>`) are already `<name>-<n>`. OpenShift and CronJob forms (`<name>-<number>-<suffix>`) are covered by the decimal alternative.
+
+**At deploy.**
+
+- **New signatures:** every line carrying a Deployment pod name gets a new id. The first window after the deploy reads them as new, so one analysis is paid.
+- **Open cases:** an open case on a pod-named template moves by #793's path, since today's rules now change its stored template. Its old ids fold into its rate.
+
+### The similar-lines check
+
+The pod rule covers one naming scheme. A DaemonSet pod, a host name of another shape, or an id the rules let through, can still rename a case's line. In each case the line goes on under a template that differs from the case's only in an id-like token. So confirm-healed also reads **similar lines**: lines whose **outline** is the case's.
+
+- **The outline.** A template with every token that holds a digit or a placeholder, and every hyphenated token ending in five characters of the Kubernetes alphabet, written `<*>`. A token is a run of letters, digits, `_`, `.` and `-`, with any placeholder in it.
+  - `{"level":<n>,"hostname":"checkout-<hex>-x2k4p","msg":"payment provider rejected the settlement request"}` and the same line from any other pod share an outline.
+  - `... refused for record rec_k3v8...: merchant suspended` and `... for record <record>: ...` share one.
+  - A different message does not.
+- **The verdict.** A similar line seen since the deploy turns a would-be `healed` into `inconclusive`. Its evidence carries `similar_signature_ids` (the first 50) and `similar_lines` (how many). It never makes a case `not_healed`: an exact or held sighting does that. Two lines that differ only in such a token may be two problems (`HTTP2` vs `HTTP3`, two node types), so a person decides.
+- **Timing.** It does not end the wait: a case is judged when its window has passed, as today, so an exact sighting can still come and give `not_healed`.
+- **Storage.**
+  - **Column:** `log_signatures.outline`, a generated column (`regexp_replace`, immutable) with an index on `(repo, outline)`. The database computes the outline of stored lines and of the case's templates with the one expression, so there is no second implementation to agree with.
+  - **Cut templates:** compared by their outline's head without the split token, with the 160-character floor `lines_like` uses.
+  - **Migration:** one, the next free number at merge time.
+- **Cost:** one indexed read per stack per sweep, for lines since the earliest deploy among its waiting cases.
+- **Limits:** a renamed token with no digit, no placeholder and no pod suffix is not similar. The case-line check (section 3) does not see such a rename either, but learning (section 5) does once the token varies.
+
+**Why it cannot add a path to `healed`:** it only turns `healed` into `inconclusive`.
+
+## 5. #832: ids learned from how parts vary
+
+### Root cause
+
+The correlation-id rule judges each `<name>-<part>-<part>` token by its characters. #793 measured where that fails:
+
+- **Generated ids that read as names:**
+  - about 1 in 25 base-36 clock-and-random ids;
+  - 2 in 5 random parts beside a word (`payment-intent-<random>`);
+  - 1 in 154 lower-case nanoid pairs;
+  - every 5-character pod suffix.
+- **Names that read as generated ids**, so twin names fold into one signature:
+  - `node-c5xlarge-useast1a` and `node-m5xlarge-uswest2b`;
+  - `pool-pg15primary-pg15replica` and `pool-pg16primary-pg16replica`;
+  - `hls-h264main-aac128k` and `hls-h265main-aac128k`.
+
+A single token does not carry the evidence. What makes a value a variable is that it changes between lines that are otherwise identical.
+
+### Design
+
+- **Candidate tokens.** What the correlation-id rule matches today: a name, then two hyphen-joined parts of 6 to 24 lower-case letters and digits (or parts an earlier rule folded), standing alone. A `<name>-<id>` token, which the shape rule or a decision wrote, also counts as a candidate when a frame is computed. Nothing else is ever a candidate, so nothing else can be merged by this.
+- **The frame.** The line under the stack's masks and every built-in rule except the correlation-id judgement, with each candidate token written `<?>`, whitespace collapsed and cut as a template is. Two lines with the same frame are otherwise identical.
+  - A raw line and any template made from it have the same frame, whether its tokens were masked or not. A property test holds this over a corpus and every decision state.
+  - A slot is a frame id and the ordinal of a candidate in it.
+- **Evidence, per stack and slot,** in a new table `signature_parts`:
+  - lines seen;
+  - ticks that saw it;
+  - up to K distinct values, each a 12-hex hash of the token's two parts and never the value itself;
+  - first and last seen;
+  - the decision and when it was made.
+- **Decisions, which only move forward:**
+  - **Undecided** until the evidence says otherwise.
+  - **Variable** once the slot has shown at least K distinct values, `learned_ids_min_values`, 3 by default.
+  - **Name** once it has been seen in at least `learned_ids_min_ticks` ticks (3 by default) with fewer than K values.
+  - A name becomes variable if K values appear later. Nothing goes back.
+- **Rendering:**
+  - a variable token is written `<name>-<id>`, exactly as the shape rule writes it, so a decision never reshapes a masked token;
+  - a name is kept whole;
+  - an undecided token is judged by today's shape rule.
+- **In a tick:**
+  1. From the window's raw lines (after the recursion guard), compute frames and candidate values.
+  2. Fold them into `signature_parts` in one statement, and read back the decisions for the window's frames and the open cases' frames.
+  3. Cluster with those decisions.
+
+  Everything else in the tick that turns a line into a signature uses the same decisions object, as it uses the stack's masks today: the fresh-entry filter, attribution, the move, the closed-case link. Confirm-healed reads the decisions for its cases' frames once per stack per sweep.
+
+### Learning safely
+
+- **What it needs to see.** K distinct values in one slot of one frame, for a part to be called an id. A part seen in K or more ticks with fewer values is called a name.
+  - The values are those of lines in the stack's own windows. Another stack's lines never count.
+  - A burst of K requests in one window is enough. A warning that comes back weekly with a new id takes K weeks.
+- **How it avoids merging distinct problems.**
+  - Only candidate tokens can be masked, and only within one frame: every other word of the two lines must be equal.
+  - With K = 3, a pair of twin names stays two signatures, and the three pairs above are kept apart once seen.
+  - A third sibling (a fleet of names) folds into one signature. For a fault signature that is usually wanted ("disk full on a node of this kind"), but it is a choice, so K is a setting.
+  - Name decisions need several ticks, so a single request that logs one line many times is not read as a name.
+- **One-line histories.** A slot seen once stays undecided, so the shape rule writes it exactly as today. Learning only changes a template where evidence contradicts the shape rule. A recurring line with a fresh id each time is written as today until its K-th distinct id, and masked from then on whatever its characters: escapes in that frame drop to none.
+- **Cost.**
+  - **Per line:** one more linear scan, to find candidates and the frame, and a hash.
+  - **Per tick:** one batched upsert and one read, both keyed on the window's frames (at most the window's 200 lines).
+  - **Storage:** one row per stack and slot, at most K short hashes each.
+  - The pull request measures all of this with the CPU-cost test and query counts, as #793 did.
+- **Migrating existing signatures and cases without re-filing.**
+  - **At deploy:** the memory is empty, so every token is undecided, every template is exactly today's, and no id changes.
+  - **Afterwards:** decisions change templates only where they contradict the shape rule.
+    - **An escape learned to vary** folds into `<name>-<id>`, which already exists for most frames because the shape rule masked most of its values. So it is not new, and nothing is filed. An open case on an escaped template moves by #793's path: today's rules change its stored template.
+    - **A twin pair learned to be names** splits into two templates. A rule that masks less is invisible to #793's check. Section 3 handles it: the case's samples give its line today. Confirm-healed reads both lines, and silence is `inconclusive`. The case moves if its samples name one twin. The dedupe counts a proposal on either twin as a recurrence while the case cannot move. A split is new to the signature memory, so one analysis is paid per split frame.
+  - **Shadow first.** In `shadow` the watcher learns and logs, per tick, how many lines' templates a decision would change and in which direction (`watcher_learned_ids_shadow`), and applies none. An operator turns a stack `on` after reading that.
+
+### Replace the shape rule, or keep it as the first guess
+
+| Option | Trade-off |
+|---|---|
+| **Learned decisions override; the shape rule judges only tokens with no evidence yet** (recommended) | Today's templates at deploy, so no mass re-keying and no burst of new signatures. A recurring line keeps #793's protection until it is learned. The shape rule's weight shrinks to first sightings. |
+| Learning replaces the shape rule outright | With no shape rule, an undecided token is either always kept, which brings #792's repeat drafts back for a line's first K−1 ids, or always masked, which folds every hyphenated name until it is learned and splits it later. Either way, every frame changes template at deploy. |
+
+### Settings
+
+Settings in the watcher section of the settings document, each one a stack may set for itself, as policy belongs there (never an environment variable or a constant). A stack turns learning on by setting `learned_ids` to `on` in its own row. Splitting a twin pair happens only in `on`:
+
+| Key | Values | Default |
+|---|---|---|
+| `learned_ids` | `off`, `shadow`, `on` | `shadow` |
+| `learned_ids_min_values` | 2 to 50 | 3 |
+| `learned_ids_min_ticks` | 1 to 1000 | 3 |
+
+## 6. Not in this series
+
+- **Resetting a stack's learned decisions.** Deleting its rows works; an API for it is not designed here.
+- **Seeding decisions from stored templates at deploy.** Escapes already stored could seed "variable" decisions. It would change templates at deploy, which the empty start avoids.
+
+## 7. Decisions
+
+Decided before building:
+
+1. **#838:** the rate counts episodes, at most one per tick and per hour, and is never faster than the silence before the fix allows. A loud line's verdict takes about three hours.
+2. **#835:** the case's raw samples are read again under today's rules. No migration.
+3. **Similar lines:** a similar line since the deploy gives `inconclusive`, never `not_healed`. One migration.
+4. **Pod names (#833):** a built-in rule for the Deployment form only.
+5. **The shape rule (#832):** kept as the first guess for tokens with no evidence yet.
+6. **Thresholds (#832):** a part is an id after 3 distinct values and a name after 3 ticks with fewer. Both are settings, 3 by default.
+7. **Splitting twins (#832):** yes, once the evidence says so, and only in `on`.
+8. **Learning's mode (#832):** `shadow` by default; a stack's own setting in the settings document turns it on.
+9. **Order:** #841 first, as its own pull request, since it is a live false `healed` on `main`; then #838, #835, #833 (pod rule and similar lines), and #832 last.
+
+## 8. Delivery
+
+One pull request per issue, in the order above, each on its own branch. This spec ships in the first. Every pull request:
+- shows each new test failing on a clean tree of the commit before it, with its own assertion message;
+- reports a mutant for each new condition and the test that kills it;
+- runs the full unit suite on a throwaway Postgres and compares its failure set with `main`'s;
+- runs the probe suites of #793's review rounds and lists any verdict that changed, each one in the safe direction;
+- adds probes of the false-healed kind for its own change: a case whose fault goes on after the fix, in every shape the change touches, must not read `healed`;
+- updates `docs/self-watching.md` and adds its terms to `docs/glossary.md`: recorded time, episode, the case's line today, similar lines and outline, frame and learned id.
+
+| # | Issue | Changes | Migration | Setting |
+|---|---|---|---|---|
+| 1 | #841 | a tick's recorded span, per-service live time and quiet sightings; the sweep's recorded time and its bound on waiting; this spec | `watcher_runs.recorded_from`, `recorded_to` and an index; `watcher_live_spans`; `watcher_quiet_sightings` | none |
+| 2 | #838 | `_prior_rate`, the verdict evidence, fixture rewrites | none | none |
+| 3 | #835 | the case's line today in the sweep, the move and the dedupe; a samples read | none | none |
+| 4 | #833 | the pod rule; similar lines in the sweep | `log_signatures.outline` and its index | none |
+| 5 | #832 | `signature_parts`, decisions through every normalizer call, shadow logging | `signature_parts` | `learned_ids`, `learned_ids_min_values`, `learned_ids_min_ticks` |
+
+Migration numbers are taken at merge time, the next free one on `main`. Nothing here runs in a sandbox image, so no image rebuild.
+
+### Tests, by pull request
+
+1. **#841.**
+   - The plan on recorded time, clamped to the clock, and the bound on waiting at its edge.
+   - The spans measured once however they overlap, and only inside the bounds.
+   - What a tick records: a window, none for a quiet tick, clustering off or a failed write, and from the oldest line Loki returned at the line cap, noise included.
+   - What an empty window claims, through real ticks against a Loki that holds lines: each service's newest run of buckets; nothing for a dead pipeline, a line in the margin, the watcher's own lines, clustering off or no selector; one line vouching for a bucket at most, however often the window is read again.
+   - Whose silence it is: a case's live time from its own services only, every one of them (a sibling's logging, a second service dead, services unknown).
+   - A quiet window's sightings, through real ticks: a line after the fix in quiet windows only (the third review's q1a), a fault the fix did not change firing every eight hours (q1c), another fault's line holding nothing back, the case's line before and after the deploy in one window (q2); matched by id, earlier id and template. Live time and sightings unwritten without losing the row; kept for `KEPT_FOR`.
+   - Lines a tick could not keep, through real ticks: a NUL byte in a quiet window (e1) and in a full one (e3), sightings the database refuses (e2), a window the memory could not write, a quiet window that could not be clustered.
+   - #841's reproduction end to end (too early, then `not_healed`), and a stopped watcher (`inconclusive` at eight days).
+   - The property over generated cases.
+2. **#838.**
+   - The monotonicity property over generated histories.
+   - Every row of section 2's table, through the sweep against Postgres, including histories recorded through real watcher ticks.
+   - The straddling burst.
+   - A moved case whose earlier per-request ids were seen in one tick.
+   - A deploy at the last sighting.
+3. **#835.**
+   - #835's reproduction with the mask removed (`inconclusive`), renamed (`not_healed` while the line fires; the case moves), and narrowed.
+   - A case with no signature row.
+   - Samples that disagree (the case does not move; both lines read).
+   - The dedupe of a line the case could not move to.
+   - The property over generated rule changes.
+   - A query-count test for the samples read.
+4. **#833.**
+   - Generated Deployment, StatefulSet, OpenShift and CronJob pod names (masked or kept as designed).
+   - Names that must stay (`proxy-https`, `db-pgsql`, the twin pairs).
+   - #833's reproduction (`not_healed`), and the same with a DaemonSet name (`inconclusive`).
+   - The outline computed by the database against hand-written cases, including cut templates at the 160-character floor.
+   - The CPU-cost test for the rule.
+5. **#832.**
+   - Frame invariance between a raw line and its templates.
+   - Decisions at K−1 and K, and a name after the tick threshold.
+   - Monotone decisions.
+   - A weekly warning that becomes one signature at its K-th id and keeps one case.
+   - Twins that split, with the case never `healed` while either fires.
+   - A fleet that folds at K.
+   - `shadow` changing no template.
+   - Attribution with decisions.
+   - The CPU-cost test and query counts.

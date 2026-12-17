@@ -5487,6 +5487,78 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_leads_state_lower_repo_kind ON leads (state, lower(repo), kind);
         """,
     ),
+    (
+        170,
+        "watcher_runs.recorded_from/recorded_to, watcher_live_spans, watcher_quiet_sightings: what a tick saw (#841)",
+        # #841: confirm-healed measured a case's silence from the deploy to its
+        # own clock, while the signature memory is only as fresh as the last
+        # window a tick recorded: up to an hour behind, and with gaps where a
+        # window was clamped to the look-back or cut at the line cap. A tick
+        # that writes its window's lines now says which time that covers, and
+        # confirm-healed counts only that time as observed. NULL on a tick that
+        # recorded nothing (quiet, clustering off, a failed write) and on every
+        # row older than this migration: no time before it counts as recorded.
+        #
+        # A window with no matching line holds nothing to write, and is only
+        # silence where a service was seen logging in it: watcher_live_spans
+        # keeps, per tick and service, the time Loki saw that service log
+        # (whatever it said). Confirm-healed counts that time only for a case
+        # whose own lines came from that service, so a service that died while
+        # its neighbours went on logging claims nothing.
+        #
+        # A quiet window (fewer matching lines than the stack's minimum) writes
+        # nothing to the memory and is read again, until its lines fall past the
+        # look-back unwritten: watcher_quiet_sightings keeps, per tick, each of
+        # its signatures and when it was last seen, so confirm-healed sees a
+        # case's line that fired there. Kept apart from log_signatures on
+        # purpose: a line counted there is never counted again
+        # (last_seen_at), and the window's change read (new, regressed) is made
+        # from it.
+        #
+        # Both tables carry the run's stack, so the sweep reads one stack's
+        # recent rows by index, and both are pruned past the time a case can
+        # use them (confirm.KEPT_FOR).
+        #
+        # watcher_runs.lines_unrecorded: the tick fetched matching lines it
+        # could not keep (its sightings or its window's write failed). Set
+        # with the row and cleared once they are written, so a failure, or a
+        # crash between the two, leaves it set; a case deployed before such a
+        # run counts no observed time.
+        """
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_from TIMESTAMPTZ;
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_to TIMESTAMPTZ;
+        -- A span is both bounds or neither, and runs forward. Half a span would read as an unbounded range (all
+        -- time recorded), and an inverted one makes range_agg raise, which would leave the stack's cases waiting.
+        ALTER TABLE watcher_runs DROP CONSTRAINT IF EXISTS watcher_runs_recorded_span;
+        ALTER TABLE watcher_runs ADD CONSTRAINT watcher_runs_recorded_span CHECK (
+            (recorded_from IS NULL) = (recorded_to IS NULL) AND (recorded_from IS NULL OR recorded_from < recorded_to)
+        );
+        CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_recorded
+            ON watcher_runs (repo, recorded_to) WHERE recorded_to IS NOT NULL;
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS lines_unrecorded BOOLEAN NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_unrecorded
+            ON watcher_runs (repo, window_end) WHERE lines_unrecorded;
+        CREATE TABLE IF NOT EXISTS watcher_live_spans (
+            run_id     TEXT NOT NULL REFERENCES watcher_runs (id) ON DELETE CASCADE,
+            repo       TEXT NOT NULL,
+            service    TEXT NOT NULL,
+            live_from  TIMESTAMPTZ NOT NULL,
+            live_to    TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (run_id, service),
+            CONSTRAINT watcher_live_spans_forward CHECK (live_from < live_to)
+        );
+        CREATE INDEX IF NOT EXISTS idx_watcher_live_spans_repo_to ON watcher_live_spans (repo, live_to);
+        CREATE TABLE IF NOT EXISTS watcher_quiet_sightings (
+            run_id        TEXT NOT NULL REFERENCES watcher_runs (id) ON DELETE CASCADE,
+            repo          TEXT NOT NULL,
+            signature_id  TEXT NOT NULL,
+            template      TEXT NOT NULL,
+            seen_at       TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (run_id, signature_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_watcher_quiet_sightings_repo_seen ON watcher_quiet_sightings (repo, seen_at);
+        """,
+    ),
 ]
 
 

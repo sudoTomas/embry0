@@ -35,15 +35,17 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import structlog
 
-from embry0.services.healing.confirm import Judgement, Readiness, judge, plan_verification
+from embry0.services.healing.confirm import KEPT_FOR, Judgement, Readiness, judge, plan_verification
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
 from embry0.services.loop_schedule import seconds_until_next_run
+from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES
+from embry0.storage.repositories.watcher_runs import RecordedTime
 
 logger = structlog.get_logger(__name__)
 
@@ -115,6 +117,87 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
 #: Held lines a verdict names by id; the rest are counted (``held_lines``).
 _HELD_IDS_KEPT = 50
 
+#: ``(repo=, since=, until=) -> spans``: the time a stack's watcher wrote to the signature memory (#841).
+#: ``WatcherRunsRepository.recorded_spans``. A reader that answers a plain sequence of spans knows only whole windows.
+RecordedSpans = Callable[..., Awaitable[RecordedTime | Sequence[tuple[datetime, datetime]]]]
+
+
+def recorded_within(spans: Sequence[tuple[datetime, datetime]], since: datetime, until: datetime) -> timedelta:
+    """How much of ``since`` to ``until`` the spans cover, each span counted once however they overlap."""
+    total = timedelta(0)
+    reached = since
+    for start, stop in sorted(spans):
+        start, stop = max(start, reached), min(stop, until)
+        if stop > start:
+            total += stop - start
+            reached = stop
+    return total
+
+
+def _merged(spans: Sequence[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    merged: list[tuple[datetime, datetime]] = []
+    for start, stop in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+        else:
+            merged.append((start, stop))
+    return merged
+
+
+def _intersected(
+    left: Sequence[tuple[datetime, datetime]], right: Sequence[tuple[datetime, datetime]]
+) -> list[tuple[datetime, datetime]]:
+    """The time in both, in one pass over the two merged lists."""
+    a, b = _merged(left), _merged(right)
+    both: list[tuple[datetime, datetime]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        start, stop = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if stop > start:
+            both.append((start, stop))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return both
+
+
+def case_services(rows: Sequence[Any]) -> list[str] | None:
+    """The services a case's lines came from: every one its signature rows name (its own and each it had before a
+    re-key). None when that is not known: no row names one, or a row's list is full, so it may have dropped some."""
+    services: set[str] = set()
+    for row in rows:
+        named = list(getattr(row, "services", None) or ())
+        if len(named) >= MAX_STORED_SERVICES:
+            return None
+        services.update(str(service) for service in named)
+    return sorted(services) or None
+
+
+def observed_spans(recorded: RecordedTime, services: Sequence[str] | None) -> list[tuple[datetime, datetime]]:
+    """The time a case's silence counts over (#841): every window whose lines were recorded and, when the services
+    its lines came from are known, the time of windows with no matching line in which every one of them was seen
+    logging. Another service's logging says nothing about a dead one's silence, so a case whose services are not
+    known counts recorded windows only."""
+    spans = list(recorded.windows)
+    if services:
+        live: list[tuple[datetime, datetime]] | None = None
+        for service in services:
+            own = _merged(recorded.live.get(service, ()))
+            live = own if live is None else _intersected(live, own)
+        spans += live or []
+    return spans
+
+
+def _quiet_sightings_of(
+    sightings: Sequence[Any], templates: Sequence[str], masks: SignatureMasks, *, known: set[str]
+) -> list[Any]:
+    """The quiet windows' sightings that are a case's: under one of its ids, or a line one of its templates fits
+    under today's rules (the memory's own lines are matched the same way, ``_StackLines.held``). Whether one came
+    after the deploy is the caller's to read, as for the memory's rows."""
+    fits = [EarlierTemplate.of(template, masks) for template in templates]
+    return [each for each in sightings if each.signature_id in known or any(fit.holds(each.template) for fit in fits)]
+
 
 def _anchor(case: dict[str, Any]) -> datetime | None:
     """The deploy a case is judged from.
@@ -183,6 +266,7 @@ class ConfirmHealedSweep:
         metrics: Any = None,
         clock: Callable[[], datetime] | None = None,
         signature_masks: Callable[[str], Awaitable[Any]] | None = None,
+        recorded_spans: RecordedSpans | None = None,
     ) -> None:
         self._repo = cases_repo
         self._cases = cases_service
@@ -194,6 +278,11 @@ class ConfirmHealedSweep:
         # (#172). The watcher made the lines' templates with them, so a case's template is matched to them with
         # them too; without a reader (a test) there are none.
         self._signature_masks = signature_masks
+        # #841: ``(repo=, since=, until=) -> spans``, the time each stack's watcher wrote to the signature memory
+        # (``WatcherRunsRepository.recorded_spans``). A case's silence counts only over that time: the memory runs
+        # behind the clock by up to a tick, and has gaps. Without a reader (a test) all the time since the deploy
+        # counts, as before.
+        self._recorded_spans = recorded_spans
         # When a case is judged: the wall clock, or a test's fixed instant, so
         # a window is measured from the same now the test's times are.
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -231,10 +320,11 @@ class ConfirmHealedSweep:
             return tally
 
         stacks = await self._read_stack_lines(cases)
+        recorded = await self._read_recorded(cases)
         for case in cases:
             tally["checked"] += 1
             try:
-                outcome = await self._judge_case(case, stacks)
+                outcome = await self._judge_case(case, stacks, recorded)
             except Exception:
                 # One bad case must not cost the rest of the sweep its pass.
                 logger.warning("confirm_healed_case_failed", case_id=case.get("id"), exc_info=True)
@@ -325,6 +415,34 @@ class ConfirmHealedSweep:
             stacks[repo] = _StackLines(masks, list(lines))
         return stacks
 
+    async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
+        """Each stack's recorded time since the earliest deploy among its cases that carry a signature id, read once.
+
+        A stack whose recorded time cannot be read maps to None, and its cases
+        wait for the next sweep: read as all observed, a case whose window the
+        watcher has not recorded would be judged on time nobody looked at.
+        Empty when there is no reader.
+        """
+        if self._recorded_spans is None:
+            return {}
+        since: dict[str, datetime] = {}
+        for case in cases:
+            anchor = _anchor(case)
+            if case.get("signature_id") and anchor is not None:
+                repo = str(case.get("repo") or "")
+                since[repo] = min(anchor, since.get(repo, anchor))
+        now = self._clock()
+        found: dict[str, RecordedTime | None] = {}
+        for repo, earliest in since.items():
+            try:
+                # Nothing older than KEPT_FOR is kept, or counted: a case deployed before it counts none.
+                read = await self._recorded_spans(repo=repo, since=max(earliest, now - KEPT_FOR), until=now)
+                found[repo] = read if isinstance(read, RecordedTime) else RecordedTime(read)
+            except Exception:
+                logger.warning("confirm_healed_recorded_time_unreadable", repo=repo or None, exc_info=True)
+                found[repo] = None
+        return found
+
     async def _read_masks(self, repo: str) -> SignatureMasks:
         """The stack's own signature masks (#172), compiled, as the watcher reads them: none when it has no row.
 
@@ -341,11 +459,24 @@ class ConfirmHealedSweep:
             logger.warning("confirm_healed_signature_masks_unusable", repo=repo or None, exc_info=True)
             return ()
 
-    async def _judge_case(self, case: dict[str, Any], stacks: dict[str, _StackLines | None]) -> str:
+    async def _judge_case(
+        self,
+        case: dict[str, Any],
+        stacks: dict[str, _StackLines | None],
+        recorded: dict[str, RecordedTime | None] | None = None,
+    ) -> str:
         case_id = str(case["id"])
         deployed_at = _anchor(case)
         if deployed_at is None:
             return "too_early"
+        now = self._clock()
+        observed: timedelta | None = None
+        recorded_time: RecordedTime | None = None
+        if self._recorded_spans is not None and case.get("signature_id"):
+            recorded_time = (recorded or {}).get(str(case.get("repo") or ""))
+            if recorded_time is None:
+                # Its stack's recorded time could not be read this sweep (logged once for the stack).
+                return "too_early"
 
         signature_id = case.get("signature_id")
         repo = case.get("repo")
@@ -367,6 +498,16 @@ class ConfirmHealedSweep:
             # next pass, so wait rather than record a verdict on nothing.
             logger.warning("confirm_healed_signature_unreadable", case_id=case_id, exc_info=True)
             return "too_early"
+        if recorded_time is not None:
+            services = case_services([each for each in (row, *earlier) if each is not None])
+            observed = recorded_within(observed_spans(recorded_time, services), deployed_at, now)
+            if now - deployed_at > KEPT_FOR:
+                # Past the time quiet windows' sightings are kept, one of the case's could be gone: no time counts.
+                observed = timedelta(0)
+            unrecorded = recorded_time.unrecorded_until
+            if unrecorded is not None and unrecorded > deployed_at:
+                # A tick since the deploy fetched lines it could not keep: the case's may be among them, unseen.
+                observed = timedelta(0)
         # Lines its templates fit (the one it has, and each it had before a move), under ids it was never moved to:
         # a case whose template fits two lines stays where it is, and a move to the wrong one of them must not
         # leave the other's sightings unread.
@@ -374,17 +515,31 @@ class ConfirmHealedSweep:
             stack.held(templates, deployed_at, known={str(signature_id), *earlier_ids}) if stack is not None else []
         )
 
+        # #841: a quiet window's lines are never written to the memory; the sightings its ticks kept, under the
+        # case's ids or a line one of its templates fits, count as the memory's would.
+        quiet = (
+            _quiet_sightings_of(
+                recorded_time.sightings,
+                templates,
+                stack.masks if stack is not None else (),
+                known={str(signature_id), *earlier_ids},
+            )
+            if recorded_time is not None
+            else []
+        )
+
         # Any sighting since the deploy, under the case's id, an id it had before a re-key, or a line one of its
         # templates fits, is not healed: whatever the rate, a sighting is never weighed away.
-        everything = [each for each in (row, *earlier, *competing) if each is not None]
+        everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
         prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
         settled = _settled(case, stack.masks if stack is not None else ())
         plan = plan_verification(
             deployed_at=deployed_at,
-            now=self._clock(),
+            now=now,
             prior_rate_per_hour=prior_rate,
+            observed=observed,
         )
         # A case with no signature can never be counted, so waiting out a
         # seven-day window would only delay the same answer. Say so now.
@@ -477,7 +632,8 @@ class ConfirmHealedSweep:
         body = (
             f"**{heading}** — {judgement.summary}\n\n"
             f"Checked {_evidence_minutes(judgement.evidence, 'elapsed_s')} minutes after the deploy"
-            f" ({case.get('deploy_sha') or 'unknown sha'}), against a window of"
+            f" ({case.get('deploy_sha') or 'unknown sha'}), {_evidence_minutes(judgement.evidence, 'observed_s')}"
+            " of them recorded by the watcher, against a window of"
             f" {_evidence_minutes(judgement.evidence, 'window_s')} minutes sized to the signature's"
             f" own prior rate.\n\n"
             + (

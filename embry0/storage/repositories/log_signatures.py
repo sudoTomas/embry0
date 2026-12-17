@@ -29,6 +29,7 @@ from embry0.services.log_signatures import (
     CUT_TOKEN_CHARS,
     WHITESPACE_CHARS,
     LogCluster,
+    storable,
 )
 from embry0.storage.database import DatabasePool
 
@@ -137,8 +138,11 @@ class LogSignaturesRepository:
                 continue
             # The list itself: the pool's JSONB codec encodes it once. A
             # json.dumps here stored a JSON *string* (#382).
-            samples = [str(line) for line in cluster.samples[:MAX_STORED_SAMPLES]]
-            services = cluster.services[:MAX_STORED_SERVICES]
+            # #841: what the database refuses (a NUL in a line) would fail the
+            # write, and the case's line with it; normalize_line already reads
+            # it so in templates.
+            samples = [storable(str(line)) for line in cluster.samples[:MAX_STORED_SAMPLES]]
+            services = [storable(str(service)) for service in cluster.services[:MAX_STORED_SERVICES]]
             await self._db.execute(
                 """
                 INSERT INTO log_signatures (
@@ -169,7 +173,7 @@ class LogSignaturesRepository:
                 """,
                 cluster.signature_id,
                 scope,
-                cluster.template,
+                storable(cluster.template),
                 first_seen,
                 last_seen,
                 cluster.count,  # $6 occurrence_count (BIGINT)

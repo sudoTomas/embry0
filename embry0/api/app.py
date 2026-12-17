@@ -2514,6 +2514,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             commenter=linear_commenter(linear_sync, team_id) if linear_sync is not None and team_id else None,
             metrics=loop_metrics,
             signature_masks=_stack_signature_masks(app),
+            recorded_spans=app.state.watcher_runs_repo.recorded_spans,
         )
         if app.state.confirm_healed.enabled:
             confirm_task = asyncio.create_task(app.state.confirm_healed.start())
