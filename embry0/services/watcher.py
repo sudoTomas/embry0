@@ -71,6 +71,7 @@ from embry0.services.log_signatures import (
     format_cluster_table,
     normalize_line,
     signature_id,
+    storable,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -1879,8 +1880,10 @@ class WatcherService:
         """Dispatch an issue-less analysis job and poll it to a terminal state."""
         # #294: this text is the prompt, and the job row stores it. The items
         # cut to a length were redacted before the cut; this pass covers the
-        # whole of it — the raw excerpt lines above all.
-        task = redact_log_text(task)
+        # whole of it — the raw excerpt lines above all. A character the
+        # database refuses (a NUL in a raw line) would fail the job's insert on
+        # every tick of the window, so it is read as U+FFFD (#841).
+        task = storable(redact_log_text(task))
         trace_id = f"trc-{uuid.uuid4().hex[:12]}"
         # RAV-1140: the context dict is the one job-creation channel that is
         # watcher-writable but not user-spoofable (JobContext is extra="forbid",

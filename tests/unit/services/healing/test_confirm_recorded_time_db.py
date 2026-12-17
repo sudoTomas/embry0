@@ -81,6 +81,11 @@ def _keeps(logql: str) -> Any:
     return keeps
 
 
+def _json(body: Any) -> httpx.Response:
+    """A JSON answer, any lone surrogate escaped as JSON allows (``httpx``'s own encoder refuses one)."""
+    return httpx.Response(200, content=json.dumps(body).encode(), headers={"content-type": "application/json"})
+
+
 class _Loki:
     """A Loki that holds lines and answers the watcher's two questions from them, by time, stream and line filter:
     the window's matching lines (newest first, capped) and the count of lines per service and bucket. ``down``:
@@ -107,7 +112,7 @@ class _Loki:
             keeps, at, width = _keeps(total.group(1)), int(params["time"]), int(total.group(2)) * 10**9
             n = sum(1 for ts, labels, line in self.lines if at - width < ts <= at and keeps(labels, line))
             result = [{"metric": {}, "value": [at / 1e9, str(n)]}] if n else []
-            return httpx.Response(200, json={"status": "success", "data": {"resultType": "vector", "result": result}})
+            return _json({"status": "success", "data": {"resultType": "vector", "result": result}})
         start, end = int(params["start"]), int(params["end"])
         count = _COUNT.fullmatch(params["query"])
         if count is not None:
@@ -125,16 +130,14 @@ class _Loki:
                 }
                 for name, pts in per.items()
             ]
-            return httpx.Response(200, json={"status": "success", "data": {"resultType": "matrix", "result": result}})
+            return _json({"status": "success", "data": {"resultType": "matrix", "result": result}})
         keeps = _keeps(params["query"])
         hits = sorted(((ts, lb, ln) for ts, lb, ln in self.lines if start <= ts < end and keeps(lb, ln)), reverse=True)
         streams: dict[str, dict[str, Any]] = {}
         for ts, labels, line in hits[: int(params["limit"])]:
             key = json.dumps(labels, sort_keys=True)
             streams.setdefault(key, {"stream": labels, "values": []})["values"].append([str(ts), line])
-        return httpx.Response(
-            200, json={"status": "success", "data": {"resultType": "streams", "result": list(streams.values())}}
-        )
+        return _json({"status": "success", "data": {"resultType": "streams", "result": list(streams.values())}})
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
@@ -1439,3 +1442,119 @@ async def test_the_stores_take_text_the_database_refuses_as_u_fffd(db_with_migra
     )
     stored = await db.fetchval("SELECT template FROM watcher_quiet_sightings WHERE run_id = $1", run)
     assert stored == "bad glyph � in name", f"a sighting's template with a NUL byte was not stored: {stored!r}"
+
+
+async def test_a_later_tick_that_kept_its_sightings_does_not_clear_an_earlier_one_s_flag(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The fifth review's f9: run A (an hour after the deploy) could not keep the case's sighting; run B (an hour
+    later) kept another line's. B clears its own flag, never A's, and orders' live time after them counts for
+    nothing."""
+    from embry0.storage.repositories import watcher_runs
+
+    quiet = getattr(watcher_runs, "QuietSighting", None)
+    assert quiet is not None, "a quiet window's sightings have nowhere to be kept"
+    db = db_with_migrations
+    await _flag_kept(db)
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    runs = WatcherRunsRepository(db)
+    real = runs._insert_many
+    refuse = {"sightings": True}
+
+    async def insert_many(statement: str, rows: list[tuple[Any, ...]]) -> None:
+        if refuse["sightings"] and "watcher_quiet_sightings" in statement:
+            raise RuntimeError("refused")
+        await real(statement, rows)
+
+    runs._insert_many = insert_many  # type: ignore[method-assign]
+    case_line = normalize_line(LINE)
+    await runs.create(
+        window_start=deploy - timedelta(minutes=5),
+        window_end=deploy + HOUR,
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet(signature_id(case_line), case_line, deploy + timedelta(minutes=10))],
+    )
+    refuse["sightings"] = False
+    billing = normalize_line("ERROR c.e.billing.InvoiceRetry : retry budget exhausted")
+    await runs.create(
+        window_start=deploy - timedelta(minutes=5),
+        window_end=deploy + 2 * HOUR,
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet(signature_id(billing), billing, deploy + timedelta(minutes=70))],
+    )
+    at = deploy + 2 * HOUR
+    while at < deploy + timedelta(hours=9):
+        await runs.create(
+            window_start=at,
+            window_end=at + HOUR,
+            action="skipped_quiet",
+            repo=REPO,
+            live_spans={"orders": (at, at + HOUR)},
+        )
+        at += HOUR
+    flags = [
+        r["lines_unrecorded"] for r in await db.fetch("SELECT lines_unrecorded FROM watcher_runs ORDER BY window_end")
+    ]
+    await _sweep(db, deploy + timedelta(hours=9)).run_once()
+    assert await _verdicts(db, case_id) == [], f"a later tick cleared an earlier tick's flag: {flags}"
+
+
+@pytest.mark.parametrize("service", ["ord\x00ers", "ord\ud800ers"], ids=["nul", "lone-surrogate"])
+async def test_a_service_name_the_database_refuses_still_claims_its_live_time(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, service: str
+) -> None:
+    """The fifth review's f7d: the fix worked, and the case's service label holds a character the database refuses.
+    The memory keeps the service, and the live time its name, both read as U+FFFD: they meet, and the case heals."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy, services=(service,))
+    loki = _Loki()
+    at = deploy - HOUR
+    while at < deploy + timedelta(hours=9):
+        loki.log(at, service=service)
+        at += timedelta(minutes=2)
+    verdicts = await _hourly(
+        db, _reading(db, loki, watcher_min_log_lines=5), _clock(monkeypatch, deploy), deploy, case_id
+    )
+    live = {ascii(name): len(spans) for name, spans in (await _live(db)).items()}
+    assert verdicts == ["healed"], (
+        f"a service named {ascii(service)} claimed no live time it could use: {verdicts}, {live}"
+    )
+
+
+async def test_a_nul_byte_in_an_analysed_window_does_not_stop_its_analysis(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fifth review's x1 and x2: a window full enough to analyse holds a line with a NUL byte. The analysis
+    job's task carries the window's lines, and the jobs table refuses NUL: every tick of the window errored, and it
+    was never analysed. The task is stored with it read as U+FFFD."""
+    from embry0.storage.repositories.jobs import JobsRepository
+
+    db = db_with_migrations
+    start = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    loki = _Loki()
+    for k in range(5):
+        line = BAD_GLYPH if k == 0 else f"ERROR c.e.billing.Pdf : retry {k}"
+        loki.log(start + timedelta(minutes=10 + k), line, service="billing")
+    svc, _, jobs = build_watcher(
+        db, repo=REPO, deliverables=[QUIET] * 5, watcher_logql=ERRORS, watcher_min_log_lines=5, max_open=50
+    )
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = loki.client()
+    scripted = jobs.create
+    tasks: list[str] = []
+
+    async def create(**kwargs: Any) -> str:
+        tasks.append(kwargs["task"])
+        await JobsRepository(db).create(repo=None, task=kwargs["task"], context={"type": "none"})
+        return await scripted(**kwargs)
+
+    jobs.create = create  # type: ignore[method-assign]
+    clock = _clock(monkeypatch, start + timedelta(minutes=55))
+    out = await svc.run_once()
+    assert out["action"] == "no_issue", f"the window's analysis did not run: {out['action']} {ascii(out.get('detail'))}"
+    assert tasks and "bad glyph � in name" in tasks[0], "the analysis read another task than the window's"
+    del clock

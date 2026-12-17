@@ -670,9 +670,13 @@ def test_a_template_holds_nothing_the_database_refuses(line: str, stored: str) -
 
     storable = getattr(log_signatures, "storable", None)
     assert storable is not None, "nothing reads what the database refuses out of a line before it is stored"
-    assert storable(line) == stored
-    assert "\x00" not in log_signatures.normalize_line(f"ERROR {line}"), "a template kept a NUL byte"
-    stored.encode("utf-8")
+    # Compared as ascii(): a lone surrogate in a failing assertion's report crashes an xdist worker, which pytest
+    # then reports without the test's message.
+    assert ascii(storable(line)) == ascii(stored), f"{ascii(line)} was stored as {ascii(storable(line))}"
+    template = log_signatures.normalize_line(f"ERROR {line}")
+    assert not any(c == "\x00" or "\ud800" <= c <= "\udfff" for c in template), (
+        f"a template kept what the database refuses: {ascii(template)}"
+    )
 
 
 @pytest.mark.asyncio
