@@ -995,7 +995,7 @@ async def test_a_run_past_its_deadline_is_stopped_never_given_back_by_a_refused_
 
 
 async def _start_failing_after_the_supersede(
-    db: DatabasePool, *, give_back_fails: bool, lookup_fails: bool = False
+    db: DatabasePool, *, give_back_fails: bool, lookup_fails: bool = False, lookup_raises: Exception | None = None
 ) -> tuple[VerificationRunEngine, FakeBackend, Any, Any, asyncio.Task[Any], asyncio.Event]:
     """Job A's run is live, its waiter polling; job B's start then fails inside embry0 after B superseded A and wrote
     its row, before B's backend is asked (recording B's request fails). With ``give_back_fails`` the database
@@ -1036,7 +1036,13 @@ async def _start_failing_after_the_supersede(
     real_lookup = engine.repo.stopping_for
     if lookup_fails:
         engine.repo.stopping_for = give_back  # type: ignore[method-assign]
-    with pytest.raises(ConnectionError):
+    if lookup_raises is not None:
+
+        async def lookup(run_id: str) -> Any:
+            raise lookup_raises
+
+        engine.repo.stopping_for = lookup  # type: ignore[method-assign]
+    with pytest.raises((ConnectionError, type(lookup_raises) if lookup_raises else ConnectionError)):
         await engine.run(b, round=0, attempt=1)
     engine.repo.note, engine.repo.end_unstarted = real_note, real_give_back  # type: ignore[method-assign]
     engine.repo.stopping_for = real_lookup  # type: ignore[method-assign]
@@ -1560,6 +1566,63 @@ async def test_settle_waits_for_what_a_cancelled_start_does_after_it(db_with_mig
     row = await engine.repo.get(a.run_id)
     assert not settled_early, "settle returned while the cancelled start's background work was still running"
     assert row is not None and row["status"] == "superseded" and a.run_id in backend.cancelled, row and row["status"]
+
+
+async def test_a_failed_start_s_lookup_too_deep_to_read_acts_on_no_guess(db_with_migrations: DatabasePool) -> None:
+    """A start fails after its supersede, and the look-up of what it asked to stop finds a value too deep to read
+    (#527): that goes up as it is, and the run the start knew it asked to stop is neither given back nor stopped on
+    a guess."""
+    engine, backend, a, _b, a_task, _released = await _start_failing_after_the_supersede(
+        db_with_migrations, give_back_fails=False, lookup_raises=StoredValueTooDeep("report")
+    )
+    row = await engine.repo.get(a.run_id)
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert row is not None and row["status"] == "stopping" and a.run_id not in engine._stops, (
+        f"a look-up that could not be read was acted on: A's row is {row and row['status']}"
+    )
+    assert backend.cancelled == []
+
+
+async def test_a_cancelled_start_s_lookup_too_deep_to_read_acts_on_no_guess(db_with_migrations: DatabasePool) -> None:
+    """A start is cancelled in flight, and the look-up of what it asked to stop finds a value too deep to read
+    (#527): its background work ends with that error, giving back and stopping nothing."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    _hold, asked = _held_refusals(backend, b)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+
+    async def too_deep(run_id: str) -> Any:
+        raise StoredValueTooDeep("report")
+
+    engine.repo.stopping_for = too_deep  # type: ignore[method-assign]
+    background: list[asyncio.Task[None]] = []
+    real_track = engine._track
+
+    def track(coroutine: Any) -> asyncio.Task[None]:
+        background.append(real_track(coroutine))
+        return background[-1]
+
+    engine._track = track  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.wait_for(engine.settle(), 10)
+    errors = [t.exception() for t in background if t.done() and not t.cancelled()]
+    row = await engine.repo.get(a.run_id)
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert any(isinstance(e, StoredValueTooDeep) for e in errors), f"the error was swallowed: {errors}"
+    assert row is not None and row["status"] == "stopping" and backend.cancelled == [], row and row["status"]
 
 
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(

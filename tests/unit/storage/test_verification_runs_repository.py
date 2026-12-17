@@ -135,3 +135,20 @@ async def test_a_refused_start_never_gives_back_a_run_past_its_deadline(db_with_
     )
     assert restored == [timely], f"a run past its deadline was given back: {restored}"
     assert (await repo.get(late) or {}).get("status") == "stopping", "it stays stopping, for the caller to stop"
+
+
+async def test_the_runs_a_start_asked_to_stop_are_its_own_only(db_with_migrations: DatabasePool) -> None:
+    """``stopping_for``: the runs stopping because this run superseded them, never those another start superseded,
+    nor a run of its that has ended."""
+    repo = VerificationRunsRepository(db_with_migrations)
+    stop = {"status": "superseded", "reason": None, "detail": ""}
+    mine = await _run(db_with_migrations, job_id="job-A", branch="feature")
+    await repo.note(mine, {"superseded_by": "vr_mine"})
+    assert await repo.stopping(mine, stop)
+    other = await _run(db_with_migrations, job_id="job-C", branch="other")
+    await repo.note(other, {"superseded_by": "vr_other"})
+    assert await repo.stopping(other, stop)
+    ended = await _run(db_with_migrations, job_id="job-D", branch="third")
+    await repo.note(ended, {"superseded_by": "vr_mine"})
+    assert await repo.finish(ended, status="superseded", finished_at=NOW)
+    assert [r["id"] for r in await repo.stopping_for("vr_mine")] == [mine]
