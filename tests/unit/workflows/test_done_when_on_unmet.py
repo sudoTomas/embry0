@@ -221,7 +221,7 @@ def test_a_report_handed_on_is_marked_on_the_job_row_too() -> None:
 
     from embry0.workflows.issue_to_pr.nodes._done_when import check_done_when
 
-    jobs = MagicMock(update=AsyncMock())
+    jobs = MagicMock(get=AsyncMock(return_value={"done_when": LIST}), replace_done_when=AsyncMock(return_value=True))
     plan = {"route_plan": _plan("developer", "qa", "reviewer"), "route_cursor": 0}
     asyncio.run(
         check_done_when(
@@ -232,7 +232,7 @@ def test_a_report_handed_on_is_marked_on_the_job_row_too() -> None:
             writer=lambda _e: None,
         )
     )
-    stored = jobs.update.await_args.kwargs["done_when"]
+    stored = jobs.replace_done_when.await_args.args[1]
     assert stored["report"].get("on_unmet") == "review", f"a resumed job's pull request reads the row: {stored}"
 
 

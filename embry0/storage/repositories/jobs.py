@@ -329,6 +329,18 @@ class JobsRepository:
             return None
         return dict(row)
 
+    async def replace_done_when(self, job_id: str, done_when: Mapping[str, Any] | None, *, expected: Any) -> bool:
+        """Write the job's done-when list only while its row still holds ``expected``, the value the writer read
+        and decided on: a compare-and-swap, so a person's edit made since is never overwritten (#830). True when
+        written; False when the row holds another list now, or there is no such job."""
+        written = await self._db.fetchval(
+            "UPDATE jobs SET done_when = $2 WHERE job_id = $1 AND done_when IS NOT DISTINCT FROM $3 RETURNING job_id",
+            job_id,
+            done_when,
+            expected,
+        )
+        return written is not None
+
     async def get_for_display(self, job_id: str) -> dict[str, Any] | None:
         """:meth:`get`, for a read that only shows the job (its detail) after :meth:`get` raised
         ``StoredValueTooDeep``: a JSONB value too deep to read (#527) is a stand-in, served as a document too

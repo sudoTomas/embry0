@@ -26,9 +26,13 @@ The list is one JSON object, on ``jobs.done_when`` (migration 120) and on
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
+
+import structlog
+
+logger = structlog.get_logger(__name__)
 
 #: The most items a list keeps; triage is asked for 2-5.
 MAX_ITEMS = 6
@@ -348,6 +352,146 @@ def check_report(done_when: Any, output: str, *, now: datetime | None = None) ->
         "reported": isinstance(raw, list),
         "checked_at": (now or datetime.now(UTC)).isoformat(),
     }
+
+
+#: What a run's report says, once applied to the stored list, of an item the run did not work to: one a person added
+#: or reworded on the job page while the run ran (:func:`apply_report`).
+NOT_CHECKED_EVIDENCE = "not checked: the list changed while this run ran"
+
+
+def _wording(item: Mapping[str, Any]) -> tuple[str, str]:
+    return str(item.get("done") or ""), str(item.get("shown_by") or "")
+
+
+#: The keys of a report that list item ids besides ``unmet``, re-keyed by :func:`apply_report` like its entries.
+#: ``pending_verification``: the items a verification run is to decide (spec 2026-12-10, section 9.3).
+ID_LIST_REPORT_KEYS: tuple[str, ...] = ("pending_verification",)
+
+
+def apply_report(stored: Any, worked_to: Any, report: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A run's ``report`` on ``worked_to``, the list it read when it started, applied to ``stored``, the job's list as
+    it is stored when the run ends (#830).
+
+    A person may replace the list on the job page while a run works
+    (``PUT /jobs/{id}/done-when``), and a run that wrote back its own copy
+    with its report undid that edit. Here the stored list is kept, and each
+    of its items takes the run's entry for the item the run worked to with
+    the same words, its condition and how it is shown, re-keyed to the
+    stored item's id: an edit numbers its items again by position, so after
+    an item is removed or the list is reordered the same condition sits
+    under another id, and an id alone may name another condition. An item
+    with no such counterpart, one the edit added or reworded, is unmet with
+    :data:`NOT_CHECKED_EVIDENCE`, so the next coding run works to it. An item
+    the edit removed is dropped with its entry.
+
+    The words are compared exactly as stored. Case and punctuation count, so
+    an item recased or repunctuated reads not checked, the safe direction;
+    whitespace does not need to, since a list is stored with its whitespace
+    collapsed (:func:`parse_done_when`). Two items with the same words take
+    the run's entries in the order they stand, deliberately even when the run
+    reported one of them met and the other not: deleting either keeps the
+    first entry. Whether an item stays unmet is read from the run's own entry
+    for it, under the id the run used.
+
+    Every other key of the report is the run's, but a list of item ids in it
+    (``pending_verification``, the items a verification run is to decide) is
+    re-keyed the same way and keeps only the items the run worked to: an id
+    a new condition took over must not inherit a verdict meant for the old
+    one. With no stored list, ``worked_to``'s.
+    """
+    listed = as_list(stored) or as_list(worked_to)
+    if listed is None:
+        return None
+    raw_entries = report.get("items")
+    said = {
+        str(e.get("id")): dict(e)
+        for e in (raw_entries if isinstance(raw_entries, list) else [])
+        if isinstance(e, Mapping)
+    }
+    # The ids the run reported on, by the words of the item each named, in the order the run's list held them.
+    by_words: dict[tuple[str, str], list[str]] = {}
+    for item in items_of(worked_to):
+        if str(item["id"]) in said:
+            by_words.setdefault(_wording(item), []).append(str(item["id"]))
+    run_unmet = {str(u) for u in report.get("unmet") or ()}
+    entries: list[dict[str, Any]] = []
+    unmet: list[str] = []
+    rekeyed: dict[str, str] = {}
+    for item in items_of(listed):
+        ran = by_words.get(_wording(item)) or []
+        if ran:
+            ran_id = ran.pop(0)
+            rekeyed[ran_id] = item["id"]
+            entries.append({**said[ran_id], "id": item["id"]})
+            if ran_id in run_unmet:
+                unmet.append(item["id"])
+        else:
+            entries.append({"id": item["id"], "met": False, "evidence": NOT_CHECKED_EVIDENCE})
+            unmet.append(item["id"])
+    applied: dict[str, Any] = {**report, "items": entries, "unmet": unmet}
+    for key in ID_LIST_REPORT_KEYS:
+        if isinstance(report.get(key), list):
+            applied[key] = [rekeyed[str(i)] for i in report[key] if str(i) in rekeyed]
+    return {**listed, "report": applied}
+
+
+#: How many times :func:`rewrite_stored` reads the list again after another writer changed it under it.
+REWRITE_ATTEMPTS = 3
+
+
+async def rewrite_stored(
+    jobs_repo: Any,
+    job_id: str,
+    fallback: Any,
+    change: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """``change`` applied to the job's list as it is stored now, written back over that same value only (#830).
+
+    The shared step of every node that writes a run's verdict onto the job's
+    list: it reads the row again, hands its list to ``change`` (with no list
+    on the row, ``fallback``, the job's own copy), and writes the result with
+    a compare-and-swap on the value it read
+    (``JobsRepository.replace_done_when``). A person's edit that lands in
+    between makes it read and decide again, at most
+    :data:`REWRITE_ATTEMPTS` times; after that it writes nothing, so the
+    stored list is never one older than the row. Returns the decided list,
+    which the job goes on with.
+
+    A row too deep to read raises (#527): its list may be anything. Any other
+    failure to read or write keeps the decision on the job's state only,
+    logged, as the list never blocks a run.
+    """
+    from embry0.storage.database import StoredValueTooDeep, read_jsonb_text
+
+    if jobs_repo is None or not job_id:
+        return change(as_list(fallback))
+    decided: dict[str, Any] | None = None
+    for _ in range(REWRITE_ATTEMPTS):
+        try:
+            row = await jobs_repo.get(job_id)
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - the state's copy serves
+            logger.warning("done_when_list_read_failed", job_id=job_id, exc_info=True)
+            return change(as_list(fallback))
+        held = row.get("done_when") if isinstance(row, Mapping) else None
+        if isinstance(held, str):
+            try:
+                held = read_jsonb_text(held)  # what the row holds, compared as the codec reads it (#597)
+            except ValueError:
+                held = None
+        stored = as_list(held)
+        decided = change(stored if stored is not None else as_list(fallback))
+        if decided is None or decided == stored:
+            return decided
+        try:
+            if await jobs_repo.replace_done_when(job_id, decided, expected=held):
+                return decided
+        except Exception:  # noqa: BLE001 - the state's copy still drives the job
+            logger.warning("done_when_list_write_failed", job_id=job_id, exc_info=True)
+            return decided
+    logger.warning("done_when_list_write_conflict", job_id=job_id, attempts=REWRITE_ATTEMPTS)
+    return decided
 
 
 def unmet_items(done_when: Any, report: Any) -> list[dict[str, Any]]:
