@@ -1104,6 +1104,9 @@ class ContextAuditLoop:
         # Each repository whose files differ from those its newest audit read: that audit, and when the schedule
         # first saw the difference. Such a change is due by then plus days, edits paused or not.
         self._pending: dict[str, tuple[tuple[str | None, datetime], datetime]] = {}
+        # The repositories this process has surveyed with an interval: a change pending at the first such survey
+        # may be pending from before a restart, so its cap cannot count from that read alone.
+        self._surveyed: set[str] = set()
         # What was last logged about each owner skipped, and about each
         # repository of an owner its last read could not read, so a standing
         # problem is one log line, not one per tick.
@@ -1376,7 +1379,7 @@ class ContextAuditLoop:
             repo_days = settings.days(org, repo)
             retry_hours = settings.failure_retry_hours(org, repo)
             settle_minutes = settings.settle_minutes(org, repo)
-            pending_since = self._pending_since(repo, attempt, context, now)
+            pending_since = self._pending_since(repo, attempt, context, now, days=repo_days)
             reason = due_reason(
                 attempt,
                 context,
@@ -1417,24 +1420,38 @@ class ContextAuditLoop:
             deferred=tuple(deferred),
         )
 
-    def _pending_since(self, repo: str, newest: Attempt | None, context: RepoContext, now: datetime) -> datetime | None:
+    def _pending_since(
+        self, repo: str, newest: Attempt | None, context: RepoContext, now: datetime, *, days: int | None
+    ) -> datetime | None:
         """When the schedule first saw ``repo``'s files differ from those its newest audit read; None while they do
         not.
 
         Kept in the process for that audit, like the settle time: the time
         of the change it first saw so (its ``unchanged_since``), never later
-        than ``now``. After a restart the first read after it sets it again,
-        so a change pending across a restart may wait up to one more
-        interval for its cap.
+        than ``now``. Files back as the audit read them clear it, and the
+        next change starts it again.
+
+        The process's first survey of a repository with an interval (after a
+        restart, or once the schedule is turned on) cannot tell how long its
+        change was pending before, so it counts from the earlier of the
+        change and the newest audit's interval end (``days`` after it
+        finished, or started when it did not finish its work). However often
+        the orchestrator restarts, no change then waits more than two
+        intervals for its cap. Inside one process the change's own time
+        counts, so a burst after a quiet period longer than ``days`` still
+        settles first.
         """
+        first = days is not None and repo not in self._surveyed
+        if days is not None:
+            self._surveyed.add(repo)
         if newest is None or newest.fingerprint is None or newest.fingerprint == context.fingerprint:
             self._pending.pop(repo, None)
             return None
         audit = (newest.fingerprint, newest.started_at)
         held = self._pending.get(repo)
-        if held is not None and held[0] == audit:
-            return held[1]
-        since = min(context.unchanged_since or now, now)
+        since = held[1] if held is not None and held[0] == audit else min(context.unchanged_since or now, now)
+        if first and days is not None:
+            since = min(since, (newest.finished_at or newest.started_at) + timedelta(days=days))
         self._pending[repo] = (audit, since)
         return since
 
