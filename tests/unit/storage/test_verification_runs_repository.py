@@ -117,3 +117,21 @@ async def test_a_refused_start_gives_back_each_branch_nobody_took_and_ends_itsel
     assert restored == [free], restored
     rows = {r: (await repo.get(r) or {}).get("status") for r in (taken, free, holder, refused)}
     assert rows == {taken: "stopping", free: "queued", holder: "queued", refused: "error"}, rows
+
+
+async def test_a_refused_start_never_gives_back_a_run_past_its_deadline(db_with_migrations: DatabasePool) -> None:
+    """A run past its deadline when the start that asked it to stop is refused stays stopping, for the caller to
+    stop: its waiter has returned at its deadline, so a run given back would be live with nobody waiting on it."""
+    repo = VerificationRunsRepository(db_with_migrations)
+    stop = {"status": "superseded", "reason": None, "detail": ""}
+    late = await _run(db_with_migrations, job_id="job-A", branch="late", deadline=NOW - timedelta(seconds=1))
+    await repo.dispatched(late, external_id="ext-a", external_url="")
+    assert await repo.stopping(late, stop)
+    timely = await _run(db_with_migrations, job_id="job-A2", branch="timely", deadline=NOW + timedelta(minutes=5))
+    assert await repo.stopping(timely, stop)
+    refused = await _run(db_with_migrations, job_id="job-B", branch="elsewhere")
+    restored = await repo.end_unstarted(
+        refused, reason="backend_down", finished_at=NOW, report={}, restore=[late, timely]
+    )
+    assert restored == [timely], f"a run past its deadline was given back: {restored}"
+    assert (await repo.get(late) or {}).get("status") == "stopping", "it stays stopping, for the caller to stop"

@@ -20,6 +20,7 @@ from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, Verifi
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 from embry0.workflows.verification_runs.backend import (
+    ACTIVE_STATUSES,
     Exited,
     NoVerdict,
     OutFile,
@@ -946,6 +947,50 @@ async def test_a_queue_timeout_during_a_refused_start_stops_the_run_after_all(db
     )
     assert (a_verdict.status, a_verdict.reason) == ("error", "queue_timeout"), a_verdict
     assert backend.cancelled == [a.run_id], f"A is stopped once, by its own waiter: {backend.cancelled}"
+
+
+async def test_a_run_past_its_deadline_is_stopped_never_given_back_by_a_refused_start(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job A's poll is out when job B's run supersedes A, and answers just past A's deadline while B's start is in
+    flight. A's waiter returns at A's deadline; B's start is then refused. A is stopped, not given back: a run given
+    back past its deadline would be live with nobody waiting on it."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 5000), Exited(0), run_id=a.run_id)
+    hold = asyncio.Event()
+    b_asked, _b_answered = await _refused_while(engine, backend, b, hold)
+    a_polling = asyncio.Event()
+    real_poll = backend.poll
+
+    async def poll(request: Any, handle: Any) -> Any:
+        if request.run_id == a.run_id and not b_asked.is_set():
+            a_polling.set()
+            await b_asked.wait()
+            row = await engine.repo.get(a.run_id)
+            clock.at = row["deadline_at"] + timedelta(seconds=1)  # this poll answers just past A's deadline
+        return await real_poll(request, handle)
+
+    backend.poll = poll  # type: ignore[method-assign]
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await a_polling.wait()
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await b_asked.wait()
+    a_verdict = await asyncio.wait_for(a_task, 10)  # A's waiter returns at its deadline, B's start still in flight
+    hold.set()
+    await b_task
+    await engine.settle()
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] not in (*ACTIVE_STATUSES, "stopping"), (
+        f"A's waiter returned {a_verdict.status!r}; B's refused start then gave A back: A's row is "
+        f"{row and row['status']}, past its deadline, with nobody waiting on it or stopping it"
+    )
+    assert a.run_id in backend.cancelled, "A is stopped at its backend"
 
 
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(

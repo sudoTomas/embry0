@@ -42,7 +42,7 @@ _RESUME = """
     UPDATE verification_runs SET
         status = report -> 'stopping' ->> 'was',
         report = report - 'stopping' - 'superseded_by' - 'superseded_on'
-    WHERE id = $1 AND status = 'stopping' AND report -> 'stopping' ->> 'was' = ANY($2::text[])
+    WHERE id = $1 AND status = 'stopping' AND report -> 'stopping' ->> 'was' = ANY($2::text[]) AND deadline_at > $3
 """
 
 _COLUMNS = (
@@ -202,8 +202,9 @@ class VerificationRunsRepository:
     ) -> list[str]:
         """End a run whose start its backend refused (``error``, ``reason``) and give the branch back to the runs it
         asked to stop (``restore``), in one transaction, so no reader sees those runs stopping for a newer run that
-        already ended. The ids restored; a run another writer ended meanwhile, or one whose branch another run took,
-        is left stopping."""
+        already ended. The ids restored; a run another writer ended meanwhile, one whose branch another run took, or
+        one past its deadline at ``finished_at`` (its waiter has returned, so nobody would wait on it), is left
+        stopping, for the caller to stop."""
         restored: list[str] = []
         async with self._db.transaction() as conn:
             await conn.execute(
@@ -224,7 +225,7 @@ class VerificationRunsRepository:
                     # one stays stopping, and the transaction goes on. Caught outside the savepoint's block, so the
                     # savepoint is rolled back, not released in an aborted transaction.
                     async with conn.transaction():
-                        result = await conn.execute(_RESUME, old_id, list(ACTIVE))
+                        result = await conn.execute(_RESUME, old_id, list(ACTIVE), finished_at)
                 except asyncpg.UniqueViolationError:
                     continue
                 if result.endswith(" 1"):

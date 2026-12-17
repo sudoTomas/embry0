@@ -332,7 +332,8 @@ class VerificationRunEngine:
             if isinstance(started, NoVerdict):
                 # A start the backend refused (or that raised) ran nothing: it supersedes nothing either. Its row
                 # ends and the runs it asked to stop are the branch's active runs again, in one transaction, their
-                # stops never started; one another run took the branch from meanwhile is stopped after all.
+                # stops never started; one another run took the branch from meanwhile, or one past its deadline (its
+                # waiter has returned), is stopped after all.
                 return await self._give_back(request, row, started, superseded, known)
             for old_request, old_row in superseded:
                 self._spawn_stop(old_request, old_row)
