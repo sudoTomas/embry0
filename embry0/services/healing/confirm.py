@@ -56,11 +56,13 @@ MAX_WINDOW = timedelta(days=7)
 #: One per day over MAX_WINDOW is 7 occurrences — already marginal.
 MIN_JUDGEABLE_RATE_PER_HOUR = EXPECTED_OCCURRENCES / MAX_WINDOW.total_seconds() * 3600.0
 
-#: Sightings closer together than this are one episode of the fault (#838): the
-#: watcher's default tick, the finest it tells one look from the next. A burst,
-#: a retry loop or a stack trace's lines say once that the fault happened, not
-#: how often, so a rate counts at most one episode per hour of a line's history
-#: (and per tick that recorded it).
+#: How much of a line's history one episode of the fault may take (#838): the
+#: watcher's default tick. A burst, a retry loop or a stack trace's lines say
+#: once that the fault happened, not how often, so a rate counts at most one
+#: episode per hour of a line's whole history (and per tick that recorded it).
+#: The cap is over the history, not each burst: ticks shorter than an hour can
+#: count one burst as several episodes. The rate's cap at once per the line's
+#: longest silence keeps those from shortening its window.
 EPISODE = timedelta(hours=1)
 
 #: How long after its deploy a case waits for the watcher to have recorded its
@@ -83,7 +85,7 @@ class Readiness(StrEnum):
 
     READY = "ready"  # the window has elapsed; judge it
     TOO_EARLY = "too_early"  # come back later
-    UNJUDGEABLE = "unjudgeable"  # too rare to ever settle
+    UNJUDGEABLE = "unjudgeable"  # too rare to settle, and the longest window has passed watching for a sighting
     UNOBSERVED = "unobserved"  # the watcher did not record the window in time (#841)
 
 
@@ -138,6 +140,21 @@ def plan_verification(
     window = observation_window(prior_rate_per_hour)
 
     if prior_rate_per_hour is not None and 0 < prior_rate_per_hour < MIN_JUDGEABLE_RATE_PER_HOUR:
+        if elapsed < MAX_WINDOW:
+            # #838: too rare for silence to say anything, but a sighting still does. The case waits the longest
+            # window, watching for one (not_healed), and is inconclusive only once it has passed silent: decided at
+            # the first sweep, a recurrence a day later could never reopen it.
+            return VerificationPlan(
+                Readiness.TOO_EARLY,
+                window,
+                elapsed,
+                prior_rate_per_hour,
+                (
+                    f"signature ran at {prior_rate_per_hour:.4f}/h before the fix, too rare for its silence to "
+                    f"say anything; watching for a sighting for {MAX_WINDOW.days} days, {_hms(elapsed)} so far"
+                ),
+                seen_for,
+            )
         return VerificationPlan(
             Readiness.UNJUDGEABLE,
             window,

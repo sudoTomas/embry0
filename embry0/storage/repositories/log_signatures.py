@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import structlog
@@ -58,6 +58,9 @@ class SignatureRow:
     last_window_count: int
     services: list[str]
     sample_lines: list[str]
+    #: The longest the line went unseen between two ticks that recorded it (#838); None on a row older than the
+    #: column, until its next recording.
+    longest_silence: timedelta | None = None
 
     @property
     def span_seconds(self) -> float:
@@ -147,15 +150,23 @@ class LogSignaturesRepository:
                 """
                 INSERT INTO log_signatures (
                     signature_id, repo, template, first_seen_at, last_seen_at,
-                    occurrence_count, ticks_seen, last_window_count, services, sample_lines
+                    occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence
                 )
                 -- $6 and $7 are both the cluster's count, passed twice on
                 -- purpose: reusing one placeholder for a BIGINT column and an
                 -- INTEGER column makes asyncpg refuse to prepare the statement
                 -- ("inconsistent types deduced for parameter $6").
-                VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb)
+                VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb, INTERVAL '0')
                 ON CONFLICT (signature_id, repo) DO UPDATE SET
                     template          = EXCLUDED.template,
+                    -- #838: the silence between the line's last recording and
+                    -- this one, kept if the longest; computed before
+                    -- last_seen_at moves on (every SET reads the old row).
+                    longest_silence   = GREATEST(
+                        log_signatures.longest_silence,
+                        EXCLUDED.first_seen_at - log_signatures.last_seen_at,
+                        INTERVAL '0'
+                    ),
                     first_seen_at     = LEAST(log_signatures.first_seen_at, EXCLUDED.first_seen_at),
                     last_seen_at      = GREATEST(log_signatures.last_seen_at, EXCLUDED.last_seen_at),
                     occurrence_count  = log_signatures.occurrence_count + EXCLUDED.occurrence_count,
@@ -373,4 +384,5 @@ def _row(row: Any) -> SignatureRow:
         last_window_count=int(row["last_window_count"]),
         services=list(row["services"] or []),
         sample_lines=[str(s) for s in samples],
+        longest_silence=row.get("longest_silence"),
     )

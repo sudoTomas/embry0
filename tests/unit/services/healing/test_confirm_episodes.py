@@ -25,18 +25,23 @@ DEPLOY = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 HOUR = timedelta(hours=1)
 
 
-def _row(*, lines: int, ticks: int, first: timedelta, last: timedelta) -> Any:
-    """A signature row seen ``first`` to ``last`` before the deploy."""
-    return SimpleNamespace(
+def _row(*, lines: int, ticks: int, first: timedelta, last: timedelta, silence: timedelta | None = None) -> Any:
+    """A signature row seen ``first`` to ``last`` before the deploy; ``silence``, its longest silence between two
+    recordings, where the row keeps one (a row older than the column has none)."""
+    row = SimpleNamespace(
         first_seen_at=DEPLOY - first, last_seen_at=DEPLOY - last, occurrence_count=lines, ticks_seen=ticks
     )
+    if silence is not None:
+        row.longest_silence = silence
+    return row
 
 
 def _rate(row: Any, earlier: list[Any] | None = None, *, rekeyed: bool = False) -> Any:
     found = confirm_sweep._prior_rate(row, earlier or [], rekeyed=rekeyed, deployed_at=DEPLOY)
-    assert hasattr(found, "per_hour"), (
-        "the rate is a bare number: it cannot say how many episodes it counted or which bound set it"
-    )
+    if not hasattr(found, "per_hour"):
+        # A bare number (main's): read as a rate that says nothing of episodes or bounds, so each test fails on its
+        # own assertion there.
+        return SimpleNamespace(per_hour=found, episodes=None, basis=None, line_rate_per_hour=None)
     return found
 
 
@@ -85,7 +90,9 @@ def test_one_episode_long_before_the_fix_is_too_rare_to_judge() -> None:
 def test_episodes_are_counted_once_per_tick_not_per_line() -> None:
     """Steady at 500 an hour over two days of hourly ticks: 48 episodes, not 24,000 lines."""
     rate = _rate(_row(lines=24_000, ticks=48, first=48 * HOUR, last=timedelta(minutes=1)))
-    assert rate.episodes == 48 and rate.basis == "episodes", rate
+    assert rate.episodes == 48 and rate.basis == "episodes", (
+        f"two days of hourly ticks counted {rate.episodes} episodes ({rate.basis})"
+    )
     assert abs(rate.per_hour - 48 / 48.0) < 0.01, f"two days of hourly ticks read as {rate.per_hour}/h"
     assert rate.line_rate_per_hour and rate.line_rate_per_hour > 400, "the rate from lines is kept for the evidence"
 
@@ -110,14 +117,77 @@ def test_the_rate_is_never_faster_than_once_per_the_silence_before_the_fix() -> 
     assert recent.basis == "silence_before_fix" and abs(recent.per_hour - 1 / 8) < 1e-9, recent
 
 
+def test_the_rate_is_never_faster_than_once_per_the_line_s_longest_silence() -> None:
+    """The review's R1: every ten minutes in business hours for three days, the fix five minutes after the last line
+    (hourly ticks, so many episodes). The line already went fifteen hours unseen each night without a fix, so its
+    window is at least three times that."""
+    rate = _rate(
+        _row(lines=165, ticks=30, first=57 * HOUR, last=timedelta(minutes=5), silence=15 * HOUR + timedelta(minutes=1))
+    )
+    assert rate.basis == "longest_silence" and abs(rate.per_hour - 1 / (15 + 1 / 60)) < 1e-9, (
+        f"a line fifteen hours unseen every night gave {rate.per_hour}/h ({rate.basis})"
+    )
+    assert confirm.observation_window(rate.per_hour) >= 45 * HOUR, confirm.observation_window(rate.per_hour)
+
+
+def test_bursts_read_by_short_ticks_wait_three_times_the_silence_between_them() -> None:
+    """The review's R3: a twenty-minute burst every eight hours, read by five-minute ticks: 35 episodes over two and a
+    half days. The hour cap is over the whole span, not each burst; the silence between bursts bounds the rate."""
+    rate = _rate(
+        _row(
+            lines=189,
+            ticks=45,
+            first=48 * HOUR + timedelta(minutes=40),
+            last=timedelta(minutes=20),
+            silence=7 * HOUR + timedelta(minutes=40),
+        )
+    )
+    assert rate.episodes == 45, f"the fixture: {rate.episodes} episodes"
+    assert rate.basis == "longest_silence" and confirm.observation_window(rate.per_hour) >= 23 * HOUR, (
+        f"bursts eight hours apart gave a window of {confirm.observation_window(rate.per_hour)} ({rate.basis})"
+    )
+
+
+def test_a_steady_line_keeps_its_window_and_an_older_row_its_old_rule() -> None:
+    """An hourly line's longest silence is an hour: it changes nothing. A row older than the column keeps none."""
+    steady = _rate(_row(lines=48, ticks=48, first=48 * HOUR, last=timedelta(minutes=5), silence=HOUR))
+    assert steady.basis == "episodes" and confirm.observation_window(steady.per_hour) < 4 * HOUR, (
+        f"a steady hourly line's window is {confirm.observation_window(steady.per_hour)} ({steady.basis})"
+    )
+    old = _rate(_row(lines=165, ticks=30, first=57 * HOUR, last=timedelta(minutes=5)))
+    assert old.basis == "episodes", f"a row that keeps no silence was bounded by one: {old}"
+
+
+def test_a_moved_case_s_silence_counts_the_gap_between_its_ids() -> None:
+    """Seen under the old id, then nothing for two days, then under the new one: the line went two days unseen."""
+    before = _row(lines=40, ticks=20, first=80 * HOUR, last=60 * HOUR, silence=HOUR)
+    after = _row(lines=40, ticks=10, first=12 * HOUR, last=timedelta(minutes=5), silence=HOUR)
+    rate = _rate(after, [before], rekeyed=True)
+    assert rate.basis == "longest_silence" and abs(rate.per_hour - 1 / 48) < 1e-9, (
+        f"a moved case whose ids were two days apart gave {rate.per_hour}/h ({rate.basis})"
+    )
+
+
+def test_a_silence_one_row_keeps_counts_though_an_older_row_keeps_none() -> None:
+    """A moved case's earlier row predates the column; its live row went twenty hours unseen once."""
+    before = _row(lines=40, ticks=20, first=80 * HOUR, last=60 * HOUR)
+    after = _row(lines=60, ticks=50, first=59 * HOUR, last=timedelta(minutes=5), silence=20 * HOUR)
+    rate = _rate(after, [before], rekeyed=True)
+    assert rate.basis == "longest_silence" and abs(rate.per_hour - 1 / 20) < 1e-9, (
+        f"a silence the live row keeps was not counted beside an older row: {rate.per_hour}/h ({rate.basis})"
+    )
+
+
 def test_a_moved_case_with_no_earlier_row_is_at_most_the_longest_window() -> None:
     rate = _rate(_row(lines=300, ticks=10, first=10 * HOUR, last=timedelta(minutes=5)), rekeyed=True)
-    assert rate.per_hour <= MIN_JUDGEABLE_RATE_PER_HOUR, f"a history that starts at the move gave {rate.per_hour}/h"
+    assert rate.per_hour is not None and rate.per_hour <= MIN_JUDGEABLE_RATE_PER_HOUR, (
+        f"a history that starts at the move gave {rate.per_hour}/h"
+    )
 
 
 def test_a_deploy_at_the_only_sighting_divides_by_nothing() -> None:
     rate = _rate(_row(lines=3, ticks=1, first=timedelta(0), last=timedelta(0)))
-    assert rate.per_hour == MIN_JUDGEABLE_RATE_PER_HOUR, rate
+    assert rate.per_hour == MIN_JUDGEABLE_RATE_PER_HOUR, f"a deploy at the only sighting gave {rate.per_hour}/h"
 
 
 def test_a_row_with_no_tick_counts_one_episode() -> None:
@@ -125,7 +195,9 @@ def test_a_row_with_no_tick_counts_one_episode() -> None:
     episode at all: a rate of nothing waits the longest window and then reads healed, where one episode a month
     before the fix is too rare to judge."""
     rate = _rate(_row(lines=2, ticks=0, first=30 * 24 * HOUR + timedelta(seconds=30), last=30 * 24 * HOUR))
-    assert rate.episodes == 1 and 0 < rate.per_hour < MIN_JUDGEABLE_RATE_PER_HOUR, rate
+    assert rate.episodes == 1 and 0 < rate.per_hour < MIN_JUDGEABLE_RATE_PER_HOUR, (
+        f"a row with no tick, a month before the fix, counted {rate.episodes} episodes at {rate.per_hour}/h"
+    )
 
 
 def test_no_history_has_no_rate() -> None:
@@ -143,7 +215,8 @@ def _generated(rng: random.Random) -> tuple[Any, list[Any], bool]:
         ticks = rng.randint(1, max(1, min(lines, rng.choice([1, 3, 50, 1000]))))
         if rng.random() < 0.05:
             last = -timedelta(seconds=rng.uniform(0, 7200))  # seen after the deploy
-        return _row(lines=lines, ticks=ticks, first=last + span, last=last)
+        silence = rng.choice([None, timedelta(0), span * rng.random(), timedelta(seconds=rng.uniform(0, 30 * 86400))])
+        return _row(lines=lines, ticks=ticks, first=last + span, last=last, silence=silence)
 
     rekeyed = rng.random() < 0.3
     earlier = [one() for _ in range(rng.choice([0, 1, 1, 3]))] if rekeyed else []
@@ -211,3 +284,18 @@ def test_no_generated_history_reads_healed_where_main_does_not() -> None:
 
 def test_the_episode_is_an_hour() -> None:
     assert getattr(confirm, "EPISODE", None) == HOUR, "no episode length is defined"
+
+
+def test_a_case_too_rare_to_judge_watches_for_a_sighting_for_the_longest_window() -> None:
+    """The review's L1: decided inconclusive at the first sweep, a case was never read again, and a recurrence a day
+    later never reopened it. Too rare for silence to say anything, it waits the longest window, then is
+    inconclusive."""
+    rare = MIN_JUDGEABLE_RATE_PER_HOUR / 2
+    for elapsed, want in (
+        (timedelta(minutes=20), Readiness.TOO_EARLY),
+        (confirm.MAX_WINDOW - timedelta(seconds=1), Readiness.TOO_EARLY),
+        (confirm.MAX_WINDOW, Readiness.UNJUDGEABLE),
+    ):
+        plan = plan_verification(deployed_at=DEPLOY, now=DEPLOY + elapsed, prior_rate_per_hour=rare)
+        assert plan.readiness is want, f"a case too rare to judge, {elapsed} after the fix, read {plan.readiness}"
+    assert confirm.MAX_WINDOW < confirm.UNOBSERVED_AFTER, "the wait must end inside the bound on waiting"

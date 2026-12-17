@@ -382,16 +382,26 @@ async def test_a_rare_line_re_keyed_on_a_burst_is_not_confirmed_healed(db_with_m
     )
     await service.record_deploy(case_id, sha="d1", marker_at=now - timedelta(hours=6))
 
-    tally = await ConfirmHealedSweep(
-        cases_repo=HealingCasesRepository(db_with_migrations),
-        cases_service=service,
-        signatures_repo=signatures,
-        config=SimpleNamespace(watcher_repo=REPO),
-        commenter=AsyncMock(),
-    ).run_once()
+    def sweep(at: datetime | None = None) -> ConfirmHealedSweep:
+        return ConfirmHealedSweep(
+            cases_repo=HealingCasesRepository(db_with_migrations),
+            cases_service=service,
+            signatures_repo=signatures,
+            config=SimpleNamespace(watcher_repo=REPO),
+            commenter=AsyncMock(),
+            clock=(lambda: at) if at is not None else None,
+        )
+
+    tally = await sweep().run_once()
     case = await service.get(case_id)
     assert case is not None
     assert tally["healed"] == 0, f"a line that fires every week was confirmed healed six hours after the fix: {tally}"
+    assert case["healed_verdict"] == "pending", (
+        f"too rare to judge, it should watch for a week: {case['healed_verdict']!r}"
+    )
+    await sweep(now + timedelta(days=7)).run_once()
+    case = await service.get(case_id)
+    assert case is not None
     assert case["healed_verdict"] == "inconclusive", f"expected too rare to judge, got {case['healed_verdict']!r}"
     assert case["verdict_evidence"]["earlier_signature_ids"] == [old_id], case["verdict_evidence"]
 
@@ -895,7 +905,8 @@ async def test_a_moved_case_s_hour_of_sightings_does_not_size_its_window_alone(
 ) -> None:
     """Seen once under the old id nine days ago; under its line's id three times across 61 minutes two days ago;
     the fix two hours ago. The hour says three an hour; with the old sighting it is three episodes in nine days
-    (#838): rarer than a week's window can judge, so inconclusive, never healed."""
+    (#838): rarer than a week's window can judge, so it watches for a sighting for a week, then is inconclusive,
+    never healed."""
     db = db_with_migrations
     now = datetime.now(UTC)
     stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
@@ -911,9 +922,12 @@ async def test_a_moved_case_s_hour_of_sightings_does_not_size_its_window_alone(
 
     tally = await _sweep(db)
     verdict = await _verdict(db, case_id)
-    assert tally["healed"] == 0 and verdict == "inconclusive", (
+    assert tally["healed"] == 0 and verdict == "pending", (
         f"a line seen once a week before its hour of sightings was judged {verdict!r} two hours after the fix: {tally}"
     )
+    await _sweep(db, at=now + timedelta(days=7))
+    verdict = await _verdict(db, case_id)
+    assert verdict == "inconclusive", f"a week of watching a line too rare to judge ended {verdict!r}"
 
 
 async def test_a_moved_case_with_no_earlier_history_gets_the_longest_window(db_with_migrations: DatabasePool) -> None:
@@ -1139,7 +1153,7 @@ async def test_a_moved_case_known_from_two_sightings_minutes_apart_is_not_healed
     """Seen once under the old id three days ago; five minutes later, after the rule change, once under its line's
     id, and the case moved; then three days of silence and the fix. Two sightings in three days do not say
     twenty-four an hour. Five minutes apart, they are one episode (#838), three days before the fix: too rare to
-    judge, so inconclusive, never healed."""
+    judge, so it watches for a sighting for a week, then is inconclusive, never healed."""
     db = db_with_migrations
     now = datetime.now(UTC)
     start = now - timedelta(days=3)
@@ -1152,10 +1166,13 @@ async def test_a_moved_case_known_from_two_sightings_minutes_apart_is_not_healed
 
     tally = await _sweep(db)
     verdict = await _verdict(db, case_id)
-    assert tally["healed"] == 0 and verdict == "inconclusive", (
+    assert tally["healed"] == 0 and verdict == "pending", (
         f"a line seen twice, minutes apart, three days before the fix was judged {verdict!r} twenty minutes after "
         f"it: {tally}"
     )
+    await _sweep(db, at=now + timedelta(days=7))
+    verdict = await _verdict(db, case_id)
+    assert verdict == "inconclusive", f"a week of watching a line too rare to judge ended {verdict!r}"
 
 
 async def test_a_case_whose_template_fits_a_thousand_lines_still_gets_its_verdict(

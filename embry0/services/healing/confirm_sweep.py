@@ -94,15 +94,35 @@ class PriorRate:
 
     ``per_hour`` is None only for a case with no history at all, which waits
     the longest window. ``basis`` says which bound set it: ``episodes``,
-    ``silence_before_fix`` or ``one_episode``. ``line_rate_per_hour`` is the
-    rate from lines alone, as it was before episodes were counted, for the
-    evidence.
+    ``silence_before_fix``, ``longest_silence`` or ``one_episode``.
+    ``line_rate_per_hour`` is the rate from lines alone, as it was before
+    episodes were counted, for the evidence. ``longest_silence`` is the
+    longest the line went unseen before the fix, where its rows know it.
     """
 
     per_hour: float | None
     basis: str | None
     episodes: int
     line_rate_per_hour: float | None
+    longest_silence: timedelta | None = None
+
+
+def _longest_silence(rows: Sequence[Any]) -> timedelta | None:
+    """The longest the line went unseen before the fix: the longest silence each row keeps between two of its
+    recordings, and between rows (a moved case's earlier ids and its live one). None when no row keeps one: rows
+    older than ``log_signatures.longest_silence``."""
+    kept: list[timedelta] = [
+        silence for each in rows if (silence := getattr(each, "longest_silence", None)) is not None
+    ]
+    if not kept:
+        return None
+    spans = sorted((each.first_seen_at, each.last_seen_at) for each in rows)
+    reach = spans[0][1]
+    for start, stop in spans[1:]:
+        if start > reach:
+            kept.append(start - reach)
+        reach = max(reach, stop)
+    return max(kept)
 
 
 def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> PriorRate:
@@ -112,9 +132,18 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     **Episodes, not lines.** A burst, a retry loop or a stack trace's lines
     arrive together, and say once that the fault happened, not how often.
     So the history counts at most one episode per tick that recorded the line
-    (``ticks_seen``) and at most one per hour of its span
-    (:data:`~embry0.services.healing.confirm.EPISODE`): a burst that straddles
-    two ticks, or a moved case's per-request ids seen in one tick, is one.
+    (``ticks_seen``) and at most one per hour of its whole span
+    (:data:`~embry0.services.healing.confirm.EPISODE`). The hour cap is over
+    the span, not each burst: a burst read by ticks shorter than an hour, or
+    by two ticks, can count as several episodes where it was one. The next
+    bound is what keeps those from shortening the window.
+
+    **Never faster than once per its longest silence** (#838): the longest
+    the line went unseen between two recordings, kept by the store
+    (``log_signatures.longest_silence``). A line that fires in business
+    hours, in a nightly loop or in bursts hours apart has shown a silence that
+    long without any fix, so its window is at least three times it. Rows
+    older than that column fall back to the bounds without it.
 
     **The span ends at the deploy:** the silence before the fix is part of
     how often the line fires. And the rate is never faster than once per the
@@ -154,9 +183,13 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     silence_hours = (deployed_at - last).total_seconds() / 3600.0
     if silence_hours > 0 and 1.0 / silence_hours < rate:
         rate, basis = 1.0 / silence_hours, "silence_before_fix"
+    longest = _longest_silence(rows)
+    longest_hours = longest.total_seconds() / 3600.0 if longest is not None else 0.0
+    if longest_hours > 0 and 1.0 / longest_hours < rate:
+        rate, basis = 1.0 / longest_hours, "longest_silence"
     if (episodes <= 1 or (rekeyed and not earlier)) and rate > MIN_JUDGEABLE_RATE_PER_HOUR:
         rate, basis = MIN_JUDGEABLE_RATE_PER_HOUR, "one_episode"
-    return PriorRate(rate, basis, episodes, line_rate)
+    return PriorRate(rate, basis, episodes, line_rate, longest)
 
 
 #: Held lines a verdict names by id; the rest are counted (``held_lines``).
@@ -615,6 +648,9 @@ class ConfirmHealedSweep:
         # alone for reference.
         evidence["episodes"] = prior.episodes
         evidence["rate_basis"] = prior.basis
+        evidence["longest_silence_s"] = (
+            int(prior.longest_silence.total_seconds()) if prior.longest_silence is not None else None
+        )
         evidence["line_rate_per_hour"] = round(prior.line_rate_per_hour, 4) if prior.line_rate_per_hour else None
         if earlier_ids:
             # The ids the case had before a rule change moved it: their sightings count, and their history sizes

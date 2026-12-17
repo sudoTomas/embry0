@@ -279,17 +279,24 @@ failed for record <record>: upstream timeout`.
   that the fault happened, not how often. It is those episodes over the time
   from the first of them to the deploy, so the silence before the fix
   counts, and never faster than once per the silence that came just before
-  the fix: the window is at least three times that silence, and a line that
-  had already stopped days before the fix is too rare to judge. A history of
+  the fix, nor once per the longest the line went unseen between two ticks
+  that recorded it (`log_signatures.longest_silence`): the window is at
+  least three times each. So a line that fires in business hours, in a
+  nightly loop, or in bursts that ticks shorter than an hour read as several
+  episodes, waits out the silence it shows every day, and a line that had
+  already stopped days before the fix is too rare to judge. A history of
   one episode (a burst, or a line seen once) has at most the longest
   window's rate, so it waits seven days, or is too rare to judge when it
-  came long before the fix. A loud, steady line counts one episode an hour,
-  so its window is about three hours. A re-keyed case counts every id it
+  came long before the fix. A case too rare to judge stays pending for the
+  longest window, watching for a sighting: `not_healed` if its line is seen,
+  `inconclusive` once seven days pass silent. A loud, steady line counts
+  one episode an hour, so its window is about three hours. A re-keyed case counts every id it
   had, a per-request id seen once included; with no row for any id it had
   before the move, its history starts at the move and it is read as one
   episode. The verdict's evidence says how: `episodes`, `rate_basis`
-  (`episodes`, `silence_before_fix` or `one_episode`) and
-  `line_rate_per_hour`, the rate from lines alone. A stack whose masks or
+  (`episodes`, `silence_before_fix`, `longest_silence` or `one_episode`),
+  `longest_silence_s` and `line_rate_per_hour`, the rate from lines
+  alone. A stack whose masks or
   lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.

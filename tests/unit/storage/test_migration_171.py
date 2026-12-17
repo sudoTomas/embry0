@@ -27,10 +27,8 @@ pytestmark = [pytest.mark.requires_postgres]
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 
 
-def test_the_stopping_migration_is_the_last_entry() -> None:
-    """The newest migration owns this assertion; it passes to the next one
-    (it came from tests/unit/storage/test_migration_170.py)."""
-    assert MIGRATIONS[-1][0] == VERSION, f"migration {VERSION} must let a run be stopping"
+def test_the_stopping_migration_is_listed_once() -> None:
+    """The "last entry" assertion passed to tests/unit/storage/test_migration_172.py."""
     assert [v for v, _, _ in MIGRATIONS].count(VERSION) == 1, f"migration {VERSION} must be listed once"
 
 

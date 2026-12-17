@@ -142,13 +142,22 @@ async def test_two_sightings_minutes_apart_days_before_the_fix_are_not_a_rate_of
     """Seen twice, five minutes apart, three days before the fix, and not since. Two in three days is how often the
     line fires, not twenty-four an hour. The span the rate is read over ends at the deploy, not at the last sighting
     (also for a case that never moved). And the two are one episode (#838): once in three days is rarer than the
-    longest window can judge, so the case is inconclusive, never healed."""
+    longest window can judge, so the case watches for a sighting for that long, then is inconclusive, never
+    healed."""
     case = _case(deployed_at=NOW - timedelta(minutes=20), deploy_marker_at=NOW - timedelta(minutes=20))
     row = _row(last_seen_at=NOW - timedelta(days=3), occurrences=2, span_hours=5 / 60, ticks=1)
     sweep, service = _sweep([case], row)
     tally = await sweep.run_once()
+    assert (tally["healed"], tally["inconclusive"], tally["too_early"]) == (0, 0, 1), (
+        f"two sightings three days before the fix were read as a rate, or decided at once: {tally}, {service.verdicts}"
+    )
+    week = timedelta(days=7, hours=1)
+    late = _case(deployed_at=NOW - week, deploy_marker_at=NOW - week)
+    row = _row(last_seen_at=NOW - week - timedelta(days=3), occurrences=2, span_hours=5 / 60, ticks=1)
+    sweep, service = _sweep([late], row)
+    tally = await sweep.run_once()
     assert (tally["healed"], tally["inconclusive"]) == (0, 1), (
-        f"two sightings three days before the fix were read as a rate: {tally}, {service.verdicts}"
+        f"a week of watching two sightings three days before the fix ended {tally}"
     )
 
 
