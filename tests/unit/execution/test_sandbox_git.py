@@ -6,6 +6,9 @@ these tests read what the module renders and what it does with a result.
 
 from __future__ import annotations
 
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -355,7 +358,8 @@ class _Docker:
 
     def build_exec_cmd(self, container: str, command: list[str], **kwargs: Any) -> list[str]:
         user = ["-u", kwargs["user"]] if kwargs.get("user") else []
-        return ["docker", "exec", *(["-i"] if kwargs.get("interactive") else []), *user, container, *command]
+        workdir = ["-w", kwargs["workdir"]] if kwargs.get("workdir") else []
+        return ["docker", "exec", *(["-i"] if kwargs.get("interactive") else []), *user, *workdir, container, *command]
 
     async def run_cmd(self, cmd: list[str], timeout: int = 60, **kwargs: Any) -> str:
         self.calls.append({"cmd": cmd, "timeout": timeout, **kwargs})
@@ -454,13 +458,51 @@ async def test_configure_writes_embry0s_file_as_root_and_the_agents_with_the_bea
     docker = _Docker()
     await sandbox_git.configure(docker, "c1", route=_ROUTE, sandbox_token=BEARER, identity=_IDENTITY, job_id="j")
     root, agent = docker.calls
-    assert root["cmd"][:5] == ["docker", "exec", "-i", "-u", "root"], "embry0's file is written as root"
-    assert root["cmd"][5:] == ["c1", *sandbox_git.WRITE_CONFIG_ARGV]
+    assert root["cmd"][:7] == ["docker", "exec", "-i", "-u", "root", "-w", "/"], (
+        "embry0's file is written as root, cwd /"
+    )
+    assert root["cmd"][7:] == ["c1", *sandbox_git.WRITE_CONFIG_ARGV]
+    assert sandbox_git.WRITE_CONFIG_ARGV[:4] == ["python3", "-I", "-S", "-c"], "isolated, and no site: no .pth runs"
+    assert sandbox_git.WRITE_CONFIG_ARGV[5:] == [sandbox_git.CONFIG_PATH]
     assert BEARER in root["stdin_data"].decode()
     assert agent["cmd"][:3] == ["docker", "exec", "-i"] and "-u" not in agent["cmd"], "the agent's file as the agent"
     assert agent["stdin_data"] == f"{BEARER}\n".encode()
     for call in docker.calls:
         assert not any(BEARER in word for word in call["cmd"]), "the bearer must never be on a docker exec command line"
+
+
+def _write_config(config: Path, text: bytes) -> subprocess.CompletedProcess[bytes]:
+    """The config writer run for real, as ``python3 -I`` with cwd ``/``; the walk to its directory is tested for both
+    root writers in ``test_root_dirs.py``."""
+    return subprocess.run(
+        [sys.executable, *sandbox_git.WRITE_CONFIG_ARGV[1:-1], str(config)], input=text, capture_output=True, cwd="/"
+    )
+
+
+def _config_path(tmp_path: Path) -> Path:
+    run = tmp_path / "run"
+    run.mkdir()
+    run.chmod(0o755)
+    return run / "embry0" / "git" / "config"
+
+
+def test_the_config_writer_replaces_the_file_whole_readable_by_all_writable_by_root(tmp_path):
+    config = _config_path(tmp_path)
+    for text in (b"[user]\n\tname = first\n" * 50, b"[user]\n\tname = second\n"):
+        res = _write_config(config, text)
+        assert res.returncode == 0, res.stderr
+        assert config.read_bytes() == text, "the file holds exactly what was written last"
+        assert stat.S_IMODE(config.stat().st_mode) == 0o644
+        assert sorted(p.name for p in config.parent.iterdir()) == ["config"], "no temporary file is left beside it"
+
+
+def test_a_directory_at_the_config_is_refused_leaving_no_temporary_file(tmp_path):
+    config = _config_path(tmp_path)
+    config.mkdir(parents=True)  # a directory where the file goes: the rename over it fails
+    res = _write_config(config, b"[user]\n")
+    assert res.returncode == 3, f"a directory at the config: exit {res.returncode}, {res.stderr!r}"
+    assert f"embry0-write-refused: {config} is a directory" in res.stderr.decode()
+    assert sorted(p.name for p in config.parent.iterdir()) == ["config"], "the temporary file was removed"
 
 
 async def test_configure_without_a_proxy_writes_embry0s_file_only():
