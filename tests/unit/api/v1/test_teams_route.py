@@ -46,13 +46,22 @@ class _Conversations:
         return [(args, kwargs) for called, args, kwargs in self.calls if called == name]
 
 
+def _checked(person_id: str | None, actor: Any, **more: Any) -> Any:
+    """What identity mapping says of an account the platform's record confirmed."""
+    import dataclasses
+
+    from embry0.interactive.identity import Identified
+
+    if "checked" not in {f.name for f in dataclasses.fields(Identified)}:
+        pytest.fail("identity mapping says whether the platform's record confirmed the account (step 3a, checked)")
+    return Identified(person_id, checked=True, object_id=actor.value, user_id=actor.user_id, role="user", **more)
+
+
 class _Nobody:
-    """An identity mapper that maps every account to nobody."""
+    """An identity mapper the platform confirms every sender to, and that maps every account to nobody."""
 
     async def identify(self, actor: Any, address: Any) -> Any:
-        from embry0.interactive.identity import Identified
-
-        return Identified(None)
+        return _checked(None, actor)
 
 
 def _teams_runtime() -> Any:
@@ -170,10 +179,9 @@ async def test_an_install_is_the_person_s_the_runtime_s_identity_mapping_finds()
 
     class Mapper:
         async def identify(self, actor: Any, address: Any) -> Any:
-            from embry0.interactive.identity import Identified
 
             asked.append(actor.value)
-            return Identified("per-0123456789ab", "pat@example.com", "Pat")
+            return _checked("per-0123456789ab", actor, email="pat@example.com", name="Pat")
 
     conversations = _Conversations()
     app = _router_app(conversations)

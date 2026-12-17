@@ -144,6 +144,7 @@ async def _teams_suggestions(request: Request) -> dict[str, Any]:
                 "entra_object_id": row["entra_object_id"],
                 "email": row["account_email"],
                 "name": row["account_name"],
+                "role": row["account_role"],
                 "installed_at": row["installed_at"],
             }
             for row in unlinked
@@ -168,18 +169,45 @@ async def _attach_teams(request: Request, person: Person) -> Person:
     account's ``teams`` identity, so the version a client is answered with is read again."""
     from datetime import UTC, datetime
 
-    from embry0.interactive.teams.installer import link_account
+    from embry0.interactive.identity import VIA_ADMIN
+    from embry0.interactive.teams.installer import account_of, link_account
 
     conversations = request.app.state.chat_conversations_repo
     if person.disabled:
         return person
-    object_ids = [identity.value for identity in person.identities if identity.kind == "teams"]
-    found = await conversations.unlinked_matching(
-        channel="teams", entra_object_ids=object_ids, email=person.email or ""
-    )
-    if found is None or not await link_account(conversations, _repo(request), person, found, now=datetime.now(UTC)):
+    object_ids, email = account_of(person)
+    found = await conversations.unlinked_matching(channel="teams", entra_object_ids=object_ids, email=email)
+    if found is None or not await link_account(
+        conversations,
+        _repo(request),
+        person,
+        found,
+        now=datetime.now(UTC),
+        actor=request_actor(request),
+        via=VIA_ADMIN,
+    ):
         return person
     return await _repo(request).get(person.id) or person
+
+
+async def _release_teams(request: Request, person: Person) -> None:
+    """Unlink the person's Teams conversation when its account is no longer their ``teams`` identity: an admin took
+    the identity from them, so a wrong link is undone, audited."""
+    from datetime import UTC, datetime
+
+    conversations = request.app.state.chat_conversations_repo
+    found = await conversations.personal(person.id, channel="teams")
+    object_id = str((found or {}).get("entra_object_id") or "")
+    held = {identity.value.lower() for identity in person.identities if identity.kind == "teams"}
+    if object_id and object_id.lower() not in held:
+        await conversations.unlink_account(
+            person.id,
+            object_id,
+            channel="teams",
+            now=datetime.now(UTC),
+            actor=request_actor(request),
+            reason="identity_removed",
+        )
 
 
 @router.get("/people/{person_id}", dependencies=[require_operator])
@@ -242,6 +270,7 @@ async def change_person(
         ) from None
     if person is None:
         raise _not_found()
+    await _release_teams(request, person)
     person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
@@ -280,6 +309,7 @@ async def remove_identity(person_id: str, kind: str, value: str, request: Reques
     person = await _repo(request).remove_identity(person_id, kind, value, actor=request_actor(request))
     if person is None:
         raise _not_found()
+    await _release_teams(request, person)
     return person_view(person)
 
 

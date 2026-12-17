@@ -507,7 +507,17 @@ async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_l
         def __call__(self, request: httpx.Request) -> httpx.Response:
             if "/members/" in str(request.url):
                 self.requests.append(request)
-                return httpx.Response(200, json={"id": "29:1Pat", "email": "pat@example.com", "name": "Pat"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "29:1Pat",
+                        "aadObjectId": "00000000-aaaa-bbbb-cccc-000000000001",
+                        "tenantId": botframework.TENANT,
+                        "email": "pat@example.com",
+                        "name": "Pat",
+                        "userRole": "user",
+                    },
+                )
             return super().__call__(request)
 
     import inspect

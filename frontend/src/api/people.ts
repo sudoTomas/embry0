@@ -65,6 +65,8 @@ export interface UnlinkedTeamsAccount {
   entra_object_id: string | null;
   email: string | null;
   name: string | null;
+  /** The directory's role for the account: a member's (`user`) or a guest's. */
+  role: "user" | "guest" | null;
   installed_at: string | null;
 }
 

@@ -5606,19 +5606,26 @@ deliverable under an "Assumptions" heading.$seed$
     ),
     (
         173,
-        "chat_conversations.account_email, account_name, install_problem: who a Teams account is, and why an install "
-        "has not arrived (question cards)",
+        "chat_conversations.account_email, account_name, account_role, install_problem: who a Teams account is, and "
+        "why an install has not arrived (question cards)",
         # Question cards step 3 (spec 2026-12-10, sections 7.4 and 9): an
         # install event names an Entra object id; the Connector's member lookup
         # says whose it is. When no person has that email, the account is
         # listed for an admin to link, by the email and name kept here. Neither
         # is a credential, and neither decides anything: the link goes through
-        # a person's own email or an admin. install_problem says why an install
+        # a person's own email or an admin. account_role is the directory's
+        # role for the account: only a member's ('user') email links it to a
+        # person by itself, never a guest's. install_problem says why an install
         # embry0 asked for has not arrived, so the People page can say so at
         # once rather than after the hour it waits for the install event.
         """
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS account_email TEXT;
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS account_name TEXT;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS account_role TEXT;
+        ALTER TABLE chat_conversations DROP CONSTRAINT IF EXISTS chat_conversations_account_role_known;
+        ALTER TABLE chat_conversations ADD CONSTRAINT chat_conversations_account_role_known CHECK (
+            account_role IS NULL OR account_role IN ('user', 'guest')
+        );
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS install_problem TEXT;
         ALTER TABLE chat_conversations DROP CONSTRAINT IF EXISTS chat_conversations_install_problem_known;
         ALTER TABLE chat_conversations ADD CONSTRAINT chat_conversations_install_problem_known CHECK (
@@ -5631,6 +5638,8 @@ deliverable under an "Assumptions" heading.$seed$
             'question cards: the email (else the sign-in name) Teams gave for the account at install, for linking it to a person';
         COMMENT ON COLUMN chat_conversations.account_name IS
             'question cards: the display name Teams gave for the account at install';
+        COMMENT ON COLUMN chat_conversations.account_role IS
+            'question cards: the account''s role in the directory, user (a member) or guest; only a member''s email links it to a person by itself';
         COMMENT ON COLUMN chat_conversations.install_problem IS
             'question cards: why the install embry0 last asked for has not arrived; NULL when none is known';
         """,

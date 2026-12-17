@@ -255,7 +255,8 @@ export function PeoplePage() {
                   <span>
                     <span className="font-medium">{label}</span>
                     <span className="block text-xs text-fg-muted">
-                      Teams account{account.email ? ` ${account.email}` : ""}, installed the app, linked to no person
+                      Teams {account.role === "guest" ? "guest account" : "account"}
+                      {account.email ? ` ${account.email}` : ""}, installed the app, linked to no person
                     </span>
                   </span>
                   <AdminButton

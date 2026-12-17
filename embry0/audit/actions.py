@@ -179,6 +179,10 @@ AuditAction = Literal[
     "person.deleted",
     "person.identity.added",
     "person.identity.removed",
+    # Question cards: a person's chat with the bot linked, unlinked or dropped (spec 2026-12-10, section 9)
+    "chat_conversation.linked",
+    "chat_conversation.unlinked",
+    "chat_conversation.dropped",
     "user.github_login_retired",
 ]
 
@@ -309,6 +313,9 @@ AUDIT_ACTION_LABELS: Final[dict[AuditAction, str]] = {
     "person.deleted": "Person removed",
     "person.identity.added": "Identity added to a person",
     "person.identity.removed": "Identity taken from a person",
+    "chat_conversation.linked": "Chat with the bot linked to a person",
+    "chat_conversation.unlinked": "Chat with the bot unlinked from a person",
+    "chat_conversation.dropped": "Waiting chat with the bot dropped",
     "user.github_login_retired": "A user's GitHub login kept when the column was retired",
 }
 

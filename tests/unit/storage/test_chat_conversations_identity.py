@@ -19,6 +19,8 @@ NOW = datetime(2026, 12, 15, 9, 0, tzinfo=UTC)
 URL = "https://smba.trafficmanager.net/emea/"
 TENANT = "11111111-2222-3333-4444-555555555555"
 PAT_OID = "00000000-aaaa-bbbb-cccc-000000000001"
+OID_2 = "00000000-aaaa-bbbb-cccc-000000000002"
+OID_3 = "00000000-aaaa-bbbb-cccc-000000000003"
 DAY = timedelta(days=1)
 QUARTER = timedelta(minutes=15)
 
@@ -29,6 +31,9 @@ def _repo(db: DatabasePool) -> ChatConversationsRepository:
         assert hasattr(repo, name), f"ChatConversationsRepository.{name} is how person installs are kept (step 3a)"
     assert "person_id" in inspect.signature(repo.record_personal).parameters, (
         "record_personal takes the person identity mapping found, so an install fills that person's waiting row"
+    )
+    assert "account_role" in inspect.signature(repo.record_personal).parameters, (
+        "record_personal keeps the account's directory role, as only a member's email links it (step 3a)"
     )
     return repo
 
@@ -51,6 +56,7 @@ async def _install(repo: ChatConversationsRepository, conversation_id: str = "a:
         "platform_user_id": "29:1Pat",
         "entra_object_id": PAT_OID,
         "now": NOW,
+        "account_role": "user",
     }
     fields.update(over)
     row = await repo.record_personal(conversation_id, **fields)
@@ -97,7 +103,7 @@ async def test_a_conversation_linked_to_someone_keeps_them(db_with_migrations: D
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat", "lee")
     first = await _install(repo, person_id="per-pat")
-    lee = await _install(repo, "a:1Lee", person_id="per-lee", entra_object_id="00000000-aaaa-bbbb-cccc-000000000002")
+    lee = await _install(repo, "a:1Lee", person_id="per-lee", entra_object_id=OID_2)
     again = await _install(repo, person_id="per-lee", now=NOW + DAY)
     assert again["id"] == first["id"] and again["person_id"] == "per-pat", "an install never relinks a conversation"
     kept = await repo.personal("per-lee", channel="teams")
@@ -136,10 +142,10 @@ async def test_an_account_is_found_by_the_person_s_teams_identity_or_one_email(
     by_id = await _install(repo, "a:1One", entra_object_id=PAT_OID, account_email="other@example.com")
     found = await repo.unlinked_matching(channel="teams", entra_object_ids=[PAT_OID.upper()], email="")
     assert found is not None and found["id"] == by_id["id"], "the object id matches whatever its case"
-    by_mail = await _install(repo, "a:1Two", entra_object_id="", account_email="Dee@Example.com")
+    by_mail = await _install(repo, "a:1Two", entra_object_id=OID_2, account_email="Dee@Example.com")
     found = await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="dee@example.com")
     assert found is not None and found["id"] == by_mail["id"]
-    await _install(repo, "a:1Three", entra_object_id="", account_email="dee@example.com")
+    await _install(repo, "a:1Three", entra_object_id=OID_3, account_email="dee@example.com")
     assert await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="dee@example.com") is None, (
         "two accounts with one email: neither is the person's"
     )
@@ -150,7 +156,7 @@ async def test_an_admin_links_an_account_and_the_waiting_row_goes(db_with_migrat
     await _people(db_with_migrations, "pat")
     account = await _install(repo)
     await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER)
-    linked = await repo.attach(account["id"], "per-pat", now=NOW + QUARTER)
+    linked = await repo.attach(account["id"], "per-pat", now=NOW + QUARTER, actor="admin", via="teams-link")
     assert linked is not None and linked["person_id"] == "per-pat"
     assert [(r["id"], r["person_id"]) for r in await _personal_rows(db_with_migrations)] == [(account["id"], "per-pat")]
     assert await repo.unlinked(channel="teams") == []
@@ -162,8 +168,8 @@ async def test_an_account_is_not_linked_to_someone_with_an_active_conversation(
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat")
     theirs = await _install(repo, "a:1Theirs", person_id="per-pat")
-    other = await _install(repo, "a:1Other", entra_object_id="00000000-aaaa-bbbb-cccc-000000000002")
-    assert await repo.attach(other["id"], "per-pat", now=NOW) is None
+    other = await _install(repo, "a:1Other", entra_object_id=OID_2)
+    assert await repo.attach(other["id"], "per-pat", now=NOW, actor="admin", via="teams-link") is None
     assert (await repo.personal("per-pat", channel="teams"))["id"] == theirs["id"]
 
 
@@ -234,3 +240,190 @@ async def test_a_problem_is_not_noted_on_a_row_no_longer_waiting(db_with_migrati
     await _install(repo, person_id="per-pat", now=NOW + QUARTER)
     await repo.note_install_problem(row["id"], "forbidden", now=NOW + QUARTER)
     assert (await repo.get(row["id"]))["install_problem"] is None
+
+
+# ---- hardening: what an install may change, and every change audited ----
+
+
+async def _audits(db: DatabasePool) -> list[tuple[str, str, dict[str, Any]]]:
+    import json
+
+    rows = await db.fetch(
+        "SELECT action, actor, details FROM audit_log WHERE action LIKE 'chat_conversation.%' ORDER BY id"
+    )
+    return [
+        (r["action"], r["actor"], r["details"] if isinstance(r["details"], dict) else json.loads(r["details"]))
+        for r in rows
+    ]
+
+
+async def test_an_install_that_could_not_be_checked_keeps_a_placeholder_no_one_is_linked_to(
+    db_with_migrations: DatabasePool,
+) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    placeholder = await _install(repo, "a:1Unchecked", entra_object_id="", platform_user_id="", person_id="per-pat")
+    assert (placeholder["person_id"], placeholder["entra_object_id"], placeholder["state"]) == (None, None, "active")
+    assert await repo.unlinked(channel="teams") == [], "a placeholder is not an account an admin could link"
+    assert await repo.attach(placeholder["id"], "per-pat", now=NOW, actor="admin", via="teams-link") is None
+    linked = await _install(repo, "a:1Linked", person_id="per-pat")
+    again = await _install(repo, "a:1Linked", entra_object_id="", platform_user_id="", now=NOW + DAY)
+    assert again == linked, "an install that could not be checked leaves a stored conversation as it is"
+
+
+async def test_a_checked_install_naming_another_account_than_the_conversation_holds_changes_nothing(
+    db_with_migrations: DatabasePool,
+) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee")
+    theirs = await _install(repo, person_id="per-pat")
+    other = await _install(repo, entra_object_id=OID_2, person_id="per-lee", now=NOW + DAY)
+    assert other == theirs, "the conversation keeps its account and its person"
+    assert await repo.personal("per-lee", channel="teams") is None
+
+
+async def test_another_account_does_not_take_a_person_s_conversation(db_with_migrations: DatabasePool) -> None:
+    """A second account mapped to someone (an admin gave them two teams identities) does not replace their chat."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    theirs = await _install(repo, "a:1Theirs", person_id="per-pat")
+    other = await _install(repo, "a:1Other", entra_object_id=OID_2, person_id="per-pat", now=NOW + DAY)
+    assert other["person_id"] is None, "another account's conversation is listed for an admin, not theirs"
+    kept = await repo.personal("per-pat", channel="teams")
+    assert kept is not None and (kept["id"], kept["state"]) == (theirs["id"], "active")
+
+
+async def test_a_group_takes_over_a_placeholder_of_its_conversation(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    placeholder = await _install(repo, "19:g@thread.v2", entra_object_id="", platform_user_id="")
+    group = await repo.record_group("19:g@thread.v2", channel="teams", service_url=URL, tenant_id=TENANT, now=NOW)
+    assert group is not None and (group["id"], group["kind"], group["state"]) == (
+        placeholder["id"],
+        "group",
+        "pending_name",
+    ), "an install that could not be checked never keeps a group chat from being stored"
+    linked = await _install(repo, "a:1Pat")
+    assert await repo.record_group("a:1Pat", channel="teams", service_url=URL, tenant_id=TENANT, now=NOW) is None, (
+        "a checked account's conversation is never taken for a group"
+    )
+    assert (await repo.get(linked["id"]))["kind"] == "personal"
+
+
+async def test_two_events_for_one_install_at_once_record_it_once(db_with_migrations: DatabasePool) -> None:
+    """Teams sends an installationUpdate and a conversationUpdate for one install: both may arrive together."""
+    import asyncio
+
+    repo = _repo(db_with_migrations)
+    names = [f"p{n}" for n in range(10)]
+    await _people(db_with_migrations, *names)
+    for n, name in enumerate(names):
+        oid = f"00000000-0000-0000-0001-{n:012d}"
+        both = await asyncio.gather(
+            *(_install(repo, f"a:1{name}", entra_object_id=oid, person_id=f"per-{name}") for _ in range(2)),
+            return_exceptions=True,
+        )
+        assert not [b for b in both if isinstance(b, BaseException)], f"an install recorded twice at once: {both}"
+        row = await repo.personal(f"per-{name}", channel="teams")
+        assert row is not None and row["conversation_id"] == f"a:1{name}", "and it is the person's"
+    assert len(await _personal_rows(db_with_migrations)) == 10
+
+
+async def test_every_link_unlinking_and_dropped_row_is_audited(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee")
+    waiting = await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER)
+    assert waiting is not None
+    own = await _install(repo, "a:1Own")  # a row of its own, unlinked
+    await _install(repo, "a:1Own", person_id="per-pat", now=NOW + QUARTER)  # the waiting row goes
+    newer = await _install(repo, "a:1Newer", person_id="per-pat", now=NOW + DAY)  # replaces a:1Own
+    lees = await _install(repo, "a:1Lee", entra_object_id=OID_2)
+    await repo.attach(lees["id"], "per-lee", now=NOW + DAY, actor="admin@example.com", via="teams-link")
+    await repo.unlink_account(
+        "per-lee", OID_2, channel="teams", now=NOW + DAY, actor="admin@example.com", reason="identity_removed"
+    )
+    assert await _audits(db_with_migrations) == [
+        (
+            "chat_conversation.dropped",
+            "system",
+            {"conversation_ref": waiting["id"], "person_id": "per-pat", "reason": "installed"},
+        ),
+        (
+            "chat_conversation.linked",
+            "system",
+            {"conversation_ref": own["id"], "person_id": "per-pat", "via": "teams-install"},
+        ),
+        (
+            "chat_conversation.unlinked",
+            "system",
+            {"conversation_ref": own["id"], "person_id": "per-pat", "reason": "replaced"},
+        ),
+        (
+            "chat_conversation.linked",
+            "system",
+            {"conversation_ref": newer["id"], "person_id": "per-pat", "via": "teams-install"},
+        ),
+        (
+            "chat_conversation.linked",
+            "admin@example.com",
+            {"conversation_ref": lees["id"], "person_id": "per-lee", "via": "teams-link"},
+        ),
+        (
+            "chat_conversation.unlinked",
+            "admin@example.com",
+            {"conversation_ref": lees["id"], "person_id": "per-lee", "reason": "identity_removed"},
+        ),
+    ]
+    lee_after = await repo.get(lees["id"])
+    assert lee_after is not None and (lee_after["person_id"], lee_after["state"]) == (None, "active"), (
+        "an unlinked account stays, for an admin to link again"
+    )
+
+
+async def test_attach_takes_only_an_unlinked_account(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "lee")
+    pats = await _install(repo, person_id="per-pat")
+    assert await repo.attach(pats["id"], "per-lee", now=NOW, actor="admin", via="teams-link") is None, (
+        "a conversation linked to someone is never linked to someone else"
+    )
+    assert (await repo.get(pats["id"]))["person_id"] == "per-pat"
+
+
+async def test_an_account_found_by_its_object_id_is_an_unlinked_one(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    await _install(repo, person_id="per-pat")
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[PAT_OID], email="") is None, (
+        "an account linked to someone is not found for anyone else"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["uninstalled", "a-guest-s", "linked"],
+)
+async def test_an_account_found_by_email_is_an_active_unlinked_member_s(
+    db_with_migrations: DatabasePool, case: str
+) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "lee")
+    row = await _install(
+        repo,
+        account_email="dee@example.com",
+        account_role="guest" if case == "a-guest-s" else "user",
+        person_id="per-lee" if case == "linked" else None,
+    )
+    if case == "uninstalled":
+        await repo.mark_gone(row["id"], state="uninstalled_by_user", now=NOW)
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="dee@example.com") is None
+
+
+async def test_unlinking_an_account_leaves_the_person_s_other_conversations(db_with_migrations: DatabasePool) -> None:
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    await _install(repo, person_id="per-pat")
+    assert (
+        await repo.unlink_account("per-pat", OID_2, channel="teams", now=NOW, actor="admin", reason="identity_removed")
+        == 0
+    )
+    assert (await repo.personal("per-pat", channel="teams")) is not None

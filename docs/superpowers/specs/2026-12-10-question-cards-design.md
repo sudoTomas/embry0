@@ -486,7 +486,7 @@ been added to that chat. embry0 keeps every conversation it may use:
 | `entra_object_id` | |
 | `state` | `installing`, `active`, `removed`, `uninstalled_by_user` or `pending_name` |
 | `install_attempted_at`, `installed_at`, `removed_at`, `updated_at` | |
-| `account_email`, `account_name` | The email (else sign-in name) and display name the member lookup gave for the account (section 9), so an account linked to no person can be listed. |
+| `account_email`, `account_name`, `account_role` | The email (else sign-in name), display name and directory role (`user` or `guest`) the member lookup gave for a checked account (section 9), so an account linked to no person can be listed, and only a member's email links it by itself. |
 | `install_problem` | Why the install last asked for has not arrived, when known: Graph's refusal (`user_not_found`, `forbidden`, `bad_request`, `not_configured`), `unavailable`, `no_address`, or `installed_without_event`. |
 
 Uniqueness: `(channel, conversation_id)`, and `(channel, person_id)` for personal conversations.
@@ -505,11 +505,13 @@ Uniqueness: `(channel, conversation_id)`, and `(channel, person_id)` for persona
      never for a person whose conversation is `removed` or `uninstalled_by_user`.
    - The row is `installing` until the install event arrives.
 3. **Install event.** Teams sends `installationUpdate` (add) with the personal conversation.
-   - embry0 maps the account to a person (section 9) and fills in that person's `installing` row with the
-     conversation: a person has one personal conversation, never a second row beside the waiting one. When the
+   - embry0 checks the account and maps it to a person (section 9) and fills in that person's `installing` row with
+     the conversation: a person has one personal conversation, never a second row beside the waiting one. When the
      conversation already has a row of its own, that row is kept and the waiting one dropped; a conversation already
-     linked to a person keeps them. A newer conversation for a person replaces an older one, which keeps its row for
-     the cards sent to it, linked to no one and `removed`.
+     linked to a person keeps them. A newer conversation of the same account replaces a person's older one, which
+     keeps its row for the cards sent to it, linked to no one and `removed`; another account's does not.
+   - Teams sends two events for one install (`installationUpdate` and `conversationUpdate`); they may arrive at
+     once, and the second records itself on the row the first wrote.
    - It skips the welcome message when `channelData.settings.backgroundInstall` is true, as Microsoft advises.
    - The waiting card goes out.
 4. **Fallback.** If the install is refused (the user is not found, policy blocks custom apps for that user, the
@@ -650,16 +652,28 @@ it; a `Refusal` is words, and the card keeps its buttons.
   go by that object id, else by the person's email (7.4); no UPN is kept.
 - The press also names the user's `29:` id (`from.id`). The channel hands both on (`PlatformIdentity.value` and
   `user_id`): the object id maps the presser to a person, the `29:` id is what a group card's per-person views name.
-- **When an install event, or a press, names an object id no person holds:**
-  1. embry0 reads the user's `email` and `userPrincipalName` with the Connector's member lookup (7.3). No Graph
-     permission is needed.
-  2. If exactly one enabled person has that email, the identity is linked to them and audited as
-     `person.identity.added` (the people spec's action, actor `system`) with `via="teams-install"` in its details.
-  3. Otherwise, or when the lookup fails, the account is listed as unlinked on the People page, with the email and
-     name the lookup gave, for an admin to link: giving a person that email or that `teams` identity links the
-     account to them, unless they already have an active personal conversation.
+- **An install event is checked before anything it says is kept** (a captured token lets anyone send one, 15):
+  1. embry0 reads the sender's record in the event's conversation with the Connector's member lookup (7.3). No Graph
+     permission is needed. The lookup fails unless the sender is a member of that conversation.
+  2. The record must be the account the event names: its `aadObjectId` equals the event's object id (case aside)
+     and its `tenantId` is the configured tenant. An install that fails either check, or whose lookup fails, is
+     linked to no one and keeps nothing of its account (a conversation not stored yet is kept as a placeholder that
+     nothing matches, which a group chat's own event takes over).
+  3. An install naming another account than the one its conversation already holds changes nothing.
+- **A checked account maps** to the enabled person holding its object id. **One no person holds:**
+  1. is linked by its email to the one enabled person with that email, audited as `person.identity.added` (the
+     people spec's action, actor `system`) with `via="teams-install"` in its details, only when the email is ASCII
+     (no database case folding can make another address of it), the account is a member of the directory
+     (`userRole` `user`; a guest's email is only the address it was invited with), and the person has no `teams`
+     identity yet;
+  2. otherwise is listed as unlinked on the People page, with the email, name and role the lookup gave, for an
+     admin to link: giving a person that `teams` identity, or that email when they have no `teams` identity and the
+     account is a member's, links the account to them, unless it is another person's identity or they already
+     have an active personal conversation. Such a link is audited as the admin's, with `via="teams-link"`. Taking
+     a `teams` identity from a person unlinks that account's conversation from them.
 
-  embry0 never creates a person by itself (people spec, D6).
+  embry0 never creates a person by itself (people spec, D6). Each conversation linked, unlinked or dropped is
+  audited (`chat_conversation.linked`, `.unlinked`, `.dropped`).
 - **Outbound:** a person is reached through their personal conversation. A person with none is installed for by
   their `teams` identity's object id, else by their email (7.4).
 
@@ -668,7 +682,8 @@ it; a `Refusal` is words, and the card keeps its buttons.
 Migrations take the next free numbers at merge time: `max+1` on main and on open pull requests, contiguous, because
 the runner skips a duplicate. Step 1 took 166 (the Teams configuration and the two credential kinds), 167
 (`chat_conversations`) and 168 (`question_cards`), above the open pull requests that took 164 and 165. Step 3a adds
-`chat_conversations.account_email`, `account_name` and `install_problem` in the next free number at its merge.
+`chat_conversations.account_email`, `account_name`, `account_role` and `install_problem` in the next free number at
+its merge.
 
 **`question_cards`:**
 

@@ -119,6 +119,7 @@ describe("PeoplePage", () => {
               entra_object_id: "00000000-aaaa-bbbb-cccc-000000000001",
               email: "dee@example.test",
               name: "Dee",
+              role: "user",
               installed_at: "2026-12-15T09:00:00+00:00",
             },
           ],

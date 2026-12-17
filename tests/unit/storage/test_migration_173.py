@@ -38,6 +38,25 @@ async def test_a_conversation_keeps_the_account_s_email_and_name(db_with_migrati
     assert columns.get("account_email") == "YES", "chat_conversations.account_email, nullable"
     assert columns.get("account_name") == "YES", "chat_conversations.account_name, nullable"
     assert columns.get("install_problem") == "YES", "chat_conversations.install_problem, nullable"
+    assert columns.get("account_role") == "YES", "chat_conversations.account_role, nullable"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_an_account_role_is_a_member_s_or_a_guest_s(db_with_migrations: DatabasePool) -> None:
+    import asyncpg
+
+    constraint = await db_with_migrations.fetchval(
+        "SELECT 1 FROM pg_constraint WHERE conname = 'chat_conversations_account_role_known'"
+    )
+    assert constraint == 1, "chat_conversations.account_role takes only a member's or a guest's role"
+    insert = (
+        "INSERT INTO chat_conversations (id, channel, kind, state, account_role, created_at, updated_at) "
+        "VALUES ($1, 'teams', 'personal', 'installing', $2, now(), now())"
+    )
+    await db_with_migrations.execute(insert, "chat-000000000003", "guest")
+    with pytest.raises(asyncpg.CheckViolationError, match="chat_conversations_account_role_known"):
+        await db_with_migrations.execute(insert, "chat-000000000004", "owner")
 
 
 @pytest.mark.requires_postgres

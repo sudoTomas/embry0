@@ -20,22 +20,23 @@ Step 3 is: card actions and the shared service functions (D6), identity mapping,
 
 ## 3a. Identity and installs
 
-- **Identity mapping** (`embry0/interactive/identity.py`). An install event or a press that names an Entra object id no person holds is mapped as section 9 says:
-  - The Connector's member lookup reads the user's email, else their sign-in name, and their display name.
-  - The account is linked to the person when exactly one enabled person has that email (decision 5).
-  - Otherwise, or when the lookup fails, it is linked to no one. Its conversation keeps the email and name, and it is listed in `GET /people/suggestions` (`teams.unlinked`) and on the People page. Giving a person that email or that `teams` identity links the account to them at once, unless they already have an active personal conversation.
+- **Identity mapping** (`embry0/interactive/identity.py`). An install event is checked before anything it says is kept, as section 9 says, since a captured token lets anyone send one (section 15):
+  - The Connector's member lookup reads the platform's record of the sender in the event's conversation; it fails unless the sender is a member of it. The record must have the object id the event names and the configured tenant. An install that fails is linked to no one and keeps nothing of its account.
+  - A checked account maps to the enabled person holding its object id. One no one holds is linked by its email (ASCII only) only when the account is a member of the directory, not a guest, exactly one enabled person has that email, and that person has no `teams` identity yet (decision 5).
+  - Otherwise it is linked to no one. Its conversation keeps the email, name and role, and it is listed in `GET /people/suggestions` (`teams.unlinked`) and on the People page. Giving a person its `teams` identity, or its email when they have none and the account is a member's, links it at once, audited as that admin's, unless it is another person's identity or they already have an active personal conversation. Taking the identity from them unlinks it again.
 - **The install event fills in the person's `installing` row** (`record_event` with the mapper, `record_personal(person_id=…)`). A person has one personal conversation:
   - the waiting row an install left is filled in, never a second row beside it;
   - when the conversation already has a row of its own, that row is kept and the waiting one dropped;
   - a conversation already linked to a person keeps them;
-  - a newer conversation for a person replaces an older one, which keeps its row for the cards sent to it, linked to no one and `removed`.
+  - a newer conversation of the same account replaces a person's older one, which keeps its row for the cards sent to it, linked to no one and `removed`; another account's does not;
+  - every link, unlinking and dropped row is audited, and two events for one install may arrive at once.
 - **`PersonInstaller` returns** (`embry0/interactive/teams/installer.py`). Asked by the sender for a card's person who is not reachable yet:
   - it links an unlinked account already installed for them (their `teams` identity, else their email);
   - otherwise it asks Graph, by object id else email (decision 6), at most once a day, again after 15 minutes when Graph could not be reached, and never for a person whose conversation is `removed` or `uninstalled_by_user`;
   - why an install has not arrived is kept on the waiting row (`install_problem`), so the People page lists a refused install at once, and one with no event after an hour, with the app's install link;
   - its tests go through `record_event` on a real database, never around it.
 - **Wiring.** The Teams runtime is built before the card sender, which is given the runtime's installer. The sender asks it only for a card it could then send (its channel set up here) and never in a dry run. The sender has no Teams channel until 3c, so in 3a nothing is sent or installed in production.
-- **Migration:** `chat_conversations.account_email`, `account_name` and `install_problem`, in the next free number at merge time.
+- **Migration:** `chat_conversations.account_email`, `account_name`, `account_role` and `install_problem`, in the next free number at merge time.
 
 ## 3b. One answer path (D6)
 

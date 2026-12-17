@@ -1,4 +1,8 @@
-"""Who a Teams account is: identity mapping (spec 2026-12-10, section 9)."""
+"""Who a Teams account is: identity mapping (spec 2026-12-10, sections 9 and 15).
+
+An install event's account is taken only as the platform's own record of the sender confirms it: a captured token
+lets anyone send an event of their own making.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +15,8 @@ import pytest
 from embry0.interactive.channel import Address, ChannelError, PlatformIdentity
 
 OBJECT_ID = "00000000-aaaa-bbbb-cccc-000000000001"
+OTHER_ID = "00000000-aaaa-bbbb-cccc-000000000002"
+TENANT = "11111111-2222-3333-4444-555555555555"
 ACTOR = PlatformIdentity(kind="teams", value=OBJECT_ID, user_id="29:1Pat")
 ADDRESS = Address(
     conversation_ref="",
@@ -18,19 +24,37 @@ ADDRESS = Address(
     kind="personal",
     conversation_id="a:1PersonalChat",
     service_url="https://smba.trafficmanager.net/emea/",
-    tenant_id="11111111-2222-3333-4444-555555555555",
+    tenant_id=TENANT,
 )
 
 
 def _identity() -> Any:
+    import dataclasses
+
     try:
-        return importlib.import_module("embry0.interactive.identity")
+        module = importlib.import_module("embry0.interactive.identity")
     except ModuleNotFoundError:
         pytest.fail("embry0.interactive.identity maps a chat account to a person (question cards step 3a)")
+    if "checked" not in {f.name for f in dataclasses.fields(module.Identified)}:
+        pytest.fail("identity mapping says whether the platform's record confirmed the account (step 3a, checked)")
+    return module
 
 
-def _person(person_id: str = "per-0123456789ab", *, disabled: bool = False) -> Any:
-    return SimpleNamespace(id=person_id, disabled=disabled, identities=())
+def _record(**over: Any) -> dict[str, Any]:
+    """The platform's record of the sender: Pat, a member of the directory, in the configured tenant."""
+    return {
+        "id": "29:1Pat",
+        "aadObjectId": OBJECT_ID,
+        "tenantId": TENANT,
+        "email": "Pat@Example.com",
+        "userPrincipalName": "pat@corp.example",
+        "name": "Pat",
+        "userRole": "user",
+    } | over
+
+
+def _person(person_id: str = "per-0123456789ab", *, disabled: bool = False, identities: Any = ()) -> Any:
+    return SimpleNamespace(id=person_id, disabled=disabled, identities=tuple(identities))
 
 
 class _People:
@@ -41,7 +65,7 @@ class _People:
         self.added: list[tuple[str, str, str, str, str | None]] = []
 
     async def by_identity(self, kind: str, value: str) -> Any:
-        return self.held if (kind, value) == ("teams", OBJECT_ID) else None
+        return self.held if (kind, value.lower()) == ("teams", OBJECT_ID) else None
 
     async def by_email(self, email: str) -> Any:
         return self.emails.get(email.lower())
@@ -65,58 +89,124 @@ def _lookup(account: dict[str, Any] | Exception) -> tuple[Any, list[Any]]:
     return lookup, asked
 
 
-async def test_an_account_a_person_already_holds_is_theirs_without_a_lookup() -> None:
-    lookup, asked = _lookup({"email": "pat@example.com"})
+async def _identify(people: Any, account: Any, actor: Any = ACTOR, **mapper: Any) -> Any:
+    lookup, _ = _lookup(account)
+    return await _identity().IdentityMapper(people=people, lookup=lookup, **mapper).identify(actor, ADDRESS)
+
+
+async def test_an_account_a_person_holds_is_theirs_once_the_platform_confirms_it() -> None:
+    lookup, asked = _lookup(_record())
     people = _People(held=_person())
     who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
-    assert who.person_id == "per-0123456789ab"
-    assert asked == [] and people.added == [], "an account already held is not looked up or linked again"
+    assert (who.person_id, who.checked) == ("per-0123456789ab", True)
+    assert asked == [(ADDRESS, ACTOR)], "even a held account is checked against the platform's record of the sender"
+    assert people.added == [], "an account already held is not linked again"
 
 
-async def test_an_unknown_account_whose_email_is_one_person_s_is_linked_to_them_audited_via_the_install() -> None:
-    lookup, asked = _lookup({"email": "Pat@Example.com", "userPrincipalName": "pat@corp.example", "name": "Pat"})
+async def test_an_unknown_member_whose_email_is_one_person_s_is_linked_to_them_audited_via_the_install() -> None:
     people = _People(by_email={"pat@example.com": _person()})
-    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
-    assert (who.person_id, who.email, who.name) == ("per-0123456789ab", "Pat@Example.com", "Pat")
+    who = await _identify(people, _record())
+    assert (who.person_id, who.email, who.name, who.role) == ("per-0123456789ab", "Pat@Example.com", "Pat", "user")
+    assert (who.object_id, who.user_id, who.checked) == (OBJECT_ID, "29:1Pat", True)
     assert people.added == [("per-0123456789ab", "teams", OBJECT_ID, "system", "teams-install")]
-    assert asked == [(ADDRESS, ACTOR)], "the member lookup is asked about the account, in its conversation"
+
+
+@pytest.mark.parametrize(
+    ("record", "why"),
+    [
+        (_record(aadObjectId=OTHER_ID), "the record is another account's than the event names"),
+        (_record(aadObjectId=OBJECT_ID.upper(), tenantId="99999999-2222-3333-4444-555555555555"), "another tenant"),
+        (_record(tenantId=None), "no tenant"),
+        (_record(aadObjectId=None), "no object id"),
+        (ChannelError("HTTP 404"), "the sender is no member of the conversation"),
+        (RuntimeError("anything else"), "the lookup failed otherwise"),
+    ],
+    ids=["other-account", "other-tenant", "no-tenant", "no-object-id", "not-a-member", "lookup-failed"],
+)
+async def test_an_install_the_platform_does_not_confirm_is_not_checked_and_links_nobody(record: Any, why: str) -> None:
+    """A captured token lets anyone send an install of their own making: only the platform's record says whose."""
+    people = _People(held=_person(), by_email={"pat@example.com": _person()})
+    who = await _identify(people, record)
+    assert (who.person_id, who.checked, who.object_id) == (None, False, ""), f"not checked when {why}"
+    assert people.added == []
+
+
+async def test_the_object_id_is_compared_without_regard_to_case() -> None:
+    who = await _identify(_People(held=_person()), _record(aadObjectId=OBJECT_ID.upper()))
+    assert who.person_id == "per-0123456789ab"
+
+
+async def test_the_tenant_is_the_configured_one_when_the_mapper_is_given_it() -> None:
+    async def configured() -> str:
+        return "99999999-2222-3333-4444-555555555555"
+
+    who = await _identify(_People(held=_person()), _record(), tenant=configured)
+    assert who.checked is False, "a record of another tenant than the configured one is not the sender's"
+
+
+@pytest.mark.parametrize(
+    ("record", "role"),
+    [
+        (_record(userRole="guest"), "guest"),
+        (_record(userRole=None, userPrincipalName="pat_example.com#EXT#@corp.example"), "guest"),
+        (_record(userRole="anonymous"), "guest"),
+        (_record(userRole=None), "user"),
+    ],
+    ids=["guest", "guest-by-sign-in-name", "anonymous", "role-not-given"],
+)
+async def test_only_a_member_s_email_links_an_account_by_itself(record: Any, role: str) -> None:
+    """A guest's email is the address it was invited with, not proof of the mailbox: it is listed for an admin."""
+    people = _People(by_email={"pat@example.com": _person()})
+    who = await _identify(people, record)
+    assert (who.role, who.checked) == (role, True)
+    linked = role == "user"
+    assert (who.person_id is not None, bool(people.added)) == (linked, linked)
+
+
+async def test_a_person_with_a_teams_identity_is_not_given_a_second_one_by_email() -> None:
+    """Another account with their email is listed for an admin: it takes nothing of theirs by itself."""
+    holder = _person(identities=[SimpleNamespace(kind="teams", value=OTHER_ID)])
+    people = _People(by_email={"pat@example.com": holder})
+    who = await _identify(people, _record())
+    assert (who.person_id, who.checked, people.added) == (None, True, [])
 
 
 async def test_the_sign_in_name_stands_in_for_a_missing_email() -> None:
-    lookup, _ = _lookup({"userPrincipalName": "pat@example.com", "name": "Pat"})
-    people = _People(by_email={"pat@example.com": _person()})
-    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
+    people = _People(by_email={"pat@corp.example": _person()})
+    who = await _identify(people, _record(email=None))
     assert who.person_id == "per-0123456789ab"
 
 
+async def test_only_an_ascii_email_is_compared() -> None:
+    """The database's case folding makes some other characters ASCII (the Kelvin sign lowers to k): such an email
+    is not compared at all."""
+    kelvin = "Kate@example.com"
+    people = _People(by_email={"kate@example.com": _person()})
+    who = await _identify(people, _record(email=kelvin, userPrincipalName=kelvin))
+    assert (who.person_id, who.email, people.added) == (None, "", [])
+    assert _identity().email_of({"email": kelvin}) == ""
+    assert _identity().email_of({"email": " pat@example.com "}) == "pat@example.com"
+
+
 @pytest.mark.parametrize(
-    ("emails", "account"),
+    ("emails", "record"),
     [
-        ({}, {"email": "dee@example.com", "name": "Dee"}),
-        ({"dee@example.com": _person(disabled=True)}, {"email": "dee@example.com", "name": "Dee"}),
-        ({"dee@example.com": _person()}, {"name": "Dee"}),
+        ({}, _record(email="dee@example.com", userPrincipalName=None, name="Dee")),
+        ({"dee@example.com": _person(disabled=True)}, _record(email="dee@example.com", name="Dee")),
+        ({"dee@example.com": _person()}, _record(email=None, userPrincipalName=None, name="Dee")),
     ],
     ids=["no-person-has-the-email", "the-person-is-disabled", "no-email-given"],
 )
-async def test_an_account_no_person_can_be_found_for_maps_to_nobody(
-    emails: dict[str, Any], account: dict[str, Any]
-) -> None:
-    lookup, _ = _lookup(account)
+async def test_an_account_no_person_can_be_found_for_maps_to_nobody(emails: dict[str, Any], record: Any) -> None:
     people = _People(by_email=emails)
-    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
-    assert who.person_id is None and who.name == "Dee"
+    who = await _identify(people, record)
+    assert (who.person_id, who.name, who.checked) == (None, "Dee", True)
     assert people.added == [], "embry0 links nobody, and makes no person"
 
 
-@pytest.mark.parametrize(
-    "failure", [ChannelError("HTTP 403"), RuntimeError("anything else")], ids=["channel-error", "other-error"]
-)
-async def test_a_lookup_that_fails_links_nobody(failure: Exception) -> None:
-    """Whatever the lookup raises links nobody, and is not raised: the install it came with is still stored."""
-    lookup, _ = _lookup(failure)
-    people = _People(by_email={"pat@example.com": _person()})
-    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
-    assert who.person_id is None and people.added == []
+async def test_an_account_a_disabled_person_holds_maps_to_nobody() -> None:
+    who = await _identify(_People(held=_person(disabled=True)), _record())
+    assert (who.person_id, who.checked) == (None, True)
 
 
 def _conflict() -> Exception:
@@ -133,14 +223,30 @@ def _invalid() -> Exception:
 
 @pytest.mark.parametrize("refuse", [_conflict, _invalid], ids=["taken-meanwhile", "not-an-identity"])
 async def test_an_identity_that_cannot_be_added_links_nobody(refuse: Any) -> None:
-    lookup, _ = _lookup({"email": "pat@example.com", "name": "Pat"})
     people = _People(by_email={"pat@example.com": _person()}, refuse=refuse)
-    who = await _identity().IdentityMapper(people=people, lookup=lookup).identify(ACTOR, ADDRESS)
-    assert (who.person_id, who.email) == (None, "pat@example.com")
+    who = await _identify(people, _record())
+    assert (who.person_id, who.email) == (None, "Pat@Example.com")
 
 
-@pytest.mark.parametrize("actor", [None, PlatformIdentity(kind="teams", value="", user_id="29:1Pat")])
-async def test_an_account_with_no_object_id_is_nobody(actor: Any) -> None:
-    lookup, asked = _lookup({"email": "pat@example.com"})
+async def test_an_identity_the_same_person_was_given_meanwhile_is_theirs() -> None:
+    """Teams sends two events for one install: the second to link the account finds the first did."""
+    pat = _person()
+
+    class Raced(_People):
+        async def add_identity(self, *args: Any, **kwargs: Any) -> Any:
+            self.held = pat
+            raise _conflict()
+
+    who = await _identify(Raced(by_email={"pat@example.com": pat}), _record())
+    assert who.person_id == "per-0123456789ab"
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [None, PlatformIdentity(kind="teams", value="", user_id="29:1Pat"), PlatformIdentity("teams", OBJECT_ID, "")],
+    ids=["no-actor", "no-object-id", "no-user-id"],
+)
+async def test_an_account_with_no_ids_is_nobody(actor: Any) -> None:
+    lookup, asked = _lookup(_record())
     who = await _identity().IdentityMapper(people=_People(), lookup=lookup).identify(actor, ADDRESS)
-    assert who.person_id is None and asked == []
+    assert (who.person_id, who.checked, asked) == (None, False, [])

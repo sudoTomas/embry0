@@ -911,7 +911,9 @@ async def _init_app_state(
 
     # Question cards' chat conversations: the card sender and the Teams route
     # use them, and the People page lists the Teams accounts linked to no one.
-    app.state.chat_conversations_repo = ChatConversationsRepository(db)
+    app.state.chat_conversations_repo = ChatConversationsRepository(
+        db, audit_log_path=users_audit_log if isinstance(users_audit_log, str | pathlib.Path) else None
+    )
     app.state.api_keys_repo = ApiKeysRepository(db)
     app.state.audit_repo = AuditRepository(db)
     app.state.deliverables_repo = DeliverablesRepository(db)

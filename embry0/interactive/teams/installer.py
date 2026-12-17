@@ -42,6 +42,7 @@ import httpx
 import structlog
 
 from embry0.interactive.channel import RetryLater
+from embry0.interactive.identity import SYSTEM_ACTOR, VIA_INSTALL
 from embry0.interactive.teams.connector import CALL_TIMEOUT_SECONDS, GRAPH_SCOPE, TokenProvider, retry_after_seconds
 
 logger = structlog.get_logger(__name__)
@@ -218,11 +219,20 @@ class PersonInstaller:
         current = await self._conversations.personal(person_id, channel=self._channel)
         if current is not None and current["state"] == "active":
             return InstallOutcome("active")
-        object_ids = [i.value for i in person.identities if i.kind == "teams"]
+        object_ids, email = account_of(person)
         found = await self._conversations.unlinked_matching(
-            channel=self._channel, entra_object_ids=object_ids, email=person.email or ""
+            channel=self._channel, entra_object_ids=object_ids, email=email
         )
-        if found is not None and await link_account(self._conversations, self._people, person, found, now=self._now()):
+        if found is not None and await link_account(
+            self._conversations,
+            self._people,
+            person,
+            found,
+            now=self._now(),
+            actor=SYSTEM_ACTOR,
+            via=VIA_INSTALL,
+            channel=self._channel,
+        ):
             return InstallOutcome("active")
         if current is not None and current["state"] in ("removed", "uninstalled_by_user"):
             return InstallOutcome("gone")
@@ -255,23 +265,50 @@ class PersonInstaller:
         return InstallOutcome("requested")
 
 
+def account_of(person: Any) -> tuple[list[str], str]:
+    """How an unlinked account is found for ``person``: by their ``teams`` identities' object ids, and by their email
+    only while they have no ``teams`` identity (an account whose email is theirs is then the one they would hold)."""
+    object_ids = [i.value for i in person.identities if i.kind == "teams"]
+    return object_ids, "" if object_ids else (person.email or "")
+
+
 async def link_account(
-    conversations: Any, people: Any, person: Any, found: Mapping[str, Any], *, now: datetime
+    conversations: Any,
+    people: Any,
+    person: Any,
+    found: Mapping[str, Any],
+    *,
+    now: datetime,
+    actor: str,
+    via: str,
+    channel: str = "teams",
 ) -> bool:
     """Link the unlinked account ``found`` (a personal conversation row) to ``person``, and give them its ``teams``
-    identity when they lack it, audited ``via="teams-install"``. False when it could not be linked: the person already
-    has a conversation of their own that is more than a waiting row."""
-    from embry0.interactive.identity import SYSTEM_ACTOR, VIA_INSTALL
+    identity when they lack it, both audited with ``actor`` and ``via``. False when it is not linked: the account is
+    another person's identity, or the person already has an active conversation of their own."""
     from embry0.services.people import PersonInvalid
     from embry0.storage.repositories.people import PersonConflict
 
-    linked = await conversations.attach(str(found["id"]), person.id, now=now)
+    object_id = str(found.get("entra_object_id") or "")
+    if not object_id:
+        return False
+    holder = await people.by_identity("teams", object_id)
+    if holder is not None and holder.id != person.id:
+        logger.warning("teams_account_held_by_another", person_id=person.id)
+        return False
+    linked = await conversations.attach(str(found["id"]), person.id, now=now, actor=actor, via=via)
     if linked is None:
         return False
-    object_id = str(found.get("entra_object_id") or "")
-    if object_id and not any(i.kind == "teams" and i.value.lower() == object_id.lower() for i in person.identities):
+    if holder is None:
         try:
-            await people.add_identity(person.id, "teams", object_id, actor=SYSTEM_ACTOR, via=VIA_INSTALL)
-        except (PersonConflict, PersonInvalid) as exc:  # the conversation is theirs either way
+            await people.add_identity(person.id, "teams", object_id, actor=actor, via=via)
+        except PersonConflict:
+            # Another person was given the account meanwhile: the conversation is not this person's after all.
+            await conversations.unlink_account(
+                person.id, object_id, channel=channel, now=now, actor=actor, reason="identity_conflict"
+            )
+            logger.warning("teams_account_held_by_another", person_id=person.id)
+            return False
+        except PersonInvalid as exc:
             logger.warning("teams_identity_not_added", person_id=person.id, error=type(exc).__name__)
     return True

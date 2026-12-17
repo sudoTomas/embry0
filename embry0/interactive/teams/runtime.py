@@ -208,7 +208,7 @@ def build_teams(
         connector=connector,
         channel=TeamsChannel(connector),
         graph=graph,
-        identity=IdentityMapper(people=people, lookup=member),
+        identity=IdentityMapper(people=people, lookup=member, tenant=tenant_id),
         installer=PersonInstaller(graph, conversations, people),
     )
 

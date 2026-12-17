@@ -294,8 +294,8 @@ async def _teams_account(app: Any, conversation_id: str, *, email: str, oid: str
     from datetime import UTC, datetime
 
     repo = getattr(app.state, "chat_conversations_repo", None)
-    assert repo is not None and "account_email" in inspect.signature(repo.record_personal).parameters, (
-        "the app keeps the Teams accounts with their email and name (question cards step 3a)"
+    assert repo is not None and "account_role" in inspect.signature(repo.record_personal).parameters, (
+        "the app keeps the Teams accounts with their email, name and role (question cards step 3a)"
     )
     row = await repo.record_personal(
         conversation_id,
@@ -307,6 +307,7 @@ async def _teams_account(app: Any, conversation_id: str, *, email: str, oid: str
         now=datetime.now(UTC),
         account_email=email,
         account_name="Dee",
+        account_role="user",
     )
     assert row is not None
     return dict(row)
@@ -401,4 +402,73 @@ async def test_a_disabled_person_is_not_linked_to_an_account(people_app: tuple[A
     assert made.status_code == 201, made.text
     assert await app.state.chat_conversations_repo.personal(made.json()["id"], channel="teams") is None, (
         "a disabled person gets no cards, and no account is linked to them"
+    )
+
+
+async def _link_audits(app: Any) -> list[tuple[str, str, Any]]:
+    import json
+
+    rows = await app.state.db.fetch(
+        "SELECT action, actor, details FROM audit_log WHERE action IN "
+        "('person.identity.added', 'chat_conversation.linked', 'chat_conversation.unlinked') ORDER BY id"
+    )
+    return [
+        (r["action"], r["actor"], r["details"] if isinstance(r["details"], dict) else json.loads(r["details"]))
+        for r in rows
+    ]
+
+
+async def test_a_link_an_admin_s_write_makes_is_audited_as_theirs(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="dee@example.com")
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})
+    person = made.json()
+    audits = await _link_audits(app)
+    assert [(action, details.get("via")) for action, _actor, details in audits] == [
+        ("chat_conversation.linked", "teams-link"),
+        ("person.identity.added", "teams-link"),
+    ], f"the link and the identity it gives are both audited as the admin's link: {audits}"
+    assert {actor for _action, actor, _details in audits} != {"system"}, "an admin's link is not the system's"
+    assert audits[0][2] == {"conversation_ref": account["id"], "person_id": person["id"], "via": "teams-link"}
+
+
+async def test_taking_a_teams_identity_from_a_person_unlinks_its_account(people_app: tuple[Any, Any]) -> None:
+    app, _keys = people_app
+    account = await _teams_account(app, "a:1Dee", email="dee@example.com")
+    person = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Dee", "email": "dee@example.com"})).json()
+    assert (await app.state.chat_conversations_repo.personal(person["id"], channel="teams"))["id"] == account["id"]
+    taken = await _call(app, "DELETE", f"{PEOPLE}/{person['id']}/identities/teams/{OID}", MASTER)
+    assert taken.status_code == 200, taken.text
+    assert await app.state.chat_conversations_repo.personal(person["id"], channel="teams") is None, (
+        "a wrong link is undone by taking the identity"
+    )
+    assert (await _link_audits(app))[-1][0] == "chat_conversation.unlinked"
+    listed = (await _suggested(app)).get("teams", {}).get("unlinked", [])
+    assert [a["conversation_ref"] for a in listed] == [account["id"]], "the account is listed again, for an admin"
+
+
+async def test_an_account_that_is_another_person_s_identity_is_not_linked_by_email(
+    people_app: tuple[Any, Any],
+) -> None:
+    from datetime import UTC, datetime
+
+    app, _keys = people_app
+    await _teams_account(app, "a:1Dee", email="dee@example.com")
+    holder = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Q"})).json()
+    await app.state.chat_conversations_repo.record_personal(
+        "a:1Q",
+        channel="teams",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id="11111111-2222-3333-4444-555555555555",
+        platform_user_id="29:1Q",
+        entra_object_id="00000000-aaaa-bbbb-cccc-0000000000aa",
+        now=datetime.now(UTC),
+        person_id=holder["id"],
+        account_role="user",
+    )
+    given = await _call(app, "POST", f"{PEOPLE}/{holder['id']}/identities", MASTER, {"kind": "teams", "value": OID})
+    assert given.status_code == 200, given.text
+    other = (await _call(app, "POST", PEOPLE, MASTER, {"name": "P", "email": "dee@example.com"})).json()
+    assert await app.state.chat_conversations_repo.personal(other["id"], channel="teams") is None, (
+        "an account that is another person's identity is never linked to someone else"
     )

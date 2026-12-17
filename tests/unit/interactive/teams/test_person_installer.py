@@ -59,7 +59,14 @@ class _World:
 
         async def lookup(address: Address, actor: PlatformIdentity) -> dict[str, Any]:
             self.looked_up.append(actor.value)
-            return {"email": "Pat@Example.com", "name": "Pat"}
+            return {
+                "id": actor.user_id,
+                "aadObjectId": actor.value,
+                "tenantId": address.tenant_id,
+                "email": "Pat@Example.com",
+                "name": "Pat",
+                "userRole": "user",
+            }
 
         self.mapper = IdentityMapper(people=self.people, lookup=lookup)
 
@@ -222,3 +229,53 @@ def test_the_install_link_is_made_only_from_a_catalog_id(catalog: str, link: str
     installer = teams("installer")
     assert hasattr(installer, "install_link"), "install_link is the app's own install link (question cards step 3a)"
     assert installer.install_link(catalog) == link
+
+
+async def test_a_person_with_a_teams_identity_is_not_linked_to_another_account_by_email(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """While a person holds a teams identity, an account is theirs by that identity only: another account with their
+    email is listed for an admin, not linked."""
+    world = _World(db_with_migrations, _Graph())
+    await world.install_event()  # the account OID, with the email pat@example.com, linked to no one yet
+    other = "00000000-aaaa-bbbb-cccc-0000000000ff"
+    person = await world.people.create(
+        {"name": "Pat", "email": "pat@example.com"}, identities=[("teams", other)], actor="admin"
+    )
+    outcome = await world.installer.ensure(str(person.id))
+    assert outcome.status == "requested" and world.graph.asked == [other], (
+        "the install goes by their own identity; the other account with their email is not linked"
+    )
+    assert [r["person_id"] for r in await world.rows() if r["conversation_id"]] == [None]
+
+
+async def test_an_account_given_to_another_person_meanwhile_is_not_linked(db_with_migrations: DatabasePool) -> None:
+    """The account's identity is taken by someone else between the check and the link: the link is undone."""
+    from embry0.storage.repositories.people import PersonConflict
+
+    world = _World(db_with_migrations, _Graph())
+    await world.install_event()
+    pat = await world.people.get(await _pat(world))
+
+    class Raced:
+        def __init__(self, people: Any) -> None:
+            self._people = people
+
+        async def by_identity(self, kind: str, value: str) -> Any:
+            return None
+
+        async def add_identity(self, *args: Any, **kwargs: Any) -> Any:
+            raise PersonConflict("identity")
+
+    import inspect
+
+    assert "actor" in inspect.signature(teams("installer").link_account).parameters, (
+        "link_account names who linked the account, and undoes a link another person's identity takes (step 3a)"
+    )
+    found = await world.conversations.unlinked_matching(channel="teams", entra_object_ids=[OID], email="")
+    assert found is not None
+    linked = await teams("installer").link_account(
+        world.conversations, Raced(world.people), pat, found, now=START, actor="system", via="teams-install"
+    )
+    assert linked is False
+    assert await world.conversations.personal(pat.id, channel="teams") is None, "the conversation is not theirs"
