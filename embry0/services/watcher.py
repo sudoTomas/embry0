@@ -2248,10 +2248,11 @@ class WatcherService:
                     if entries and self._records_windows():
                         # #841: a quiet window writes nothing and is read again, until its lines fall past the
                         # look-back unwritten. Its signatures are kept apart from the memory, so confirm-healed
-                        # sees a case's line that fired in it, while the time around it is claimed as live.
+                        # sees a case's line that fired in it, while the time around it is claimed as live. Lines
+                        # it could not turn into signatures are lines it cannot keep: the run says so.
                         sightings = await self._quiet_sightings(entries, window_end)
-                        if sightings:
-                            tick_fields["quiet_sightings"] = sightings
+                        tick_fields["quiet_sightings"] = sightings
+                        tick_fields["lines_unrecorded"] = not sightings
                     return await record("skipped_quiet", log_lines=len(lines))
 
                 # #289: deterministic clustering. In `shadow` the ranked table is
@@ -2280,6 +2281,11 @@ class WatcherService:
                     # Confirm-healed counts only this time as observed after a deploy.
                     tick_fields["recorded_from"] = recorded_from
                     tick_fields["recorded_to"] = recorded_to
+                if entries and not recorded and self._records_windows():
+                    # #841: the window's lines could not be written (clustering or the write failed), and the
+                    # window may still move on: a case's line among them is unseen while later time counts as
+                    # observed. The run says so, and a case deployed before it counts no observed time.
+                    tick_fields["lines_unrecorded"] = True
                 # Before anything reads a case by its signature id this tick.
                 await self._rekey_held_cases(clusters, masks)
 

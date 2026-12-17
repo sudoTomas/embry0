@@ -177,6 +177,14 @@ def _clock(monkeypatch: pytest.MonkeyPatch, at: datetime) -> dict[str, datetime]
     return clock
 
 
+async def _flag_kept(db: DatabasePool) -> None:
+    found = await db.fetchval(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_name = 'watcher_runs' AND column_name = 'lines_unrecorded'"
+    )
+    assert found, "a run cannot say it fetched lines it could not keep"
+
+
 async def _sightings_kept(db: DatabasePool) -> None:
     found = await db.fetchval("SELECT to_regclass('watcher_quiet_sightings') IS NOT NULL")
     assert found, "a quiet window's sightings have nowhere to be kept: its lines are lost unwritten"
@@ -1162,3 +1170,272 @@ async def test_a_stack_s_quiet_sightings_are_read_once_each_at_their_latest(db_w
         )
     recorded = await runs.recorded_spans(repo=REPO, since=at, until=at + HOUR)
     assert recorded.sightings == [quiet("sig1", "a line", at + timedelta(minutes=40))], recorded.sightings
+
+
+# ---- lines a tick fetched and could not keep ------------------------------------------------------------------
+
+BAD_GLYPH = "ERROR c.e.billing.Pdf : bad glyph \x00 in name"
+
+
+def _q1a(deploy: datetime, *extra: tuple[datetime, str, str]) -> _Loki:
+    """The review's q1a: orders logs every two minutes; the case's line fires once, ten minutes after the deploy."""
+    loki = _Loki()
+    at = deploy - HOUR
+    while at < deploy + timedelta(hours=9):
+        loki.log(at)
+        at += timedelta(minutes=2)
+    loki.log(deploy + timedelta(minutes=10), LINE)
+    for when, line, service in extra:
+        loki.log(when, line, service=service)
+    return loki
+
+
+async def _hourly(
+    db: DatabasePool, svc: WatcherService, clock: dict[str, datetime], deploy: datetime, case_id: str
+) -> list[str]:
+    for hour in range(1, 9):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        await svc.run_once()
+        await _sweep(db, clock["at"] + timedelta(minutes=1)).run_once()
+    return await _verdicts(db, case_id)
+
+
+async def test_a_nul_byte_in_another_line_of_a_quiet_window_costs_no_sighting(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's e1: billing logs a line with a NUL byte in the case's quiet window. The database refuses NUL;
+    every template is stored with it read as U+FFFD, so the case's sighting is kept with the billing one."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _q1a(deploy, (deploy + timedelta(minutes=12), BAD_GLYPH, "billing"))
+    verdicts = await _hourly(
+        db, _reading(db, loki, watcher_min_log_lines=5), _clock(monkeypatch, deploy), deploy, case_id
+    )
+    assert verdicts and verdicts[0] == "not_healed" and "healed" not in verdicts, (
+        f"a NUL byte in a neighbour's line lost the case's quiet sighting: {verdicts}"
+    )
+    templates = [r["template"] for r in await db.fetch("SELECT DISTINCT template FROM watcher_quiet_sightings")]
+    assert any("bad glyph � in name" in t for t in templates), f"the NUL line's sighting was not kept: {templates}"
+
+
+@pytest.mark.changes_schema
+async def test_a_case_whose_quiet_sighting_could_not_be_written_counts_no_observed_time(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's e2: every sighting write is refused, reads still work. The run is written flagged and stays so:
+    the case's line may be among the lines lost, so the empty windows after it count for nothing. Pending, never
+    healed."""
+    db = db_with_migrations
+    await _sightings_kept(db)
+    await db.execute("ALTER TABLE watcher_quiet_sightings ADD CONSTRAINT refuse_all CHECK (false) NOT VALID")
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    verdicts = await _hourly(
+        db, _reading(db, _q1a(deploy), watcher_min_log_lines=5), _clock(monkeypatch, deploy), deploy, case_id
+    )
+    assert verdicts == [], f"a sighting the database refused, then empty windows, read {verdicts}"
+    assert (await _live(db)).get("orders"), "the windows after the line claimed no live time: the test measured nothing"
+    flagged = await db.fetchval("SELECT count(*) FROM watcher_runs WHERE lines_unrecorded")
+    assert flagged >= 1, "no run says it could not keep its lines"
+
+
+async def test_a_nul_byte_in_a_full_window_costs_the_case_s_line_nothing(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's e3, the memory's path: a window after the deploy holds four billing lines with a NUL byte and
+    the case's line, enough to be written. Every cluster is written, the case's line among them: not healed."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _q1a(deploy, *((deploy + timedelta(minutes=12 + k), BAD_GLYPH, "billing") for k in range(4)))
+    svc, _, _ = build_watcher(
+        db, repo=REPO, deliverables=[QUIET] * 50, watcher_logql=ERRORS, watcher_min_log_lines=5, max_open=50
+    )
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = loki.client()
+    verdicts = await _hourly(db, svc, _clock(monkeypatch, deploy), deploy, case_id)
+    row = await LogSignaturesRepository(db).get(signature_id(normalize_line(LINE)), repo=REPO)
+    assert row is not None and row.last_seen_at == deploy + timedelta(minutes=10), (
+        f"the case's line was not written beside the NUL line: {row}"
+    )
+    assert verdicts and verdicts[0] == "not_healed" and "healed" not in verdicts, verdicts
+
+
+async def test_a_full_window_whose_lines_could_not_be_written_holds_its_cases_back(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The memory's write fails for a window after the deploy that holds the case's line; the window moves on and
+    the empty windows after it claim live time. The run is flagged, and the case counts no observed time."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _q1a(
+        deploy, *((deploy + timedelta(minutes=12 + k), "ERROR c.e.billing.Pdf : retry", "billing") for k in range(4))
+    )
+    svc, _, _ = build_watcher(
+        db, repo=REPO, deliverables=[QUIET] * 50, watcher_logql=ERRORS, watcher_min_log_lines=5, max_open=50
+    )
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = loki.client()
+    real = svc._signatures.record_window  # type: ignore[union-attr]
+    failing = {"once": True}
+
+    async def record_window(clusters: Any, **kwargs: Any) -> int:
+        if failing.pop("once", False):
+            raise RuntimeError("disk full")
+        return await real(clusters, **kwargs)
+
+    svc._signatures.record_window = record_window  # type: ignore[union-attr]
+    verdicts = await _hourly(db, svc, _clock(monkeypatch, deploy), deploy, case_id)
+    assert verdicts == [], f"a window whose lines could not be written, then empty windows, read {verdicts}"
+    assert (await _live(db)).get("orders"), "the windows after it claimed no live time: the test measured nothing"
+
+
+async def test_a_quiet_window_whose_lines_could_not_be_clustered_holds_its_cases_back(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clustering fails on a quiet window holding the case's line: no sighting to keep, so the run is flagged."""
+    from embry0.services import watcher as watcher_module
+
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    await _deployed_case(db, deploy)
+    real = watcher_module.cluster_entries
+    failing = {"once": True}
+
+    def cluster_entries(*args: Any, **kwargs: Any) -> Any:
+        if failing.pop("once", False):
+            raise RuntimeError("clustering broke")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(watcher_module, "cluster_entries", cluster_entries)
+    await _flag_kept(db)
+    clock = _clock(monkeypatch, deploy)
+    svc = _reading(db, _q1a(deploy), watcher_min_log_lines=5)
+    clock["at"] = deploy + timedelta(minutes=55)
+    assert (await svc.run_once())["action"] == "skipped_quiet"
+    assert await db.fetchval("SELECT count(*) FROM watcher_runs WHERE lines_unrecorded") == 1, (
+        "a quiet window whose lines could not be clustered did not say so"
+    )
+
+
+async def test_a_quiet_window_holding_the_case_s_line_before_and_after_the_deploy_keeps_the_later(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's q2: the case's line three minutes before the deploy and ten after, in one quiet window. Kept at
+    the later one: not healed."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _q1a(deploy, (deploy - timedelta(minutes=3), LINE, "orders"))
+    verdicts = await _hourly(
+        db, _reading(db, loki, watcher_min_log_lines=5), _clock(monkeypatch, deploy), deploy, case_id
+    )
+    assert verdicts and verdicts[0] == "not_healed" and "healed" not in verdicts, verdicts
+
+
+@pytest.mark.changes_schema
+async def test_a_run_is_flagged_until_its_sightings_commit(db_with_migrations: DatabasePool) -> None:
+    from embry0.storage.repositories import watcher_runs
+
+    quiet = getattr(watcher_runs, "QuietSighting", None)
+    assert quiet is not None, "a quiet window's sightings have nowhere to be kept"
+    db = db_with_migrations
+    columns = {
+        r["column_name"]
+        for r in await db.fetch("SELECT column_name FROM information_schema.columns WHERE table_name = 'watcher_runs'")
+    }
+    assert "lines_unrecorded" in columns, "a run cannot say it fetched lines it could not keep"
+    runs = WatcherRunsRepository(db)
+    at = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    kept = await runs.create(
+        window_start=at - HOUR,
+        window_end=at,
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet("sig1", "a line", at - timedelta(minutes=5))],
+    )
+    given = await runs.create(
+        window_start=at - HOUR,
+        window_end=at + timedelta(minutes=1),
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet("sig1", "a line", at - timedelta(minutes=5))],
+        lines_unrecorded=True,
+    )
+    duplicate = await runs.create(
+        window_start=at - HOUR,
+        window_end=at + timedelta(minutes=2),
+        action="skipped_quiet",
+        repo="other/repo",
+        quiet_sightings=[quiet("sig1", "a line", at - timedelta(minutes=5)), quiet("sig1", "a line", at)],
+    )
+    flags = {r["id"]: r["lines_unrecorded"] for r in await db.fetch("SELECT id, lines_unrecorded FROM watcher_runs")}
+    assert flags == {kept: False, given: True, duplicate: False}, flags
+    await db.execute("ALTER TABLE watcher_quiet_sightings ADD CONSTRAINT refuse_all CHECK (false) NOT VALID")
+    refused = await runs.create(
+        window_start=at - HOUR,
+        window_end=at + timedelta(minutes=3),
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet("sig2", "another line", at - timedelta(minutes=5))],
+    )
+    await db.execute("ALTER TABLE watcher_quiet_sightings DROP CONSTRAINT refuse_all")
+    await runs.create(
+        window_start=at - HOUR,
+        window_end=at + timedelta(minutes=10),
+        action="error",
+        repo="other/repo",
+        lines_unrecorded=True,
+    )
+    assert await db.fetchval("SELECT lines_unrecorded FROM watcher_runs WHERE id = $1", refused), (
+        "a run whose sightings were refused does not say so"
+    )
+    recorded = await runs.recorded_spans(repo=REPO, since=at - HOUR, until=at + HOUR)
+    assert recorded.unrecorded_until == at + timedelta(minutes=3), recorded.unrecorded_until
+    assert (
+        await runs.recorded_spans(repo=REPO, since=at + timedelta(minutes=3), until=at + HOUR)
+    ).unrecorded_until is None
+
+
+async def test_the_stores_take_text_the_database_refuses_as_u_fffd(db_with_migrations: DatabasePool) -> None:
+    """Whatever made them, a template, sample or service name with a NUL byte is stored, not refused with the lines
+    beside it."""
+    from embry0.storage.repositories import watcher_runs
+
+    quiet = getattr(watcher_runs, "QuietSighting", None)
+    assert quiet is not None, "a quiet window's sightings have nowhere to be kept"
+    db = db_with_migrations
+    at = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    raw = "bad glyph \x00 in name"
+    try:
+        await LogSignaturesRepository(db).record_window(
+            [
+                LogCluster(
+                    signature_id="sig-nul",
+                    template=raw,
+                    count=1,
+                    first_seen=at,
+                    last_seen=at,
+                    samples=[raw],
+                    services=["bill\x00ing"],
+                )
+            ],
+            repo=REPO,
+            observed_at=at,
+        )
+    except Exception as exc:  # noqa: BLE001 - the refusal is the failure
+        pytest.fail(f"the memory refused a line with a NUL byte, and every line written with it: {exc!r}")
+    row = await LogSignaturesRepository(db).get("sig-nul", repo=REPO)
+    assert row is not None and row.template == "bad glyph � in name", row
+    assert row.sample_lines == ["bad glyph � in name"] and row.services == ["bill�ing"], row
+    run = await WatcherRunsRepository(db).create(
+        window_start=at - HOUR,
+        window_end=at,
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[quiet("sig-nul", raw, at)],
+    )
+    stored = await db.fetchval("SELECT template FROM watcher_quiet_sightings WHERE run_id = $1", run)
+    assert stored == "bad glyph � in name", f"a sighting's template with a NUL byte was not stored: {stored!r}"

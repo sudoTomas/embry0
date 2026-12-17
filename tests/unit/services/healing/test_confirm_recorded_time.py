@@ -652,3 +652,43 @@ def test_the_intersection_of_two_services_live_time_is_exactly_the_time_in_both(
         covered = {m for m in range(0, 700) for s, e in got if s <= NOW + timedelta(minutes=m) < e}
         assert covered == minutes, (sides, got)
         assert got == sorted(got) and all(a[1] <= b[0] for a, b in zip(got, got[1:], strict=False)), got
+
+
+@pytest.mark.parametrize(
+    ("line", "stored"),
+    [
+        ("bad glyph \x00 in name", "bad glyph \ufffd in name"),
+        ("half a pair \ud83d here", "half a pair \ufffd here"),
+        ("a whole pair \U0001f600 stays", "a whole pair \U0001f600 stays"),
+    ],
+    ids=["nul", "lone-surrogate", "emoji"],
+)
+def test_a_template_holds_nothing_the_database_refuses(line: str, stored: str) -> None:
+    """The review's e1 and e3: a NUL (or a lone surrogate) in a line failed its signature's write, and every line
+    written with it. A template reads each as U+FFFD."""
+    from embry0.services import log_signatures
+
+    storable = getattr(log_signatures, "storable", None)
+    assert storable is not None, "nothing reads what the database refuses out of a line before it is stored"
+    assert storable(line) == stored
+    assert "\x00" not in log_signatures.normalize_line(f"ERROR {line}"), "a template kept a NUL byte"
+    stored.encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("minutes_after_deploy", "want"), [(5, []), (-5, [Verdict.HEALED])], ids=["after", "before"])
+async def test_a_case_deployed_before_a_tick_that_lost_lines_counts_no_observed_time(
+    minutes_after_deploy: int, want: list[Any]
+) -> None:
+    """The review's e1 to e3, at the sweep: a tick whose window ended after the deploy could not keep lines it
+    fetched, so the case's may be among them; its service's live time counts for nothing. One whose window ended
+    before the deploy says nothing about it."""
+    case = _case()
+    recorded = _recorded_time([], {"backend": [(case["deployed_at"] - HOUR, NOW)]})
+    assert hasattr(recorded, "unrecorded_until"), "recorded time cannot say that a tick lost lines"
+    recorded.unrecorded_until = case["deployed_at"] + timedelta(minutes=minutes_after_deploy)
+    sweep, service, _ = _sweep([case], recorded)
+    await sweep.run_once()
+    assert service.verdicts == want, (
+        f"a tick that lost lines {minutes_after_deploy} min after the deploy: {service.verdicts}"
+    )

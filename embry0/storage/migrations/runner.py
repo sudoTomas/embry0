@@ -5518,6 +5518,12 @@ deliverable under an "Assumptions" heading.$seed$
         # Both tables carry the run's stack, so the sweep reads one stack's
         # recent rows by index, and both are pruned past the time a case can
         # use them (confirm.KEPT_FOR).
+        #
+        # watcher_runs.lines_unrecorded: the tick fetched matching lines it
+        # could not keep (its sightings or its window's write failed). Set
+        # with the row and cleared once they are written, so a failure, or a
+        # crash between the two, leaves it set; a case deployed before such a
+        # run counts no observed time.
         """
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_from TIMESTAMPTZ;
         ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS recorded_to TIMESTAMPTZ;
@@ -5529,6 +5535,9 @@ deliverable under an "Assumptions" heading.$seed$
         );
         CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_recorded
             ON watcher_runs (repo, recorded_to) WHERE recorded_to IS NOT NULL;
+        ALTER TABLE watcher_runs ADD COLUMN IF NOT EXISTS lines_unrecorded BOOLEAN NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS idx_watcher_runs_repo_unrecorded
+            ON watcher_runs (repo, window_end) WHERE lines_unrecorded;
         CREATE TABLE IF NOT EXISTS watcher_live_spans (
             run_id     TEXT NOT NULL REFERENCES watcher_runs (id) ON DELETE CASCADE,
             repo       TEXT NOT NULL,

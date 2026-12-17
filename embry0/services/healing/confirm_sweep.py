@@ -504,6 +504,10 @@ class ConfirmHealedSweep:
             if now - deployed_at > KEPT_FOR:
                 # Past the time quiet windows' sightings are kept, one of the case's could be gone: no time counts.
                 observed = timedelta(0)
+            unrecorded = recorded_time.unrecorded_until
+            if unrecorded is not None and unrecorded > deployed_at:
+                # A tick since the deploy fetched lines it could not keep: the case's may be among them, unseen.
+                observed = timedelta(0)
         # Lines its templates fit (the one it has, and each it had before a move), under ids it was never moved to:
         # a case whose template fits two lines stays where it is, and a move to the wrong one of them must not
         # leave the other's sightings unread.

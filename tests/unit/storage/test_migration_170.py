@@ -138,3 +138,20 @@ async def test_a_quiet_window_s_sightings_belong_to_its_run(db_with_migrations: 
     assert definition and "(repo, seen_at)" in definition, f"migration {VERSION} adds the index: {definition}"
     await db.execute("DELETE FROM watcher_runs WHERE id = 'wr-q'")
     assert await db.fetchval("SELECT count(*) FROM watcher_quiet_sightings") == 0, "a run's sightings outlived it"
+
+
+@pytest.mark.requires_postgres
+async def test_a_run_can_say_it_lost_lines_and_is_found_by_its_stack(db_with_migrations: DatabasePool) -> None:
+    """``watcher_runs.lines_unrecorded``: false unless a tick says it fetched lines it could not keep; the few that
+    do are found by stack and time."""
+    db = db_with_migrations
+    column = await db.fetchrow(
+        "SELECT data_type, is_nullable, column_default FROM information_schema.columns "
+        "WHERE table_name = 'watcher_runs' AND column_name = 'lines_unrecorded'"
+    )
+    assert column is not None, f"migration {VERSION} adds watcher_runs.lines_unrecorded"
+    assert (column["data_type"], column["is_nullable"], column["column_default"]) == ("boolean", "NO", "false"), column
+    definition = await db.fetchval(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_watcher_runs_repo_unrecorded'"
+    )
+    assert definition and "(repo, window_end)" in definition and "WHERE lines_unrecorded" in definition, definition

@@ -362,7 +362,18 @@ the deploy (#841):
   window fills and hide it from the analysis.
 - **Written after the run row.** Live time and sightings are written after
   the tick's run row, each on its own, so a database that refuses them costs
-  them and never the row (#347).
+  them and never the row (#347). Losing live time only leaves less time
+  observed. Losing sightings would leave a case's line unseen while the empty
+  windows after it count, so the row is written with `lines_unrecorded` set,
+  and it is cleared only once they commit.
+- **Lines a tick could not keep.** A run says `lines_unrecorded` when its
+  sightings were not written, a quiet window's lines could not be clustered,
+  or a window's lines could not be written to the memory (clustering or the
+  write failed). A case deployed before such a run counts no observed time:
+  it waits, and is `inconclusive` at eight days unless a sighting says
+  `not_healed`. A character the database refuses (a NUL byte, a lone
+  surrogate) is read as U+FFFD in every template, sample and service name
+  first, so one odd line cannot fail the write of the lines beside it.
 - **Kept for fifteen days** (`KEPT_FOR`, the eight days within which a case
   is decided plus the longest window). Each tick drops its stack's older
   live time and sightings; the sweep reads no further back, and a case judged

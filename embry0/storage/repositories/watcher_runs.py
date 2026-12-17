@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import structlog
 
+from embry0.services.log_signatures import storable
 from embry0.storage.database import DatabasePool
 
 logger = structlog.get_logger(__name__)
@@ -128,6 +129,7 @@ class RecordedTime(list[Span]):
     window with no matching line in which Loki saw that service log; silence
     there is that service's only. ``sightings``: the signatures quiet ticks
     fetched in that time and did not write, each once, at its latest.
+    ``unrecorded_until``: see the attribute.
     """
 
     def __init__(
@@ -135,10 +137,14 @@ class RecordedTime(list[Span]):
         windows: Iterable[Span] = (),
         live: Mapping[str, list[Span]] | None = None,
         sightings: Iterable[QuietSighting] = (),
+        unrecorded_until: datetime | None = None,
     ) -> None:
         super().__init__(windows)
         self.live: dict[str, list[Span]] = {service: list(spans) for service, spans in (live or {}).items()}
         self.sightings: list[QuietSighting] = list(sightings)
+        #: The end of the latest window in which a tick fetched matching lines it could not keep: a case deployed
+        #: before it may have fired unseen, so it counts no observed time. None when every tick kept its lines.
+        self.unrecorded_until = unrecorded_until
 
     @property
     def windows(self) -> list[Span]:
@@ -175,14 +181,17 @@ class WatcherRunsRepository:
         recorded_to: datetime | None = None,
         live_spans: Mapping[str, Span] | None = None,
         quiet_sightings: Sequence[QuietSighting] | None = None,
+        lines_unrecorded: bool = False,
     ) -> str:
         """One tick's row. ``recorded_from`` and ``recorded_to`` bound the time whose lines the tick wrote to the
         signature memory (#841), both or neither: what confirm-healed counts as observed. ``live_spans``: for a
         window with no matching line, per service, the time Loki saw that service log (``watcher_live_spans``).
         ``quiet_sightings``: for a quiet window, the signatures it fetched and did not write
         (``watcher_quiet_sightings``). Both are written after the row, each on its own: the row is the tick's last
-        write (#347), and losing them only leaves less time observed, or a sighting unread by a sweep that then has
-        no live time from this tick to count it against."""
+        write (#347). Losing the live time only leaves less time observed. Losing the sightings would leave a line
+        the case fired unseen while later windows count as observed, so the row is written with
+        ``lines_unrecorded`` set and cleared only once they commit; ``lines_unrecorded`` given (the tick could not
+        keep its window's lines at all) stays set."""
         if (recorded_from is None) != (recorded_to is None) or (
             recorded_from is not None and recorded_to is not None and recorded_to <= recorded_from
         ):
@@ -190,7 +199,7 @@ class WatcherRunsRepository:
             logger.error("watcher_run_recorded_span_invalid", recorded_from=recorded_from, recorded_to=recorded_to)
             recorded_from = recorded_to = None
         live = {
-            service: span
+            storable(service): span
             for service, span in (live_spans or {}).items()
             if isinstance(service, str) and service and span[0] < span[1]
         }
@@ -214,9 +223,11 @@ class WatcherRunsRepository:
                 job_id, fingerprint, tracker, tracker_key, tracker_url, rationale,
                 briefing_failures, retried_job_id, analysis_cost_usd,
                 unanalysed_seconds, log_lines_truncated, analysed_under_full_cap, repo,
-                recorded_from, recorded_to
+                recorded_from, recorded_to, lines_unrecorded
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+            )
             """,
             run_id,
             window_start,
@@ -239,6 +250,7 @@ class WatcherRunsRepository:
             repo,
             recorded_from,
             recorded_to,
+            lines_unrecorded or bool(quiet_sightings),
         )
         await self._db.execute(*insert)
         if live:
@@ -255,9 +267,15 @@ class WatcherRunsRepository:
                 await self._insert_many(
                     "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at) "
                     "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id, signature_id) DO NOTHING",
-                    [(run_id, repo, each.signature_id, each.template, each.last_seen_at) for each in quiet_sightings],
+                    [
+                        (run_id, repo, each.signature_id, storable(each.template), each.last_seen_at)
+                        for each in quiet_sightings
+                    ],
                 )
+                if not lines_unrecorded:
+                    await self._db.execute("UPDATE watcher_runs SET lines_unrecorded = false WHERE id = $1", run_id)
             except Exception:
+                # The flag stays set: the sweep counts no observed time for a case deployed before this run.
                 logger.error("watcher_run_quiet_sightings_unwritten", run_id=run_id, repo=repo, exc_info=True)
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
@@ -314,6 +332,11 @@ class WatcherRunsRepository:
         live: dict[str, list[Span]] = {}
         for row in live_rows:
             live.setdefault(row["service"], []).append((row["start"], row["stop"]))
+        unrecorded_until = await self._db.fetchval(
+            "SELECT max(window_end) FROM watcher_runs WHERE repo = $1 AND lines_unrecorded AND window_end > $2",
+            repo,
+            since,
+        )
         sightings = await self._db.fetch(
             """
             SELECT signature_id, template, max(seen_at) AS seen_at
@@ -330,6 +353,7 @@ class WatcherRunsRepository:
             ((row["start"], row["stop"]) for row in rows),
             live,
             (QuietSighting(row["signature_id"], row["template"], row["seen_at"]) for row in sightings),
+            unrecorded_until,
         )
 
     async def forget_kept(self, *, repo: str, before: datetime) -> int:
