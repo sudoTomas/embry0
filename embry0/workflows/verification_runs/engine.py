@@ -348,7 +348,9 @@ class VerificationRunEngine:
         except Exception:
             # embry0's own failure (its database) while it asked for the start. Before the backend was asked, the
             # start ran nothing: the runs it asked to stop are given back, as a refusal gives them back. Any of them
-            # not given back is stopped now, never left stopping with no stop until the reconcile.
+            # not given back is stopped now, never left stopping with no stop until the reconcile. A failure inside
+            # the supersede can hide one whose stopping write landed: those are looked up too.
+            superseded = await self._asked_to_stop(request.run_id, superseded)
             restored = await self._give_back_unasked(request, superseded) if superseded and not asked else []
             for old_request, old_row in superseded:
                 if str(old_row["id"]) not in restored:
@@ -461,6 +463,21 @@ class VerificationRunEngine:
             reason=refusal.reason,
         )
         return self._verdict_of(current)
+
+    async def _asked_to_stop(
+        self, run_id: str, known: Sequence[tuple[RunRequest, Mapping[str, Any]]]
+    ) -> list[tuple[RunRequest, Mapping[str, Any]]]:
+        """Every run still stopping because ``run_id`` superseded it (``report.superseded_by``): what a failed start
+        asked to stop, ``known`` among them, and any whose stopping write landed before a failure hid it. ``known``
+        alone when the database cannot say."""
+        try:
+            rows = await self.repo.stopping_for(run_id)
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - the reconcile finds the rest
+            logger.warning("verification_run_superseded_unread", run_id=run_id, exc_info=True)
+            return list(known)
+        return [(kept, row) for row in rows if (kept := request_of(row)) is not None]
 
     async def _give_back_unasked(
         self, request: RunRequest, superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]]
@@ -716,7 +733,8 @@ class VerificationRunEngine:
     async def _supersede(self, request: RunRequest) -> list[tuple[RunRequest, Mapping[str, Any]]]:
         """Ask every active run of the branch, under any of the repository's slugs, to stop and end ``superseded``:
         each is ``stopping``, so the new run's row can be written at once. The stops to start, once the new run is
-        started: the new run never waits for them."""
+        started: the new run never waits for them. A failure part way through loses this list: the runs it asked to
+        stop are found again by their ``superseded_by`` (:meth:`_asked_to_stop`)."""
         to_stop: list[tuple[RunRequest, Mapping[str, Any]]] = []
         variants = repo_slug_variants(request.repo, self.renames)
         for row in await self.repo.active_on_branch(variants, request.branch):
@@ -732,7 +750,7 @@ class VerificationRunEngine:
                 await self.repo.finish(str(row["id"]), status="superseded", finished_at=self.now(), report=note)
                 continue
             if await self.repo.stopping(str(row["id"]), ending.as_dict()):
-                to_stop.append((kept, await self.repo.get(str(row["id"])) or row))
+                to_stop.append((kept, row))  # its stop reads the row again before it stops anything
         return to_stop
 
     def _new_run(

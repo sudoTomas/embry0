@@ -1242,6 +1242,44 @@ async def test_a_waiter_whose_run_is_given_back_as_it_gives_up_stops_the_run_its
     assert a_verdict.status == "timed_out", a_verdict
 
 
+async def test_a_failure_inside_the_supersede_gives_back_what_it_asked_to_stop(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The connection drops just after job A's run was asked to stop, inside the supersede, before any list of it
+    reached the start: the run stopping for the failed start is found all the same, and given back."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    real_stopping = engine.repo.stopping
+
+    async def stopping(run_id: str, end: Any) -> Any:
+        written = await real_stopping(run_id, end)
+        if run_id == a.run_id:
+            raise ConnectionError("the connection dropped after the write")
+        return written
+
+    engine.repo.stopping = stopping  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConnectionError):
+            await engine.run(b, round=0, attempt=1)
+    finally:
+        engine.repo.stopping = real_stopping  # type: ignore[method-assign]
+    row = await engine.repo.get(a.run_id)
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert row is not None and row["status"] in ACTIVE_STATUSES, (
+        f"B never reached its backend, yet A's row is {row and row['status']}, stopping with no stop until the reconcile"
+    )
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:
