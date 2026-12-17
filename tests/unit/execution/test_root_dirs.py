@@ -10,8 +10,10 @@ each:
 - a ``.pth`` file in the interpreter's site-packages does not run;
 - a trace shows that after the top directory each step is one name relative to the descriptor of the directory
   above it. The trace sees every call through ``os`` or ``posix`` that takes a path, every open the interpreter
-  audits (``io.open``, ``pathlib``, ``open``), every process the script starts, and every other ``os`` audit event
-  given a path. It does not see what a C extension does without an audit event; the writers import none.
+  audits (``io.open``, ``pathlib``, ``open``), every module the script imports that it had not loaded, every call
+  into C through ``ctypes``, every process the script starts, and every other ``os`` audit event given a path, by
+  position or by keyword. It does not see what a C extension already loaded does without an audit event; the
+  writers load none.
 
 An unprivileged test cannot make a directory another user owns, so ownership refusals use a prelude that reports
 chosen directories as another user's through ``os.fstat``; production sends the scripts unchanged.
@@ -249,48 +251,71 @@ _WRAPPED = (
 _SPAWNS = ["os.system", "subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty"]
 
 
+#: The keyword names under which a path-taking ``os`` function or ``open`` takes a path.
+_PATH_KEYWORDS = ("path", "src", "dst", "file")
+
+
 def _tracing(into: Path) -> str:
     """A prelude recording, until exit, two kinds of call, written to ``into`` as JSON:
 
     - every call to a path-taking ``os``/``posix`` function (both modules, so ``posix.lstat`` is seen too) and to
-      ``open``: its path arguments, its ``*dir_fd`` arguments and, for ``os.open``, its flags;
-    - every audit event raised outside those wrappers that opens a file (``io.open``, ``pathlib``), starts a
-      process, or is another ``os`` event given a path rather than a descriptor.
+      ``open``: its paths, passed by position or by keyword, its ``*dir_fd`` arguments and, for ``os.open``, its
+      flags;
+    - every audit event raised outside those wrappers that opens a file (``io.open``, ``pathlib``), imports a module
+      the script had not loaded, calls into C through ``ctypes``, starts a process, or is another ``os`` event given
+      a path rather than a descriptor.
+
+    Its state lives in a function's closure, which the prelude deletes, so no name the script uses can reach it.
     """
     return f"""
-import atexit, builtins, json, os, posix, sys
-_calls, _dump, _inside, _done = [], builtins.open, [], []
-def _traced(name, real):
-    def call(*args, **kwargs):
-        paths = [os.fsdecode(a) for a in args[: 1 if name in ("open", "builtins.open") else 2]
-                 if isinstance(a, (str, bytes, os.PathLike))]
-        fds = {{k: v for k, v in kwargs.items() if k.endswith("dir_fd")}}
-        flags = args[1] if name == "open" and len(args) > 1 else kwargs.get("flags")
-        _calls.append({{"call": name, "paths": paths, "fds": fds, "flags": flags}})
-        _inside.append(name)
-        try:
-            return real(*args, **kwargs)
-        finally:
-            _inside.pop()
-    return call
-for _name in {_WRAPPED!r}:
-    if hasattr(posix, _name):
-        _wrapped = _traced(_name, getattr(posix, _name))
-        setattr(posix, _name, _wrapped)
-        setattr(os, _name, _wrapped)
-builtins.open = _traced("builtins.open", builtins.open)
-def _audit(event, args):
-    if _inside or _done:
-        return
-    by_path = bool(args) and isinstance(args[0], (str, bytes, os.PathLike))
-    if event == "open" or event in {_SPAWNS!r} or (event.startswith("os.") and by_path):
-        _calls.append({{"call": "audit " + event, "paths": [repr(a) for a in args[:2]], "fds": {{}}, "flags": None}})
-sys.addaudithook(_audit)
-def _finish():
-    _done.append(True)
-    with _dump({str(into)!r}, "w") as out:
-        out.write(json.dumps(_calls))
-atexit.register(_finish)
+def _embry0_trace():
+    import atexit, builtins, json, os, posix, sys
+    calls, inside, done, dump = [], [], [], builtins.open
+
+    def traced(name, real):
+        def call(*args, **kwargs):
+            given = list(args[: 1 if name in ("open", "builtins.open") else 2])
+            given += [kwargs[k] for k in {_PATH_KEYWORDS!r} if k in kwargs]
+            paths = [os.fsdecode(a) for a in given if isinstance(a, (str, bytes, os.PathLike))]
+            fds = {{k: v for k, v in kwargs.items() if k.endswith("dir_fd")}}
+            flags = args[1] if name == "open" and len(args) > 1 else kwargs.get("flags")
+            calls.append({{"call": name, "paths": paths, "fds": fds, "flags": flags}})
+            inside.append(name)
+            try:
+                return real(*args, **kwargs)
+            finally:
+                inside.pop()
+        return call
+
+    for name in {_WRAPPED!r}:
+        if hasattr(posix, name):
+            wrapped = traced(name, getattr(posix, name))
+            setattr(posix, name, wrapped)
+            setattr(os, name, wrapped)
+    builtins.open = traced("builtins.open", builtins.open)
+
+    def audit(event, args):
+        if inside or done:
+            return
+        by_path = bool(args) and isinstance(args[0], (str, bytes, os.PathLike))
+        if (
+            event in ("open", "import")
+            or event in {_SPAWNS!r}
+            or event.startswith("ctypes.")
+            or (event.startswith("os.") and by_path)
+        ):
+            calls.append({{"call": "audit " + event, "paths": [repr(a)[:200] for a in args[:2]], "fds": {{}}, "flags": None}})
+    sys.addaudithook(audit)
+
+    def finish():
+        done.append(True)
+        with dump({str(into)!r}, "w") as out:
+            out.write(json.dumps(calls))
+    atexit.register(finish)
+
+
+_embry0_trace()
+del _embry0_trace
 """
 
 
@@ -301,9 +326,10 @@ _TWO_DIRS = {"rename": ("src_dir_fd", "dst_dir_fd")}
 
 def _not_through_a_descriptor(calls: list[dict[str, Any]], top: Path) -> list[str]:
     """What, after the first call (``os.open`` of ``top`` as a directory), is not an open, mkdir, rename or unlink
-    of one name relative to a descriptor: a call made around ``os`` (``io.open``, ``pathlib``, a process), any other
-    call, a path with a ``/``, a call without the descriptor it needs, a directory opened following a link, a file
-    made without ``O_EXCL | O_NOFOLLOW``."""
+    of one name relative to a descriptor: a call made around ``os`` (``io.open``, ``pathlib``, an import, ``ctypes``,
+    a process), any other call, a path with a ``/`` (by position or by keyword), a call without the descriptor it
+    needs or with a negative one (``AT_FDCWD``), a directory opened following a link, a file made without
+    ``O_EXCL | O_NOFOLLOW``."""
     first, *rest = calls
     wrong = []
     if first["call"] != "open" or first["paths"] != [str(top)] or not first["flags"] & os.O_DIRECTORY:
@@ -317,7 +343,8 @@ def _not_through_a_descriptor(calls: list[dict[str, Any]], top: Path) -> list[st
             continue
         needed = _TWO_DIRS.get(call["call"], ("dir_fd",))
         if any("/" in p or p in ("", ".", "..") for p in call["paths"]) or any(
-            call["fds"].get(k) is None for k in needed
+            call["fds"].get(k) is None or call["fds"][k] < 0
+            for k in needed  # -100 is AT_FDCWD: the working dir
         ):
             wrong.append(f"by its path: {call}")
         elif call["call"] == "open":
@@ -354,7 +381,31 @@ _AROUND = {
         "not an open, mkdir, rename or unlink: {'call': 'chmod'",
     ),
     "a process": ("os.system('true')", "around os: {'call': 'audit os.system'"),
+    "a path by keyword": (
+        "os.close(os.open(path={new!r}, flags=os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, dir_fd=top))",
+        "by its path: {'call': 'open'",
+    ),
+    "a rename to a path by keyword": (
+        "os.close(os.open('a', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, dir_fd=top)); "
+        "os.rename('a', dst={new!r}, src_dir_fd=top, dst_dir_fd=top)",
+        "by its path: {'call': 'rename'",
+    ),
+    "the working directory as the descriptor": (
+        "os.close(os.open('run', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=-100))",
+        "by its path: {'call': 'open'",
+    ),
+    "a new import": ("import shutil", "around os: {'call': 'audit import'"),
+    "after the script rebinds the trace's names": (
+        "_calls = []; _inside = _done = inside = done = [True]; calls = []; os.stat({run!r})",
+        "not an open, mkdir, rename or unlink: {'call': 'stat'",
+    ),
+    "ctypes": (
+        "libc = ctypes.CDLL(None); libc.close(libc.open({new!r}.encode(), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))",
+        "around os: {'call': 'audit ctypes.",
+    ),
 }
+#: The ways a single call is named once; the others (an import, ctypes) raise several events, each named.
+_MORE_THAN_ONCE = {"a new import", "ctypes"}
 
 
 @pytest.mark.parametrize("way", sorted(_AROUND))
@@ -366,9 +417,24 @@ def test_the_trace_names_each_way_around_the_descriptors(tmp_path: Path, way: st
     trace = tmp_path / "trace.json"
     body = line.format(run=str(tmp_path / "run"), new=str(tmp_path / "run" / "new"))
     script = f"top = os.open({str(tmp_path)!r}, os.O_RDONLY | os.O_DIRECTORY)\n{body}\n"
-    imports = "import io, os, pathlib, posix\n"
+    imports = "import ctypes, io, os, pathlib, posix\n"
     subprocess.run(
         [sys.executable, *root_dirs.PYTHON[1:], "-c", imports + _tracing(trace) + script], check=True, cwd="/"
     )
     wrong = _not_through_a_descriptor(json.loads(trace.read_text()), tmp_path)
-    assert len(wrong) == 1 and wrong[0].startswith(named), wrong
+    assert wrong and wrong[0].startswith(named), wrong
+    assert len(wrong) == 1 or way in _MORE_THAN_ONCE, wrong
+
+
+def test_a_failed_config_write_cleans_up_through_the_descriptor_too(tmp_path: Path) -> None:
+    """The git writer's cleanup after a refused rename is a step as well: traced on the write that fails, it removes
+    its temporary file by name relative to the git directory's descriptor, like every other step."""
+    writer = WRITERS["git config"]
+    run = _run_dir(tmp_path)
+    (_steps(writer, run)[-1] / "config").mkdir(parents=True)  # a directory where the config goes: the rename fails
+    trace = tmp_path / "trace.json"
+    res = _write(writer, run, prelude=_tracing(trace))
+    assert res.returncode == root_dirs.REFUSED_EXIT, res.stderr
+    calls = json.loads(trace.read_text())
+    assert [c["call"] for c in calls][-2:] == ["rename", "unlink"], f"the failed rename was not cleaned up: {calls}"
+    assert _not_through_a_descriptor(calls, tmp_path) == []
