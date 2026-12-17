@@ -313,7 +313,7 @@ class VerificationRunEngine:
         # them back (_newer_start_in_flight).
         self._starting.add(request.run_id)
         superseded: list[tuple[RunRequest, Mapping[str, Any]]] = []
-        asked = False
+        asked = handed_off = False
         try:
             superseded = await self._supersede(request)
             queued_at = self.now()
@@ -346,11 +346,12 @@ class VerificationRunEngine:
         except StoredValueTooDeep:
             raise  # a row embry0 cannot read is never given back or stopped on a guess (#527)
         except asyncio.CancelledError:
-            # Cancelled (its job's cancel, a shutdown) while it asked for the start, which its backend may have taken:
-            # the runs it asked to stop are stopped, never left stopping with no stop until the reconcile. They are
-            # found by what superseded them, a cancelled write's included, and stopped in the background, with nothing
-            # awaited in a task being cancelled.
-            self._track(self._stop_what_it_superseded(request.run_id))
+            # Cancelled (its job's cancel, a shutdown) while it asked for the start: the runs it asked to stop are
+            # given back if its backend was never asked, as after a failure, and stopped if it may have taken the
+            # start. That is done in the background, with nothing awaited in a task being cancelled, and the start
+            # counts as in flight until it is: their waiters wait for it, never reading a run given back after them.
+            handed_off = True
+            self._track(self._after_cancel(request, superseded, asked=asked))
             raise
         except Exception:
             # embry0's own failure (its database) while it asked for the start. Before the backend was asked, the
@@ -364,7 +365,8 @@ class VerificationRunEngine:
                     self._spawn_stop(old_request, old_row)
             raise
         finally:
-            self._starting.discard(request.run_id)
+            if not handed_off:
+                self._starting.discard(request.run_id)
         say(f"Verification run {request.run_id}: dispatched to {settings.backend} for {request.head_sha[:12]}.")
         row = await self.repo.get(request.run_id) or row
         return await self._wait(request, row, known, say)
@@ -486,16 +488,24 @@ class VerificationRunEngine:
             return list(known)
         return [(kept, row) for row in rows if (kept := request_of(row)) is not None]
 
-    async def _stop_what_it_superseded(self, run_id: str) -> None:
-        """Stop every run still stopping because ``run_id`` superseded it, in the background: for a start cancelled
-        while it asked for its run."""
+    async def _after_cancel(
+        self, request: RunRequest, known: Sequence[tuple[RunRequest, Mapping[str, Any]]], *, asked: bool
+    ) -> None:
+        """For a start cancelled while it asked for its run, in the background: the runs it asked to stop, found by
+        what superseded them (a cancelled write's included), are given back when its backend was never asked, and
+        stopped otherwise, or when they cannot be given back. The start stops counting as in flight only then."""
         try:
-            for old_request, old_row in await self._asked_to_stop(run_id, ()):
-                self._spawn_stop(old_request, old_row)
+            pairs = await self._asked_to_stop(request.run_id, known)
+            restored = await self._give_back_unasked(request, pairs, cancelled=True) if pairs and not asked else []
+            for old_request, old_row in pairs:
+                if str(old_row["id"]) not in restored:
+                    self._spawn_stop(old_request, old_row)
         except StoredValueTooDeep:
             raise
         except Exception:  # noqa: BLE001 - the reconcile finds the rest
-            logger.warning("verification_run_superseded_stop_failed", run_id=run_id, exc_info=True)
+            logger.warning("verification_run_cancelled_start_unhandled", run_id=request.run_id, exc_info=True)
+        finally:
+            self._starting.discard(request.run_id)
 
     def _track(self, coroutine: Any) -> asyncio.Task[None]:
         task = asyncio.create_task(coroutine)
@@ -504,17 +514,26 @@ class VerificationRunEngine:
         return task
 
     async def _give_back_unasked(
-        self, request: RunRequest, superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]]
+        self,
+        request: RunRequest,
+        superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]],
+        *,
+        cancelled: bool = False,
     ) -> list[str]:
-        """Give the branch back to the runs a start asked to stop, when embry0 failed before its backend was asked:
-        ``request``'s row, if written, ends ``error`` (``engine_error``). The ids given back; none when that cannot
-        be written either (the caller stops them)."""
+        """Give the branch back to the runs a start asked to stop, when its backend was never asked: embry0 failed
+        first, or the start was cancelled. ``request``'s row, if written, ends ``error`` (``engine_error``), or
+        ``cancelled``. The ids given back; none when that cannot be written either (the caller stops them)."""
         try:
             return await self.repo.end_unstarted(
                 request.run_id,
-                reason="engine_error",
+                reason=None if cancelled else "engine_error",
+                status="cancelled" if cancelled else "error",
                 finished_at=self.now(),
-                report={"detail": "embry0 could not record the run before asking its backend"},
+                report={
+                    "detail": "its start was cancelled before its backend was asked"
+                    if cancelled
+                    else "embry0 could not record the run before asking its backend"
+                },
                 restore=[str(old_row["id"]) for _old_request, old_row in superseded],
             )
         except StoredValueTooDeep:

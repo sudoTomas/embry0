@@ -229,14 +229,22 @@ class VerificationRunsRepository:
         return [dict(r) for r in rows]
 
     async def end_unstarted(
-        self, run_id: str, *, reason: str, finished_at: datetime, report: Mapping[str, Any], restore: Collection[str]
+        self,
+        run_id: str,
+        *,
+        reason: str | None,
+        finished_at: datetime,
+        report: Mapping[str, Any],
+        restore: Collection[str],
+        status: str = "error",
     ) -> list[str]:
-        """End a run whose start its backend refused (``error``, ``reason``) and give the branch back to the runs it
-        asked to stop (``restore``), in one transaction, so no reader sees those runs stopping for a newer run that
-        already ended. The run ends whether it is active or stopping for a still newer run: it ran nothing either
-        way, and a refusal of that newer one must not give it back. The ids restored; a run another writer ended
-        meanwhile, one whose branch another run took, one past its deadline at ``finished_at``, or one its waiter
-        gave up on (:meth:`abandon`), is left stopping, for the caller to stop: nobody would wait on it."""
+        """End a run whose start its backend refused (``error``, ``reason``; or ``cancelled``, with no reason) and give
+        the branch back to the runs it asked to stop (``restore``), in one transaction, so no reader sees those runs
+        stopping for a newer run that already ended. The run ends whether it is active or stopping for a still newer
+        run: it ran nothing either way, and a refusal of that newer one must not give it back. The ids restored; a
+        run another writer ended meanwhile, one whose branch another run took, one past its deadline at
+        ``finished_at``, or one its waiter gave up on (:meth:`abandon`), is left stopping, for the caller to stop:
+        nobody would wait on it."""
         restored: list[str] = []
         async with self._db.transaction() as conn:
             # Every row this writes, locked first and in one order: two refusals at once (each ending its own run and
@@ -247,15 +255,16 @@ class VerificationRunsRepository:
             )
             await conn.execute(
                 """
-                UPDATE verification_runs SET status = 'error', reason = $2, report = report || $3::jsonb,
+                UPDATE verification_runs SET status = $6, reason = $2, report = report || $3::jsonb,
                     finished_at = $4
                 WHERE id = $1 AND status = ANY($5::text[])
                 """,
                 run_id,
-                reason,
+                reason if status == "error" else None,
                 dict(report),
                 finished_at,
                 list(LIVE),
+                status,
             )
             for old_id in restore:
                 try:

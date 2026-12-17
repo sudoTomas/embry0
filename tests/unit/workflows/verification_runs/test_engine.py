@@ -1338,11 +1338,12 @@ async def test_a_start_cancelled_in_flight_stops_what_it_superseded(db_with_migr
     )
 
 
-async def test_a_start_cancelled_inside_its_supersede_stops_the_run_it_asked_to_stop(
+async def test_a_start_cancelled_inside_its_supersede_gives_back_the_run_it_asked_to_stop(
     db_with_migrations: DatabasePool,
 ) -> None:
     """Job B's task is cancelled while the supersede's write that asked job A's run to stop is in flight, after it
-    landed: no list of A reached the start. A, stopping for B, is found by what superseded it, and stopped."""
+    landed: no list of A reached the start. B's backend was never asked, so B ran nothing: A, stopping for B, is
+    found by what superseded it and given back, as after a failure, and A's waiter goes on with it."""
     db = db_with_migrations
     await _job(db, "job-A")
     await _job(db, "job-B")
@@ -1370,13 +1371,15 @@ async def test_a_start_cancelled_inside_its_supersede_stops_the_run_it_asked_to_
     b_task.cancel()
     (outcome,) = await asyncio.gather(b_task, return_exceptions=True)
     engine.repo.stopping = real_stopping  # type: ignore[method-assign]
-    await asyncio.wait_for(a_task, 10)
     await asyncio.wait_for(engine.settle(), 10)
     row = await engine.repo.get(a.run_id)
+    still_waiting = not a_task.done()
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
     assert isinstance(outcome, asyncio.CancelledError), f"the cancel was swallowed: {outcome!r}"
-    assert a.run_id in backend.cancelled and row is not None and row["status"] == "superseded", (
-        f"B was cancelled inside its supersede; A's row is {row and row['status']}, stopped: "
-        f"{a.run_id in backend.cancelled}"
+    assert row is not None and row["status"] in ACTIVE_STATUSES and still_waiting and backend.cancelled == [], (
+        f"B ran nothing, yet A's row is {row and row['status']} (its waiter still waiting: {still_waiting}, "
+        f"cancelled at its backend: {backend.cancelled})"
     )
 
 
@@ -1472,6 +1475,51 @@ async def test_a_cancelled_job_s_run_is_never_given_back_by_a_late_refusal(db_wi
         f"job A was cancelled; B's refusal left A {row and row['status']} (cancelled at its backend: "
         f"{a.run_id in backend.cancelled}), with nobody waiting on it"
     )
+
+
+async def test_a_start_cancelled_before_its_backend_was_asked_gives_back_what_it_superseded(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B is cancelled while its request is being recorded, before its backend is asked: B ran nothing, so job
+    A's run is given back, as after a failure in the same place, and A's waiter goes on with it; B's row ends
+    cancelled."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    recording = asyncio.Event()
+    real_note = engine.repo.note
+
+    async def note(run_id: str, values: Any) -> Any:
+        if run_id == b.run_id and "request" in dict(values):
+            recording.set()
+            await asyncio.Event().wait()  # B's request is being recorded when job B is cancelled
+        return await real_note(run_id, values)
+
+    engine.repo.note = note  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await recording.wait()
+    b_task.cancel()
+    (outcome,) = await asyncio.gather(b_task, return_exceptions=True)
+    engine.repo.note = real_note  # type: ignore[method-assign]
+    await asyncio.wait_for(engine.settle(), 10)
+    rows = {k: await engine.repo.get(r.run_id) for k, r in (("A", a), ("B", b))}
+    a_waiting = not a_task.done()
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert isinstance(outcome, asyncio.CancelledError), f"the cancel was swallowed: {outcome!r}"
+    assert not [r for r in backend.started if r.run_id == b.run_id], "B's backend was asked"
+    assert rows["A"] is not None and rows["A"]["status"] in ACTIVE_STATUSES and a_waiting and backend.cancelled == [], (
+        f"B ran nothing, yet A's row is {rows['A'] and rows['A']['status']} (its waiter waiting: {a_waiting})"
+    )
+    assert rows["B"] is not None and rows["B"]["status"] == "cancelled", rows["B"] and rows["B"]["status"]
 
 
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
