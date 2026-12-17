@@ -476,9 +476,9 @@ class VerificationRunEngine:
     async def _asked_to_stop(
         self, run_id: str, known: Sequence[tuple[RunRequest, Mapping[str, Any]]]
     ) -> list[tuple[RunRequest, Mapping[str, Any]]]:
-        """Every run still stopping because ``run_id`` superseded it (``report.superseded_by``): what a failed start
-        asked to stop, ``known`` among them, and any whose stopping write landed before a failure hid it. ``known``
-        alone when the database cannot say."""
+        """Every run still stopping because ``run_id`` superseded it (the ``by`` of its stopping write): what a failed
+        start asked to stop, ``known`` among them, and any whose stopping write landed before a failure hid it.
+        ``known`` alone when the database cannot say."""
         try:
             rows = await self.repo.stopping_for(run_id)
         except StoredValueTooDeep:
@@ -661,10 +661,11 @@ class VerificationRunEngine:
         """Whether ``row`` is stopping for a newer run of its branch whose start this process is asking for now: its
         backend may refuse it, which gives this run back. A start a restart interrupted is in flight no more: the
         reconcile stops the runs it superseded."""
-        if row.get("status") != STOPPING or Ending.of(row).status != "superseded":
+        if row.get("status") != STOPPING:
             return False
         report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
-        newer_id = (report or {}).get("superseded_by")
+        kept = (report or {}).get("stopping")
+        newer_id = kept.get("by") if isinstance(kept, Mapping) else None  # set by a supersede's stopping write only
         return bool(newer_id) and str(newer_id) in self._starting
 
     async def _lost_to_a_start_in_flight(self, run_id: str) -> bool:
@@ -777,7 +778,7 @@ class VerificationRunEngine:
         """Ask every active run of the branch, under any of the repository's slugs, to stop and end ``superseded``:
         each is ``stopping``, so the new run's row can be written at once. The stops to start, once the new run is
         started: the new run never waits for them. A failure part way through loses this list: the runs it asked to
-        stop are found again by their ``superseded_by`` (:meth:`_asked_to_stop`)."""
+        stop are found again by the ``by`` their stopping write records (:meth:`_asked_to_stop`)."""
         to_stop: list[tuple[RunRequest, Mapping[str, Any]]] = []
         variants = repo_slug_variants(request.repo, self.renames)
         for row in await self.repo.active_on_branch(variants, request.branch):
@@ -792,7 +793,10 @@ class VerificationRunEngine:
                 # A row that kept no request cannot be found at its backend again: it is recorded at once.
                 await self.repo.finish(str(row["id"]), status="superseded", finished_at=self.now(), report=note)
                 continue
-            if await self.repo.stopping(str(row["id"]), ending.as_dict()):
+            # Who asked it to stop goes in the stopping write itself, never in the note alone: a note outlives a
+            # stopping write that lost to another writer (the job's cancel, the run's own deadline), and a start
+            # that ran nothing must never give back a run it did not stop.
+            if await self.repo.stopping(str(row["id"]), {**ending.as_dict(), "by": request.run_id}):
                 to_stop.append((kept, row))  # its stop reads the row again before it stops anything
         return to_stop
 

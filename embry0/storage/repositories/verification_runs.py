@@ -220,10 +220,12 @@ class VerificationRunsRepository:
         )
 
     async def stopping_for(self, run_id: str) -> list[dict[str, Any]]:
-        """The runs stopping because ``run_id`` superseded them (``report.superseded_by``): what a start that failed
-        asked to stop, its own list of them lost with the failure."""
+        """The runs stopping because ``run_id`` superseded them, as their stopping write records it
+        (``report.stopping.by``): what a start that failed asked to stop, its own list of them lost with the failure.
+        Never by ``report.superseded_by``, which the supersede notes before its stopping write and keeps when that
+        write loses to another writer."""
         rows = await self._db.fetch(
-            f"SELECT {_COLUMNS} FROM verification_runs WHERE status = 'stopping' AND report ->> 'superseded_by' = $1",
+            f"SELECT {_COLUMNS} FROM verification_runs WHERE status = 'stopping' AND report -> 'stopping' ->> 'by' = $1",
             run_id,
         )
         return [dict(r) for r in rows]

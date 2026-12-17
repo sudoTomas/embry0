@@ -138,17 +138,24 @@ async def test_a_refused_start_never_gives_back_a_run_past_its_deadline(db_with_
 
 
 async def test_the_runs_a_start_asked_to_stop_are_its_own_only(db_with_migrations: DatabasePool) -> None:
-    """``stopping_for``: the runs stopping because this run superseded them, never those another start superseded,
-    nor a run of its that has ended."""
-    repo = VerificationRunsRepository(db_with_migrations)
+    """``stopping_for``: the runs whose stopping write this run made (``report.stopping.by``). Never one another
+    writer asked to stop first, though the supersede's note names this run (its stopping write lost); nor one another
+    start superseded; nor one of its that has ended."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
     stop = {"status": "superseded", "reason": None, "detail": ""}
-    mine = await _run(db_with_migrations, job_id="job-A", branch="feature")
+    mine = await _run(db, job_id="job-A", branch="feature")
     await repo.note(mine, {"superseded_by": "vr_mine"})
-    assert await repo.stopping(mine, stop)
-    other = await _run(db_with_migrations, job_id="job-C", branch="other")
+    assert await repo.stopping(mine, {**stop, "by": "vr_mine"})
+    lost = await _run(db, job_id="job-B", branch="lost")
+    await repo.note(lost, {"superseded_by": "vr_mine"})
+    assert await repo.stopping(lost, {"status": "cancelled", "reason": None, "detail": "its job was cancelled"})
+    assert not await repo.stopping(lost, {**stop, "by": "vr_mine"})  # the supersede's stopping write lost
+    other = await _run(db, job_id="job-C", branch="other")
     await repo.note(other, {"superseded_by": "vr_other"})
-    assert await repo.stopping(other, stop)
-    ended = await _run(db_with_migrations, job_id="job-D", branch="third")
-    await repo.note(ended, {"superseded_by": "vr_mine"})
-    assert await repo.finish(ended, status="superseded", finished_at=NOW)
-    assert [r["id"] for r in await repo.stopping_for("vr_mine")] == [mine]
+    assert await repo.stopping(other, {**stop, "by": "vr_other"})
+    ended = await _run(db, job_id="job-D", branch="third")
+    assert await repo.stopping(ended, {**stop, "by": "vr_mine"})
+    assert await repo.finish(ended, status="superseded", finished_at=NOW, from_statuses=("stopping",))
+    found = [r["id"] for r in await repo.stopping_for("vr_mine")]
+    assert found == [mine], f"stopping_for found {found}; only {mine} is stopping because vr_mine asked it to"

@@ -755,7 +755,7 @@ async def test_a_newer_start_is_in_flight_only_while_this_process_asks_for_it(
     await engine._insert(older, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
     await engine.repo.dispatched(older.run_id, external_id="ext", external_url="")
     await engine.repo.note(older.run_id, {"superseded_by": newer.run_id})
-    assert await engine.repo.stopping(older.run_id, Ending("superseded").as_dict())
+    assert await engine.repo.stopping(older.run_id, {**Ending("superseded").as_dict(), "by": newer.run_id})
     await engine._insert(newer, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
     row = await engine.repo.get(older.run_id)
     assert row is not None
@@ -764,6 +764,18 @@ async def test_a_newer_start_is_in_flight_only_while_this_process_asks_for_it(
     assert engine._newer_start_in_flight(row) is True, "this process is asking for the newer run's start"
     engine._starting.discard(newer.run_id)
     assert engine._newer_start_in_flight(row) is False, "the start answered"
+    # A run another writer asked to stop first (its job's cancel), though the newer run's supersede noted it: it is
+    # not stopping for that start, whatever the note says, so it never waits on it.
+    cancelled = _request("job-A", repo="acme/other")  # a branch of its own: inserting it supersedes nothing
+    await engine._insert(cancelled, round=1, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+    assert (await engine.repo.get(newer.run_id) or {}).get("status") == "queued", "the newer run was superseded"
+    await engine.repo.note(cancelled.run_id, {"superseded_by": newer.run_id})
+    assert await engine.repo.stopping(cancelled.run_id, Ending("cancelled", None, "its job was cancelled").as_dict())
+    engine._starting.add(newer.run_id)
+    lost = await engine.repo.get(cancelled.run_id)
+    assert lost is not None and engine._newer_start_in_flight(lost) is False, (
+        "a run its job's cancel asked to stop waits on a start whose stopping write lost"
+    )
 
 
 async def test_a_waiter_whose_run_a_refused_start_gave_back_goes_on_to_its_verdict(
@@ -1625,6 +1637,181 @@ async def test_a_cancelled_start_s_lookup_too_deep_to_read_acts_on_no_guess(db_w
     assert row is not None and row["status"] == "stopping" and backend.cancelled == [], row and row["status"]
 
 
+async def _live(engine: VerificationRunEngine, request: Any) -> None:
+    while (await engine.repo.get(request.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+
+
+def _recorded_never(engine: VerificationRunEngine, b: Any, *, fails: bool) -> asyncio.Event:
+    """B's request is never recorded: the write fails, or hangs until B is cancelled. Set once it is reached."""
+    recording = asyncio.Event()
+    real_note = engine.repo.note
+
+    async def note(run_id: str, values: Any) -> Any:
+        if run_id == b.run_id and "request" in dict(values):
+            recording.set()
+            if fails:
+                raise ConnectionError("the database went away while B's request was recorded")
+            await asyncio.Event().wait()
+        return await real_note(run_id, values)
+
+    engine.repo.note = note  # type: ignore[method-assign]
+    return recording
+
+
+def _slow_to_stop(backend: FakeBackend, run_id: str) -> asyncio.Event:
+    """``run_id``'s cancel is taken but takes effect only once the event is set, as a workflow run takes seconds."""
+    stoppable = asyncio.Event()
+    real_cancel = backend.cancel
+
+    async def cancel(request: Any, handle: Any) -> bool:
+        if handle.run_id == run_id and not stoppable.is_set():
+            backend.cancelled.append(handle.run_id)
+            return True
+        return await real_cancel(request, handle)
+
+    backend.cancel = cancel  # type: ignore[method-assign]
+    return stoppable
+
+
+@pytest.mark.parametrize("ends", ["cancelled", "failed"])
+async def test_a_start_that_ran_nothing_never_gives_back_a_run_another_writer_stopped(
+    db_with_migrations: DatabasePool, ends: str
+) -> None:
+    """Job B's supersede notes job A's run (``superseded_by``), then job A's cancel asks A to stop before B's stopping
+    write lands, so that write loses: B never stopped A. B is then cancelled, or fails, while its request is recorded,
+    before its backend is asked. B gives back only the runs it stopped itself: A stays stopping for its job's cancel
+    and its stop goes on, never live again with its job cancelled and nobody waiting on it."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    stoppable = _slow_to_stop(backend, a.run_id)
+    real_stopping = engine.repo.stopping
+    lost: list[bool] = []
+
+    async def stopping(run_id: str, end: Any) -> bool:
+        if run_id == a.run_id and dict(end).get("status") == "superseded":
+            a_task.cancel()  # job A's cancel, as the executor does it: its waiter, then its runs
+            await asyncio.gather(a_task, return_exceptions=True)
+            await asyncio.wait_for(engine.cancel_job("job-A"), 10)
+            lost.append(not await real_stopping(run_id, end))
+            return not lost[-1]
+        return await real_stopping(run_id, end)
+
+    engine.repo.stopping = stopping  # type: ignore[method-assign]
+    recording = _recorded_never(engine, b, fails=ends == "failed")
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await recording.wait()
+    if ends == "cancelled":
+        b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.sleep(0.2)
+    row = await engine.repo.get(a.run_id)
+    stoppable.set()
+    await asyncio.wait_for(engine.settle(), 20)
+    assert lost == [True], f"B's stopping write did not lose to job A's cancel: {lost}"
+    assert row is not None and row["status"] not in ACTIVE_STATUSES, (
+        f"B never stopped A (job A's cancel did), yet B, {ends}, gave A back: A is {row and row['status']}, its job "
+        "cancelled, nobody waiting on it"
+    )
+
+
+async def test_a_replay_of_a_refused_run_reads_its_end_though_a_newer_start_is_in_flight(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B's start superseded job A's run, and job C's start superseded B while B's was in flight. B's refusal ends
+    B's row, which still records that C asked it to stop. A replay of B's attempt reads B's own end at once: a run
+    that has ended waits on no start, C's still in flight included."""
+    db = db_with_migrations
+    for job in ("job-A", "job-B", "job-C"):
+        await _job(db, job)
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b, c = _request("job-A"), _request("job-B", head=OTHER_HEAD), _request("job-C", head=THIRD_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    hold, asked = _held_refusals(backend, b, c)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await asked[b.run_id].wait()
+    c_task = asyncio.create_task(engine.run(c, round=0, attempt=1))
+    await asked[c.run_id].wait()
+    hold[b.run_id].set()
+    await asyncio.wait_for(b_task, 10)
+    try:
+        replay = await asyncio.wait_for(engine.run(b, round=0, attempt=1), 5)
+    except TimeoutError:
+        replay = None
+    hold[c.run_id].set()
+    await asyncio.wait_for(c_task, 10)
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    await asyncio.wait_for(engine.settle(), 10)
+    assert replay is not None and replay.status == "error", (
+        f"B's run ended (refused), yet a replay of its attempt read {replay and replay.status}: it waited on C's "
+        "start, still in flight"
+    )
+
+
+@pytest.mark.parametrize("ends", ["cancelled", "failed"])
+async def test_a_waiter_s_own_stop_is_never_undone_by_a_start_that_ran_nothing(
+    db_with_migrations: DatabasePool, ends: str
+) -> None:
+    """Job A's run is still queued at its backend past its queue timeout: its waiter asks it to stop just as job B's
+    supersede has noted it, so B's stopping write loses. B then ends before its backend is asked. A's waiter, which
+    waited on its own stop, reads A's own end (``queue_timeout``), never a verdict read from a run given back."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Queued()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    stoppable = _slow_to_stop(backend, a.run_id)
+    real_stopping = engine.repo.stopping
+    lost: list[bool] = []
+
+    async def stopping(run_id: str, end: Any) -> bool:
+        if run_id == a.run_id and dict(end).get("status") == "superseded":
+            row = await real_get(a.run_id)
+            clock.at = row["queued_at"] + timedelta(minutes=a.settings.queue_timeout_minutes, seconds=1)
+            while (await real_get(a.run_id))["status"] != "stopping":  # A's waiter asks A to stop first
+                await asyncio.sleep(0.001)
+            lost.append(not await real_stopping(run_id, end))
+            return not lost[-1]
+        return await real_stopping(run_id, end)
+
+    real_get = engine.repo.get
+    engine.repo.stopping = stopping  # type: ignore[method-assign]
+    recording = _recorded_never(engine, b, fails=ends == "failed")
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await recording.wait()
+    if ends == "cancelled":
+        b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.sleep(0.2)
+    stoppable.set()
+    verdict = await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert lost == [True], f"B's stopping write did not lose to A's own stop: {lost}"
+    assert (verdict.status, verdict.reason, row and row["status"]) == ("error", "queue_timeout", "error"), (
+        f"A's waiter stopped A for its queue timeout before B could; B, {ends}, gave A back: the waiter read "
+        f"{verdict.status} ({verdict.reason}), A's row is {row and row['status']}"
+    )
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:
@@ -1812,7 +1999,7 @@ async def test_a_replay_of_a_run_stopping_for_a_start_in_flight_waits_on_it_as_i
     await engine.repo.started(a.run_id, started_at=START)
     engine._starting.add(b.run_id)  # job B's start, in flight in this process
     await engine.repo.note(a.run_id, {"superseded_by": b.run_id})
-    assert await engine.repo.stopping(a.run_id, Ending("superseded").as_dict())
+    assert await engine.repo.stopping(a.run_id, {**Ending("superseded").as_dict(), "by": b.run_id})
     await engine._insert(b, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
     replay = asyncio.create_task(engine.run(a, round=0, attempt=1))
     await asyncio.sleep(0.1)
