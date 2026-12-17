@@ -1925,6 +1925,90 @@ async def test_a_start_that_ran_nothing_ends_its_own_row_when_it_superseded_noth
     assert row["report"].get("detail") == detail, f"B's row tells why it ended as {row['report'].get('detail')!r}"
 
 
+async def test_a_cancelled_start_is_in_flight_no_more_once_its_work_is_done(db_with_migrations: DatabasePool) -> None:
+    """A start cancelled inside its supersede, whose look-up of what it asked to stop then fails, gives back and
+    stops nothing. Once that background work is done it is in flight no more, so the reconcile takes up the run it
+    left stopping: with the start counted in flight for good, the reconcile would skip that run for good."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    written = asyncio.Event()
+    real_stopping, real_lookup = engine.repo.stopping, engine.repo.stopping_for
+
+    async def stopping(run_id: str, end: Any) -> Any:
+        done = await real_stopping(run_id, end)
+        if run_id == a.run_id:
+            written.set()
+            await asyncio.Event().wait()  # B is cancelled here: no list of A reaches its start
+        return done
+
+    async def lookup(run_id: str) -> Any:
+        raise ConnectionError("the database went away")
+
+    engine.repo.stopping, engine.repo.stopping_for = stopping, lookup  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await written.wait()
+    b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.wait_for(engine.settle(), 10)
+    engine.repo.stopping, engine.repo.stopping_for = real_stopping, real_lookup  # type: ignore[method-assign]
+    a_task.cancel()  # job A's waiter is gone too: A, stopping for B with no stop, is the reconcile's to find
+    await asyncio.gather(a_task, return_exceptions=True)
+    in_flight = b.run_id in engine._starting
+    taken = await engine.reconcile()
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert not in_flight and taken == 1 and row is not None and row["status"] == "superseded", (
+        f"B's start is over, yet it counts as in flight ({in_flight}): the reconcile took {taken}, A is "
+        f"{row and row['status']}"
+    )
+
+
+async def test_a_cancelled_start_gives_back_what_it_knew_when_its_lookup_fails(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Job B is cancelled while its request is recorded, before its backend is asked, and the look-up of what it
+    asked to stop fails: it still gives back the run its supersede returned, and A's waiter goes on with it."""
+    db = db_with_migrations
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    backend.script(*([Running()] * 50000), Exited(0))
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    await _live(engine, a)
+    recording = _recorded_never(engine, b, fails=False)
+    real_lookup = engine.repo.stopping_for
+
+    async def lookup(run_id: str) -> Any:
+        raise ConnectionError("the database went away")
+
+    engine.repo.stopping_for = lookup  # type: ignore[method-assign]
+    b_task = asyncio.create_task(engine.run(b, round=0, attempt=1))
+    await recording.wait()
+    b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+    await asyncio.wait_for(engine.settle(), 10)
+    engine.repo.stopping_for = real_lookup  # type: ignore[method-assign]
+    row = await engine.repo.get(a.run_id)
+    a_waiting = not a_task.done()
+    a_task.cancel()
+    await asyncio.gather(a_task, return_exceptions=True)
+    assert row is not None and row["status"] in ACTIVE_STATUSES and a_waiting and backend.cancelled == [], (
+        f"B ran nothing and knew it had asked A to stop, yet A is {row and row['status']} (its waiter waiting: "
+        f"{a_waiting}, cancelled at its backend: {backend.cancelled})"
+    )
+
+
 async def test_a_new_run_s_row_too_deep_to_read_gives_nothing_back_on_a_guess(
     db_with_migrations: DatabasePool,
 ) -> None:
