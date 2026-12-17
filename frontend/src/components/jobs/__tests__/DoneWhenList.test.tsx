@@ -117,6 +117,41 @@ describe("DoneWhenList and the verification run's mark (spec 2026-12-10, 9.3)", 
   });
 });
 
+describe("DoneWhenList keeps an item's own words that end like the mark", () => {
+  const WORDS: DoneWhen = {
+    ...LIST,
+    items: [
+      { id: "d1", done: "The README lists [verification run]", shown_by: "" },
+      { id: "d2", done: "CI is green", shown_by: "the job named [Verification Run]" },
+      { id: "d3", done: "Docs name [verification run]", shown_by: "", checked_by: "verification_run" },
+    ],
+    report: null,
+  };
+
+  it("saves untouched items as they are, marked or not", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<DoneWhenList doneWhen={WORDS} onSave={onSave} />);
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onSave).toHaveBeenCalledWith({
+      items: [
+        { done: "The README lists [verification run]", shown_by: "" },
+        { done: "CI is green", shown_by: "the job named [Verification Run]" },
+        { done: "Docs name [verification run]", shown_by: "", checked_by: "verification_run" },
+      ],
+      out_of_scope: ["Deploy tooling"],
+    });
+  });
+
+  it("reads a mark typed after the dash as a condition with no way shown", () => {
+    expect(parseDoneWhenLines("The gate passes — [verification run]", "").items).toEqual([
+      { done: "The gate passes", shown_by: "", checked_by: "verification_run" },
+    ]);
+    // Only the dash a typed mark leaves goes: an unmarked line keeps its words as they were.
+    expect(parseDoneWhenLines("The gate passes —", "").items).toEqual([{ done: "The gate passes —", shown_by: "" }]);
+  });
+});
+
 describe("parseDoneWhenLines", () => {
   it("reads the verification run's mark at a line's end, in any case, and only there", () => {
     expect(parseDoneWhenLines("A — b [verification run]\nC [Verification Run]\n[verification run]\nD [verification run] — e", "")).toEqual({

@@ -81,7 +81,7 @@ export function DoneWhenList({
           <label className="block space-y-1 text-xs text-fg-muted">
             <span>
               One condition per line, then how it is shown after a dash: condition — how it is shown. End a line with{" "}
-              {RUN_MARK} when embry0's verification run shows it.
+              {RUN_MARK} when embry0's verification run shows it (\{RUN_MARK} is the words themselves).
             </span>
             <textarea
               className="h-28 w-full rounded-md border border-border bg-canvas p-2 text-sm text-fg"
