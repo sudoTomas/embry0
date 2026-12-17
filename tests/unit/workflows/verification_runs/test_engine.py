@@ -995,7 +995,7 @@ async def test_a_run_past_its_deadline_is_stopped_never_given_back_by_a_refused_
 
 
 async def _start_failing_after_the_supersede(
-    db: DatabasePool, *, give_back_fails: bool
+    db: DatabasePool, *, give_back_fails: bool, lookup_fails: bool = False
 ) -> tuple[VerificationRunEngine, FakeBackend, Any, Any, asyncio.Task[Any], asyncio.Event]:
     """Job A's run is live, its waiter polling; job B's start then fails inside embry0 after B superseded A and wrote
     its row, before B's backend is asked (recording B's request fails). With ``give_back_fails`` the database
@@ -1033,9 +1033,13 @@ async def _start_failing_after_the_supersede(
     engine.repo.note = note  # type: ignore[method-assign]
     if give_back_fails:
         engine.repo.end_unstarted = give_back  # type: ignore[method-assign]
+    real_lookup = engine.repo.stopping_for
+    if lookup_fails:
+        engine.repo.stopping_for = give_back  # type: ignore[method-assign]
     with pytest.raises(ConnectionError):
         await engine.run(b, round=0, attempt=1)
     engine.repo.note, engine.repo.end_unstarted = real_note, real_give_back  # type: ignore[method-assign]
+    engine.repo.stopping_for = real_lookup  # type: ignore[method-assign]
     return engine, backend, a, b, a_task, released
 
 
@@ -1277,6 +1281,22 @@ async def test_a_failure_inside_the_supersede_gives_back_what_it_asked_to_stop(
     await asyncio.gather(a_task, return_exceptions=True)
     assert row is not None and row["status"] in ACTIVE_STATUSES, (
         f"B never reached its backend, yet A's row is {row and row['status']}, stopping with no stop until the reconcile"
+    )
+
+
+async def test_a_failed_start_still_gives_back_what_it_knows_when_the_lookup_fails(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A start fails after its supersede (recording its request fails), and looking up what it asked to stop fails
+    too: the runs it knows it asked to stop are given back all the same."""
+    engine, backend, a, _b, a_task, released = await _start_failing_after_the_supersede(
+        db_with_migrations, give_back_fails=False, lookup_fails=True
+    )
+    row = await engine.repo.get(a.run_id)
+    released.set()
+    await asyncio.wait_for(a_task, 10)
+    assert row is not None and row["status"] in ACTIVE_STATUSES and backend.cancelled == [], (
+        f"the lookup failed, and A, which the start knew it asked to stop, is {row and row['status']}"
     )
 
 
