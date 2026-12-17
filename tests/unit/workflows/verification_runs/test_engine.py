@@ -629,19 +629,33 @@ async def test_a_backend_that_answers_nothing_holds_the_job_no_longer_than_its_q
     db_with_migrations: DatabasePool,
 ) -> None:
     """A backend that answers no poll answers no stop either: waiting for its stop held the job until the run's
-    deadline (1:40 with the defaults). The waiter returns at the queue timeout; the stop goes on in the background."""
+    deadline (1:40 with the defaults). The waiter returns at the queue timeout; the stop goes on in the background.
+    The stop shares the test's clock, and each of its sleeps moves it on, so it waits until the waiter's time is
+    read: otherwise a stop that gets going first (row reads a little slower) reads as the waiter held to the
+    deadline."""
     await _job(db_with_migrations)
     backend = FakeBackend()
+    read = asyncio.Event()
 
     async def raises(*_args: Any, **_kwargs: Any) -> Any:
         raise ConnectionError("the backend is unreachable")
 
+    async def cancel(*_args: Any, **_kwargs: Any) -> Any:
+        await read.wait()  # the background stop goes on once the waiter's time is read
+        raise ConnectionError("the backend is unreachable")
+
     backend.poll = raises  # type: ignore[method-assign]
     backend.find = raises  # type: ignore[method-assign]
-    backend.cancel = raises  # type: ignore[method-assign]
+    backend.cancel = cancel  # type: ignore[method-assign]
     engine, clock, _counted = _engine(db_with_migrations, backend)
-    verdict = await engine.run(_request(queue_timeout_minutes=30, timeout_minutes=60), round=0, attempt=1)
+    try:
+        verdict = await asyncio.wait_for(
+            engine.run(_request(queue_timeout_minutes=30, timeout_minutes=60), round=0, attempt=1), 10
+        )
+    except TimeoutError:
+        pytest.fail("the waiter waited on the stop of a backend that answers nothing")
     held = clock.at - START
+    read.set()
     assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
     assert held <= timedelta(minutes=31), f"the waiter was held {held}"
     await engine.settle()
@@ -2297,7 +2311,8 @@ async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_dow
     db_with_migrations: DatabasePool,
 ) -> None:
     """A run asked to stop because its backend answered nothing answers no stop either: the replayed attempt returns
-    its end at once, and the stop goes on in the background to the run's deadline."""
+    its end at once, and the stop goes on in the background to the run's deadline. The stop shares the test's clock
+    and moves it on with each sleep, so it waits until the replay's time is read."""
     from embry0.workflows.verification_runs.engine import Ending
 
     await _job(db_with_migrations)
@@ -2306,16 +2321,25 @@ async def test_after_a_restart_an_attempt_does_not_wait_on_a_backend_that_is_dow
     first = _request(queue_timeout_minutes=5)
     ending = Ending("error", "backend_down", "the backend did not answer a single poll")
     await _left_stopping(engine, backend, first, ending)
+    read = asyncio.Event()
 
     async def raises(*_args: Any, **_kwargs: Any) -> Any:
         raise ConnectionError("the backend is unreachable")
 
+    async def cancel(*_args: Any, **_kwargs: Any) -> Any:
+        await read.wait()  # the background stop goes on once the replay's time is read
+        raise ConnectionError("the backend is unreachable")
+
     backend.poll = raises  # type: ignore[method-assign]
     backend.find = raises  # type: ignore[method-assign]
-    backend.cancel = raises  # type: ignore[method-assign]
+    backend.cancel = cancel  # type: ignore[method-assign]
     clock.at = START + timedelta(minutes=5)  # the restart
-    again = await engine.run(first, round=0, attempt=1)
+    try:
+        again = await asyncio.wait_for(engine.run(first, round=0, attempt=1), 10)
+    except TimeoutError:
+        pytest.fail("the replay waited on the stop of a backend that is down")
     returned_at = clock.at - START
+    read.set()
     assert (again.status, again.reason) == ("error", "backend_down"), again
     assert returned_at == timedelta(minutes=5), f"the replay waited until {returned_at} on a backend that is down"
     await engine.settle()
