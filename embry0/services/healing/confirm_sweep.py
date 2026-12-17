@@ -40,7 +40,7 @@ from typing import Any, Protocol
 
 import structlog
 
-from embry0.services.healing.confirm import Judgement, Readiness, judge, plan_verification
+from embry0.services.healing.confirm import KEPT_FOR, Judgement, Readiness, judge, plan_verification
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import EarlierTemplate, SignatureMasks, compile_masks
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -147,12 +147,18 @@ def _merged(spans: Sequence[tuple[datetime, datetime]]) -> list[tuple[datetime, 
 def _intersected(
     left: Sequence[tuple[datetime, datetime]], right: Sequence[tuple[datetime, datetime]]
 ) -> list[tuple[datetime, datetime]]:
-    both = []
-    for a_start, a_stop in _merged(left):
-        for b_start, b_stop in _merged(right):
-            start, stop = max(a_start, b_start), min(a_stop, b_stop)
-            if stop > start:
-                both.append((start, stop))
+    """The time in both, in one pass over the two merged lists."""
+    a, b = _merged(left), _merged(right)
+    both: list[tuple[datetime, datetime]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        start, stop = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+        if stop > start:
+            both.append((start, stop))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
     return both
 
 
@@ -181,6 +187,16 @@ def observed_spans(recorded: RecordedTime, services: Sequence[str] | None) -> li
             live = own if live is None else _intersected(live, own)
         spans += live or []
     return spans
+
+
+def _quiet_sightings_of(
+    sightings: Sequence[Any], templates: Sequence[str], masks: SignatureMasks, *, known: set[str]
+) -> list[Any]:
+    """The quiet windows' sightings that are a case's: under one of its ids, or a line one of its templates fits
+    under today's rules (the memory's own lines are matched the same way, ``_StackLines.held``). Whether one came
+    after the deploy is the caller's to read, as for the memory's rows."""
+    fits = [EarlierTemplate.of(template, masks) for template in templates]
+    return [each for each in sightings if each.signature_id in known or any(fit.holds(each.template) for fit in fits)]
 
 
 def _anchor(case: dict[str, Any]) -> datetime | None:
@@ -419,7 +435,8 @@ class ConfirmHealedSweep:
         found: dict[str, RecordedTime | None] = {}
         for repo, earliest in since.items():
             try:
-                read = await self._recorded_spans(repo=repo, since=earliest, until=now)
+                # Nothing older than KEPT_FOR is kept, or counted: a case deployed before it counts none.
+                read = await self._recorded_spans(repo=repo, since=max(earliest, now - KEPT_FOR), until=now)
                 found[repo] = read if isinstance(read, RecordedTime) else RecordedTime(read)
             except Exception:
                 logger.warning("confirm_healed_recorded_time_unreadable", repo=repo or None, exc_info=True)
@@ -484,6 +501,9 @@ class ConfirmHealedSweep:
         if recorded_time is not None:
             services = case_services([each for each in (row, *earlier) if each is not None])
             observed = recorded_within(observed_spans(recorded_time, services), deployed_at, now)
+            if now - deployed_at > KEPT_FOR:
+                # Past the time quiet windows' sightings are kept, one of the case's could be gone: no time counts.
+                observed = timedelta(0)
         # Lines its templates fit (the one it has, and each it had before a move), under ids it was never moved to:
         # a case whose template fits two lines stays where it is, and a move to the wrong one of them must not
         # leave the other's sightings unread.
@@ -491,9 +511,22 @@ class ConfirmHealedSweep:
             stack.held(templates, deployed_at, known={str(signature_id), *earlier_ids}) if stack is not None else []
         )
 
+        # #841: a quiet window's lines are never written to the memory; the sightings its ticks kept, under the
+        # case's ids or a line one of its templates fits, count as the memory's would.
+        quiet = (
+            _quiet_sightings_of(
+                recorded_time.sightings,
+                templates,
+                stack.masks if stack is not None else (),
+                known={str(signature_id), *earlier_ids},
+            )
+            if recorded_time is not None
+            else []
+        )
+
         # Any sighting since the deploy, under the case's id, an id it had before a re-key, or a line one of its
         # templates fits, is not healed: whatever the rate, a sighting is never weighed away.
-        everything = [each for each in (row, *earlier, *competing) if each is not None]
+        everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
         prior_rate = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)

@@ -34,6 +34,7 @@ from tests.unit.services.healing.watcher_harness import _as_entries, build_watch
 pytestmark = pytest.mark.requires_postgres
 
 REPO = "owner/repo"
+HOUR = timedelta(hours=1)
 LINE = "ERROR c.e.orders.OrderSync : order export failed: upstream answered 503"
 QUIET = "NO_ISSUE\nRATIONALE: known"
 
@@ -174,6 +175,19 @@ def _clock(monkeypatch: pytest.MonkeyPatch, at: datetime) -> dict[str, datetime]
 
     monkeypatch.setattr(watcher_module, "datetime", _Now)
     return clock
+
+
+async def _sightings_kept(db: DatabasePool) -> None:
+    found = await db.fetchval("SELECT to_regclass('watcher_quiet_sightings') IS NOT NULL")
+    assert found, "a quiet window's sightings have nowhere to be kept: its lines are lost unwritten"
+
+
+def _kept_for() -> timedelta:
+    from embry0.services.healing import confirm
+
+    kept = getattr(confirm, "KEPT_FOR", None)
+    assert kept is not None, "nothing bounds how long what a tick saw outside the memory is kept"
+    return kept
 
 
 def _buckets(start: datetime, end: datetime) -> list[datetime]:
@@ -464,6 +478,13 @@ async def test_a_stack_with_clustering_off_claims_no_empty_window(db_with_migrat
         loki.log(now - timedelta(minutes=minute, seconds=20))
     await _reading(db, loki, log_clustering_mode="off").run_once()
     assert await _live(db) == {} and loki.counts() == [], "a stack that records no window claimed live time"
+    await _sightings_kept(db)
+    loki.log(now - timedelta(minutes=10), LINE)
+    out = await _reading(db, loki, log_clustering_mode="off").run_once()
+    assert out["action"] == "skipped_quiet" and out.get("log_lines") == 1, out
+    assert await db.fetchval("SELECT count(*) FROM watcher_quiet_sightings") == 0, (
+        "a stack with clustering off clustered a quiet window's lines"
+    )
 
 
 async def test_a_stack_whose_logql_has_no_selector_claims_nothing(db_with_migrations: DatabasePool) -> None:
@@ -749,6 +770,14 @@ async def _verdict(db: DatabasePool, case_id: str) -> str:
     return str(case["healed_verdict"])
 
 
+async def _verdicts(db: DatabasePool, case_id: str) -> list[str]:
+    """Every verdict the sweep recorded for the case, in order (a not_healed one reopens it, and its own field is
+    then pending again)."""
+    case = await _service(db).get(case_id)
+    assert case is not None
+    return [e["detail"]["updates"]["healed_verdict"] for e in case["events"] if e["event"] == "verdict_recorded"]
+
+
 @pytest.mark.parametrize(
     ("logging", "first", "eighth_day"),
     [("orders", "healed", "healed"), (None, "pending", "inconclusive"), ("postgres", "pending", "inconclusive")],
@@ -864,3 +893,272 @@ async def test_a_case_whose_watcher_stopped_is_inconclusive_not_healed(db_with_m
     assert case is not None and case["healed_verdict"] == "inconclusive", (
         f"a case whose window the watcher never recorded was judged {case and case['healed_verdict']!r}"
     )
+
+
+# ---- what a quiet window saw ---------------------------------------------------------------------------------
+
+
+async def test_a_sighting_in_a_quiet_window_after_the_fix_is_not_weighed_away(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's q1a: the case's line (24 an hour) fires once, ten minutes after the deploy; orders goes on logging.
+    Every tick reads that one line, too few to write, until the look-back floor passes it and the windows around it
+    are claimed as live. The tick kept the sighting: the case is not healed, at any hour."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _Loki()
+    at = deploy - timedelta(hours=1)
+    while at < deploy + timedelta(hours=9):
+        loki.log(at)
+        at += timedelta(minutes=2)
+    loki.log(deploy + timedelta(minutes=10), LINE)
+    clock = _clock(monkeypatch, deploy)
+    svc = _reading(db, loki, watcher_min_log_lines=5)
+    for hour in range(1, 9):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        assert (await svc.run_once())["action"] == "skipped_quiet"
+        await _sweep(db, clock["at"] + timedelta(minutes=1)).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts and "healed" not in verdicts and verdicts[0] == "not_healed", (
+        f"a line fired after the fix, in quiet windows only, and the case read {verdicts}"
+    )
+    assert (await _live(db)).get("orders"), (
+        "the windows around the sighting claimed no live time: the test measured nothing"
+    )
+
+
+async def test_a_fault_the_fix_did_not_change_is_not_healed_on_quiet_windows(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's q1c, every row from real ticks: for three days before the deploy another service's error fills
+    every window, so each is recorded, and the case's line (orders) fires every eight hours in it. The deploy fixes
+    the other error only; the case's line goes on every eight hours, in quiet windows. Never healed."""
+    db = db_with_migrations
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    loki = _Loki()
+    at = deploy - timedelta(days=3, hours=1)
+    while at < deploy + timedelta(days=3, hours=1):
+        loki.log(at)
+        if at < deploy and int((at - deploy).total_seconds()) % 360 == 0:
+            loki.log(at, "ERROR c.e.billing.InvoiceRetry : retry budget exhausted", service="billing")
+        at += timedelta(minutes=2)
+    for k in [*range(-9, 0), *range(1, 10)]:
+        loki.log(deploy + timedelta(hours=8 * k, minutes=20), LINE)
+    template = normalize_line(LINE)
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Order export fails",
+        signature=template,
+        signature_id=signature_id(template),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-1", "https://linear.test/ENG-1"),
+        at=deploy - timedelta(days=3),
+    )
+    case_id = str(case["id"])
+    clock = _clock(monkeypatch, deploy - timedelta(days=3))
+    svc, _, _ = build_watcher(
+        db, repo=REPO, deliverables=[QUIET] * 200, watcher_logql=ERRORS, watcher_min_log_lines=5, max_open=50
+    )
+    svc._fetch_log_entries = WatcherService._fetch_log_entries.__get__(svc)  # type: ignore[method-assign]
+    svc._http = loki.client()
+    for hour in range(-71, 1):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        await svc.run_once()
+    row = await LogSignaturesRepository(db).get(signature_id(template), repo=REPO)
+    assert row is not None and row.occurrence_count >= 8, f"the history before the fix was not recorded: {row}"
+    await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=deploy - HOUR)
+    await service.record_deploy(case_id, sha="d-1", marker_at=deploy)
+    for hour in range(1, 73):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        await svc.run_once()
+        await _sweep(db, clock["at"] + timedelta(minutes=1)).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts and "healed" not in verdicts and verdicts[0] == "not_healed", (
+        f"a fault firing every eight hours as before the fix read {verdicts}"
+    )
+
+
+async def test_an_unrelated_line_in_a_quiet_window_does_not_hold_back_a_case(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another fault's line, five minutes after the deploy, keeps the stack's windows quiet until the look-back
+    passes it. It is not the case's: once the windows are empty, orders' live time counts, and the case is healed."""
+    db = db_with_migrations
+    await _sightings_kept(db)
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _Loki()
+    at = deploy - HOUR
+    while at < deploy + timedelta(hours=9):
+        loki.log(at)
+        at += timedelta(minutes=2)
+    loki.log(
+        deploy + timedelta(minutes=5), "ERROR c.e.billing.InvoiceRetry : retry budget exhausted", service="billing"
+    )
+    clock = _clock(monkeypatch, deploy)
+    svc = _reading(db, loki, watcher_min_log_lines=5)
+    for hour in range(1, 9):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        await svc.run_once()
+        await _sweep(db, clock["at"] + timedelta(minutes=1)).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts == ["healed"], f"another fault's quiet line held back a case it is not: {verdicts}"
+    templates = [row["template"] for row in await db.fetch("SELECT DISTINCT template FROM watcher_quiet_sightings")]
+    assert len(templates) == 1 and "billing" in templates[0], f"the quiet line was not kept as a sighting: {templates}"
+
+
+@pytest.mark.changes_schema
+async def test_a_tick_whose_extra_rows_cannot_be_written_still_leaves_its_row(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """#347, the review's t3: the live time and the sightings are written after the run row, each on its own. A
+    database that refuses them (here: the tables are missing) costs them, never the row."""
+    db = db_with_migrations
+    await db.execute("DROP TABLE watcher_live_spans")
+    await db.execute("DROP TABLE IF EXISTS watcher_quiet_sightings")
+    now = datetime.now(UTC)
+    loki = _Loki()
+    for minute in range(0, 60, 2):
+        loki.log(now - timedelta(minutes=minute, seconds=20))
+
+    async def tick() -> dict[str, Any]:
+        try:
+            return await _reading(db, loki).run_once()
+        except Exception as exc:  # noqa: BLE001 - the row is what matters
+            pytest.fail(f"a tick whose live time or sightings could not be written lost its row: {exc!r}")
+
+    out = await tick()
+    assert out["action"] == "skipped_quiet", out
+    loki.log(now - timedelta(minutes=30), LINE)
+    out = await tick()
+    assert out["action"] == "skipped_quiet" and out.get("log_lines") == 1, out
+    assert len(await _rows(db)) == 2, "a tick whose live time or sightings could not be written lost its row"
+
+
+async def test_a_run_given_a_service_the_database_refuses_keeps_its_row(db_with_migrations: DatabasePool) -> None:
+    """The review's t2: a NUL byte in a service name makes the live time unwritable, not the run."""
+    at = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    runs = WatcherRunsRepository(db_with_migrations)
+    try:
+        await runs.create(
+            window_start=at - HOUR,
+            window_end=at,
+            action="skipped_quiet",
+            repo=REPO,
+            live_spans={"or\x00ders": (at - HOUR, at), "worker": (at - HOUR, at)},
+        )
+    except Exception as exc:  # noqa: BLE001 - the row is what matters
+        pytest.fail(f"a refused live span cost the run its row: {exc!r}")
+    assert len(await _rows(db_with_migrations)) == 1, "a refused live span cost the run its row"
+
+
+async def test_live_time_and_sightings_past_what_a_case_can_use_are_forgotten(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A tick drops its own stack's live time and quiet sightings older than ``KEPT_FOR``; another stack's are its
+    own to drop."""
+    KEPT_FOR = _kept_for()  # noqa: N806 - the constant, read through a guard
+    db = db_with_migrations
+    await _sightings_kept(db)
+    now = datetime.now(UTC).replace(microsecond=0)
+    runs = WatcherRunsRepository(db)
+    from embry0.storage.repositories import watcher_runs
+
+    quiet = getattr(watcher_runs, "QuietSighting", None)
+    assert quiet is not None, "a quiet window's sightings have nowhere to be kept"
+    for repo in (REPO, "other/repo"):
+        for age in (KEPT_FOR + HOUR, KEPT_FOR - HOUR):
+            await runs.create(
+                window_start=now - age - HOUR,
+                window_end=now - age,
+                action="skipped_quiet",
+                repo=repo,
+                live_spans={"orders": (now - age - HOUR, now - age)},
+                quiet_sightings=[quiet("sig1", "a line", now - age)],
+            )
+    loki = _Loki()
+    await _reading(db, loki).run_once()
+    kept = await db.fetch("SELECT repo, live_to FROM watcher_live_spans ORDER BY repo, live_to")
+    assert [(r["repo"], now - r["live_to"]) for r in kept] == [
+        ("other/repo", KEPT_FOR + HOUR),
+        ("other/repo", KEPT_FOR - HOUR),
+        (REPO, KEPT_FOR - HOUR),
+    ], kept
+    seen = await db.fetch("SELECT repo, seen_at FROM watcher_quiet_sightings ORDER BY repo, seen_at")
+    assert [(r["repo"], now - r["seen_at"]) for r in seen] == [
+        ("other/repo", KEPT_FOR + HOUR),
+        ("other/repo", KEPT_FOR - HOUR),
+        (REPO, KEPT_FOR - HOUR),
+    ], seen
+
+
+async def test_a_quiet_window_s_line_from_before_the_deploy_is_not_the_fix_failing(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first window after the deploy starts before it: the case's last line, two minutes before the deploy, is
+    in it, alone. A sighting at its own time, before the deploy, is not the case firing since; orders logging, the
+    case is healed."""
+    db = db_with_migrations
+    await _sightings_kept(db)
+    deploy = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    case_id = await _deployed_case(db, deploy)
+    loki = _Loki()
+    at = deploy - HOUR
+    while at < deploy + timedelta(hours=9):
+        loki.log(at)
+        at += timedelta(minutes=2)
+    loki.log(deploy - timedelta(minutes=2), LINE)
+    clock = _clock(monkeypatch, deploy)
+    svc = _reading(db, loki, watcher_min_log_lines=5)
+    for hour in range(1, 9):
+        clock["at"] = deploy + timedelta(hours=hour, minutes=-5)
+        await svc.run_once()
+        await _sweep(db, clock["at"] + timedelta(minutes=1)).run_once()
+    [seen] = await db.fetch("SELECT DISTINCT seen_at FROM watcher_quiet_sightings")
+    assert seen["seen_at"] == deploy - timedelta(minutes=2), f"the sighting was not kept at its line's time: {seen}"
+    assert await _verdicts(db, case_id) == ["healed"], "a line from before the deploy read as the fix failing"
+
+
+async def test_a_quiet_line_whose_time_cannot_be_read_counts_as_late_as_it_can_be(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A sighting with no readable time is taken at the window's end: after the deploy, the case is not healed."""
+    from embry0.services.log_signatures import LogEntry
+
+    db = db_with_migrations
+    now = datetime.now(UTC).replace(microsecond=0)
+    case_id = await _deployed_case(db, now - timedelta(minutes=50))
+    loki = _Loki()
+    for minute in range(0, 60, 2):
+        loki.log(now - timedelta(minutes=minute, seconds=20))
+    svc = _reading(db, loki)
+    svc._fetch_log_entries = AsyncMock(  # type: ignore[method-assign]
+        return_value=[LogEntry(line=LINE, timestamp=None, service="orders")]
+    )
+    out = await svc.run_once()
+    assert out["action"] == "skipped_quiet", out
+    await _sweep(db, now + timedelta(minutes=1)).run_once()
+    assert await _verdicts(db, case_id) == ["not_healed"], "a sighting with no readable time was weighed away"
+
+
+async def test_a_stack_s_quiet_sightings_are_read_once_each_at_their_latest(db_with_migrations: DatabasePool) -> None:
+    from embry0.storage.repositories import watcher_runs
+
+    quiet = getattr(watcher_runs, "QuietSighting", None)
+    assert quiet is not None, "a quiet window's sightings have nowhere to be kept"
+    db = db_with_migrations
+    runs = WatcherRunsRepository(db)
+    at = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    for minutes, repo in ((10, REPO), (40, REPO), (50, "other/repo"), (-30, REPO), (80, REPO)):
+        await runs.create(
+            window_start=at - HOUR,
+            window_end=at,
+            action="skipped_quiet",
+            repo=repo,
+            quiet_sightings=[quiet("sig1", "a line", at + timedelta(minutes=minutes))],
+        )
+    recorded = await runs.recorded_spans(repo=REPO, since=at, until=at + HOUR)
+    assert recorded.sightings == [quiet("sig1", "a line", at + timedelta(minutes=40))], recorded.sightings

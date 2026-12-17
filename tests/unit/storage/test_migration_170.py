@@ -1,5 +1,5 @@
-"""Migration 170: ``watcher_runs.recorded_from`` and ``recorded_to``, and ``watcher_live_spans``: the time a tick
-recorded (#841).
+"""Migration 170: ``watcher_runs.recorded_from`` and ``recorded_to``, ``watcher_live_spans`` and
+``watcher_quiet_sightings``: what a tick saw (#841).
 
 Confirm-healed counted a case's silence from the deploy to its own clock,
 while the signature memory is only as fresh as the last window a tick
@@ -79,11 +79,18 @@ async def test_a_service_s_live_time_belongs_to_its_run_and_runs_forward(db_with
     db = db_with_migrations
     found = await db.fetchval("SELECT to_regclass('watcher_live_spans') IS NOT NULL")
     assert found, f"migration {VERSION} adds watcher_live_spans"
+    columns = {
+        row["column_name"]
+        for row in await db.fetch(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'watcher_live_spans'"
+        )
+    }
+    assert "repo" in columns, f"migration {VERSION}'s live time does not carry its stack, to be read and kept by it"
     await db.execute(
         "INSERT INTO watcher_runs (id, window_start, window_end, action, repo) "
         "VALUES ('wr-x', now(), now(), 'skipped_quiet', 'r')"
     )
-    insert = "INSERT INTO watcher_live_spans (run_id, service, live_from, live_to) VALUES ($1, $2, $3, $4)"
+    insert = "INSERT INTO watcher_live_spans (run_id, repo, service, live_from, live_to) VALUES ($1, 'r', $2, $3, $4)"
     await db.execute(insert, "wr-x", "orders", _ELEVEN, _NOON)
     for args, rule in (
         (("wr-x", "worker", _NOON, _ELEVEN), "watcher_live_spans_forward"),
@@ -98,3 +105,36 @@ async def test_a_service_s_live_time_belongs_to_its_run_and_runs_forward(db_with
             pytest.fail(f"migration {VERSION} let a run store the live span {args}")
     await db.execute("DELETE FROM watcher_runs WHERE id = 'wr-x'")
     assert await db.fetchval("SELECT count(*) FROM watcher_live_spans") == 0, "a run's live time outlived the run"
+
+
+@pytest.mark.requires_postgres
+async def test_a_quiet_window_s_sightings_belong_to_its_run(db_with_migrations: DatabasePool) -> None:
+    """``watcher_quiet_sightings``: one row per run and signature, gone with its run, read by stack and time."""
+    db = db_with_migrations
+    found = await db.fetchval("SELECT to_regclass('watcher_quiet_sightings') IS NOT NULL")
+    assert found, f"migration {VERSION} adds watcher_quiet_sightings"
+    await db.execute(
+        "INSERT INTO watcher_runs (id, window_start, window_end, action, repo) "
+        "VALUES ('wr-q', now(), now(), 'skipped_quiet', 'r')"
+    )
+    insert = (
+        "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at) "
+        "VALUES ($1, 'r', $2, 'a line', $3)"
+    )
+    await db.execute(insert, "wr-q", "sig1", _NOON)
+    for args, rule in (
+        (("wr-q", "sig1", _ELEVEN), "watcher_quiet_sightings_pkey"),
+        (("wr-none", "sig1", _NOON), "watcher_quiet_sightings_run_id_fkey"),
+    ):
+        try:
+            await db.execute(insert, *args)
+        except Exception as exc:  # noqa: BLE001 - the constraint's refusal, whatever the driver calls it
+            assert rule in str(exc), f"refused, but not by {rule}: {exc}"
+        else:
+            pytest.fail(f"migration {VERSION} let a run store the sighting {args}")
+    definition = await db.fetchval(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_watcher_quiet_sightings_repo_seen'"
+    )
+    assert definition and "(repo, seen_at)" in definition, f"migration {VERSION} adds the index: {definition}"
+    await db.execute("DELETE FROM watcher_runs WHERE id = 'wr-q'")
+    assert await db.fetchval("SELECT count(*) FROM watcher_quiet_sightings") == 0, "a run's sightings outlived it"

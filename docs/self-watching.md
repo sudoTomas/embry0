@@ -343,10 +343,31 @@ the deploy (#841):
 - **What quiet stacks get.** A quiet tick (fewer lines than
   `watcher_min_log_lines`) that matched nothing claims its services' live
   time, and a fix that silences its stack is confirmed once its window has
-  passed in time its service was seen logging. A quiet window with a few
-  matching lines claims nothing until it fills, as its lines are not written
-  until then, and asks Loki nothing. A stack whose minimum is 0 follows the
-  same rule for an empty window. A stack with clustering off claims nothing.
+  passed in time its service was seen logging. A stack whose minimum is 0
+  follows the same rule for an empty window. A stack with clustering off
+  claims nothing.
+- **A quiet window's lines.** A quiet window with a few matching lines
+  claims nothing and asks Loki nothing. Its lines are not written to the
+  memory, and quiet ticks do not move the window on, so on a quiet stack
+  they can fall past the look-back unwritten while the empty windows around
+  them claim live time. So the tick keeps each of their signatures, at its
+  last line (`watcher_quiet_sightings`; a line whose time cannot be read, at
+  the window's end), and confirm-healed reads them as sightings: under the
+  case's own id, one it had before a re-key, or a line one of its templates
+  fits, since the deploy, is `not_healed`. Another fault's line is not the
+  case's and holds nothing back. They are kept apart from `log_signatures`
+  on purpose: a line counted there is never counted again (its
+  `last_seen_at`), and the window's change read (new, regressed) is made
+  from it, so writing a sighting there would lose the line's count when the
+  window fills and hide it from the analysis.
+- **Written after the run row.** Live time and sightings are written after
+  the tick's run row, each on its own, so a database that refuses them costs
+  them and never the row (#347).
+- **Kept for fifteen days** (`KEPT_FOR`, the eight days within which a case
+  is decided plus the longest window). Each tick drops its stack's older
+  live time and sightings; the sweep reads no further back, and a case judged
+  later than that counts no observed time, so it reads `inconclusive`, never
+  `healed`.
 - **A case's window is recorded time.** The sweep reads each stack's spans
   once per sweep and measures, for each case with a signature, how much of the
   time since its deploy they cover. The window sized from the line's rate
@@ -380,10 +401,11 @@ the deploy (#841):
     behind a lock, heartbeats only) is live to the count;
   - a case whose service's name changes after the deploy (a container
     renamed) is never confirmed on quiet time, and ends `inconclusive`;
-  - on a stack whose streams carry no `container_name` label, every line's
-    service is `?`, both in a signature's `services` and in the count, so
-    the live time is the whole stack's: any stream that logs keeps every
-    case's silence observed.
+  - every stream without a `container_name` label is the service `?`,
+    both in a signature's `services` and in the count. On a stack where no
+    stream carries it, the live time is the whole stack's; on a mixed stack,
+    the unlabelled streams share one: any of them that logs keeps the
+    silence of every case whose lines came from one of them observed.
 
 ## What the analysis job carries
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -106,6 +107,18 @@ UNPARSEABLE_DETAIL_PREFIX = "unparseable analysis output"
 Span = tuple[datetime, datetime]
 
 
+@dataclass(frozen=True)
+class QuietSighting:
+    """A signature a quiet tick fetched and did not write to the memory (#841), when it was last seen: read by
+    confirm-healed as a sighting, like a stored signature's ``last_seen_at``. At least one line
+    (``last_window_count``)."""
+
+    signature_id: str
+    template: str
+    last_seen_at: datetime
+    last_window_count: int = 1
+
+
 class RecordedTime(list[Span]):
     """What a stack's ticks observed between two times (#841), each kind merged and cut to the bounds.
 
@@ -113,12 +126,19 @@ class RecordedTime(list[Span]):
     signature memory, for every service (``windows``): what the reader
     answered before live time was kept. ``live``: per service, time in a
     window with no matching line in which Loki saw that service log; silence
-    there is that service's only.
+    there is that service's only. ``sightings``: the signatures quiet ticks
+    fetched in that time and did not write, each once, at its latest.
     """
 
-    def __init__(self, windows: Iterable[Span] = (), live: Mapping[str, list[Span]] | None = None) -> None:
+    def __init__(
+        self,
+        windows: Iterable[Span] = (),
+        live: Mapping[str, list[Span]] | None = None,
+        sightings: Iterable[QuietSighting] = (),
+    ) -> None:
         super().__init__(windows)
         self.live: dict[str, list[Span]] = {service: list(spans) for service, spans in (live or {}).items()}
+        self.sightings: list[QuietSighting] = list(sightings)
 
     @property
     def windows(self) -> list[Span]:
@@ -154,11 +174,15 @@ class WatcherRunsRepository:
         recorded_from: datetime | None = None,
         recorded_to: datetime | None = None,
         live_spans: Mapping[str, Span] | None = None,
+        quiet_sightings: Sequence[QuietSighting] | None = None,
     ) -> str:
         """One tick's row. ``recorded_from`` and ``recorded_to`` bound the time whose lines the tick wrote to the
         signature memory (#841), both or neither: what confirm-healed counts as observed. ``live_spans``: for a
-        window with no matching line, per service, the time Loki saw that service log (``watcher_live_spans``),
-        written with the row."""
+        window with no matching line, per service, the time Loki saw that service log (``watcher_live_spans``).
+        ``quiet_sightings``: for a quiet window, the signatures it fetched and did not write
+        (``watcher_quiet_sightings``). Both are written after the row, each on its own: the row is the tick's last
+        write (#347), and losing them only leaves less time observed, or a sighting unread by a sweep that then has
+        no live time from this tick to count it against."""
         if (recorded_from is None) != (recorded_to is None) or (
             recorded_from is not None and recorded_to is not None and recorded_to <= recorded_from
         ):
@@ -216,17 +240,32 @@ class WatcherRunsRepository:
             recorded_from,
             recorded_to,
         )
-        if not live:
-            await self._db.execute(*insert)
-        else:
-            async with self._db.transaction() as conn:
-                await conn.execute(*insert)
-                await conn.executemany(
-                    "INSERT INTO watcher_live_spans (run_id, service, live_from, live_to) VALUES ($1, $2, $3, $4)",
-                    [(run_id, service, start, stop) for service, (start, stop) in sorted(live.items())],
+        await self._db.execute(*insert)
+        if live:
+            try:
+                await self._insert_many(
+                    "INSERT INTO watcher_live_spans (run_id, repo, service, live_from, live_to) "
+                    "VALUES ($1, $2, $3, $4, $5)",
+                    [(run_id, repo, service, start, stop) for service, (start, stop) in sorted(live.items())],
                 )
+            except Exception:
+                logger.error("watcher_run_live_spans_unwritten", run_id=run_id, repo=repo, exc_info=True)
+        if quiet_sightings:
+            try:
+                await self._insert_many(
+                    "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at) "
+                    "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id, signature_id) DO NOTHING",
+                    [(run_id, repo, each.signature_id, each.template, each.last_seen_at) for each in quiet_sightings],
+                )
+            except Exception:
+                logger.error("watcher_run_quiet_sightings_unwritten", run_id=run_id, repo=repo, exc_info=True)
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
+
+    async def _insert_many(self, statement: str, rows: list[tuple[Any, ...]]) -> None:
+        """All of ``rows`` or none, apart from the run row they belong to."""
+        async with self._db.transaction() as conn:
+            await conn.executemany(statement, rows)
 
     async def recorded_spans(self, *, repo: str, since: datetime, until: datetime) -> RecordedTime:
         """What the stack's ticks observed between ``since`` and ``until`` (#841): the time whose lines they wrote to
@@ -260,12 +299,11 @@ class WatcherRunsRepository:
             """
             SELECT service, lower(span) AS start, upper(span) AS stop
               FROM (
-                   SELECT l.service, range_agg(tstzrange(l.live_from, l.live_to)) * tstzmultirange(tstzrange($2, $3))
+                   SELECT service, range_agg(tstzrange(live_from, live_to)) * tstzmultirange(tstzrange($2, $3))
                           AS spans
-                     FROM watcher_live_spans l
-                     JOIN watcher_runs w ON w.id = l.run_id
-                    WHERE w.repo = $1 AND l.live_to > $2 AND l.live_from < $3
-                    GROUP BY l.service
+                     FROM watcher_live_spans
+                    WHERE repo = $1 AND live_to > $2 AND live_from < $3
+                    GROUP BY service
                    ) per_service, unnest(spans) AS span
              ORDER BY 1, 2
             """,
@@ -276,7 +314,35 @@ class WatcherRunsRepository:
         live: dict[str, list[Span]] = {}
         for row in live_rows:
             live.setdefault(row["service"], []).append((row["start"], row["stop"]))
-        return RecordedTime(((row["start"], row["stop"]) for row in rows), live)
+        sightings = await self._db.fetch(
+            """
+            SELECT signature_id, template, max(seen_at) AS seen_at
+              FROM watcher_quiet_sightings
+             WHERE repo = $1 AND seen_at > $2 AND seen_at <= $3
+             GROUP BY signature_id, template
+             ORDER BY 3
+            """,
+            repo,
+            since,
+            until,
+        )
+        return RecordedTime(
+            ((row["start"], row["stop"]) for row in rows),
+            live,
+            (QuietSighting(row["signature_id"], row["template"], row["seen_at"]) for row in sightings),
+        )
+
+    async def forget_kept(self, *, repo: str, before: datetime) -> int:
+        """Drop the stack's live time and quiet sightings that end before ``before`` (``confirm.KEPT_FOR`` behind the
+        clock): no case may count them any more. Returns how many rows went."""
+        gone = 0
+        for statement in (
+            "DELETE FROM watcher_live_spans WHERE repo = $1 AND live_to < $2",
+            "DELETE FROM watcher_quiet_sightings WHERE repo = $1 AND seen_at < $2",
+        ):
+            result = await self._db.execute(statement, repo, before)
+            gone += int(str(result).split()[-1]) if result else 0
+        return gone
 
     async def list_recent(
         self, limit: int = 50, repo: str | None = None, repos: Sequence[str] | None = None
@@ -307,6 +373,8 @@ class WatcherRunsRepository:
             "UPDATE watcher_runs SET repo = $1 WHERE repo = ''",
             "UPDATE watcher_known_patterns SET repo = $1 WHERE repo = ''",
             "UPDATE watcher_tick_attempts SET repo = $1 WHERE repo = ''",
+            "UPDATE watcher_live_spans SET repo = $1 WHERE repo = ''",
+            "UPDATE watcher_quiet_sightings SET repo = $1 WHERE repo = ''",
         ):
             result = await self._db.execute(statement, repo)
             adopted += int(str(result).split()[-1]) if result else 0

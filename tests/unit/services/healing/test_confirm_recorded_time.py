@@ -554,3 +554,101 @@ async def test_a_tick_claims_at_most_its_cap_of_services_the_first_by_name() -> 
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer))
     claims = await live.services_logged("http://loki.test", '{app="a"}', NOW - HOUR, NOW, http_client=client)
     assert sorted(claims) == names[: live.MAX_LIVE_SERVICES], sorted(claims)[-3:]
+
+
+# ---- what quiet windows saw ------------------------------------------------------------------------------
+
+
+def _sighting(signature_id: str, template: str, seen: datetime) -> Any:
+    from embry0.storage.repositories import watcher_runs
+
+    sighting = getattr(watcher_runs, "QuietSighting", None)
+    assert sighting is not None, "a quiet window's sightings are never kept: its lines are lost unwritten"
+    return sighting(signature_id, template, seen)
+
+
+def _with_sightings(live: dict[str, list[Any]], sightings: list[Any]) -> Any:
+    recorded = _recorded_time([], live)
+    assert hasattr(recorded, "sightings"), "recorded time carries no quiet window's sightings"
+    recorded.sightings = sightings
+    return recorded
+
+
+async def _judged(case: dict[str, Any], recorded: Any, lines: list[Any] | None = None) -> list[Any]:
+    sweep, service, _ = _sweep([case], recorded)
+
+    async def _like(**_k: Any) -> list[Any]:
+        return list(lines or [])
+
+    sweep._signatures = SimpleNamespace(get=sweep._signatures.get, lines_like=_like)
+    await sweep.run_once()
+    return service.verdicts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("signature_id", "template", "minutes_after_deploy", "want"),
+    [
+        ("sig1", "template", 5, [Verdict.NOT_HEALED]),
+        ("sig0", "the template it had before the move", 5, [Verdict.NOT_HEALED]),
+        ("sig-other", "template", 5, [Verdict.NOT_HEALED]),
+        ("sig-other", "an unrelated fault entirely", 5, [Verdict.HEALED]),
+        ("sig1", "template", -5, [Verdict.HEALED]),
+    ],
+    ids=["own-id", "earlier-id", "template-fits", "unrelated", "before-the-deploy"],
+)
+async def test_a_quiet_window_s_sighting_of_the_case_since_its_deploy_is_not_healed(
+    signature_id: str, template: str, minutes_after_deploy: int, want: list[Any]
+) -> None:
+    """The review's Q1: a line in a quiet window is never written to the memory. A sighting the tick kept, under the
+    case's id, one it had before a move, or a line its template fits, is the case firing; another fault's is not,
+    nor one before the deploy. Its service logged throughout."""
+    case = _case(rekeyed_from=["sig0"], origin="watcher")
+    deployed = case["deployed_at"]
+    live = {"backend": [(deployed - HOUR, NOW)]}
+    seen = deployed + timedelta(minutes=minutes_after_deploy)
+    verdicts = await _judged(case, _with_sightings(live, [_sighting(signature_id, template, seen)]))
+    assert verdicts == want, f"a quiet sighting {signature_id!r} ({template!r}) gave {verdicts}"
+
+
+@pytest.mark.asyncio
+async def test_a_case_deployed_before_what_is_kept_counts_no_observed_time() -> None:
+    """Quiet sightings and live time are kept for KEPT_FOR; a case judged later than that may have lost one of its
+    sightings, so it counts no time: inconclusive, never healed. The stack is read from KEPT_FOR back only."""
+    kept = getattr(confirm, "KEPT_FOR", None)
+    assert kept is not None, "nothing bounds how long what a tick saw outside the memory is kept"
+    old = NOW - kept - HOUR
+    case = _case(deployed_at=old, deploy_marker_at=old)
+    stale = _row()
+    stale = replace(stale, last_seen_at=old - timedelta(minutes=5), first_seen_at=old - timedelta(hours=10))
+    sweep, service, asked = _sweep([case], _recorded_time([(old, NOW)], {"backend": [(old, NOW)]}))
+
+    async def _get(*_a: Any, **_k: Any) -> SignatureRow:
+        return stale
+
+    sweep._signatures = SimpleNamespace(get=_get)
+    await sweep.run_once()
+    assert service.verdicts == [Verdict.INCONCLUSIVE], f"a case past what is kept read {service.verdicts}"
+    assert asked == [{"repo": "owner/repo", "since": NOW - kept, "until": NOW}], asked
+
+
+def test_the_intersection_of_two_services_live_time_is_exactly_the_time_in_both() -> None:
+    """One pass over the merged lists, against the time measured minute by minute."""
+    import random
+
+    rng = random.Random(841)
+    for _ in range(300):
+        sides = []
+        for _side in range(2):
+            spans = []
+            for _span in range(rng.randint(0, 12)):
+                start = rng.randint(0, 600)
+                spans.append((NOW + timedelta(minutes=start), NOW + timedelta(minutes=start + rng.randint(1, 90))))
+            sides.append(spans)
+        got = _scoped()._intersected(*sides)
+        minutes = {m for m in range(0, 700) for s, e in sides[0] if s <= NOW + timedelta(minutes=m) < e} & {
+            m for m in range(0, 700) for s, e in sides[1] if s <= NOW + timedelta(minutes=m) < e
+        }
+        covered = {m for m in range(0, 700) for s, e in got if s <= NOW + timedelta(minutes=m) < e}
+        assert covered == minutes, (sides, got)
+        assert got == sorted(got) and all(a[1] <= b[0] for a, b in zip(got, got[1:], strict=False)), got

@@ -64,6 +64,12 @@ MIN_JUDGEABLE_RATE_PER_HOUR = EXPECTED_OCCURRENCES / MAX_WINDOW.total_seconds() 
 #: day past the longest window, so the longest one still fits behind a late tick.
 UNOBSERVED_AFTER = MAX_WINDOW + timedelta(days=1)
 
+#: How long the watcher keeps what a tick saw outside the signature memory (#841): the live time of windows with no
+#: matching line, and the sightings of quiet windows. A case is decided within :data:`UNOBSERVED_AFTER` of its
+#: deploy; the longest window again is room for a sweep that ran late. Past it, a case's observed time is not
+#: counted (its quiet sightings may be gone), so it can be ``inconclusive``, never ``healed``.
+KEPT_FOR = UNOBSERVED_AFTER + MAX_WINDOW
+
 
 class Readiness(StrEnum):
     """Whether a case can be judged yet."""

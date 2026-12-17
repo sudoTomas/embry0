@@ -54,6 +54,7 @@ from embry0.json_text import json_objects_in
 from embry0.metrics import NULL_METRICS, LoopMetrics
 from embry0.orchestration import dispatch_actors
 from embry0.safety.redaction import redact_bounded, redact_log_text
+from embry0.services.healing.confirm import KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
@@ -95,7 +96,7 @@ from embry0.services.watcher_stacks import StackConfig, WatcherStack
 from embry0.settings.sections.slop_policy import DEFAULT_KINDS, SLOP_POLICY, SlopPolicySettings
 from embry0.settings.sections.watcher import WATCHER, WatcherSettings
 from embry0.storage.repositories.jobs import OrganizationRemoved
-from embry0.storage.repositories.watcher_runs import ANALYSED_ACTIONS, UNPARSEABLE_DETAIL_PREFIX
+from embry0.storage.repositories.watcher_runs import ANALYSED_ACTIONS, UNPARSEABLE_DETAIL_PREFIX, QuietSighting
 from embry0.trackers.filing import DRAFT_TITLE_PREFIX
 
 logger = structlog.get_logger(__name__)
@@ -1183,6 +1184,30 @@ class WatcherService:
             self._masks = _compiled_masks(stored, stack=self._repo)
         return self._masks
 
+    async def _quiet_sightings(self, entries: Sequence[LogEntry], window_end: datetime) -> list[QuietSighting]:
+        """A quiet window's signatures, each at its last line (#841): what it fetched and will not write.
+
+        Made with the stack's masks, as the memory would have them. A line
+        whose time cannot be read is taken as seen at the window's end, the
+        latest it can be. Clustering that fails keeps nothing, as it records
+        nothing for a window that fills.
+        """
+        masks = await self._read_signature_masks()
+        try:
+            clusters = cluster_entries(entries, masks=masks)
+        except Exception:
+            logger.warning("log_clustering_failed", stack=self._repo, exc_info=True)
+            return []
+        return [QuietSighting(c.signature_id, c.template, c.last_seen or window_end) for c in clusters]
+
+    async def _forget_kept(self, now: datetime) -> None:
+        """Drop the stack's live time and quiet sightings no case can count any more (``KEPT_FOR``). Best effort:
+        keeping them costs only room."""
+        try:
+            await self._runs.forget_kept(repo=self._repo, before=now - KEPT_FOR)
+        except Exception:  # noqa: BLE001 - a prune never costs a tick
+            logger.warning("watcher_kept_time_unforgotten", stack=self._repo, exc_info=True)
+
     async def _record_log_signatures(
         self,
         entries: Sequence[LogEntry],
@@ -2125,6 +2150,7 @@ class WatcherService:
                 run_id = await self._runs.create(
                     window_start=window_start, window_end=window_end, action=action, repo=self._repo, **fields
                 )
+                await self._forget_kept(window_end)
                 self._metrics.watcher_tick(
                     action,
                     stack=self._repo,
@@ -2219,6 +2245,13 @@ class WatcherService:
                     if live:
                         tick_fields["live_spans"] = live
                 if len(lines) < self._config.watcher_min_log_lines:
+                    if entries and self._records_windows():
+                        # #841: a quiet window writes nothing and is read again, until its lines fall past the
+                        # look-back unwritten. Its signatures are kept apart from the memory, so confirm-healed
+                        # sees a case's line that fired in it, while the time around it is claimed as live.
+                        sightings = await self._quiet_sightings(entries, window_end)
+                        if sightings:
+                            tick_fields["quiet_sightings"] = sightings
                     return await record("skipped_quiet", log_lines=len(lines))
 
                 # #289: deterministic clustering. In `shadow` the ranked table is
