@@ -301,8 +301,16 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
         "who a person is, read by operators and admins and by no key limited to some repositories: a directory",
     ),
     "person_identities.person_id": (_UNSERVED, "no route returns it: it links an identity to its person"),
-    # Question cards (spec 2026-12-10): no route reads these tables yet.
-    "chat_conversations.person_id": (_UNSERVED, "no route returns it: it links a chat to the person it reaches"),
+    # Question cards (spec 2026-12-10). GET /people/suggestions reads chat_conversations (step 3a): the Teams accounts
+    # linked to no person and the people not reachable in Teams, for operators and admins, as the people directory is.
+    "chat_conversations.person_id": (
+        _VISIBLE,
+        "who a Teams chat waits for, in the people not reachable in Teams: read as the people directory is",
+    ),
+    "chat_conversations.account_email": (
+        _VISIBLE,
+        "who a Teams account is, as Teams named it, so an admin links it to a person: read as the people directory is",
+    ),
     "question_cards.recipient_person_id": (_UNSERVED, "no route returns it: whom a card was sent to"),
     "question_cards.recipient_key": (_UNSERVED, "no route returns it: whom a card was sent to, as its live key"),
     "question_cards.answered_by_person_id": (_UNSERVED, "no route returns it: who answered a card"),

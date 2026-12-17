@@ -355,7 +355,7 @@ class PeopleRepository:
     ) -> Person | None:
         """Give the person an identity, audited as ``person.identity.added``; None when there is no such person.
         :class:`PersonConflict` when another person holds it. ``via`` names how, when embry0 linked it itself
-        (``teams-install``: the account's email was the person's)."""
+        (``teams-install``: the account's email was the person's); null when its actor gave it."""
         kind, value = check_identity(kind, value)
         written: Written = []
         try:
@@ -371,7 +371,7 @@ class PeopleRepository:
                     conn,
                     "person.identity.added",
                     actor=actor,
-                    details={"person_id": person_id, "kind": kind, "value": value} | ({"via": via} if via else {}),
+                    details={"person_id": person_id, "kind": kind, "value": value, "via": via},
                     into=written,
                 )
                 person = await _one(conn, person_id)

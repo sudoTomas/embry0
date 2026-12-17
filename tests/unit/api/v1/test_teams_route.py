@@ -614,6 +614,8 @@ async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: 
         integration=Integration(),
         credentials=None,
         secrets=None,
+        people=None,
+        conversations=None,
         http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
     )
     app.state.chat_conversations_repo = _Conversations()
