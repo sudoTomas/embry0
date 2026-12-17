@@ -994,6 +994,87 @@ async def test_a_run_past_its_deadline_is_stopped_never_given_back_by_a_refused_
     assert a.run_id in backend.cancelled, "A is stopped at its backend"
 
 
+async def _start_failing_after_the_supersede(
+    db: DatabasePool, *, give_back_fails: bool
+) -> tuple[VerificationRunEngine, FakeBackend, Any, Any, asyncio.Task[Any], asyncio.Event]:
+    """Job A's run is live, its waiter polling; job B's start then fails inside embry0 after B superseded A and wrote
+    its row, before B's backend is asked (recording B's request fails). With ``give_back_fails`` the database
+    refuses the give-back too."""
+    await _job(db, "job-A")
+    await _job(db, "job-B")
+    backend = FakeBackend()
+    engine, _clock, _counted = _engine(db, backend)
+    engine.sleep = _tick
+    a, b = _request("job-A"), _request("job-B", head=OTHER_HEAD)
+    released = asyncio.Event()
+    real_poll = backend.poll
+
+    async def poll(request: Any, handle: Any) -> Any:
+        if request.run_id == a.run_id and released.is_set():
+            run = backend._runs[handle.external_id]  # noqa: SLF001
+            run.ended = run.ended or Exited(0)
+        return await real_poll(request, handle)
+
+    backend.poll = poll  # type: ignore[method-assign]
+    backend.script(*([Running()] * 50000), Exited(0), run_id=a.run_id)
+    a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
+    while (await engine.repo.get(a.run_id) or {}).get("status") not in ("dispatched", "running"):
+        await asyncio.sleep(0.001)
+    real_note, real_give_back = engine.repo.note, engine.repo.end_unstarted
+
+    async def note(run_id: str, values: Any) -> Any:
+        if run_id == b.run_id:
+            raise ConnectionError("the database went away")
+        return await real_note(run_id, values)
+
+    async def give_back(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("the database went away")
+
+    engine.repo.note = note  # type: ignore[method-assign]
+    if give_back_fails:
+        engine.repo.end_unstarted = give_back  # type: ignore[method-assign]
+    with pytest.raises(ConnectionError):
+        await engine.run(b, round=0, attempt=1)
+    engine.repo.note, engine.repo.end_unstarted = real_note, real_give_back  # type: ignore[method-assign]
+    return engine, backend, a, b, a_task, released
+
+
+async def test_a_start_that_fails_before_its_backend_gives_back_the_runs_it_asked_to_stop(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A start embry0 failed to record before asking its backend ran nothing: the run it asked to stop is the
+    branch's live run again, as after a refusal, and its waiter goes on to its own verdict. The failed start's row
+    ends ``error`` (``engine_error``)."""
+    engine, backend, a, b, a_task, released = await _start_failing_after_the_supersede(
+        db_with_migrations, give_back_fails=False
+    )
+    row = await engine.repo.get(a.run_id)
+    assert row is not None and row["status"] in ACTIVE_STATUSES, (
+        f"B never reached its backend, yet A's row is {row and row['status']}: left stopping until the reconcile"
+    )
+    released.set()
+    a_verdict = await asyncio.wait_for(a_task, 10)
+    assert a_verdict.status == "passed" and backend.cancelled == [], (a_verdict, backend.cancelled)
+    b_row = await engine.repo.get(b.run_id)
+    assert b_row is not None and (b_row["status"], b_row["reason"]) == ("error", "engine_error"), b_row
+
+
+async def test_a_start_that_fails_before_its_backend_stops_what_it_cannot_give_back(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The same, the database refusing the give-back too: the run the start asked to stop is stopped at once,
+    never left stopping with no stop until the reconcile, up to ten minutes later."""
+    engine, backend, a, _b, a_task, _released = await _start_failing_after_the_supersede(
+        db_with_migrations, give_back_fails=True
+    )
+    await asyncio.wait_for(a_task, 10)
+    await asyncio.wait_for(engine.settle(), 10)
+    row = await engine.repo.get(a.run_id)
+    assert a.run_id in backend.cancelled and row is not None and row["status"] == "superseded", (
+        f"A's row is {row and row['status']} and A was cancelled: {a.run_id in backend.cancelled}"
+    )
+
+
 async def test_the_reconcile_leaves_a_run_alone_while_the_start_that_superseded_it_is_in_flight(
     db_with_migrations: DatabasePool,
 ) -> None:

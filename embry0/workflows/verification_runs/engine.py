@@ -312,6 +312,8 @@ class VerificationRunEngine:
         # start, whatever it takes. Until the start answers, the runs it asked to stop wait for it: a refusal gives
         # them back (_newer_start_in_flight).
         self._starting.add(request.run_id)
+        superseded: list[tuple[RunRequest, Mapping[str, Any]]] = []
+        asked = False
         try:
             superseded = await self._supersede(request)
             queued_at = self.now()
@@ -324,6 +326,7 @@ class VerificationRunEngine:
             await self.repo.note(request.run_id, {"request": _kept_request(request)})
             row = await self.repo.get(request.run_id)
             assert row is not None  # noqa: S101 - written just above
+            asked = True
             try:
                 started = await backend.start(request)
             except Exception:  # noqa: BLE001 - a backend that raises is down, never a crash of the job
@@ -340,6 +343,17 @@ class VerificationRunEngine:
             await self.repo.dispatched(
                 request.run_id, external_id=started.external_id, external_url=started.external_url
             )
+        except StoredValueTooDeep:
+            raise  # a row embry0 cannot read is never given back or stopped on a guess (#527)
+        except Exception:
+            # embry0's own failure (its database) while it asked for the start. Before the backend was asked, the
+            # start ran nothing: the runs it asked to stop are given back, as a refusal gives them back. Any of them
+            # not given back is stopped now, never left stopping with no stop until the reconcile.
+            restored = await self._give_back_unasked(request, superseded) if superseded and not asked else []
+            for old_request, old_row in superseded:
+                if str(old_row["id"]) not in restored:
+                    self._spawn_stop(old_request, old_row)
+            raise
         finally:
             self._starting.discard(request.run_id)
         say(f"Verification run {request.run_id}: dispatched to {settings.backend} for {request.head_sha[:12]}.")
@@ -447,6 +461,26 @@ class VerificationRunEngine:
             reason=refusal.reason,
         )
         return self._verdict_of(current)
+
+    async def _give_back_unasked(
+        self, request: RunRequest, superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]]
+    ) -> list[str]:
+        """Give the branch back to the runs a start asked to stop, when embry0 failed before its backend was asked:
+        ``request``'s row, if written, ends ``error`` (``engine_error``). The ids given back; none when that cannot
+        be written either (the caller stops them)."""
+        try:
+            return await self.repo.end_unstarted(
+                request.run_id,
+                reason="engine_error",
+                finished_at=self.now(),
+                report={"detail": "embry0 could not record the run before asking its backend"},
+                restore=[str(old_row["id"]) for _old_request, old_row in superseded],
+            )
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - the caller stops them instead
+            logger.warning("verification_run_give_back_failed", run_id=request.run_id, exc_info=True)
+            return []
 
     async def _ended_unasked(
         self,
