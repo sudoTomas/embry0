@@ -306,6 +306,85 @@ async def test_a_post_that_cannot_be_recorded_never_fails_the_run(db_with_migrat
     assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
 
 
+@pg
+async def test_an_older_run_s_late_end_never_shows_over_the_head_s_newest_run(db_with_migrations: DatabasePool) -> None:
+    """Attempt 1's backend stops answering: at its queue time it is recorded backend_down, and its stop goes on in
+    the background until the run's deadline. The job's attempt 2, on the same head, passes meanwhile. When attempt
+    1's stop gives up, its end is kept on its row, never posted over attempt 2's success."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    engine.sleep = _tick
+    first = _request(status_context="ci/gate")
+    real_poll, real_find, real_cancel = backend.poll, backend.find, backend.cancel
+
+    async def poll(request: Any, handle: Any) -> Any:
+        if handle.run_id == first.run_id:
+            raise ConnectionError("the backend does not answer")
+        return await real_poll(request, handle)
+
+    async def find(request: Any) -> Any:
+        if request.run_id == first.run_id:
+            raise ConnectionError("the backend does not answer")
+        return await real_find(request)
+
+    async def cancel(request: Any, handle: Any) -> bool:
+        if handle.run_id == first.run_id:
+            raise ConnectionError("the backend does not answer")
+        return await real_cancel(request, handle)
+
+    backend.poll, backend.find, backend.cancel = poll, find, cancel  # type: ignore[method-assign]
+    task = asyncio.create_task(engine.run(first, round=0, attempt=1))
+    while not poster.posts:
+        await asyncio.sleep(0.005)
+    clock.at = START + timedelta(minutes=31)  # past its queue time, every poll having raised
+    v1 = await asyncio.wait_for(task, 20)
+    v2 = await asyncio.wait_for(engine.run(_request(status_context="ci/gate"), round=0, attempt=2), 20)
+    clock.at = START + timedelta(hours=3)  # attempt 1's deadline passes: its stop gives up and records its end
+    await asyncio.wait_for(engine.settle(), 20)
+    rows = {row["attempt"]: row["status"] for row in await _rows(db_with_migrations)}
+    assert ((v1.status, v1.reason), v2.status, rows) == (("error", "backend_down"), "passed", {1: "error", 2: "passed"})
+    states = [p["state"] for p in poster.posts]
+    assert states == ["pending", "pending", "success"], f"the head shows {states[-1]} last, attempt 2 passed: {states}"
+
+
+@pg
+async def test_the_posts_of_a_head_s_runs_land_in_the_order_they_were_made(db_with_migrations: DatabasePool) -> None:
+    """Attempt 1 fails, and its end's post is slow at the forge when the job's attempt 2, on the same head, is
+    dispatched: attempt 2's pending waits for it, so the head never shows attempt 1's end after attempt 2's
+    pending."""
+    await _job(db_with_migrations)
+    released, holding = asyncio.Event(), asyncio.Event()
+
+    @dataclass
+    class SlowEnd(Poster):
+        async def post(self, **kwargs: Any) -> StatusPost:
+            if kwargs["state"] == "failure" and not holding.is_set():
+                holding.set()
+                await released.wait()  # attempt 1's end, slow at the forge
+            return await super().post(**kwargs)
+
+    poster = SlowEnd()
+    backend = FakeBackend()
+    engine, _clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    engine.sleep = _tick
+    first = _request(status_context="ci/gate")
+    backend.script(Running(), Exited(1), run_id=first.run_id)
+    t1 = asyncio.create_task(engine.run(first, round=0, attempt=1))
+    await asyncio.wait_for(holding.wait(), 10)
+    second = _request(status_context="ci/gate")  # made after the first, as a next attempt is: a newer run id
+    backend.script(Running(), Exited(0), run_id=second.run_id)
+    t2 = asyncio.create_task(engine.run(second, round=0, attempt=2))
+    await asyncio.wait_for(_live(engine, second), 10)
+    await asyncio.sleep(0.05)  # attempt 2's pending is ready to post now
+    released.set()
+    v1, v2 = await asyncio.wait_for(asyncio.gather(t1, t2), 20)
+    states = [p["state"] for p in poster.posts]
+    assert (v1.status, v2.status) == ("failed", "passed")
+    assert states == ["pending", "failure", "pending", "success"], f"the head's posts landed out of order: {states}"
+
+
 @pytest.mark.parametrize(
     ("status", "state"),
     [

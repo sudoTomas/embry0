@@ -297,8 +297,9 @@ class VerificationRunEngine:
     statuses: StatusPoster | None = None
     #: The job's page on the dashboard, the link of a status whose run has no page of its own; "" for none.
     job_page: Callable[[str], str] = lambda _job_id: ""
-    #: Each run's status lock, while a post holds or waits for it (:meth:`_status_lock`).
-    _status_locks: dict[str, tuple[asyncio.Lock, list[int]]] = field(default_factory=dict)
+    #: Each head's status lock, by repository, head and context, while a post holds or waits for it
+    #: (:meth:`_status_lock`).
+    _status_locks: dict[tuple[str, str, str], tuple[asyncio.Lock, list[int]]] = field(default_factory=dict)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -990,18 +991,26 @@ class VerificationRunEngine:
 
     async def _post_status(self, request: RunRequest, run_id: str) -> None:
         """Post on the run's head, under the section's ``status_context``, the state its row records now: ``pending``
-        while it is active or stopping, its end's once it has ended (spec D4, section 11). The row is read under a
-        lock of the run's own, so posts made at once (a dispatch, a stop's end) land in order and the last one
-        posted is the row's latest; a state the row says was posted already is not posted again. A post the forge
-        refuses is kept on the row and counted, and nothing here fails the run (spec section 6)."""
+        while it is active or stopping, its end's once it has ended (spec D4, section 11). Only the head's newest
+        run posts: an older run's end (a stop that gave up late, a retry's first try) is kept on its row, never
+        shown over a newer run's state. The row is read under a lock of the head's, so the posts of all its runs
+        made at once (a dispatch, a stop's end) land in order, and the last one posted is the newest run's latest; a
+        state the row says was posted already is not posted again. A post the forge refuses is kept on the row and
+        counted, and nothing here fails the run (spec section 6)."""
         context = request.settings.status_context
         if self.statuses is None or not context:
             return
         try:
-            async with self._status_lock(run_id):
+            head = (normalize_repo_slug(request.repo, self.renames).lower(), request.head_sha, context)
+            async with self._status_lock(head):
                 row = await self.repo.get(run_id)
                 if row is None:
                     return
+                newest = await self.repo.latest_for_head(
+                    repo_slug_variants(request.repo, self.renames), str(row["head_sha"])
+                )
+                if newest is not None and str(newest["id"]) != run_id:
+                    return  # a newer run of the head says what the head shows
                 state = state_of(str(row["status"]))
                 if row.get("status_posted") == state:
                     return
@@ -1027,10 +1036,10 @@ class VerificationRunEngine:
             logger.warning("verification_status_post_unrecorded", run_id=run_id, exc_info=True)
 
     @asynccontextmanager
-    async def _status_lock(self, run_id: str) -> AsyncIterator[None]:
-        """The run's own status lock, held while one post reads its row and posts; dropped once nobody holds or
-        waits for it."""
-        entry = self._status_locks.setdefault(run_id, (asyncio.Lock(), [0]))
+    async def _status_lock(self, head: tuple[str, str, str]) -> AsyncIterator[None]:
+        """The head's status lock (repository, head and context), held while one post reads its run's row and
+        posts; dropped once nobody holds or waits for it."""
+        entry = self._status_locks.setdefault(head, (asyncio.Lock(), [0]))
         lock, users = entry
         users[0] += 1
         try:
@@ -1039,7 +1048,7 @@ class VerificationRunEngine:
         finally:
             users[0] -= 1
             if not users[0]:
-                self._status_locks.pop(run_id, None)
+                self._status_locks.pop(head, None)
 
     def _count(self, backend: str, status: str, reason: str | None, row: Mapping[str, Any]) -> None:
         if self.metrics is None:
