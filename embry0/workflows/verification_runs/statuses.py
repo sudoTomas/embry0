@@ -26,7 +26,6 @@ logger = structlog.get_logger(__name__)
 
 #: A commit status's state as GitHub names it, and what ``verification_runs.status_posted`` holds.
 StatusState = Literal["pending", "success", "failure", "error"]
-STATUS_STATES: Final[tuple[StatusState, ...]] = ("pending", "success", "failure", "error")
 #: How GitLab names each state (its commit status API has no ``error`` and no ``failure``).
 _GITLAB_STATE: Final[Mapping[StatusState, str]] = {
     "pending": "pending",
