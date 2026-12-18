@@ -24,6 +24,11 @@ _TG = "123456789:" + "AAH" + "x" * 16 + "Yz0123456789abcd"
 _SLACK_HOOK = "T0000" + "AAAA/B0000BBBB/" + "c" * 24
 _DIGEST = "0123456789abcdef" * 2 + "01234567"
 _PEM_BODY = "MIIEowIBAAKCAQEA" + "q" * 20
+_STRIPE = "sk" + "_live_" + "Zq8Vw2xK9mN4pR7sT1vA3bC5"
+_GOOGLE = "AI" + "za" + "SyBx9kL2mN7pBx9kL2-N7pBx9kL2mN7pR4_"
+_NPM = "npm" + "_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+_SLACK_APP = "xapp" + "-1-A0123456789-1234567890123-" + "0f1e2d3c4b5a6978" * 4
+_AWS_FORTY = "Zq8Vw2xK9m/N4pR7sT1v" + "+A3bC5dE7fG9hJ2kL4mN"
 
 #: (log line, the exact substring that must not survive redact_log_text).
 CORPUS: list[tuple[str, str]] = [
@@ -48,6 +53,12 @@ CORPUS: list[tuple[str, str]] = [
     ("aws_access_key=plainvalue34 rejected", "plainvalue34"),
     ("session_id=plainvalue56 expired", "plainvalue56"),
     ("postgresql://app:p%40ssw0rd@db:5432/app refused", "p%40ssw0rd"),
+    ("redis://:plainvalue78@cache:6379/0 refused", "plainvalue78"),
+    (f"stripe rejected {_STRIPE}", _STRIPE),
+    (f"maps api key {_GOOGLE} over quota", _GOOGLE),
+    (f"npm publish with {_NPM} refused", _NPM),
+    (f"socket mode via {_SLACK_APP} refused", _SLACK_APP),
+    (f"aws configure set aws_secret_access_key {_AWS_FORTY}", _AWS_FORTY),
     (f"telegram https://api.telegram.org/bot{_TG}/sendMessage 404", _TG.split(":", 1)[1]),
     (f"slack webhook https://hooks.slack.com/services/{_SLACK_HOOK} 410", _SLACK_HOOK),
     (f"-----BEGIN RSA PRIVATE KEY-----\n{_PEM_BODY}\n-----END RSA PRIVATE KEY-----", _PEM_BODY),
