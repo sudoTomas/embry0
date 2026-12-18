@@ -77,6 +77,8 @@ class MergeRuns:
     #: The settings store (``embry0.settings.store.SettingsStore``); None reads the section's defaults.
     settings_store: Any = None
     _tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    #: The runs this process waits on for the merge approvals: started here, or attached to after a restart.
+    _waiting: set[str] = field(default_factory=set)
 
     async def _section(self, repo: str, job_id: str | None) -> VerificationRunsSettings:
         """The job's copy of the section, from its newest run's row, else the repository's as it reads now."""
@@ -151,16 +153,44 @@ class MergeRuns:
             settings=settings,
         )
         assert RUN_ID.fullmatch(request.run_id)  # noqa: S101 - new_request makes one
-        task = asyncio.create_task(self._run(request, attempt))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        # Round 0 on a head no job pushed: no fix round follows it (9.5).
+        self._spawn(request, round=0, attempt=attempt)
         logger.info("verification_run_started_for_merge", repo=repo, head_sha=head_sha, job_id=job_id, attempt=attempt)
         return request.run_id
 
-    async def _run(self, request: Any, attempt: int) -> None:
+    async def attach(self, *, repo: str, head_sha: str, job_id: str | None) -> str | None:
+        """Wait in this process on the ask's head's active run of the ask's job when nothing here does: one a restart
+        left with no waiter (the reconcile leaves it to the ask while the ask is open), which would otherwise never
+        record its end. The run's id when a waiter was started, else None. A run of another job is that job's."""
+        if not job_id:
+            return None
+        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+        if row is None or row["status"] not in ACTIVE_STATUSES or str(row.get("job_id") or "") != job_id:
+            return None
+        run_id = str(row["id"])
+        if run_id in self._waiting:
+            return None
+        kept = request_of(row)
+        if kept is None:
+            return None
+        self._spawn(kept, round=int(row.get("round") or 0), attempt=int(row.get("attempt") or 1))
+        logger.info("verification_run_attached_for_merge", run_id=run_id, repo=repo, head_sha=head_sha)
+        return run_id
+
+    def _spawn(self, request: Any, *, round: int, attempt: int) -> None:  # noqa: A002 - the column's name
+        task = asyncio.create_task(self._run(request, round, attempt))
+        self._tasks.add(task)
+        self._waiting.add(request.run_id)
+
+        def done(finished: asyncio.Task[Any]) -> None:
+            self._tasks.discard(finished)
+            self._waiting.discard(request.run_id)
+
+        task.add_done_callback(done)
+
+    async def _run(self, request: Any, round: int, attempt: int) -> None:  # noqa: A002 - the column's name
         try:
-            # Round 0 on a head no job pushed: no fix round follows it (9.5).
-            await self.engine.run(request, round=0, attempt=attempt)
+            await self.engine.run(request, round=round, attempt=attempt)
         except Exception:
             logger.warning("verification_run_for_merge_failed", run_id=request.run_id, exc_info=True)
 

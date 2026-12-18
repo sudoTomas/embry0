@@ -483,6 +483,7 @@ class MergeApprovalService:
             return  # GitHub unreadable this pass; the next one retries
         if await self._pr_gone(row, pr, done) or await self._head_moved(row, pr, done):
             return
+        await self._attach_run(row)
         run = await self._run_check(row, pr=pr, start=True)
         checks = classify_checks(
             await self._github.get_check_runs(row["repo"], row["head_sha"]),
@@ -539,7 +540,19 @@ class MergeApprovalService:
             return
         if await self._pr_gone(row, pr, done) or await self._head_moved(row, pr, done):
             return
+        await self._attach_run(row)
         await self._repo.touch(row["id"])
+
+    async def _attach_run(self, row: dict[str, Any]) -> None:
+        """Wait in this process on the ask's head's active run when nothing here does (a restart): the reconcile
+        leaves it to the open ask, so without a waiter it would never record its end (9.5). Never raises."""
+        attach = getattr(self._verification_runs, "attach", None)
+        if attach is None:
+            return
+        try:
+            await attach(repo=row["repo"], head_sha=row["head_sha"], job_id=row.get("job_id"))
+        except Exception:
+            logger.warning("merge_approval_verification_run_unattached", approval_id=row.get("id"), exc_info=True)
 
     async def _post(
         self,

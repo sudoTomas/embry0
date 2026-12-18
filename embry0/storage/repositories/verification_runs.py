@@ -293,12 +293,19 @@ class VerificationRunsRepository:
 
     async def active_of_ended_jobs(self, ended: Collection[str], limit: int = 100) -> list[dict[str, Any]]:
         """Active runs whose job has ended (its status one of ``ended``): runs nobody waits on any more, which a
-        job's cancel or end should have stopped and a restart interrupted."""
+        job's cancel or end should have stopped and a restart interrupted. A run of a head with an open merge ask of
+        its job is the ask's (spec 9.5: the merge approvals' sweep starts one for a head with no run, attributed to
+        the ask's job, which has ended by then) and waited on by the merge approvals: it is left to them while the
+        ask is open, and taken up once the ask is gone."""
         rows = await self._db.fetch(
             f"""
             SELECT {", ".join(f"v.{c.strip()}" for c in _COLUMNS.split(","))}
             FROM verification_runs v JOIN jobs j ON j.job_id = v.job_id
             WHERE v.status = ANY($1::text[]) AND j.status = ANY($2::text[])
+              AND NOT EXISTS (
+                SELECT 1 FROM merge_approvals m
+                WHERE m.status = 'pending' AND m.job_id = v.job_id AND m.head_sha = v.head_sha
+              )
             ORDER BY v.queued_at, v.id LIMIT $3
             """,
             list(ACTIVE),

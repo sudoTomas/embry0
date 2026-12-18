@@ -305,3 +305,98 @@ async def test_a_run_that_failed_is_not_run_again(db_with_migrations: DatabasePo
         repo=REPO, head_sha=HEAD, job_id="job-1", branch="b", base_branch="main", pr_number=42
     )
     assert started is None and backend.started == [], "a failed run of the head is its verdict"
+
+
+async def _yield(_seconds: float) -> None:
+    await asyncio.sleep(0.002)
+
+
+def _live_engine(db: DatabasePool, backend: FakeBackend) -> VerificationRunEngine:
+    """An engine on the wall clock whose waits yield, as the app's does: its runs take a while."""
+    return VerificationRunEngine(
+        VerificationRunsRepository(db), fake_backends(backend), now=lambda: datetime.now(UTC), sleep=_yield
+    )
+
+
+async def _run_status(db: DatabasePool) -> str:
+    rows = await db.fetch("SELECT status FROM verification_runs")
+    return str(rows[0]["status"]) if rows else ""
+
+
+async def _until_dispatched(db: DatabasePool) -> None:
+    for _ in range(2000):
+        if await _run_status(db) in ("dispatched", "running"):
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("the sweep's run was never dispatched")
+
+
+@pg
+async def test_the_reconcile_leaves_the_sweep_s_run_to_its_open_ask(db_with_migrations: DatabasePool) -> None:
+    """An ask is for a completed job, and the sweep's run of its head is that job's: the engine's reconcile, which
+    stops the active runs of ended jobs, leaves it to the open ask, so it runs to its verdict and the approve goes
+    through once it passed."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 30), Exited(0))
+    engine = _live_engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await svc.sweep_once()
+    await _until_dispatched(db)
+    taken = await engine.reconcile()  # what the app does at startup and every 10 minutes
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    result = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert (taken, await _run_status(db)) == (0, "passed"), "the reconcile stopped the open ask's run"
+    assert result["outcome"] == "would_merge", result
+
+
+@pg
+async def test_the_reconcile_stops_the_run_of_an_ask_that_is_gone(db_with_migrations: DatabasePool) -> None:
+    """Once the ask is gone (merged, stale, expired), nobody waits on its run: the reconcile stops it."""
+    db = db_with_migrations
+    await _job(db)
+    engine = _engine(db, FakeBackend())
+    svc = _service(db, FakeGitHub(), MergeRuns(engine, _Store(SECTION)))
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+    left = await engine.reconcile()
+    await MergeApprovalsRepository(db).retire(ask["id"], status="expired", detail="no answer in time")
+    taken = await engine.reconcile()
+    assert (left, taken, await _run_status(db)) == (0, 1, "cancelled")
+
+
+@pg
+async def test_after_a_restart_the_sweep_waits_on_the_ask_s_run_again(db_with_migrations: DatabasePool) -> None:
+    """A restart leaves the sweep's run active with nobody waiting on it, and the reconcile leaves it to the open
+    ask: the next sweep waits on it again, so it records its verdict. A decide reads it, and never waits on it."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 30), Exited(0))
+    before = MergeRuns(_live_engine(db, backend), _Store(SECTION))
+    github = FakeGitHub()
+    ask = await _service(db, github, before).ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _service(db, github, before).sweep_once()
+    await _until_dispatched(db)
+    await before.aclose()  # the shutdown: its waiter is gone, the run is not
+    engine = _live_engine(db, backend)
+    after = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, github, after)
+    taken = await engine.reconcile()
+    decided = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    waiting_after_decide = len(after._tasks)
+    await svc.sweep_once()
+    attached = len(after._tasks)
+    await asyncio.wait_for(asyncio.gather(*after._tasks), 20)
+    assert (taken, decided["outcome"], waiting_after_decide) == (0, "refused", 0), (
+        taken,
+        decided,
+        waiting_after_decide,
+    )
+    assert (attached, await _run_status(db)) == (1, "passed"), "nobody waited on the run after the restart"
