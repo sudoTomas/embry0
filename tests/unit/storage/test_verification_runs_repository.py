@@ -343,3 +343,27 @@ async def test_every_writer_at_once_never_deadlocks(db_with_migrations: Database
 
     errors = [e for e in await asyncio.gather(*(go(op) for op in ops)) if e is not None]
     assert errors == [], f"{len(ops)} writes at once raised {[type(e).__name__ for e in errors]}"
+
+
+async def test_the_latest_status_post_read_is_the_latest_answer_about_the_credential(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A post the forge took or refused says whether the credential may post; one that failed otherwise (a 5xx, a
+    rate limit, no answer) does not, so the read goes past it to the latest answer that does."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    older, newer = await _run(db, branch="older"), await _run(db, branch="newer")
+    refused = {"state": "pending", "ok": False, "refused": True, "http_status": 403, "at": "2026-12-18T10:00:00+00:00"}
+    transient = {
+        "state": "success",
+        "ok": False,
+        "refused": False,
+        "http_status": 502,
+        "at": "2026-12-18T11:00:00+00:00",
+    }
+    await repo.note(older, {"status_post": refused})
+    await repo.note(newer, {"status_post": transient})
+    assert (await repo.latest_status_post(["acme/backend"]) or {}).get("http_status") == 403
+    taken = {"state": "success", "ok": True, "refused": False, "http_status": 201, "at": "2026-12-18T12:00:00+00:00"}
+    await repo.note(newer, {"status_post": taken})
+    assert (await repo.latest_status_post(["acme/backend"]) or {}).get("http_status") == 201

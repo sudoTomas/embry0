@@ -365,11 +365,18 @@ class VerificationRunsRepository:
         return dict(row) if row else None
 
     async def latest_status_post(self, repos: Collection[str]) -> dict[str, Any] | None:
-        """The newest record of a commit status post on any run of ``repos`` (``report.status_post``), or None when
-        embry0 posted none: what the readiness check says of the forge credential's right to post (section 11)."""
+        """The newest record of a commit status post on any run of ``repos`` (``report.status_post``) that the forge
+        took or refused, or None when it took or refused none: what the readiness check says of the forge
+        credential's right to post (section 11). A post that failed otherwise (a 5xx, a rate limit, no answer) says
+        nothing about that right, so an older answer is read past it."""
         value = await self._db.fetchval(
             "SELECT report -> 'status_post' FROM verification_runs "
             "WHERE repo = ANY($1::text[]) AND report ? 'status_post' "
+            "AND ((report -> 'status_post' ->> 'ok')::boolean IS TRUE "
+            "OR (report -> 'status_post' ->> 'refused')::boolean IS TRUE "
+            # A record from before posts kept ``refused``: its HTTP status says it.
+            "OR (NOT (report -> 'status_post' ? 'refused') "
+            "AND report -> 'status_post' ->> 'http_status' IN ('401', '403', '404'))) "
             "ORDER BY (report -> 'status_post' ->> 'at') DESC NULLS LAST, queued_at DESC LIMIT 1",
             sorted({r.lower() for r in repos}),
         )

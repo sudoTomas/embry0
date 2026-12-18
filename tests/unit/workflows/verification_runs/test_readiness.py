@@ -57,8 +57,12 @@ def _settings(**values: Any) -> VerificationRunsSettings:
 
 
 async def _ready(settings: VerificationRunsSettings, *, forge: str = "github", **over: Any) -> dict[str, Any]:
+    import inspect
+
     arguments: dict[str, Any] = {"resolver": Resolver(), "backends": fake_backends(FakeBackend()), "read": None}
     arguments.update(over)
+    if "runs" not in inspect.signature(readiness).parameters:
+        arguments.pop("runs", None)  # a readiness that reads no runs' table: the checks then say what it lacks
     found = await readiness("acme/backend", forge, settings, **arguments)
     return found.as_dict()
 
@@ -155,6 +159,14 @@ class _Runs:
         (None, True),
         ({"state": "success", "ok": True, "http_status": 201, "detail": "posted"}, True),
         ({"state": "pending", "ok": False, "http_status": 403, "detail": "the forge refused the commit status"}, False),
+        (
+            {"state": "pending", "ok": False, "refused": True, "http_status": 404, "detail": "the forge refused it"},
+            False,
+        ),
+        # A post that failed otherwise says nothing about the credential's right to post.
+        ({"state": "success", "ok": False, "refused": False, "http_status": 502, "detail": "HTTP 502"}, True),
+        ({"state": "success", "ok": False, "refused": False, "http_status": 403, "detail": "rate limit"}, True),
+        ({"state": "success", "ok": False, "http_status": None, "detail": "no answer"}, True),
     ],
 )
 async def test_the_latest_status_post_says_whether_the_forge_credential_may_post(

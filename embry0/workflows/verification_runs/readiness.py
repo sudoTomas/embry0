@@ -130,7 +130,16 @@ async def _status_check(repo: str, runs: Any) -> Check:
         )
     if latest.get("ok"):
         return Check("status", True, f"the latest commit status ({latest.get('state')}) was posted")
-    return Check("status", False, str(latest.get("detail") or "the latest commit status was not posted"))
+    refused = latest["refused"] if "refused" in latest else latest.get("http_status") in (401, 403, 404)
+    if refused:
+        return Check("status", False, str(latest.get("detail") or "the forge refused the latest commit status"))
+    # A post that failed otherwise (a 5xx, a rate limit, no answer) says nothing about the credential's right.
+    return Check(
+        "status",
+        True,
+        f"the latest commit status post failed ({latest.get('detail') or 'no answer'}), which says nothing about the "
+        "forge credential's right to post",
+    )
 
 
 async def readiness(
