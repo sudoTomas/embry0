@@ -15,6 +15,7 @@ bound on the long inputs below fails at once with MemoryError instead of taking 
 
 from __future__ import annotations
 
+import random
 from collections.abc import Callable
 
 import pytest
@@ -88,6 +89,10 @@ TOKENS = [
     # The STS answer botocore's debug log prints, Ruby's "=>", a CSV row, a table, and a column far to the right.
     (f"<Credentials><SecretAccessKey>{AWS_FORTY}</SecretAccessKey></Credentials>", AWS_FORTY),
     (f":SecretAccessKey => {AWS_FORTY},", AWS_FORTY),
+    # Ruby with snake_case names, which the scrubber's own assignment rule reads as secret names too.
+    (f":aws_secret_access_key => '{AWS_FORTY}'", AWS_FORTY),
+    (f":secret_access_key => '{AWS_FORTY}',", AWS_FORTY),
+    (f"aws_secret_access_key => {AWS_FORTY}", AWS_FORTY),
     (f"aws_access_key_id,aws_secret_access_key,{AWS_FORTY}", AWS_FORTY),
     (f"| aws_secret_access_key | {AWS_FORTY} |", AWS_FORTY),
     ("aws_secret_access_key" + " " * 200 + AWS_FORTY, AWS_FORTY),
@@ -352,6 +357,135 @@ ALL_FOUR: list[tuple[str, Redactor]] = [
     ("redact_token_shapes", redact_token_shapes),
     ("scrub_output", lambda t: scrub_output(t)),
 ]
+
+
+#: Pieces the same-result-twice fuzz builds its lines from: names, separators, quotes, escapes, control sequences
+#: as bytes and as text.
+_PIECES = [
+    "password",
+    "token",
+    "key",
+    "api_key",
+    "auth",
+    "GITHUB_TOKEN__A",
+    "msg",
+    "x",
+    "bob",
+    "hunter2",
+    "=",
+    ": ",
+    ":",
+    "=>",
+    '"',
+    "'",
+    "\\",
+    '\\"',
+    ",",
+    "}",
+    "{",
+    "]",
+    "[",
+    "(",
+    ")",
+    " ",
+    "_",
+    "__",
+    "0",
+    "7",
+    "m",
+    SK_LIVE,
+    "Ab3dEf9hIj2kLm4nOp6qRs8tUv",
+    "null",
+    "true",
+    "123",
+    "\t",
+    "%3D",
+    "\\n",
+    "b'",
+    REDACTED,
+    ESC,
+    ESC + "[",
+    ESC + "[0m",
+    ESC + "[1;31m",
+    ESC + "(B",
+    ESC + "]8;;",
+    "\a",
+    ESC + "\\",
+    "\\x1b[",
+    "\\e[",
+    "\\033[",
+    "\\u001b[",
+    "0m",
+    "31m",
+    "K",
+]
+
+
+#: An assignment's parts: names, separators, quotes, and what a value may hold, other assignments included. Lines of
+#: loose pieces rarely put a name, a separator and a value together, so the assignment lines carry the search.
+_NAMES = ["password", "token", "key", "api_key", "auth", "GITHUB_TOKEN__A", "msg", "x", "user"]
+_SEPARATORS = ["=", "=>", " => ", ": ", ":", " = ", "':", '":', "' =>", '\\":']
+_QUOTES = ["", "", "'", '"', '\\"']
+_VALUE_PARTS = ["x", "abc", "hunter2", "'", '"', "\\", '\\"', "[", "]", "(", ")", "{", "}", ",", ";", " ", "b'", ">",
+                "=", REDACTED, "Ab3dEf9hIj2kLm4nOp6qRs8tUv", SK_LIVE, "true", "null", "123", ESC, ESC + "[",
+                ESC + "[0m", ESC + "(B", ESC + "]0;", "\a", "\\x1b[", "\\e["]  # fmt: skip
+
+
+def _assignment(rng: random.Random, depth: int = 0) -> str:
+    quote = rng.choice(_QUOTES)
+    value = "".join(
+        rng.choice(_VALUE_PARTS) if depth > 1 or rng.random() < 0.8 else _assignment(rng, depth + 1)
+        for _ in range(rng.randint(0, 4))
+    )
+    closing = quote if quote and rng.random() < 0.8 else ""
+    return f"{quote}{rng.choice(_NAMES)}{closing}{rng.choice(_SEPARATORS)}{value}"
+
+
+def test_every_redactor_gives_the_same_result_run_twice() -> None:
+    rng = random.Random(826)
+    lines = ["".join(rng.choice(_PIECES) for _ in range(rng.randint(1, 14))) for _ in range(3_000)]
+    lines += [
+        rng.choice(["", "{", "7", " "])
+        + rng.choice([" ", ", ", ""]).join(_assignment(rng) for _ in range(rng.randint(1, 3)))
+        for _ in range(12_000)
+    ]
+    for line in lines:
+        for name, function in ALL_FOUR:
+            once = function(line)
+            assert function(once) == once, f"{name} changes its own output: {line!r} -> {once!r} -> {function(once)!r}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["key=>auth=x'", "'token': password=abc'", 'token":password=[', "password=> auth=[", "token':(]]", "token:()]"],
+)
+def test_the_review_s_lines_give_the_same_result_run_twice(line: str) -> None:
+    for name, function in ALL_FOUR:
+        once = function(line)
+        assert function(once) == once, f"{name}: {line!r} -> {once!r} -> {function(once)!r}"
+
+
+#: A list, a tuple or a bytes literal under a secret name, as Django, parse_qs, requests and a bytes repr print them.
+_NAMED_SEQUENCES = [
+    "<QueryDict: {'username': ['bob'], 'password': ['" + PASSWORD + "']}>",
+    "{'user': ['bob'], 'password': ['" + PASSWORD + "']}",
+    "{'password': b'" + PASSWORD + "'}",
+    '{"token": ["' + PASSWORD + '", "x"]}',
+    "connect(password=('bob', '" + PASSWORD + "'))",
+]
+
+
+@pytest.mark.parametrize("text", _NAMED_SEQUENCES, ids=[f"{i}" for i in range(len(_NAMED_SEQUENCES))])
+@pytest.mark.parametrize(
+    "redact", ALL_FOUR[:2] + ALL_FOUR[3:], ids=["redact_secrets", "redact_log_text", "scrub_output"]
+)
+def test_a_sequence_or_bytes_under_a_secret_name_never_reads_as_redacted(
+    text: str, redact: tuple[str, Redactor]
+) -> None:
+    """The value goes whole: a marker before the rest of the secret would read as if it had gone."""
+    name, function = redact
+    out = function(text)
+    assert "Zq8Vw2xK" not in out and REDACTED in out, f"{name}: {out!r}"
 
 
 def test_a_list_with_no_string_under_a_secret_name_still_parses() -> None:

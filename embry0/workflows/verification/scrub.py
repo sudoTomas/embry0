@@ -24,20 +24,79 @@ from embry0.safety.redaction import REDACTED as REDACTED  # the one placeholder;
 # A name means "this value is a credential" when its LAST underscore-delimited
 # word is one of these — so API_KEY, GITHUB_TOKEN and embry0_secret_key match
 # while PATH, NODE_ENV and a log line reading "api_key_missing: ..." do not.
-# A `__OWNER` suffix (GITHUB_TOKEN__ACME) is stripped before the test.
+# A `__OWNER` suffix (GITHUB_TOKEN__ACME) may follow that word.
 _SECRET_WORDS = ("token", "secret", "password", "passwd", "credential", "credentials", "auth", "key", "apikey")
-_OWNER_SUFFIX_RE = re.compile(r"__[A-Za-z0-9_]+$")
+_SECRET_WORD = "|".join(sorted((re.escape(word) for word in _SECRET_WORDS), key=len, reverse=True))
+_SECRET_NAME = rf"(?=[A-Za-z_])(?:[A-Za-z0-9_]*_)?(?:{_SECRET_WORD})(?:__[A-Za-z0-9_]+)?(?![A-Za-z0-9_])"
 
-
-def _is_secret_name(name: str) -> bool:
-    return _OWNER_SUFFIX_RE.sub("", name).lower().rsplit("_", 1)[-1] in _SECRET_WORDS
-
-
-# `KEY=value`, `KEY: value`, optionally quoted, optionally behind `declare -x`. Tried only where a word starts, past
-# any digits it starts with (group 1, kept): tried from every character of a long word, the name ran to the word's
-# end from each and the line took time quadratic in its length (a 40,000-character word, about 10 s). Within a word
-# the match could only ever begin at its first letter or "_", so what it matches is unchanged.
-_ASSIGNMENT_RE = re.compile(r"""(?<![A-Za-z0-9_])([0-9]*)([A-Za-z_][A-Za-z0-9_]*)\s*(=|:\s)\s*("[^"]*"|'[^']*'|\S+)""")
+# `KEY=value`, `KEY: value`, `KEY => value`, `"key": "value"`, optionally quoted, optionally behind `declare -x`, with a
+# secret name only. A name that is no secret is never matched, so it takes no text: matched and handed back, the
+# value of "msg" or "stdout" was passed over, and a `password=` inside it was never read (#826). Tried only where a
+# word starts, past any digits it starts with (group 1, kept): tried from every character of a long word, the name
+# ran to the word's end from each and the line took time quadratic in its length (a 40,000-character word, about
+# 10 s). The name is an atomic group: it always ends at its word's end, and without the group a word of owner
+# suffixes ("key__key__...") was retried from each "__" when no separator followed, quadratic again.
+#
+# Two kinds of separator, each kept with the space around it, and each with its own value (groups 3 and 4, or 5
+# and 6):
+# - "=" and ": " after a bare name, as a shell, an env file or YAML writes them, and "=>" with no space after it,
+#   which is "=" and a value that starts with ">" (DB_PASSWORD=>x9...): a list or a tuple, a quoted value with a
+#   prefix or without (b'...'), or a word. A quoted value the word goes on past ("ab"c:d...) is taken with the rest
+#   of its word, as a word is, up to an assignment in it: a value that starts with a quote is a password's as often as
+#   a quoted one. Tried first, so the arrow below is the one with a space after it;
+# - "=>", or a quote then ":" or "=>" after a quoted name, as JSON, a Python repr, Ruby and PHP write them (the quote
+#   may be escaped, as in JSON inside a string): a quoted value with a prefix or without, a quoted value whose quotes
+#   are escaped, or a list or a tuple of strings and scalars, each where its word ends; a quoted value the word goes
+#   on past, with the rest of its word up to an assignment, unless it is the next quoted name; or a scalar that stops
+#   at "," "}" "]" ")" or an assignment and never starts an object, which is left whole and its own names read in
+#   turn.
+# A quoted value runs to the quote that ends it, past escaped ones. A value is matched whole or not at all, so the
+# output never shows the marker with the secret still after it.
+#
+# The repeats inside a value are possessive ("*+"): each turn's alternatives start with different characters, so a
+# repeat never gives a turn back, and one that might kept the state to do so for every turn, about 300 bytes for each
+# character of one long value (a 1 MiB quoted value took 296 MB).
+_QUOTED = r"""(?:"(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+')"""
+_PREFIXED = rf"""[bBrRuUfF]{{1,2}}{_QUOTED}"""
+# A quoted value of JSON inside a string. Each character is a plain one, an escape of the outer string (a backslash
+# and one character that is no quote, as the outer "é"), or an escape of the inner string (two backslashes and
+# one character of the outer string, as an inner "\n" or "\""), so the value ends only at a backslash-quote that
+# is no inner escape.
+_ESCAPED = r"""\\"(?:\\\\(?:\\.|[^"\\])|\\[^"\\]|[^"\\])*+\\\""""
+# A list or a tuple. Outside a string a backslash takes the next character with it, and a backslash-quote ends the
+# scan: read as a quote opening a string, it opened one no later quote could close, and each name before a "[" then
+# scanned to the line's end, quadratic in the line (a Docker json-file line of JSON lists, 260 s at 1.1 MiB).
+_SEQUENCE = rf"""[\[(](?:{_QUOTED}|\\[^"']|[^\[\](){{}}"'\\])*+[\])]"""
+# A list, a tuple, a prefixed literal or a quoted value counts only where its word ends: "[Ab3]x9..." is a password
+# that starts with a bracket, and taking "[Ab3]" left the rest after the marker. After a quoted name (JSON, a repr) a
+# separator or a closing bracket follows it; after a bare name (an env line), where a word runs to the next space,
+# only closing brackets and separators then a space or the line's end do, so "(];#x9..." and "[ab]}cd" stay one word.
+_WORD_ENDS = r"""(?![^\s,;)\]}])"""
+_BARE_WORD_ENDS = r"""(?=[),;\]}>]*(?:\s|$))"""
+# Where an assignment starts: a secret name where a word starts, then its separator. The rest of a word after a quoted
+# value stops there, or at the one "," ";" or "&" before it, so the name stays for the rule to read with its value,
+# which may stand after a space (PASSWORD="ab";TOKEN= x9...): taken with the word, that value was left behind. Only a
+# word's start is tried, so each word is read once.
+_ASSIGNED = rf"""(?<![A-Za-z0-9_])[0-9]*(?>{_SECRET_NAME})(?:\s*(?:=|:\s)|\\?["']\s*(?:=>|:))"""
+# A quoted secret name with its separator after it: the next name, never a value ("token": "password": x9...).
+_NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
+# A scalar after a quoted name: a number, true, null or a word, up to the next space, separator or closing bracket.
+# It never starts with a quote or an opening bracket, but may hold either past its first character: a word that runs
+# into one goes whole. It stops where an assignment starts in it and never starts at one, so the assignment is read
+# with all of its own value, which may run on past the scalar's end ("password": auth=(x9}...: the scalar stopped at
+# the "}" and the rest stayed).
+_SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,}}\])])*+)"""
+_ASSIGNMENT_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
+    rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}|{_QUOTED}){_BARE_WORD_ENDS}"""
+    rf"""|{_QUOTED}(?:(?![,;&]?{_ASSIGNED})\S)*+|\S+)"""
+    rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""
+    rf"""((?:{_PREFIXED}|{_SEQUENCE}|{_QUOTED}|{_ESCAPED}){_WORD_ENDS}"""
+    rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""
+)
+_PREFIX_RE = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+#: The most passes of the assignment rule over one line (see _redact_assignments).
+_ASSIGNMENT_PASSES = 8
 # Credential shapes that are secret wherever they appear, named or not, come from the one set of token rules
 # (``embry0.safety.redaction.redact_token_shapes``, #57): a token glued to the word before it included. Only the
 # bearer rule is this scrubber's own, kept narrower than the redactor's ("Basic" in a test log is a word).
@@ -52,13 +111,40 @@ def _redact_private_keys(text: str) -> str:
 
 def _redact_assignments(line: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        digits, name, sep, value = match.group(1), match.group(2), match.group(3), match.group(4)
-        if not _is_secret_name(name) or not value.strip("\"'"):
-            return match.group(0)
-        quote = value[0] if value[:1] in ("'", '"') else ""
+        digits, name = match.group(1), match.group(2)
+        structured = match.group(5) is not None  # "=>", or a quoted name: JSON, a Python repr, Ruby, PHP
+        sep, value = (match.group(5), match.group(6)) if structured else (match.group(3), match.group(4))
+        # The quote a marker that stands alone takes after a quoted name, escaped as the name's is, so JSON stays JSON.
+        mark = next((c for c in sep if c in "'\""), "") if structured else ""
+        named = f"\\{mark}" if mark and sep.lstrip().startswith("\\") else mark
+        if value[:1] in "[(" and value[-1:] in "])":
+            inner = value[1:-1]
+            if not inner.strip(" \t\"',\\"):
+                return match.group(0)  # an empty list holds nothing
+            quote = next((c for c in inner if c in "'\""), "") or named
+            return f"{digits}{name}{sep}{value[0]}{quote}{REDACTED}{quote}{value[-1]}"
+        if not value.strip("\"'\\"):
+            return match.group(0)  # an empty value, or quotes and backslashes alone
+        prefix = _PREFIX_RE.match(value)
+        if prefix:
+            return f"{digits}{name}{sep}{prefix.group(1)}{prefix.group(2)}{REDACTED}{prefix.group(2)}"
+        if value.startswith('\\"'):
+            quote = '\\"'  # quotes escaped, as in JSON inside a string
+        elif value[:1] in ("'", '"'):
+            quote = value[0]
+        else:
+            quote = named  # a number, true or null
         return f"{digits}{name}{sep}{quote}{REDACTED}{quote}"
 
-    return _ASSIGNMENT_RE.sub(replace, line)
+    # A value can hold an assignment that is read first, and the value around it reads differently once that one is
+    # redacted ("token": [auth=( ...). So the rule runs again until nothing changes: the scrubber's output is the
+    # same however often it runs. A line takes at most two changing passes in practice.
+    for _ in range(_ASSIGNMENT_PASSES):
+        scrubbed = _ASSIGNMENT_RE.sub(replace, line)
+        if scrubbed == line:
+            break
+        line = scrubbed
+    return line
 
 
 def scrub_output(text: str, known_values: Iterable[str] = ()) -> str:
