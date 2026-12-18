@@ -220,8 +220,13 @@ def test_dont_merge_wins_and_keeps_the_cautions() -> None:
 def test_the_verification_run_weighs_on_the_verdict_as_its_state_says(state: str, verdict: str) -> None:
     """Spec 2026-12-10, 9.5: a passed run is a positive, a failed one a reason not to merge, one still going a reason
     to look first; each is named."""
+    import inspect
+
     run = {"name": "ci/gate", "state": state, "detail": f"run vr_x {state}"}
-    rec = recommend(**_facts(verification_run=run))
+    facts = _facts(verification_run=run)
+    if "verification_run" not in inspect.signature(recommend).parameters:
+        facts.pop("verification_run")  # a recommend that reads no run: the assertions then say what it lacks
+    rec = recommend(**facts)
     named = f"the verification run (ci/gate): run vr_x {state}"
     assert rec.verdict == verdict, rec
     assert named in (rec.positives if state == "passed" else rec.reasons), rec
