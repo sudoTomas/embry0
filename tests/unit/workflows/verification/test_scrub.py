@@ -528,12 +528,31 @@ _QUOTE_LED = '"|ON:tb":X.g4' + "hkpeHe-[S%ccwn"
         # an assignment glued after the quoted value stays, for its own value after a space
         (f'export PASSWORD="ab";TOKEN= {_VALUE}', f'export PASSWORD="{REDACTED}";TOKEN= {REDACTED}'),
         (f'f(password="ab",token= "{_VALUE}")', f'f(password="{REDACTED}",token= "{REDACTED}")'),
+        (f'DB_PASSWORD="ab","token": {_VALUE}', f'DB_PASSWORD="{REDACTED}","token": "{REDACTED}"'),  # a quoted name
+        # however many closing brackets follow the quoted value, they stay
+        (f'PASSWORD="{_VALUE}"' + ")" * 20 + " next", f'PASSWORD="{REDACTED}"' + ")" * 20 + " next"),
     ],
 )
 def test_a_quoted_value_the_word_goes_on_past_goes_with_its_word(line: str, scrubbed: str) -> None:
     """After a bare name, a quoted value counts where its word ends; where the word goes on past its quote, the rest of
     the word goes too, up to an assignment in it: a password may start with a quote."""
     assert scrub_output(line) == scrubbed
+
+
+#: A quoted secret name glued after a quoted value by a byte that ends no JSON string: the quoted value stops at the
+#: name, so the name's own value goes too.
+_GLUED_QUOTED_NAMES = [
+    f'DB_PASSWORD="ab";"token": {_VALUE}',
+    f'PASSWORD="ab"|"token": {_VALUE}',
+    f"DB_PASSWORD='ab';'token' => {_VALUE}",
+    f'f(password="ab";"api_key": "{_VALUE}")',
+]
+
+
+@pytest.mark.parametrize("line", _GLUED_QUOTED_NAMES, ids=[f"{i}" for i in range(len(_GLUED_QUOTED_NAMES))])
+def test_a_quoted_name_glued_after_a_quoted_value_keeps_its_own_value_redacted(line: str) -> None:
+    scrubbed = scrub_output(line)
+    assert _VALUE not in scrubbed, scrubbed
 
 
 @pytest.mark.parametrize(
@@ -653,6 +672,12 @@ _ACROSS_WITH_A_CODE = "pass" + ESC + "[0mword=Hq7" + "zT2vK9m\nW4xQ"
     [
         (f"x {_ACROSS} y", _ACROSS, f"x {REDACTED}\n{REDACTED} y"),
         (f"x {_ACROSS_WITH_A_CODE} y", _ACROSS_WITH_A_CODE, f"x {REDACTED}\n{REDACTED} y"),
+        (f"x {_ACROSS.replace(chr(10), chr(11))} y", _ACROSS.replace(chr(10), chr(11)), f"x {REDACTED}\n{REDACTED} y"),
+        (
+            f"x {_ACROSS.replace(chr(10), chr(0x2028))} y",
+            _ACROSS.replace(chr(10), chr(0x2028)),
+            f"x {REDACTED}\n{REDACTED} y",
+        ),
         ("a\nb", "\n", "a\nb"),  # a value of line breaks alone leaves the lines as they were
     ],
 )
