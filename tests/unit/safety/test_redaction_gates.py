@@ -94,6 +94,15 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     "json compact": lambda pw: (json.dumps({"n": 5, "password": pw}, separators=(",", ":")), _in_json(pw)),
     "json msg holds assignment": lambda pw: (json.dumps({"msg": f"login user=bob password={pw}"}), _in_json(pw)),
     "json cmd holds env": lambda pw: (json.dumps({"cmd": f"DB_PASSWORD={pw} ./run.sh"}), _in_json(pw)),
+    "json cmd holds a quoted export": lambda pw: (json.dumps({"cmd": f"export TOKEN='{pw}'"}), _in_json(pw)),
+    "compact json msg holds a quoted assignment": lambda pw: (
+        json.dumps({"level": "info", "msg": f"set API_KEY='{pw}'"}, separators=(",", ":")),
+        _in_json(pw),
+    ),
+    "docker log of a quoted export": lambda pw: (
+        json.dumps({"log": json.dumps({"cmd": f"export TOKEN='{pw}'"}) + "\n", "stream": "stdout"}),
+        _in_json(_in_json(pw)),
+    ),
     "dict repr": lambda pw: (repr({"user": "bob", "password": pw}), _in_repr(pw)),
     "dict repr holds env": lambda pw: (repr({"stdout": f"GITHUB_TOKEN={pw}\n", "rc": 0}), _in_repr(pw)),
     "assert repr": lambda pw: ("E   AssertionError: assert " + repr({"env": f"API_KEY={pw}"}) + " == {}", _in_repr(pw)),
@@ -108,10 +117,11 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
         _in_json(_in_json(pw)),
     ),
 }
-#: The name forms the scrubber leaves nothing of: all but a URL's password (#845) and the value after a bare "=>",
-#: which ends at a separator, as in Ruby and PHP. Main's scrubber left every password in JSON, a repr or a list
-#: whole, so main is no floor for it there.
-SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow"}
+#: The name forms the scrubber leaves nothing of: all but a URL's password (#845), the value after a bare "=>", which
+#: ends at a separator, as in Ruby and PHP, and a quoted shell value in JSON escaped in a string, which the password's
+#: own escaped quotes can end early. Main's scrubber left every password in JSON, a repr or a list whole, so main is no
+#: floor for it there.
+SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow", "docker log of a quoted export"}
 #: Where a password stands that the redactor knows by value: the line, and the value it is given. Nothing of it may
 #: stay readable.
 KNOWN: dict[str, Callable[[str], tuple[str, str]]] = {
@@ -189,8 +199,9 @@ def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None) -> list[
     return worse
 
 
-def test_no_redactor_leaks_more_of_a_secret_than_main() -> None:
-    worse = _leaks(HERE)
+@pytest.mark.parametrize("name", sorted(HERE))
+def test_no_redactor_leaks_more_of_a_secret_than_main(name: str) -> None:
+    worse = _leaks({name: HERE[name]})
     assert not worse, (
         f"{len(worse)} redactions leave more of a secret readable than main's redactors or the bar do, for "
         "example:\n  " + "\n  ".join(worse[:8])
@@ -279,13 +290,15 @@ NAMES = [
 ]
 SEPARATORS = ["=", ": ", ":", "=>", " => ", "= ", '":', '": ', "':", "': ", '\\":', '\\": ', "\\':", ""]
 OPENERS = ["[", "(", '"', "'", '\\"', "b'", "{", "\\", "<", ""]
+#: A closers unit: what can end the string a value stands in, so that its repeats are one long run of it.
+CLOSERS = ['"', "'", '\\"', "\\'", "\\", ")", "]", "}", ">", ",", ";", "\\n", ',"k', ":"]
 #: How a unit's repeats stand as one value under a secret name: bare, quoted, in JSON, in a list or a tuple, in JSON
-#: escaped in a string, in YAML, as the rest of a word after a quoted value or a scalar, and after an arrow. Each unit
-#: takes the next; there are eleven, so each kind of unit meets every frame.
+#: escaped in a string, in YAML, as the rest of a word after a quoted value or a scalar (each ended by a byte that ends
+#: no string), and after an arrow. Each unit takes the next; there are eleven, so each kind of unit meets every frame.
 FRAMES = [("password=", ""), ('password="', '"'), ('{"token": "', '"}'), ("password=['", "']"), ('{"token": [', "]}"),
-          ("password=(", ")"), ('{"log": "{\\"token\\": \\"', '\\"}"}'), ("password: ", ""), ('PASSWORD="a"', ""),
-          ('"password": a', ""), ("token => ", "")]  # fmt: skip
-#: The units tried: a quarter of them words, a quarter assignments, half anything.
+          ("password=(", ")"), ('{"log": "{\\"token\\": \\"', '\\"}"}'), ("password: ", ""), ('PASSWORD="a"', "x"),
+          ('"password": a', "x"), ("token => ", "")]  # fmt: skip
+#: The units tried: a fifth each of words, assignments and closers, and two fifths anything.
 UNITS = 800
 #: The lengths a unit is repeated to: SHORT and LONG find a candidate, CHECK (eight times LONG) confirms it.
 SHORT, LONG, CHECK = 1_000, 8_000, 64_000
@@ -293,17 +306,22 @@ SHORT, LONG, CHECK = 1_000, 8_000, 64_000
 #: superlinear when its cost at CHECK is LIMIT times its cost at LONG: a linear rule grows about 8 times from one
 #: length to the next, a quadratic one about 64.
 CANDIDATE, LIMIT, FLOOR = 16.0, 24.0, 0.002
+#: A candidate that costs SLOW seconds or more at LONG is confirmed at twice LONG instead, where a quadratic rule costs 4
+#: times as much and a linear one 2, against SLOW_LIMIT: at CHECK, one run of a badly quadratic rule took minutes.
+SLOW, SLOW_LIMIT = 0.05, 3.0
 
 
 def _units(count: int = UNITS) -> list[str]:
     rng = random.Random(826)
     units = []
     for index in range(count):
-        if index % 4 == 0:
+        if index % 5 == 0:
             unit = "".join(rng.choice(WORD) for _ in range(rng.randint(1, 4)))
-        elif index % 4 == 1:
+        elif index % 5 == 1:
             anything = "".join(rng.choice(ALPHABET) for _ in range(rng.randint(0, 3)))
             unit = rng.choice(NAMES) + rng.choice(SEPARATORS) + rng.choice(OPENERS) + anything
+        elif index % 5 == 2:
+            unit = "".join(rng.choice(CLOSERS) for _ in range(rng.randint(1, 4)))
         else:
             unit = "".join(rng.choice(ALPHABET) for _ in range(rng.randint(2, 7)))
         units.append(unit)
@@ -328,8 +346,10 @@ def _repeated(unit: str, length: int) -> str:
 
 
 def _superlinear(redactors: Mapping[str, Redactor], units: Sequence[str], stop_after: int | None = None) -> list[str]:
-    """Every unit whose repeats, alone or as one value in its frame, make a redactor in ``redactors`` superlinear,
-    confirmed at CHECK on the least of several runs, so load cannot fake it."""
+    """Every unit whose repeats, alone or as one value in its frame, make a redactor in ``redactors`` superlinear. A
+    candidate is confirmed at CHECK, against the least of three runs at LONG, with one run there when the growth is
+    twice the limit or more and the least of two near it, so load cannot fake it; a slow one is confirmed by one run at
+    twice LONG, since at CHECK a badly quadratic rule took minutes."""
     slow: list[str] = []
     for index, unit in enumerate(units):
         opening, closing = FRAMES[index % len(FRAMES)]
@@ -346,26 +366,35 @@ def _superlinear(redactors: Mapping[str, Redactor], units: Sequence[str], stop_a
                 short, long = _seconds(redact, text(SHORT)), _seconds(redact, text(LONG))
                 if long < FLOOR or long < CANDIDATE * short:
                     continue
-                long = min(_seconds(redact, text(LONG)) for _ in range(3))
-                check = min(_seconds(redact, text(CHECK)) for _ in range(2))
-                if check >= LIMIT * long:
+                if long >= SLOW:  # slow enough that one run at twice the length tells
+                    length, limit = 2 * LONG, SLOW_LIMIT
+                    check = _seconds(redact, text(length))
+                else:
+                    length, limit = CHECK, LIMIT
+                    long = min(long, *(_seconds(redact, text(LONG)) for _ in range(2)))
+                    check = _seconds(redact, text(length))
+                    if limit * long <= check < 2 * limit * long:  # near the limit: the least of two runs decides
+                        check = min(check, _seconds(redact, text(length)))
+                if check >= limit * long:
+                    times = length // LONG
                     slow.append(
-                        f"{name} on {shown} repeated: {check / long:.0f}x the cost for 8x the length ({check:.1f}s)"
+                        f"{name} on {shown} repeated: {check / long:.0f}x the cost for {times}x the length ({check:.1f}s)"
                     )
                     if stop_after is not None and len(slow) >= stop_after:
                         return slow
     return slow
 
 
-def test_no_redactor_is_superlinear_on_a_repeated_unit() -> None:
-    slow = _superlinear(HERE, _units(), stop_after=10)  # each costs seconds to confirm: ten tell enough
-    assert not slow, f"{len(slow)} repeated units (or more) make a redactor superlinear:\n  " + "\n  ".join(slow)
+@pytest.mark.parametrize("name", sorted(HERE))
+def test_no_redactor_is_superlinear_on_a_repeated_unit(name: str) -> None:
+    slow = _superlinear({name: HERE[name]}, _units(), stop_after=1)  # each costs seconds to confirm: one tells enough
+    assert not slow, "a repeated unit (and maybe more) makes a redactor superlinear:\n  " + "\n  ".join(slow)
 
 
 def test_the_time_gate_s_limits_sit_between_linear_and_quadratic_growth() -> None:
     """From one length to the next, eight times as long, a linear rule's cost grows about 8 times and a quadratic
-    one's about 64: each limit must sit between, with room for noise on both sides."""
-    assert 8 < CANDIDATE <= 32 and 8 < LIMIT <= 32, (CANDIDATE, LIMIT)
+    one's about 64, and to twice the length 2 and 4 times: each limit must sit between, with room for noise."""
+    assert 8 < CANDIDATE <= 32 and 8 < LIMIT <= 32 and 2 < SLOW_LIMIT < 4, (CANDIDATE, LIMIT, SLOW_LIMIT)
 
 
 #: What a quadratic rule costs at LONG in the time gate's own test: a few milliseconds, as round five's did on a Docker
@@ -426,8 +455,9 @@ def _memory_hungry(redactors: Mapping[str, Redactor], units: Sequence[str], stop
     return hungry
 
 
-def test_no_redactor_needs_memory_for_each_character_of_a_value() -> None:
-    hungry = _memory_hungry(HERE, _units(), stop_after=10)
+@pytest.mark.parametrize("name", sorted(HERE))
+def test_no_redactor_needs_memory_for_each_character_of_a_value(name: str) -> None:
+    hungry = _memory_hungry({name: HERE[name]}, _units(), stop_after=10)
     listed = "\n  ".join(hungry)
     assert not hungry, (
         f"{len(hungry)} values (or more) make a redactor's memory grow faster than its input:\n  {listed}"
