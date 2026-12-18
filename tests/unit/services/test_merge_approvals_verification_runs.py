@@ -410,6 +410,55 @@ async def _aged(db: DatabasePool, approval_id: str, minutes: int = 50) -> None:
     )
 
 
+class _ReadButStartRaises:
+    """The runs as merge approvals see them, with the head's entry ``entry``; asking to start a run raises, as a
+    database that blinks between the two reads would."""
+
+    def __init__(self, entry: RunCheck) -> None:
+        self.entry = entry
+        self.starts = 0
+
+    async def check(self, **_kw: Any) -> RunCheck:
+        return self.entry
+
+    async def start_for_head(self, **_kw: Any) -> Any:
+        self.starts += 1
+        raise RuntimeError("the database blinked")
+
+
+@pg
+async def test_an_active_run_is_waited_for_and_never_asked_to_start_again(db_with_migrations: DatabasePool) -> None:
+    """An active run of the head is waited for to its deadline; the sweep never asks to start one over it, so a
+    start that would fail cannot turn its entry into one with no deadline, posted early."""
+    db = db_with_migrations
+    await _job(db)
+    runs = _ReadButStartRaises(
+        RunCheck("ci/gate", "pending", "run vr_x is running", "vr_x", datetime.now(UTC) + timedelta(hours=2))
+    )
+    svc = _service(db, FakeGitHub(), runs)  # type: ignore[arg-type]
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    await _aged(db, row["id"])
+    done = await svc.sweep_once()
+    assert (runs.starts, done["waiting"], done["posted"]) == (0, 1, 0), (runs.starts, done)
+
+
+@pg
+async def test_a_retry_that_cannot_start_leaves_the_entry_as_read(db_with_migrations: DatabasePool) -> None:
+    """The head's run failed and starting its retry raised: the entry stays the failed run's, so the ask is posted
+    red at once, not held as a run that could not be read."""
+    db = db_with_migrations
+    await _job(db)
+    runs = _ReadButStartRaises(RunCheck("ci/gate", "failed", "run vr_x gave no verdict (queue_timeout)", "vr_x"))
+    svc = _service(db, FakeGitHub(), runs)  # type: ignore[arg-type]
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    done = await svc.sweep_once()
+    (posted,) = await MergeApprovalsRepository(db).list_recent()
+    assert (runs.starts, done["posted"]) == (1, 1), (runs.starts, done)
+    assert posted["ask"]["verification_run"]["state"] == "failed", posted["ask"]["verification_run"]
+
+
 @pg
 async def test_the_ask_waits_for_the_retry_it_started(db_with_migrations: DatabasePool) -> None:
     """Spec 9.5: the ask waits for an active run's verdict, to its deadline; a retry the sweep starts is one, from

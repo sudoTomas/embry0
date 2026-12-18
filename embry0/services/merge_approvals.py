@@ -505,15 +505,20 @@ class MergeApprovalService:
         """The ask's head's verification run entry, or None when the repository's runs are off. With ``start`` (the
         sweep), a head with no run gets one, and a run with no verdict is run again within its retries, attributed to
         the ask's job (9.5): the entry is then the started run's, pending to its deadline, so the ask waits for it.
-        Never raises: a run that cannot be read is a pending entry, so it never reads as passed."""
+        Never raises: a run that cannot be read is a pending entry, so it never reads as passed, and a start that
+        fails leaves the entry as read (an active run keeps its deadline, a failed one stays failed)."""
         if self._verification_runs is None:
             return None
         try:
             run: RunCheck | None = await self._verification_runs.check(
                 repo=row["repo"], head_sha=row["head_sha"], job_id=row.get("job_id")
             )
-            if start and run is not None and (run.state == "pending" and not run.run_id or run.state == "failed"):
-                ask = row.get("ask") or {}
+        except Exception:
+            logger.warning("merge_approval_verification_run_unreadable", approval_id=row.get("id"), exc_info=True)
+            return RunCheck("verification run", "pending", "the verification run could not be read; ask again")
+        if start and run is not None and (run.state == "pending" and not run.run_id or run.state == "failed"):
+            ask = row.get("ask") or {}
+            try:
                 started = await self._verification_runs.start_for_head(
                     repo=row["repo"],
                     head_sha=row["head_sha"],
@@ -522,12 +527,12 @@ class MergeApprovalService:
                     base_branch=str(ask.get("base_ref") or ((pr or {}).get("base") or {}).get("ref") or ""),
                     pr_number=int(row["pr_number"]),
                 )
-                if started is not None:
-                    run = started  # the started run's entry, pending to its deadline: the ask waits for it
-            return run
-        except Exception:
-            logger.warning("merge_approval_verification_run_unreadable", approval_id=row.get("id"), exc_info=True)
-            return RunCheck("verification run", "pending", "the verification run could not be read; ask again")
+            except Exception:
+                logger.warning("merge_approval_verification_run_unstarted", approval_id=row.get("id"), exc_info=True)
+                return run
+            if started is not None:
+                run = started
+        return run
 
     async def _advance_posted(self, row: dict[str, Any], now: datetime, done: dict[str, int]) -> None:
         if (now - row["posted_at"]).total_seconds() >= self.expiry_seconds:
