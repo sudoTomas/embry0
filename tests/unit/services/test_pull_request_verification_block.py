@@ -50,7 +50,7 @@ def test_a_red_run_names_its_failing_tests() -> None:
         link="",
     )
     assert line.startswith("Verification run (verification run): failed with exit code 1 on abc1234 after 2 fix rounds")
-    assert line.endswith("Failing tests: tests/test_a.py::test_b, TestC"), line
+    assert line.endswith("Failing tests: `tests/test_a.py::test_b`, `TestC`"), line
 
 
 class _Repo:
@@ -93,3 +93,20 @@ async def test_the_pull_request_embry0_opens_carries_the_block(ran: bool) -> Non
     body = opened.await_args.kwargs["body"]
     block = "Verification run (ci/gate): passed on abc1234 after 1 fix round, 31 min. https://embry0.example/jobs/job-1"
     assert (block in body) is ran, body
+
+
+def test_a_failing_test_s_name_neither_mentions_anyone_nor_renders() -> None:
+    """A test name goes into the pull request's Markdown: a parametrize id such as ``[@org/team]`` would mention that
+    team, and a name could carry a link or a heading. Each name is a code span of its own, whatever it holds."""
+    names = ["test_x[@org/team]", "test_y[`a`](javascript:alert(1))", "test_z\n# heading"]
+    line = pull_request_block(_row(status="failed", exit_code=1, failing_tests=names), context="ci/gate", link="")
+    listed = line.split("Failing tests: ", 1)[1]
+    assert listed == "`test_x[@org/team]`, `test_y['a'](javascript:alert(1))`, `test_z # heading`", listed
+
+
+def test_a_passed_run_lists_no_failing_tests() -> None:
+    """A passed run's block names no test, whatever its row holds."""
+    line = pull_request_block(
+        _row(status="passed", exit_code=0, failing_tests=["tests/test_a.py::test_b"]), context="", link=""
+    )
+    assert "Failing tests" not in line, line

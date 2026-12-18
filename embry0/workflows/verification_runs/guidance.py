@@ -188,5 +188,11 @@ def pull_request_block(row: Mapping[str, Any], *, context: str, link: str) -> st
     )
     tests = row.get("failing_tests") if isinstance(row.get("failing_tests"), list) else []
     if status != "passed" and tests:
-        line += "\nFailing tests: " + ", ".join(str(t) for t in tests[:20])
+        line += "\nFailing tests: " + ", ".join(_code_span(str(t)) for t in tests[:20])
     return line
+
+
+def _code_span(text: str) -> str:
+    """``text`` as one Markdown code span: a test name never mentions anyone (``@org/team``) nor renders as Markdown
+    in the pull request, and a backtick or a line break of its own cannot end the span."""
+    return "`" + " ".join(text.replace("`", "'").split()) + "`"
