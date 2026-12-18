@@ -182,6 +182,29 @@ async def test_the_latest_status_post_says_whether_the_forge_credential_may_post
     assert runs.asked == [["acme/backend"]]
 
 
+_REFUSED = {"state": "error", "ok": False, "refused": True, "http_status": 403, "detail": "the forge refused it"}
+
+
+@pytest.mark.parametrize("latest", [_REFUSED, {"state": "success", "ok": True, "http_status": 201, "detail": "posted"}])
+@pytest.mark.parametrize("why", ["no_backend", "refused_configuration", "no_credential"])
+async def test_the_status_check_shows_whatever_the_other_checks_say(latest: dict[str, Any], why: str) -> None:
+    """A run posts whether a backend runs or not (a run with no verdict posts error), so the credential's right to
+    post is reported even while another check fails: with no backend in this process (as in this release), a
+    refused configuration, or no verify credential. A refused post turns it red there too."""
+    over: dict[str, Any] = {"runs": _Runs(latest)}
+    settings = _settings(command="make gate", status_context="ci/gate")
+    if why == "no_backend":
+        over["backends"] = {}
+    elif why == "refused_configuration":
+        settings = _settings(command="make gate", status_context="ci/gate", workflow_repository="acme/backend")
+    else:
+        over["resolver"] = Resolver(scope=None)
+    answer = await _ready(settings, **over)
+    names = _names(answer)
+    assert ("status", latest["ok"]) in names, f"no status check while {why}: {names}"
+    assert answer["ready"] is False, answer
+
+
 async def test_no_status_context_has_no_status_check() -> None:
     runs = _Runs({"ok": False, "detail": "refused"})
     answer = await _ready(_settings(command="make gate"), runs=runs)

@@ -156,9 +156,13 @@ async def readiness(
     ``read`` (:func:`embry0.api.resolution_view.scopes_read`). ``runs`` is the runs' table
     (``VerificationRunsRepository``), which keeps the latest commit status post; None leaves that check out."""
     enabled = bool(settings.command)
+    # Section 11, both backends: the forge credential's right to post the status, as the latest post the forge took
+    # or refused said. Whatever the other checks say: a run posts whether a backend runs or not (one with no verdict
+    # posts error), so a refused credential is a fact even while the backend check fails.
+    status = (await _status_check(repo, runs),) if settings.status_context and runs is not None else ()
     refusal = configuration_refusal(repo, forge, settings)
     if refusal is not None:
-        checks = (Check("configuration", False, refusal.detail, refusal.reason),)
+        checks = (Check("configuration", False, refusal.detail, refusal.reason), *status)
         return Readiness(repo, enabled, settings.backend, checks)
     found = [Check("configuration", True, _configured(settings))]
     credential: dict[str, Any] | None = None
@@ -166,9 +170,6 @@ async def readiness(
         check, credential = await _credential(repo, forge, resolver, read)
         found.append(check)
         if not check.ok:
-            return Readiness(repo, enabled, settings.backend, tuple(found))
+            return Readiness(repo, enabled, settings.backend, (*found, *status))
     found.extend(await _backend_checks(repo, forge, settings, backends))
-    if settings.status_context and runs is not None and all(check.ok for check in found):
-        # Section 11, both backends: the forge credential's right to post the status, as the latest post said.
-        found.append(await _status_check(repo, runs))
-    return Readiness(repo, enabled, settings.backend, tuple(found), credential)
+    return Readiness(repo, enabled, settings.backend, (*found, *status), credential)
