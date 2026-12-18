@@ -59,6 +59,11 @@ _SUMMARY_COLUMNS = (
 )
 
 
+def _context(alias: str = "") -> str:
+    """The status context a run's kept section names, empty for none, as SQL over the table ``alias`` (``"v."``)."""
+    return f"coalesce({alias}report -> 'request' -> 'settings' ->> 'status_context', '')"
+
+
 @dataclass(frozen=True)
 class NewRun:
     """A run as the engine writes it first: ``queued``, before its backend is asked."""
@@ -359,15 +364,21 @@ class VerificationRunsRepository:
         """The commit status state embry0 last posted on the run's head (``status_posted``), whatever its status."""
         await self._db.execute("UPDATE verification_runs SET status_posted = $2 WHERE id = $1", run_id, state)
 
-    async def latest_for_head(self, repos: Collection[str], head_sha: str) -> dict[str, Any] | None:
+    async def latest_for_head(
+        self, repos: Collection[str], head_sha: str, *, context: str | None = None
+    ) -> dict[str, Any] | None:
         """The newest run of ``head_sha`` under any of ``repos`` (a repository's slugs), with its ``report`` but not
-        its output: what merge approvals read for an ask's head (spec 9.5). Newest by id, which sorts by when the run
-        was made (``new_run_id``)."""
+        its output: what merge approvals read for an ask's head (spec 9.5). With ``context``, the newest of the runs
+        whose section names that status context, or whose request is not written yet (a run just inserted, whose
+        context is not known): the one that says what the head shows under it (section 11). Newest by id, which sorts
+        by when the run was made (``new_run_id``)."""
         row = await self._db.fetchrow(
             f"SELECT {_SUMMARY_COLUMNS}, report FROM verification_runs "
-            "WHERE repo = ANY($1::text[]) AND head_sha = $2 ORDER BY id DESC LIMIT 1",
+            "WHERE repo = ANY($1::text[]) AND head_sha = $2 "
+            f"AND ($3::text IS NULL OR report -> 'request' IS NULL OR {_context()} = $3) ORDER BY id DESC LIMIT 1",
             sorted({r.lower() for r in repos}),
             head_sha,
+            context,
         )
         return dict(row) if row else None
 
@@ -375,16 +386,18 @@ class VerificationRunsRepository:
         self, ended: Collection[str], *, since: datetime, limit: int = 200
     ) -> list[dict[str, Any]]:
         """Runs whose end the forge has not taken yet (``status_posted`` still ``pending``, or none) under a status
-        context, that ended at ``since`` or later and are their head's newest run: the posts a failed try left owed
-        (section 11). An older run of a head owes nothing, its head showing a newer run's state."""
+        context, that ended at ``since`` or later and are their head's newest run under that context: the posts a
+        failed try left owed (section 11). An older run of a head owes nothing under a context a newer run posts
+        under, its head showing that run's state there, nor while a newer run's request is not written yet."""
         rows = await self._db.fetch(
             f"""
             SELECT {_COLUMNS} FROM verification_runs v
             WHERE v.status = ANY($1::text[]) AND v.finished_at >= $2
               AND (v.status_posted IS NULL OR v.status_posted = 'pending')
-              AND coalesce(v.report -> 'request' -> 'settings' ->> 'status_context', '') <> ''
+              AND {_context("v.")} <> ''
               AND NOT EXISTS (
                 SELECT 1 FROM verification_runs n WHERE n.repo = v.repo AND n.head_sha = v.head_sha AND n.id > v.id
+                  AND (n.report -> 'request' IS NULL OR {_context("n.")} = {_context("v.")})
               )
             ORDER BY v.finished_at, v.id LIMIT $3
             """,

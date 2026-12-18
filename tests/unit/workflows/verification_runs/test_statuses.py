@@ -19,6 +19,7 @@ import pytest
 
 from embry0.storage.database import DatabasePool
 from embry0.workflows.verification_runs.backend import Exited, NoVerdict, Running
+from embry0.workflows.verification_runs.engine import _kept_request
 from embry0.workflows.verification_runs.fake import FakeBackend
 from embry0.workflows.verification_runs.statuses import ForgeStatusPoster, StatusPost, state_of
 from tests.unit.workflows.verification_runs.test_engine import (
@@ -478,6 +479,7 @@ async def test_an_older_run_of_a_head_owes_no_post(db_with_migrations: DatabaseP
     engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
     newer = _request(status_context="ci/gate")
     await engine._insert(newer, round=0, attempt=2, queued_at=START, deadline=START + timedelta(hours=2))
+    await engine.repo.note(newer.run_id, {"request": _kept_request(newer)})
     clock.at += timedelta(hours=1)
     await _reconcile(engine)
     assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
@@ -541,6 +543,28 @@ async def test_a_slow_forge_never_holds_the_reconcile_s_stops(db_with_migrations
     stopped = ((await engine.repo.get(ended_job_s.run_id)) or {}).get("status")
     assert (taken, stopped) == (1, "cancelled"), (taken, stopped)
     assert (held, calls[0]) == (1, 2), f"{held} posts while the forge held the first, {calls[0]} for two owed ends"
+
+
+@pg
+async def test_an_end_owed_under_an_older_context_is_posted_again(db_with_migrations: DatabasePool) -> None:
+    """A run's end post under ``ci/a`` failed, and a newer run of the head runs under ``ci/b`` (the section changed,
+    or a run again read a new one): ``ci/a`` still gets its end, since only a newer run under the same context says
+    what the head shows there, and a status a branch protection requires would otherwise stay pending."""
+    await _job(db_with_migrations)
+    poster = _Failing()
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    backend.script(Running(), Exited(1))
+    await asyncio.wait_for(engine.run(_request(status_context="ci/a"), round=0, attempt=1), 10)
+    newer = _request(status_context="ci/b")
+    backend.script(Running(), Exited(0), run_id=newer.run_id)
+    await asyncio.wait_for(engine.run(newer, round=0, attempt=2), 10)
+    clock.at += timedelta(minutes=11)
+    await _reconcile(engine)
+    by_context: dict[str, list[str]] = {}
+    for post in poster.posts:
+        by_context.setdefault(post["context"], []).append(post["state"])
+    assert by_context == {"ci/a": ["pending", "failure", "failure"], "ci/b": ["pending", "success"]}, by_context
 
 
 @pytest.mark.parametrize(

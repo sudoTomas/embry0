@@ -962,11 +962,12 @@ class VerificationRunEngine:
             logger.info("verification_status_posts_retried", runs=reposted)
 
     async def _post_owed(self) -> int:
-        """Post again the ends a failed try left owed (section 11): a head's newest run that ended within
-        :data:`OWED_POST_WINDOW` whose end the forge has not taken. Each run waits :data:`OWED_POST_BACKOFF`, doubled
-        per try, since its last try, and gives up after :data:`OWED_POST_TRIES`; a post the forge refused is not made
-        again (the readiness check says why). A try is counted on the row before it is made, and a try that cannot be
-        counted is not made, so the bound holds when the record cannot be written. The count of posts made."""
+        """Post again the ends a failed try left owed (section 11): each status context's newest run of a head that
+        ended within :data:`OWED_POST_WINDOW` and whose end the forge has not taken. Each run waits
+        :data:`OWED_POST_BACKOFF`, doubled per try, since its last try, and gives up after :data:`OWED_POST_TRIES`; a
+        post the forge refused is not made again (the readiness check says why). A try is counted on the row before
+        it is made, and a try that cannot be counted is not made, so the bound holds when the record cannot be
+        written. The count of posts made."""
         if self.statuses is None:
             return 0
         now = self.now()
@@ -1053,13 +1054,13 @@ class VerificationRunEngine:
 
     async def _post_status(self, request: RunRequest, run_id: str, *, tries: int | None = None) -> None:
         """Post on the run's head, under the section's ``status_context``, the state its row records now: ``pending``
-        while it is active or stopping, its end's once it has ended (spec D4, section 11). Only the head's newest
-        run posts: an older run's end (a stop that gave up late, a retry's first try) is kept on its row, never
-        shown over a newer run's state. The row is read under a lock of the head's, so the posts of all its runs
-        made at once (a dispatch, a stop's end) land in order, and the last one posted is the newest run's latest; a
-        state the row says was posted already is not posted again. A post the forge refuses is kept on the row and
-        counted, and nothing here fails the run (spec section 6). ``tries`` is the try a re-post counted before it
-        was made (:meth:`_post_owed`)."""
+        while it is active or stopping, its end's once it has ended (spec D4, section 11). Only the newest run of the
+        head under that context posts: an older run's end (a stop that gave up late, a retry's first try) is kept on
+        its row, never shown over a newer run's state. The row is read under a lock of the head's (repository, head
+        and context), so the posts of all its runs made at once (a dispatch, a stop's end) land in order, and the last
+        one posted is the newest run's latest; a state the row says was posted already is not posted again. A post
+        the forge refuses is kept on the row and counted, and nothing here fails the run (spec section 6). ``tries``
+        is the try a re-post counted before it was made (:meth:`_post_owed`)."""
         context = request.settings.status_context
         if self.statuses is None or not context:
             return
@@ -1070,10 +1071,10 @@ class VerificationRunEngine:
                 if row is None:
                     return
                 newest = await self.repo.latest_for_head(
-                    repo_slug_variants(request.repo, self.renames), str(row["head_sha"])
+                    repo_slug_variants(request.repo, self.renames), str(row["head_sha"]), context=context
                 )
                 if newest is not None and str(newest["id"]) != run_id:
-                    return  # a newer run of the head says what the head shows
+                    return  # a newer run of the head says what the head shows under this context
                 state = state_of(str(row["status"]))
                 if row.get("status_posted") == state:
                     return
