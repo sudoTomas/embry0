@@ -324,22 +324,25 @@ def test_each_status_posts_the_state_that_says_it(status: str, state: str) -> No
 
 
 class _Response:
-    def __init__(self, status_code: int) -> None:
+    def __init__(self, status_code: int, headers: dict[str, str] | None = None) -> None:
         self.status_code = status_code
+        self.headers = headers or {}
 
 
 class _Client:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        #: The answer to give instead of a bare status, when a test needs its headers.
+        self.response: Any = None
 
-    async def post(self, path: str, **kwargs: Any) -> _Response:
+    async def post(self, path: str, **kwargs: Any) -> Any:
         self.calls.append(("POST", path, kwargs))
-        return _Response(self.status_code)
+        return self.response or _Response(self.status_code)
 
-    async def request(self, method: str, path: str, **kwargs: Any) -> _Response:
+    async def request(self, method: str, path: str, **kwargs: Any) -> Any:
         self.calls.append((method, path, kwargs))
-        return _Response(self.status_code)
+        return self.response or _Response(self.status_code)
 
 
 @pytest.mark.asyncio
@@ -384,3 +387,31 @@ async def test_gitlab_statuses_use_its_own_states_and_path() -> None:
     assert (method, path) == ("POST", f"/projects/group%2Fapp/statuses/{HEAD}"), path
     assert kwargs["json"] == {"state": "failed", "name": "ci/gate", "description": "d"}, kwargs["json"]
     assert post.ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [{"x-ratelimit-remaining": "0"}, {"retry-after": "60"}, {"x-ratelimit-remaining": "0", "retry-after": "60"}],
+)
+async def test_a_rate_limited_403_is_a_failed_post_not_a_refused_credential(headers: dict[str, str]) -> None:
+    """GitHub answers a rate limit with 403 and a rate-limit signal, a status that otherwise means the credential
+    may not post: the post failed, to make again, and nothing says the credential lacks a permission."""
+    import httpx
+
+    client = _Client(403)
+    client.response = httpx.Response(403, headers=headers, json={"message": "API rate limit exceeded"})
+    access = type("Access", (), {"github_token": "", "config": None, "credential_resolver": object()})()
+    with patch("embry0.execution.github_client.GitHubClient", return_value=client):
+        post = await ForgeStatusPoster(access).post(
+            repo="acme/backend",
+            forge="github",
+            sha=HEAD,
+            state="pending",
+            context="ci/gate",
+            description="d",
+            target_url="",
+        )
+    assert (post.ok, post.refused, getattr(post, "rate_limited", None)) == (False, False, True), post
+    assert "Commit statuses" not in post.detail and "rate limit" in post.detail, post.detail
+    assert post.as_record(context="ci/gate")["refused"] is False

@@ -62,16 +62,21 @@ class StatusPost:
     #: The forge's HTTP status; None when it never answered.
     http_status: int | None = None
     detail: str = ""
+    #: The answer carried a rate-limit signal (GitHub's 403 with ``x-ratelimit-remaining: 0`` or ``Retry-After``): a
+    #: post to make again, never an answer about the credential.
+    rate_limited: bool = False
 
     @property
     def refused(self) -> bool:
-        return self.http_status in (401, 403, 404)
+        """The forge said the credential may not post: what the readiness check reports (sections 6 and 11)."""
+        return self.http_status in (401, 403, 404) and not self.rate_limited
 
     def as_record(self, *, context: str, at: datetime | None = None) -> dict[str, Any]:
         return {
             "state": self.state,
             "context": context,
             "ok": self.ok,
+            "refused": self.refused,
             "http_status": self.http_status,
             "detail": self.detail[:300],
             "at": (at or datetime.now(UTC)).isoformat(),
@@ -142,17 +147,22 @@ class ForgeStatusPoster:
         except Exception as exc:  # noqa: BLE001 - a status that could not be posted never stops the run
             logger.warning("verification_status_post_failed", repo=repo, sha=sha, error=type(exc).__name__)
             return StatusPost(state, ok=False, detail=f"the forge could not be reached ({type(exc).__name__})")
+        from embry0.execution.forge_client import rate_limited
+
         ok = 200 <= resp.status_code < 300
+        limited = not ok and rate_limited(resp)
         if not ok:
             logger.warning("verification_status_post_refused", repo=repo, sha=sha, http_status=resp.status_code)
-        detail = (
-            "posted"
-            if ok
-            else (
+        if ok:
+            detail = "posted"
+        elif limited:
+            # A rate limit, however the forge's status reads (GitHub answers 403): never the credential's right.
+            detail = f"the forge's rate limit was reached (HTTP {resp.status_code}); the post is made again later"
+        elif resp.status_code in (401, 403, 404):
+            detail = (
                 f"the forge refused the commit status (HTTP {resp.status_code}): the repository's forge credential "
                 "needs Commit statuses: write (a fine-grained token) or repo (a classic one)"
-                if resp.status_code in (401, 403, 404)
-                else f"the forge answered HTTP {resp.status_code}"
             )
-        )
-        return StatusPost(state, ok=ok, http_status=resp.status_code, detail=detail)
+        else:
+            detail = f"the forge answered HTTP {resp.status_code}"
+        return StatusPost(state, ok=ok, http_status=resp.status_code, detail=detail, rate_limited=limited)
