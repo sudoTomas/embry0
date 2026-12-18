@@ -78,6 +78,15 @@ _BARE_WORD_ENDS = r"""(?=[),;\]}>]*(?:\s|$))"""
 # which may stand after a space (PASSWORD="ab";TOKEN= x9...): taken with the word, that value was left behind. Only a
 # word's start is tried, so each word is read once.
 _ASSIGNED = rf"""(?<![A-Za-z0-9_])[0-9]*(?>{_SECRET_NAME})(?:\s*(?:=|:\s)|\\?["']\s*(?:=>|:))"""
+# Where the string a line of JSON or a repr holds ends: up to 16 quotes, each after up to 4 backslashes, closing
+# brackets, separators and escaped line breaks, then a space, the line's end, or the next key of compact JSON
+# (,"key":). The rest of a word after a quoted value stops there, so it never takes the closing '"}' of the string
+# around it ({"cmd": "export TOKEN='abc'"}). Each part is bounded, so a long run of them is read a few characters at a
+# time, never to its end from each place in it.
+_STRING_END = (
+    r"""(?:\\{0,4}["']|[)\]}>,;]|\\[nrt]){1,16}"""
+    r"""(?:\s|$|(?:(?<=[,{\[]["'])|(?<=[,{\[]\\["']))[\w$.\-]{1,64}\\?["']\s*:)"""
+)
 # A quoted secret name with its separator after it: the next name, never a value ("token": "password": x9...).
 _NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
 # A scalar after a quoted name: a number, true, null or a word, up to the next space, separator or closing bracket.
@@ -89,7 +98,7 @@ _SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,
 _ASSIGNMENT_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
     rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}|{_QUOTED}){_BARE_WORD_ENDS}"""
-    rf"""|{_QUOTED}(?:(?![,;&]?{_ASSIGNED})\S)*+|\S+)"""
+    rf"""|{_QUOTED}(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
     rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""
     rf"""((?:{_PREFIXED}|{_SEQUENCE}|{_QUOTED}|{_ESCAPED}){_WORD_ENDS}"""
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""

@@ -576,6 +576,14 @@ _VALUE_HOSTILE = {
     "scalar, then a long word": '"password": a' + "x" * 40_000,
     "quoted value, then a word of owner suffixes": 'PASSWORD="a"(' + "key__" * 8_000,
     "scalar, then a word of owner suffixes": '"password": a(' + "key__" * 8_000,
+    # Runs of each kind of character that can end the string a value stands in, then one that cannot: read to the run's
+    # end from each place in it, they were quadratic.
+    "quoted value, then quotes": 'PASSWORD="a"' + '"' * 40_000 + "x",
+    "quoted value, then escaped quotes": 'PASSWORD="a"' + '\\"' * 20_000 + "x",
+    "quoted value, then backslashes": 'PASSWORD="a"' + "\\" * 40_000 + '"x',
+    "quoted value, then closing brackets": 'PASSWORD="a"' + ")]}>,;" * 7_000 + "x",
+    "quoted value, then escaped line breaks": 'PASSWORD="a"' + "\\n" * 20_000 + "x",
+    "quoted value, then keys": 'PASSWORD="a"' + (',"' + "k" * 70) * 550 + "x",
 }
 
 
@@ -585,6 +593,54 @@ def test_the_check_for_an_assignment_in_a_value_stays_linear(name: str) -> None:
     text = _VALUE_HOSTILE[name]
     measured = cost(same(lambda: scrub_output(text)), [text])
     assert measured < SCRUB_COST, f"scrubbing cost {measured:.0f} passes of re over {name!r}, at most {SCRUB_COST:.0f}"
+
+
+#: A shell assignment with a quoted value inside a JSON string: the rest of the value's word stops where the string
+#: ends, so the line still parses.
+_QUOTED_IN_JSON = [
+    json.dumps({"cmd": f"export TOKEN='{_VALUE}'"}),
+    json.dumps({"cmd": f"DB_PASSWORD='{_VALUE}' ./run.sh"}),
+    json.dumps({"level": "info", "msg": f"set API_KEY='{_VALUE}'"}, separators=(",", ":")),
+    json.dumps({"log": json.dumps({"cmd": f"export TOKEN='{_VALUE}'"}) + "\n", "stream": "stdout"}),
+]
+
+
+@pytest.mark.parametrize("line", _QUOTED_IN_JSON, ids=[f"{i}" for i in range(len(_QUOTED_IN_JSON))])
+def test_a_quoted_value_inside_a_json_string_keeps_the_json_valid(line: str) -> None:
+    scrubbed = scrub_output(line)
+    json.loads(scrubbed)
+    assert _VALUE not in scrubbed and REDACTED in scrubbed, scrubbed
+
+
+def test_a_quoted_value_in_compact_json_inside_a_json_string_keeps_both_valid() -> None:
+    """The next key of compact JSON escaped in a string ends the value too, so the inner JSON still parses."""
+    inner = json.dumps({"cmd": f"export TOKEN='{_VALUE}'", "n": 1}, separators=(",", ":"))
+    scrubbed = scrub_output(json.dumps({"log": inner + "\n", "stream": "stdout"}))
+    assert json.loads(json.loads(scrubbed)["log"]) == {"cmd": f"export TOKEN='{REDACTED}'", "n": 1}, scrubbed
+
+
+def test_a_quoted_value_three_json_strings_deep_keeps_each_valid() -> None:
+    """The quote that ends the innermost string stands after three backslashes there: the value stops before them."""
+    inner = json.dumps({"msg": json.dumps({"cmd": f"export TOKEN='{_VALUE}'"})})
+    scrubbed = scrub_output(json.dumps({"log": inner + "\n", "stream": "stdout"}))
+    message = json.loads(json.loads(scrubbed)["log"])["msg"]
+    assert json.loads(message) == {"cmd": f"export TOKEN='{REDACTED}'"}, scrubbed
+
+
+def test_a_quoted_value_keeps_the_line_break_its_json_string_ends_with() -> None:
+    line = json.dumps({"log": f"export TOKEN='{_VALUE}'\n", "stream": "stdout"}, separators=(",", ":"))
+    assert json.loads(scrub_output(line)) == {"log": f"export TOKEN='{REDACTED}'\n", "stream": "stdout"}
+
+
+#: Passwords that start with a quote and hold a closing bracket or a quote, then a word, a quote and a colon: a key of
+#: compact JSON stands only after a "," "{" or "[", so each goes whole.
+_KEY_SHAPED = ['"ab")k":' + _VALUE, '"ab""k":' + _VALUE, "'ab'')k':" + _VALUE]
+
+
+@pytest.mark.parametrize("password", _KEY_SHAPED, ids=[f"{i}" for i in range(len(_KEY_SHAPED))])
+def test_a_quote_led_password_holding_a_key_shape_goes_whole(password: str) -> None:
+    quote = password[0]
+    assert scrub_output(f"DB_PASSWORD={password} next") == f"DB_PASSWORD={quote}{REDACTED}{quote} next"
 
 
 #: A known value across two lines, and one holding a control sequence across two lines.
