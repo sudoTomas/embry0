@@ -239,7 +239,15 @@ async def run_merge_approval_verification_again(approval_id: str, request: Reque
         getattr(request.app.state, "db", None),
         "merge.verification_run_again",
         actor=request_actor(request),
-        details={"approval_id": approval_id, "run_id": result["run_id"], "head_sha": result["head_sha"]},
+        details={
+            "approval_id": approval_id,
+            "run_id": result["run_id"],
+            "head_sha": result["head_sha"],
+            # The gate's record (spec 9.5): a run under a section other than the job's copy, after what ended.
+            "section_changed": result.get("section_changed"),
+            "previous_run_id": result.get("previous_run_id"),
+            "previous_status": result.get("previous_status"),
+        },
         audit_log_path=getattr(config, "audit_log_path", None),
     )
     return result

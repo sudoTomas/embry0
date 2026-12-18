@@ -927,3 +927,30 @@ async def test_an_open_ask_s_run_ends_while_github_cannot_be_read(
     await engine.settle()
     status = (await engine.repo.get(run_id) or {}).get("status")
     assert (waiting, status) == (1, "timed_out"), f"{waiting} waiters; the run is {status} an hour past its deadline"
+
+
+@pg
+@pytest.mark.parametrize("changed", [False, True])
+async def test_a_run_again_says_what_its_audit_row_keeps(db_with_migrations: DatabasePool, changed: bool) -> None:
+    """The gate's record of a run again (spec 9.5): whether the run reads a section other than the job's own copy,
+    the one the head was judged under (a hand-off holder may adopt an admin's change), and how the head's run before
+    it ended."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    db = db_with_migrations
+    await _job(db)
+    failed = await _row(db, "failed", deadline=datetime.now(UTC), exit_code=1)
+    job_copy = VERIFICATION_RUNS.validate(SECTION).model_dump(mode="json")
+    await VerificationRunsRepository(db).note(
+        failed, {"request": {"repo": REPO, "forge": "github", "settings": job_copy}}
+    )
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "command": "true"} if changed else SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    again = await _run_again(svc, ask["id"])
+    await asyncio.gather(*runs._tasks)
+    kept = tuple(again.get(k) for k in ("section_changed", "previous_run_id", "previous_status"))
+    assert kept == (changed, failed, "failed"), again

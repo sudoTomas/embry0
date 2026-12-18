@@ -70,6 +70,19 @@ class RunCheck:
         }
 
 
+@dataclass(frozen=True)
+class RunAgain:
+    """A person's run again: the started run's entry, and what its audit row keeps of it (spec 9.5)."""
+
+    entry: RunCheck
+    #: Whether the repository's section as it reads now, the one the run reads, differs from the job's own copy, the
+    #: one the head's earlier runs were judged under.
+    section_changed: bool
+    #: The head's run before this one and how it ended; empty for a head with none.
+    previous_run_id: str = ""
+    previous_status: str = ""
+
+
 def _words(row: Mapping[str, Any]) -> str:
     status = str(row.get("status") or "")
     if status in ACTIVE_STATUSES or status == STOPPING:
@@ -200,12 +213,13 @@ class MergeRuns:
         branch: str,
         base_branch: str,
         pr_number: int | None,
-    ) -> RunCheck:
+    ) -> RunAgain:
         """A person's run of ``head_sha`` again (spec 9.5, the way out of an ask a run blocks): whatever its last run
         ended in, its retries spent or not, under the repository's section as it reads now, so a section an operator
         fixed since the job read its own copy (D13) takes effect. The run goes back through the gate like any: an
-        approve needs it passed. Raises :class:`RunRefused` for an ask with no job or branch, a head whose run is
-        active (a start of it in flight included), or a repository whose runs are off."""
+        approve needs it passed. What it answers says whether that section differs from the job's copy and how the
+        head's run before it ended, for the audit row. Raises :class:`RunRefused` for an ask with no job or branch,
+        a head whose run is active (a start of it in flight included), or a repository whose runs are off."""
         if not job_id or not branch or len(head_sha) != 40:
             raise RunRefused("the ask names no job or branch to run its head for")
         settings = await self._repository_section(repo)
@@ -222,8 +236,16 @@ class MergeRuns:
             row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
             if row is not None and (row["status"] in ACTIVE_STATUSES or row["status"] == STOPPING):
                 raise RunRefused(f"run {row['id']} of this commit is {row['status']}: wait for its verdict")
+            # Read before the start: the started run becomes the job's newest, and its copy the repository's.
+            changed = settings != await self._section(repo, job_id)
             attempt = int(row.get("attempt") or 1) + 1 if row is not None else 1
-            return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+            entry = self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+        return RunAgain(
+            entry,
+            section_changed=changed,
+            previous_run_id=str(row["id"]) if row is not None else "",
+            previous_status=str(row["status"]) if row is not None else "",
+        )
 
     def _start(
         self,

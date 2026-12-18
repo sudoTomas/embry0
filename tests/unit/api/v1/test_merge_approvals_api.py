@@ -163,3 +163,6 @@ async def test_running_an_ask_s_verification_again_starts_a_run_and_audits_it(ap
     assert audit is not None, "the run again left no audit row"
     details = audit["details"] if isinstance(audit["details"], dict) else json.loads(audit["details"])
     assert details["run_id"] == body["run_id"], details
+    # The gate's record (spec 9.5): the section the run reads against the job's copy, and what ran before it.
+    kept = {k: details.get(k) for k in ("section_changed", "previous_run_id", "previous_status")}
+    assert kept == {"section_changed": False, "previous_run_id": "", "previous_status": ""}, details

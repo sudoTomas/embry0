@@ -544,7 +544,9 @@ class MergeApprovalService:
         sweep waits for it. ``hidden`` says whether the caller may not see the ask's repository (it then answers as
         one that does not exist). Raises :class:`DecisionRefused`: 404 for an unknown ask; 503 while GitHub cannot
         say the pull request's head; 409 for an ask that is decided, whose pull request is not open or whose head
-        moved, or whose head cannot be run now (an active run, no job, the repository's runs off)."""
+        moved, or whose head cannot be run now (an active run, no job, the repository's runs off). What it answers
+        says, for the audit row, whether the run reads a section other than the job's copy and how the head's run
+        before it ended."""
         row = await self._repo.get(approval_id)
         if row is None or (hidden is not None and await hidden(row)):
             raise DecisionRefused(404, f"no merge approval {approval_id!r}")
@@ -576,13 +578,17 @@ class MergeApprovalService:
             )
         except RunRefused as refused:
             raise DecisionRefused(409, refused.detail) from None
-        logger.info("merge_approval_verification_run_again", approval_id=approval_id, run_id=started.run_id)
+        entry = started.entry
+        logger.info("merge_approval_verification_run_again", approval_id=approval_id, run_id=entry.run_id)
         return {
             "approval_id": approval_id,
-            "run_id": started.run_id,
+            "run_id": entry.run_id,
             "head_sha": row["head_sha"],
-            "detail": started.detail,
-            "deadline": started.deadline.isoformat() if started.deadline else None,
+            "detail": entry.detail,
+            "deadline": entry.deadline.isoformat() if entry.deadline else None,
+            "section_changed": started.section_changed,
+            "previous_run_id": started.previous_run_id,
+            "previous_status": started.previous_status,
         }
 
     async def _advance_posted(self, row: dict[str, Any], now: datetime, done: dict[str, int]) -> None:
