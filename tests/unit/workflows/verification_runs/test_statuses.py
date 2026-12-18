@@ -420,6 +420,12 @@ class _Failing(Poster):
         return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
 
 
+async def _reconcile(engine: Any) -> None:
+    """A reconcile's pass, and its owed posts, which go on in the background: waited for."""
+    await engine.reconcile()
+    await engine.settle()
+
+
 async def _passed_with_its_end_owed(db: DatabasePool, poster: Poster) -> tuple[Any, Any, Any]:
     await _job(db)
     backend = FakeBackend()
@@ -440,11 +446,11 @@ async def test_an_end_whose_post_failed_is_posted_again_by_the_reconcile(db_with
     (row,) = await _rows(db_with_migrations)
     assert row["status_posted"] == "pending", row["status_posted"]
     clock.at += timedelta(minutes=5)
-    await engine.reconcile()
+    await _reconcile(engine)
     assert [p["state"] for p in poster.posts] == ["pending", "success"], "posted again before its backoff"
     clock.at += timedelta(minutes=6)
-    await engine.reconcile()
-    await engine.reconcile()
+    await _reconcile(engine)
+    await _reconcile(engine)
     (row,) = await _rows(db_with_migrations)
     assert [p["state"] for p in poster.posts] == ["pending", "success", "success"], poster.posts
     assert row["status_posted"] == "success", row["status_posted"]
@@ -459,7 +465,7 @@ async def test_an_owed_post_backs_off_and_gives_up(db_with_migrations: DatabaseP
     engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
     for _ in range(40):
         clock.at += timedelta(hours=1)
-        await engine.reconcile()
+        await _reconcile(engine)
     ends = [p for p in poster.posts if p["state"] == "success"]
     assert len(ends) == tries, f"HTTP {code}: {len(ends)} tries"
 
@@ -473,7 +479,7 @@ async def test_an_older_run_of_a_head_owes_no_post(db_with_migrations: DatabaseP
     newer = _request(status_context="ci/gate")
     await engine._insert(newer, round=0, attempt=2, queued_at=START, deadline=START + timedelta(hours=2))
     clock.at += timedelta(hours=1)
-    await engine.reconcile()
+    await _reconcile(engine)
     assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
 
 
@@ -493,9 +499,48 @@ async def test_an_owed_post_whose_try_cannot_be_counted_is_not_made(db_with_migr
     engine.repo.note = unwritable  # type: ignore[method-assign]
     for _ in range(30 * 6):  # thirty hours of reconciles, every ten minutes
         clock.at += timedelta(minutes=10)
-        await engine.reconcile()
+        await _reconcile(engine)
     ends = [p for p in poster.posts if p["state"] == "success"]
     assert len(ends) == 1, f"{len(ends)} posts of one end while its tries could not be counted"
+
+
+@pg
+async def test_a_slow_forge_never_holds_the_reconcile_s_stops(db_with_migrations: DatabasePool) -> None:
+    """The owed posts go on in the background, one pass at a time: a forge that takes minutes to answer (its
+    client's retries) never holds the reconcile, whose next pass stops an ended job's run meanwhile. It starts no
+    second pass of posts, which would post the owed ends the first has not reached yet, and the first would post
+    them again."""
+    poster = _Failing(times=None)
+    engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+    second = _request(status_context="ci/gate", head="c" * 40)  # a second owed end, on a head of its own
+    engine.backends["github_workflow"].script(Running(), Exited(0), run_id=second.run_id)  # type: ignore[attr-defined]
+    await asyncio.wait_for(engine.run(second, round=0, attempt=1), 10)
+    released, calls = asyncio.Event(), [0]
+
+    class Slow(Poster):
+        async def post(self, **kwargs: Any) -> StatusPost:
+            calls[0] += 1
+            await released.wait()
+            return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
+
+    engine.statuses = Slow()
+    clock.at += timedelta(minutes=11)
+    try:
+        await asyncio.wait_for(engine.reconcile(), 2)
+        await _job(db_with_migrations, "job-2", "completed")
+        ended_job_s = _request(job_id="job-2", head=OTHER_HEAD)
+        await engine._insert(ended_job_s, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
+        taken = await asyncio.wait_for(engine.reconcile(), 2)
+        await asyncio.sleep(0.2)  # time for a second pass to reach the forge, if one started
+        held = calls[0]
+    except TimeoutError:
+        pytest.fail("the reconcile waited for the forge")
+    finally:
+        released.set()
+    await engine.settle()
+    stopped = ((await engine.repo.get(ended_job_s.run_id)) or {}).get("status")
+    assert (taken, stopped) == (1, "cancelled"), (taken, stopped)
+    assert (held, calls[0]) == (1, 2), f"{held} posts while the forge held the first, {calls[0]} for two owed ends"
 
 
 @pytest.mark.parametrize(

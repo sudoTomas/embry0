@@ -281,6 +281,9 @@ class VerificationRunEngine:
     #: The most stops the reconcile resumes at once: each may last until its run's deadline.
     reconcile_concurrency: int = 4
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    #: The reconcile's pass posting owed ends again, in the background and one at a time: a forge that answers
+    #: slowly never holds the reconcile's stops.
+    _reposting: asyncio.Task[None] | None = None
     #: The stops this process runs now, by run id: a stop is never started twice for one run.
     _stops: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     _reconcile_slots: asyncio.Semaphore | None = None
@@ -941,10 +944,22 @@ class VerificationRunEngine:
                 taken += 1
         if taken:
             logger.info("verification_runs_reconciled", runs=taken)
-        reposted = await self._post_owed()
+        if self.statuses is not None and (self._reposting is None or self._reposting.done()):
+            task = asyncio.create_task(self._repost())
+            self._reposting = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        return taken
+
+    async def _repost(self) -> None:
+        """The reconcile's pass of owed posts, in the background. Never raises."""
+        try:
+            reposted = await self._post_owed()
+        except Exception:  # noqa: BLE001 - the next reconcile's pass tries again
+            logger.warning("verification_status_posts_unretried", exc_info=True)
+            return
         if reposted:
             logger.info("verification_status_posts_retried", runs=reposted)
-        return taken
 
     async def _post_owed(self) -> int:
         """Post again the ends a failed try left owed (section 11): a head's newest run that ended within
