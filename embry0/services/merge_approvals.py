@@ -478,12 +478,13 @@ class MergeApprovalService:
         return True
 
     async def _advance_unposted(self, row: dict[str, Any], now: datetime, done: dict[str, int]) -> None:
+        # Before the pull request is read: the run's end is recorded whether or not GitHub answers this pass.
+        await self._attach_run(row)
         pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
         if pr is None:
             return  # GitHub unreadable this pass; the next one retries
         if await self._pr_gone(row, pr, done) or await self._head_moved(row, pr, done):
             return
-        await self._attach_run(row)
         run = await self._run_check(row, pr=pr, start=True)
         checks = classify_checks(
             await self._github.get_check_runs(row["repo"], row["head_sha"]),
@@ -591,12 +592,12 @@ class MergeApprovalService:
             done["expired"] += 1
             logger.info("merge_approval_retired", approval_id=row["id"], status="expired")
             return
+        await self._attach_run(row)  # before the pull request is read, as for an unposted ask
         pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
         if pr is None:
             return
         if await self._pr_gone(row, pr, done) or await self._head_moved(row, pr, done):
             return
-        await self._attach_run(row)
         await self._repo.touch(row["id"])
 
     async def _attach_run(self, row: dict[str, Any]) -> None:

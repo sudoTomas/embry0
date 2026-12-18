@@ -426,7 +426,9 @@ class _ReadButStartRaises:
         raise RuntimeError("the database blinked")
 
 
-async def _active_run(engine: VerificationRunEngine, backend: FakeBackend, job_id: str) -> str:
+async def _active_run(
+    engine: VerificationRunEngine, backend: FakeBackend, job_id: str, *, deadline: datetime | None = None
+) -> str:
     """A run of the ask's head for ``job_id``, dispatched, with nobody in this process waiting on it (a restart)."""
     from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
     from embry0.workflows.verification_runs.engine import _kept_request, new_request
@@ -442,7 +444,7 @@ async def _active_run(engine: VerificationRunEngine, backend: FakeBackend, job_i
         settings=VERIFICATION_RUNS.validate(SECTION),
     )
     now = datetime.now(UTC)
-    await engine._insert(request, round=0, attempt=1, queued_at=now, deadline=now + timedelta(hours=2))
+    await engine._insert(request, round=0, attempt=1, queued_at=now, deadline=deadline or now + timedelta(hours=2))
     await engine.repo.note(request.run_id, {"request": _kept_request(request)})
     handle = await backend.start(request)
     await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
@@ -821,3 +823,36 @@ async def test_a_stale_head_s_run_again_never_stops_the_live_head_s_run(db_with_
     await engine.settle()
     status = (await engine.repo.get(live) or {}).get("status")
     assert status == "dispatched", f"the old head's run again stopped the live head's run: {status}"
+
+
+@pg
+@pytest.mark.parametrize("posted", [False, True])
+async def test_an_open_ask_s_run_ends_while_github_cannot_be_read(
+    db_with_migrations: DatabasePool, posted: bool
+) -> None:
+    """After a restart nothing in the process waits on an open ask's run, and the reconcile leaves it to the ask.
+    While GitHub cannot be read for the pull request (a credential narrowed, a repository moved), the sweep still
+    waits on the run, so it ends by its deadline instead of staying active for as long as the ask is open."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 5), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    if posted:
+        await db.execute(
+            "UPDATE merge_approvals SET posted_at = NOW(), updated_at = NOW() - interval '11 minutes' WHERE id = $1",
+            ask["id"],
+        )
+    run_id = await _active_run(engine, backend, "job-1", deadline=datetime.now(UTC) - timedelta(hours=1))
+    svc._github = _UnreadableGitHub()
+    await svc.sweep_once()
+    await engine.reconcile()
+    waiting = len(runs._tasks)
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    await engine.settle()
+    status = (await engine.repo.get(run_id) or {}).get("status")
+    assert (waiting, status) == (1, "timed_out"), f"{waiting} waiters; the run is {status} an hour past its deadline"
