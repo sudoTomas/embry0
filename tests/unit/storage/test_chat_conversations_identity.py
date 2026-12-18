@@ -12,6 +12,7 @@ import pytest
 
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+from tests.fixtures.chat_declines import decline, declined
 
 pytestmark = [pytest.mark.requires_postgres]
 
@@ -164,7 +165,7 @@ async def test_an_account_is_found_by_the_person_s_teams_identity_or_one_email(
 async def test_an_admin_links_an_account_and_the_waiting_row_goes(db_with_migrations: DatabasePool) -> None:
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat")
-    account = await _install(repo)
+    account = await _install(repo, account_email="pat@example.com")
     await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER)
     linked = await repo.attach(account["id"], "per-pat", now=NOW + QUARTER, actor="admin", via="teams-link", held=False)
     assert linked is not None and linked["person_id"] == "per-pat"
@@ -330,7 +331,7 @@ async def test_every_link_unlinking_and_dropped_row_is_audited(db_with_migration
     own = await _install(repo, "a:1Own")  # a row of its own, unlinked
     await _install(repo, "a:1Own", person_id="per-pat", now=NOW + QUARTER)  # the waiting row goes
     newer = await _install(repo, "a:1Newer", person_id="per-pat", now=NOW + DAY)  # replaces a:1Own
-    lees = await _install(repo, "a:1Lee", entra_object_id=OID_2)
+    lees = await _install(repo, "a:1Lee", entra_object_id=OID_2, account_email="lee@example.com")
     await repo.attach(lees["id"], "per-lee", now=NOW + DAY, actor="admin@example.com", via="teams-link", held=False)
     await repo.unlink_account(
         "per-lee", OID_2, channel="teams", now=NOW + DAY, actor="admin@example.com", reason="identity_removed"
@@ -522,10 +523,10 @@ async def test_an_admin_s_decision_keeps_an_account_from_a_person_by_email(db_wi
         channel="teams", entra_object_ids=[], email="pat@example.com", person_id="per-pat"
     )
     assert found is not None and found["id"] == account["id"]
-    await repo.decline("per-pat", PAT_OID.upper(), channel="teams", actor="admin", now=NOW)
-    assert await repo.declined("per-pat", PAT_OID, channel="teams")
-    assert await repo.declined("per-pat", PAT_OID.upper(), channel="teams"), "an object id is the same in any case"
-    assert not await repo.declined("per-lee", PAT_OID, channel="teams")
+    await decline(db_with_migrations, "per-pat", PAT_OID.upper(), now=NOW)
+    assert await declined(db_with_migrations, "per-pat", PAT_OID)
+    assert await declined(db_with_migrations, "per-pat", PAT_OID.upper()), "an object id is the same in any case"
+    assert not await declined(db_with_migrations, "per-lee", PAT_OID)
     assert (
         await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="pat@example.com", person_id="per-pat")
         is None
@@ -583,22 +584,36 @@ async def test_the_identity_checked_is_the_person_s_own(db_with_migrations: Data
 
 
 async def test_attach_checks_again_what_the_account_was_found_by(db_with_migrations: DatabasePool) -> None:
-    """Found by a person's teams identity, it is linked only while they hold it; found by their email, only while no
-    admin has taken it from them; and never to a person disabled meanwhile."""
+    """Found by a person's teams identity, it is linked only while they hold it. Found by their email, it is linked
+    only with its identity, given in the same transaction, and only while the email is theirs, no admin has taken
+    the account from them and they are enabled."""
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat", "lee", "kim")
     account = await _install(repo, "a:1X", entra_object_id=PAT_OID.upper(), account_email="pat@example.com")
-    await repo.decline("per-pat", PAT_OID, channel="teams", actor="admin", now=NOW)
+    await decline(db_with_migrations, "per-pat", PAT_OID, now=NOW)
     assert await repo.attach(account["id"], "per-pat", now=NOW, actor="system", via="teams-install", held=False) is (
         None
     ), "an account an admin took from them is not linked by their email"
+    assert await repo.attach(account["id"], "per-kim", now=NOW, actor="system", via="teams-install", held=False) is (
+        None
+    ), "an account whose email is not theirs is not linked by it"
     assert await repo.attach(account["id"], "per-kim", now=NOW, actor="system", via="teams-install", held=True) is (
         None
     ), "an identity they no longer hold does not link it"
+    lees = await _install(repo, "a:1L", entra_object_id=OID_2, account_email="Lee@Example.com", account_role="guest")
+    assert await repo.attach(lees["id"], "per-lee", now=NOW, actor="system", via="teams-install", held=False) is (
+        None
+    ), "a guest's email does not link it (the account's role as stored now, whatever it was when it was found)"
+    await db_with_migrations.execute("UPDATE chat_conversations SET account_role = 'user' WHERE id = $1", lees["id"])
     await db_with_migrations.execute("UPDATE people SET disabled = true WHERE id = 'per-lee'")
-    assert await repo.attach(account["id"], "per-lee", now=NOW, actor="system", via="teams-install", held=False) is (
+    assert await repo.attach(lees["id"], "per-lee", now=NOW, actor="system", via="teams-install", held=False) is (
         None
     ), "a disabled person is not linked"
+    await db_with_migrations.execute("UPDATE people SET disabled = false WHERE id = 'per-lee'")
+    linked = await repo.attach(lees["id"], "per-lee", now=NOW, actor="system", via="teams-install", held=False)
+    assert linked is not None and linked["person_id"] == "per-lee", "by their email, enabled, it is linked"
+    given = await db_with_migrations.fetch("SELECT kind, value FROM person_identities WHERE person_id = 'per-lee'")
+    assert [(r["kind"], r["value"]) for r in given] == [("teams", OID_2)], "with its identity, in the same write"
     await db_with_migrations.execute(
         "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-kim', 'teams', $1)", PAT_OID
     )
@@ -773,8 +788,8 @@ async def test_someone_an_account_was_taken_from_is_listed_as_unreachable(db_wit
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat", "lee", "kim", "dee")
     for name in ("pat", "lee", "kim", "dee"):
-        await repo.decline(f"per-{name}", PAT_OID, channel="teams", actor="admin", now=NOW)
-    await repo.decline("per-pat", OID_2, channel="teams", actor="admin", now=NOW + QUARTER)
+        await decline(db_with_migrations, f"per-{name}", PAT_OID, now=NOW)
+    await decline(db_with_migrations, "per-pat", OID_2, now=NOW + QUARTER)
     await db_with_migrations.execute(
         "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-lee', 'teams', $1)", OID_3
     )
@@ -820,3 +835,40 @@ async def test_an_identity_being_removed_is_waited_for_even_without_its_person_l
         row = await asyncio.wait_for(install, 30)
     assert (await people.get(pat.id)).identities == ()
     assert row is not None and row["person_id"] is None, "the install linked an identity being removed"
+
+
+async def test_whom_the_installer_refuses_for_a_taken_account_is_listed_once_with_that_reason(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The list follows the installer's own rule: someone an account was taken from, with no teams identity, is
+    listed as account_declined whether or not an install was asked for them before (once, whatever their waiting row
+    says); not when their chat is active (they are reached) or gone (they removed the app themselves)."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat", "kim", "dee", "lee")
+    hour = timedelta(hours=1)
+    for name in ("pat", "kim"):
+        await repo.claim_install(f"per-{name}", channel="teams", now=NOW, every=DAY, retry_every=QUARTER)
+    kims = await repo.personal("per-kim", channel="teams")
+    assert kims is not None
+    await repo.note_install_problem(kims["id"], "forbidden", now=NOW)
+    dees = await _install(repo, "a:1Dee", entra_object_id=OID_3, person_id="per-dee")
+    await repo.mark_gone(dees["id"], state="uninstalled_by_user", now=NOW)
+    await db_with_migrations.execute("DELETE FROM person_identities WHERE person_id = 'per-dee'")
+    for name in ("pat", "kim", "dee", "lee"):
+        await decline(db_with_migrations, f"per-{name}", OID_2, now=NOW + QUARTER)
+    listed = await repo.unreachable(channel="teams", now=NOW + DAY, after=hour)
+    assert sorted((r["person_id"], r["install_problem"]) for r in listed) == [
+        ("per-kim", "account_declined"),
+        ("per-lee", "account_declined"),
+        ("per-pat", "account_declined"),
+    ], "waiting or not, listed once as account_declined; one whose chat is gone is not"
+
+
+async def test_an_install_is_not_claimed_for_someone_deleted_or_disabled(db_with_migrations: DatabasePool) -> None:
+    """The claim locks the person first: one deleted meanwhile, or disabled, gets no waiting row and no error."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    assert await repo.claim_install("per-gone", channel="teams", now=NOW, every=DAY, retry_every=QUARTER) is None
+    await db_with_migrations.execute("UPDATE people SET disabled = true WHERE id = 'per-pat'")
+    assert await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER) is None
+    assert await _personal_rows(db_with_migrations) == []

@@ -233,7 +233,6 @@ class PersonInstaller:
                 now=self._now(),
                 actor=SYSTEM_ACTOR,
                 via=VIA_INSTALL,
-                channel=self._channel,
             ):
                 return InstallOutcome("active")
             # Not linked: the person may have changed since they were read (an admin took the account's identity from
@@ -296,14 +295,12 @@ async def link_account(
     now: datetime,
     actor: str,
     via: str,
-    channel: str = "teams",
 ) -> bool:
-    """Link the unlinked account ``found`` (a personal conversation row) to ``person``, and give them its ``teams``
-    identity when they lack it, both audited with ``actor`` and ``via``. False when it is not linked: the account is
-    another person's identity, or the person already has an active conversation of their own."""
-    from embry0.services.people import PersonInvalid
-    from embry0.storage.repositories.people import PersonConflict
-
+    """Link the unlinked account ``found`` (a personal conversation row) to ``person``, audited with ``actor`` and
+    ``via``. Found by their ``teams`` identity, it is linked while they hold it; found by their email, they are given
+    its identity in the same transaction as the link (:meth:`ChatConversationsRepository.attach`), so neither is
+    written without the other. False when it is not linked: the account is another person's identity, the person
+    changed meanwhile, or they already have an active conversation of their own."""
     object_id = str(found.get("entra_object_id") or "")
     if not object_id:
         return False
@@ -314,18 +311,4 @@ async def link_account(
     linked = await conversations.attach(
         str(found["id"]), person.id, now=now, actor=actor, via=via, held=holder is not None
     )
-    if linked is None:
-        return False
-    if holder is None:
-        try:
-            await people.add_identity(person.id, "teams", object_id, actor=actor, via=via)
-        except PersonConflict:
-            # Another person was given the account meanwhile: the conversation is not this person's after all.
-            await conversations.unlink_account(
-                person.id, object_id, channel=channel, now=now, actor=actor, reason="identity_conflict"
-            )
-            logger.warning("teams_account_held_by_another", person_id=person.id)
-            return False
-        except PersonInvalid as exc:
-            logger.warning("teams_identity_not_added", person_id=person.id, error=type(exc).__name__)
-    return True
+    return linked is not None

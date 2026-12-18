@@ -684,9 +684,11 @@ it; a `Refusal` is words, and the card keeps its buttons.
      a `teams` identity from a person unlinks that account's conversation from them, and the decision is kept
      (`chat_account_declines`, written in the transaction that removes the identity and audited as
      `chat_account.declined`): no email path links that account to them again. Every link re-checks, in the
-     transaction that writes it, what it was found by (the person still holds the identity; no admin took the
-     account from them) and that the person is enabled, locking the person's row before their identity's, the
-     order every write to a person takes.
+     transaction that writes it, what it was found by and that the person is enabled, locking the person's row
+     first (`FOR UPDATE`), the order every write to a person or to their personal conversation takes: found by
+     the identity, they must still hold it; found by email, the identity is given in the same transaction as the
+     link, only while the email is still theirs, they hold no `teams` identity, no admin took the account from
+     them and no one else holds it.
 
   embry0 never creates a person by itself (people spec, D6). Each conversation linked, unlinked or dropped is
   audited (`chat_conversation.linked`, `.unlinked`, `.dropped`).

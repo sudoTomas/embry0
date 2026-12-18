@@ -187,6 +187,10 @@ describe("PeoplePage", () => {
       "the People page lists someone an account was taken from as not reachable",
     ).not.toBeNull();
     expect(screen.getByTestId("unreachable-in-teams")).toHaveTextContent("Give them their own Teams identity.");
+    expect(
+      screen.getByTestId("unreachable-in-teams"),
+      "the section's lead covers someone embry0 will not install for, not only an install that never arrived",
+    ).toHaveTextContent("it will not install for them until an admin acts");
   });
 
   it("lists who is not reachable in Teams, with the app's install link", () => {

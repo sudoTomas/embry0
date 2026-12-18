@@ -65,6 +65,7 @@ class _People:
         self.emails = by_email or {}
         self.refuse = refuse
         self.added: list[tuple[str, str, str, str, str | None]] = []
+        self.emails_given: list[str] = []
 
     async def by_identity(self, kind: str, value: str) -> Any:
         return self.held if (kind, value.lower()) == ("teams", OBJECT_ID) else None
@@ -72,10 +73,13 @@ class _People:
     async def by_email(self, email: str) -> Any:
         return self.emails.get(email.lower())
 
-    async def add_identity(self, person_id: str, kind: str, value: str, *, actor: str, via: str | None = None) -> Any:
+    async def add_identity_by_email(
+        self, person_id: str, kind: str, value: str, *, email: str, actor: str, via: str
+    ) -> Any:
         if self.refuse is not None:
             raise self.refuse()
         self.added.append((person_id, kind, value, actor, via))
+        self.emails_given.append(email)
         return _person(person_id)
 
 
@@ -111,6 +115,9 @@ async def test_an_unknown_member_whose_email_is_one_person_s_is_linked_to_them_a
     assert (who.person_id, who.email, who.name, who.role) == ("per-0123456789ab", "Pat@Example.com", "Pat", "user")
     assert (who.object_id, who.user_id, who.checked) == (OBJECT_ID, "29:1Pat", True)
     assert people.added == [("per-0123456789ab", "teams", OBJECT_ID, "system", "teams-install")]
+    assert people.emails_given == ["Pat@Example.com"], (
+        "the repository checks the account's own email against the person's again, under their lock, as it writes"
+    )
 
 
 @pytest.mark.parametrize(
@@ -238,7 +245,7 @@ async def test_an_identity_the_same_person_was_given_meanwhile_is_theirs() -> No
     pat = _person()
 
     class Raced(_People):
-        async def add_identity(self, *args: Any, **kwargs: Any) -> Any:
+        async def add_identity_by_email(self, *args: Any, **kwargs: Any) -> Any:
             self.held = pat
             raise _conflict()
 
@@ -356,16 +363,3 @@ async def test_a_person_whose_email_is_not_ascii_is_never_linked_by_email() -> N
     people = _People(by_email={"pat@example.com": kelvin})
     who = await _identify(people, _record())
     assert (who.person_id, people.added) == (None, [])
-
-
-async def test_an_account_an_admin_took_from_a_person_is_not_linked_to_them_by_email() -> None:
-    asked: list[tuple[str, str]] = []
-
-    async def declined(person_id: str, object_id: str) -> bool:
-        asked.append((person_id, object_id))
-        return True
-
-    people = _People(by_email={"pat@example.com": _person()})
-    who = await _identify(people, _record(), declined=declined)
-    assert (who.person_id, people.added) == (None, [])
-    assert asked == [("per-0123456789ab", OBJECT_ID)]

@@ -18,6 +18,7 @@ from embry0.interactive.conversations import record_event
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
 from embry0.storage.repositories.people import PeopleRepository
+from tests.fixtures.chat_declines import decline
 from tests.unit.interactive.teams import teams
 
 pytestmark = [pytest.mark.requires_postgres]
@@ -250,35 +251,33 @@ async def test_a_person_with_a_teams_identity_is_not_linked_to_another_account_b
 
 
 async def test_an_account_given_to_another_person_meanwhile_is_not_linked(db_with_migrations: DatabasePool) -> None:
-    """The account's identity is taken by someone else between the check and the link: the link is undone."""
-    from embry0.storage.repositories.people import PersonConflict
-
+    """The installer found the account by Pat's email and saw no one holding it; an admin gave it to Quinn before
+    the link was written. Neither the conversation nor the identity is Pat's, not even for a moment."""
     world = _World(db_with_migrations, _Graph())
     await world.install_event()
     pat = await world.people.get(await _pat(world))
+    quinn = await world.people.create({"name": "Quinn"}, actor="admin")
 
-    class Raced:
-        def __init__(self, people: Any) -> None:
-            self._people = people
+    class Stale:
+        """The holder as the installer read it, before the admin's write."""
 
         async def by_identity(self, kind: str, value: str) -> Any:
             return None
 
-        async def add_identity(self, *args: Any, **kwargs: Any) -> Any:
-            raise PersonConflict("identity")
-
-    import inspect
-
-    assert "actor" in inspect.signature(teams("installer").link_account).parameters, (
-        "link_account names who linked the account, and undoes a link another person's identity takes (step 3a)"
-    )
-    found = await world.conversations.unlinked_matching(channel="teams", entra_object_ids=[OID], email="")
+    found = await world.conversations.unlinked_matching(channel="teams", entra_object_ids=[], email="pat@example.com")
     assert found is not None
+    await world.people.add_identity(quinn.id, "teams", OID, actor="admin")
     linked = await teams("installer").link_account(
-        world.conversations, Raced(world.people), pat, found, now=START, actor="system", via="teams-install"
+        world.conversations, Stale(), pat, found, now=START, actor="system", via="teams-install"
     )
     assert linked is False
-    assert await world.conversations.personal(pat.id, channel="teams") is None, "the conversation is not theirs"
+    assert await world.conversations.personal(pat.id, channel="teams") is None, "the conversation is not Pat's"
+    assert (await world.people.get(pat.id)).identities == (), "nor the identity"
+    links = await world.db.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action = 'chat_conversation.linked' AND details->>'person_id' = $1",
+        pat.id,
+    )
+    assert links == 0, "no link to Pat was ever written"
 
 
 async def test_nothing_is_installed_by_email_for_someone_an_account_was_taken_from(
@@ -287,7 +286,7 @@ async def test_nothing_is_installed_by_email_for_someone_an_account_was_taken_fr
     """Their email led to an account an admin said is not theirs: installing by that email could reach it again."""
     world = _World(db_with_migrations, _Graph())
     pat = await _pat(world)
-    await world.conversations.decline(pat, OID, channel="teams", actor="admin", now=START)
+    await decline(world.db, pat, OID, now=START)
     outcome = await world.installer.ensure(pat)
     assert (outcome.status, outcome.reason, world.graph.asked) == ("refused", "account_declined", [])
     assert await world.conversations.personal(pat, channel="teams") is None, "and nothing is left waiting"
@@ -358,3 +357,40 @@ async def test_an_account_whose_identity_was_given_back_is_linked_by_it(db_with_
     outcome = await world.installer.ensure(pat)
     assert (outcome.status, world.graph.asked) == ("active", []), "the account given back by identity is linked"
     assert (await world.conversations.personal(pat, channel="teams"))["id"] == row["id"]
+
+
+async def test_the_not_reachable_list_says_account_declined_exactly_when_the_installer_refuses_for_it(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """One rule, read twice: whom ensure() refuses with account_declined is whom the People page lists with it."""
+    from datetime import timedelta
+
+    world = _World(db_with_migrations, _Graph())
+    people = world.people
+    no_row = await people.create({"name": "A", "email": "a@example.com"}, actor="admin")
+    waiting = await people.create({"name": "B", "email": "b@example.com"}, identities=[("teams", OID)], actor="admin")
+    assert (await world.installer.ensure(waiting.id)).status == "requested", "asked by their identity, then..."
+    await people.remove_identity(waiting.id, "teams", OID, actor="admin")
+    own = "00000000-aaaa-bbbb-cccc-0000000000c1"
+    with_identity = await people.create(
+        {"name": "C", "email": "c@example.com"}, identities=[("teams", own)], actor="admin"
+    )
+    theirs = "00000000-aaaa-bbbb-cccc-0000000000c2"
+    gone = await people.create({"name": "D", "email": "d@example.com"}, identities=[("teams", theirs)], actor="admin")
+    await world.install_event("a:1Gone", PlatformIdentity(kind="teams", value=theirs, user_id="29:1Gone"))
+    row = await world.conversations.personal(gone.id, channel="teams")
+    assert row is not None and row["state"] == "active"
+    await world.conversations.mark_gone(row["id"], state="uninstalled_by_user", now=START)  # D removed the app
+    await people.remove_identity(gone.id, "teams", theirs, actor="admin")  # and an admin took the account later
+    for person in (no_row, with_identity):
+        await decline(world.db, person.id, "00000000-aaaa-bbbb-cccc-0000000000d0", now=START)
+    world.clock[0] = START + timedelta(days=3)
+    listed = await world.conversations.unreachable(channel="teams", now=world.clock[0], after=timedelta(hours=1))
+    for person in (no_row, waiting, with_identity, gone):
+        outcome = await world.installer.ensure(person.id)
+        reasons = [r["install_problem"] for r in listed if r["person_id"] == person.id]
+        refused = (outcome.status, outcome.reason) == ("refused", "account_declined")
+        assert refused == (reasons == ["account_declined"]), (
+            f"{person.name}: the installer says {outcome}, the list says {reasons}"
+        )
+        assert len(reasons) <= 1, f"{person.name} is listed more than once: {reasons}"

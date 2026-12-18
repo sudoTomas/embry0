@@ -12,7 +12,7 @@ user's login.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -425,11 +425,11 @@ async def test_a_link_an_admin_s_write_makes_is_audited_as_theirs(people_app: tu
     person = made.json()
     audits = await _link_audits(app)
     assert [(action, details.get("via")) for action, _actor, details in audits] == [
-        ("chat_conversation.linked", "teams-link"),
         ("person.identity.added", "teams-link"),
-    ], f"the link and the identity it gives are both audited as the admin's link: {audits}"
+        ("chat_conversation.linked", "teams-link"),
+    ], f"the identity and the link it comes with are both audited as the admin's link: {audits}"
     assert {actor for _action, actor, _details in audits} != {"system"}, "an admin's link is not the system's"
-    assert audits[0][2] == {"conversation_ref": account["id"], "person_id": person["id"], "via": "teams-link"}
+    assert audits[1][2] == {"conversation_ref": account["id"], "person_id": person["id"], "via": "teams-link"}
 
 
 async def test_taking_a_teams_identity_from_a_person_unlinks_its_account(people_app: tuple[Any, Any]) -> None:
@@ -578,7 +578,6 @@ async def test_an_install_right_after_an_identity_is_taken_does_not_link_it_back
 
     from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
     from embry0.interactive.conversations import record_event
-    from embry0.interactive.identity import IdentityMapper
     from embry0.interactive.teams.installer import PersonInstaller
     from embry0.storage.repositories.people import PeopleRepository
 
@@ -595,10 +594,7 @@ async def test_an_install_right_after_an_identity_is_taken_does_not_link_it_back
             "tenantId": address.tenant_id,
         }
 
-    async def declined(person_id: str, object_id: str) -> bool:
-        return bool(await conversations.declined(person_id, object_id, channel="teams"))
-
-    mapper = IdentityMapper(people=people, lookup=lookup, declined=declined)
+    mapper = _runtime_mapper(app, lookup)
     now = datetime.now(UTC)
 
     async def install(at: datetime) -> Any:
@@ -660,3 +656,265 @@ async def test_an_install_right_after_an_identity_is_taken_does_not_link_it_back
     assert [(u["person_id"], u["problem"]) for u in unreachable] == [(pat, "account_declined")], (
         "the People page says nothing installs for Pat by email"
     )
+
+
+def _runtime_mapper(app: Any, lookup: Any) -> Any:
+    """The identity mapper as the Teams runtime builds it over the app's repositories, with only the platform's
+    member lookup faked."""
+    import httpx
+
+    from embry0.interactive.teams.runtime import build_teams
+
+    class Integration:
+        async def get(self) -> dict[str, Any]:
+            return {"teams_app_id": "0f0e0d0c-0000-1111-2222-333344445555", "teams_tenant_id": TENANT}
+
+    runtime = build_teams(
+        integration=Integration(),
+        credentials=None,
+        secrets=None,
+        people=app.state.people_repo,
+        conversations=app.state.chat_conversations_repo,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(599))),
+    )
+    runtime.identity._lookup = lookup  # noqa: SLF001 - the member lookup is the one thing faked
+    return runtime.identity
+
+
+TENANT = "11111111-2222-3333-4444-555555555555"
+
+
+def _install_of(app: Any, conversation_id: str, object_id: str, email: str) -> Callable[[], Awaitable[Any]]:
+    """The install event of the member account ``object_id`` with ``email`` in ``conversation_id``, through identity
+    mapping as production runs it (only the platform's member lookup is faked)."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
+    from embry0.interactive.conversations import record_event
+
+    tenant = TENANT
+
+    async def lookup(address: Address, actor: PlatformIdentity) -> dict[str, Any]:
+        return {
+            "id": actor.user_id,
+            "aadObjectId": object_id,
+            "email": email,
+            "name": "The account",
+            "userRole": "user",
+            "tenantId": tenant,
+        }
+
+    mapper = _runtime_mapper(app, lookup)
+
+    async def install() -> Any:
+        address = Address(
+            conversation_ref="",
+            channel="teams",
+            kind="personal",
+            conversation_id=conversation_id,
+            service_url="https://smba.trafficmanager.net/emea/",
+            tenant_id=tenant,
+        )
+        actor = PlatformIdentity(kind="teams", value=object_id, user_id="29:" + conversation_id[2:])
+        event = ChannelEvent(kind="installed", address=address, actor=actor, background=True)
+        return await record_event(
+            app.state.chat_conversations_repo, event, channel="teams", now=datetime.now(UTC), identify=mapper.identify
+        )
+
+    return install
+
+
+async def _teams_ids(app: Any, person_id: str) -> list[str]:
+    person = await app.state.people_repo.get(person_id)
+    return [i.value for i in person.identities if i.kind == "teams"] if person is not None else []
+
+
+async def _links_to(app: Any, person_id: str) -> int:
+    return int(
+        await app.state.db.fetchval(
+            "SELECT count(*) FROM audit_log WHERE action = 'chat_conversation.linked' AND details->>'person_id' = $1",
+            person_id,
+        )
+    )
+
+
+async def test_an_account_given_to_someone_else_is_never_linked_by_email_meanwhile(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The installer links Pat's account by Pat's email while an admin gives that account to Quinn, the admin's
+    write started at every point of the installer's. Whoever wins, the account is never Pat's while it is Quinn's:
+    either it is Quinn's and was never linked to Pat, or Pat got it first and the admin is told it is taken."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.teams.installer import PersonInstaller
+    from tests.fixtures.interleave import instrument, points, run_at
+
+    app, _keys = people_app
+    people, conversations = app.state.people_repo, app.state.chat_conversations_repo
+    instrument(monkeypatch, app.state.db)
+
+    class Graph:
+        async def install(self, user: str) -> str:
+            return "requested"
+
+    async def round_(n: int, at: int) -> str | None:
+        object_id, email = f"00000000-0000-0000-0050-{n:012d}", f"pat50-{n}@example.com"
+        await _install_of(app, f"a:1Q{n}", object_id, email)()  # nobody has the email yet: unlinked
+        pat = (await _call(app, "POST", PEOPLE, MASTER, {"name": f"Pat{n}"})).json()["id"]
+        await people.update(pat, {"email": email}, actor="admin")  # the email alone: no link made here
+        quinn = (await _call(app, "POST", PEOPLE, MASTER, {"name": f"Quinn{n}"})).json()["id"]
+
+        async def ensure() -> Any:
+            return await PersonInstaller(Graph(), conversations, people, now=lambda: datetime.now(UTC)).ensure(pat)
+
+        async def give_to_quinn() -> int:
+            body = {"kind": "teams", "value": object_id}
+            return int((await _call(app, "POST", f"{PEOPLE}/{quinn}/identities", MASTER, body)).status_code)
+
+        if at < 0:
+            return str(len(await points(ensure)))
+        _got, admin = await run_at(ensure, at, give_to_quinn)
+        chat = await conversations.by_conversation(f"a:1Q{n}", channel="teams")
+        owner = chat["person_id"] if chat else None
+        pat_ids, quinn_ids, linked = await _teams_ids(app, pat), await _teams_ids(app, quinn), await _links_to(app, pat)
+        if admin == 200 and (pat_ids or linked or owner == pat) or quinn_ids not in ([], [object_id]):
+            return f"at {at}: admin {admin}, Pat holds {pat_ids}, links to Pat {linked}, chat is {owner}"
+        if admin == 409 and (pat_ids != [object_id] or owner != pat):
+            return f"at {at}: the admin was told it is taken, yet Pat holds {pat_ids} and the chat is {owner}"
+        if admin not in (200, 409):
+            return f"at {at}: the admin's write answered {admin}"
+        return None
+
+    count = int(await round_(0, -1) or 0)
+    assert count > 5, "the installer's link runs several statements"
+    wrong = [w for at in range(count) if (w := await round_(at + 1, at))]
+    assert wrong == [], f"an account another person was given was linked to Pat by email: {wrong}"
+
+
+async def test_an_email_install_does_not_undo_an_admin_s_take_back(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An admin gives Pat an account and takes it back while that account's install is linking it by Pat's email, the
+    admin's two writes started at every point of the install. The take-back stands: Pat ends holding nothing, and the
+    account's chat is not theirs."""
+    from tests.fixtures.interleave import instrument, points, run_at
+
+    app, _keys = people_app
+    instrument(monkeypatch, app.state.db)
+
+    async def round_(n: int, at: int) -> str | None:
+        object_id, email = f"00000000-0000-0000-0030-{n:012d}", f"pat30-{n}@example.com"
+        pat = (await _call(app, "POST", PEOPLE, MASTER, {"name": f"Pat{n}", "email": email})).json()["id"]
+        install = _install_of(app, f"a:1Z{n}", object_id, email)
+
+        async def give_and_take_back() -> tuple[int, int]:
+            given = await _call(
+                app, "POST", f"{PEOPLE}/{pat}/identities", MASTER, {"kind": "teams", "value": object_id}
+            )
+            taken = await _call(app, "DELETE", f"{PEOPLE}/{pat}/identities/teams/{object_id}", MASTER)
+            return int(given.status_code), int(taken.status_code)
+
+        if at < 0:
+            return str(len(await points(install)))
+        _got, admin = await run_at(install, at, give_and_take_back)
+        chat = await app.state.chat_conversations_repo.by_conversation(f"a:1Z{n}", channel="teams")
+        pat_ids = await _teams_ids(app, pat)
+        if admin == (200, 200) and not pat_ids and not (chat and chat["person_id"] == pat):
+            return None
+        return f"at {at}: admin {admin}, Pat holds {pat_ids}, chat is {chat and chat['person_id']}"
+
+    count = int(await round_(0, -1) or 0)
+    assert count > 5, "the install runs several statements"
+    wrong = [w for at in range(count) if (w := await round_(at + 1, at))]
+    assert wrong == [], f"an email install gave back an account the admin had just taken: {wrong}"
+
+
+async def test_an_install_an_admin_s_edits_and_the_installer_waiting_on_one_person_never_deadlock(
+    people_app: tuple[Any, Any],
+) -> None:
+    """An admin's write holds Pat; meanwhile, in this order, Pat's install, a second edit and the installer's claim
+    wait on Pat. Every writer takes Pat's row before Pat's conversation, so they finish one after another."""
+    import asyncio
+
+    import asyncpg
+
+    from embry0.interactive.teams.installer import PersonInstaller
+
+    app, _keys = people_app
+    object_id, email = "00000000-0000-0000-0035-000000000001", "pat35@example.com"
+    made = await _call(
+        app,
+        "POST",
+        PEOPLE,
+        MASTER,
+        {"name": "Pat", "email": email, "identities": [{"kind": "teams", "value": object_id}]},
+    )
+    pat, etag = made.json()["id"], made.headers["ETag"]
+
+    class Graph:
+        async def install(self, user: str) -> str:
+            return "requested"
+
+    installer = PersonInstaller(Graph(), app.state.chat_conversations_repo, app.state.people_repo)
+    async with app.state.db.pool.acquire() as held:
+        transaction = held.transaction()
+        await transaction.start()
+        await held.execute("SELECT 1 FROM people WHERE id = $1 FOR UPDATE", pat)
+        install = asyncio.ensure_future(_install_of(app, "a:1D35", object_id, email)())
+        await asyncio.sleep(0.4)
+        edit = asyncio.ensure_future(_call(app, "PATCH", f"{PEOPLE}/{pat}", MASTER, {"name": "Pat 2"}, if_match=etag))
+        await asyncio.sleep(0.4)
+        claim = asyncio.ensure_future(installer.ensure(pat))
+        await asyncio.sleep(0.4)
+        await transaction.commit()
+    got = await asyncio.wait_for(asyncio.gather(install, edit, claim, return_exceptions=True), 30)
+    failed = [g for g in got if isinstance(g, BaseException) or getattr(g, "status_code", 200) >= 500]
+    assert not [g for g in failed if isinstance(g, asyncpg.exceptions.DeadlockDetectedError)], f"deadlocked: {got}"
+    assert failed == [], f"a writer failed: {got}"
+
+
+async def test_an_admin_s_link_answers_while_the_installer_claims_the_same_person(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An admin gives Pat an installed account's identity; the installer claims Pat's waiting row as the link is
+    being written. The request answers 200 with the account linked, and nothing is left half-written."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from embry0.storage.repositories import chat_conversations as module
+
+    app, _keys = people_app
+    conversations = app.state.chat_conversations_repo
+    object_id = "00000000-0000-0000-0032-000000000001"
+    await _teams_account(app, "a:1P32", email="someone@example.com", oid=object_id)
+    pat = (await _call(app, "POST", PEOPLE, MASTER, {"name": "Pat"})).json()["id"]
+    real = module._personal_for_update  # noqa: SLF001
+    claimed: list[Any] = []
+
+    async def personal_for_update(conn: Any, channel: str, person_id: str) -> Any:
+        theirs = await real(conn, channel, person_id)  # the link has read Pat's conversation: none yet
+        if not claimed:
+            claim = asyncio.ensure_future(
+                conversations.claim_install(
+                    person_id,
+                    channel=channel,
+                    now=datetime.now(UTC),
+                    every=timedelta(days=1),
+                    retry_every=timedelta(minutes=15),
+                )
+            )
+            claimed.append(claim)
+            await asyncio.wait({claim}, timeout=1.0)  # the claim, between that read and the link's write
+        return theirs
+
+    monkeypatch.setattr(module, "_personal_for_update", personal_for_update)
+    given = await _call(app, "POST", f"{PEOPLE}/{pat}/identities", MASTER, {"kind": "teams", "value": object_id})
+    monkeypatch.setattr(module, "_personal_for_update", real)
+    assert claimed, "the installer's claim ran during the link"
+    await asyncio.wait_for(claimed[0], 30)
+    assert given.status_code == 200, f"the admin's write answered {given.status_code}: {given.text}"
+    assert await _teams_ids(app, pat) == [object_id]
+    theirs = await conversations.personal(pat, channel="teams")
+    assert theirs is not None and theirs["conversation_id"] == "a:1P32", f"the account is Pat's chat: {theirs}"
+    rows = await app.state.db.fetchval("SELECT count(*) FROM chat_conversations WHERE person_id = $1", pat)
+    assert rows == 1, "no waiting row is left beside the linked chat"

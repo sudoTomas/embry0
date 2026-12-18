@@ -90,19 +90,21 @@ async def _audit(conn: Any, action: AuditAction, *, actor: str, details: dict[st
     into.append((action, actor or "system", details))
 
 
-async def _enabled(conn: Any, person_id: str) -> bool:
-    """Whether ``person_id`` exists and is enabled, read in the transaction that links them. Their row is locked
-    first, as every write to a person locks it (``FOR UPDATE``) before their identities: a change being made waits to
-    commit, and the two never deadlock."""
-    enabled = await conn.fetchval("SELECT NOT disabled FROM people WHERE id = $1 FOR SHARE", person_id)
+async def _lock_person(conn: Any, person_id: str) -> bool:
+    """Lock ``person_id``'s row (``FOR UPDATE``) on the transaction that writes their personal conversation: whether
+    they exist and are enabled. Every write to a person, or to their personal-conversation slot, takes this lock
+    first: an admin's change to them waits, or is waited for, and none can deadlock with another. Holding it, no
+    other transaction can give them a conversation either (that write's foreign-key check takes ``KEY SHARE`` on the
+    row), so the slot this one reads is the slot it writes."""
+    enabled = await conn.fetchval("SELECT NOT disabled FROM people WHERE id = $1 FOR UPDATE", person_id)
     return bool(enabled)
 
 
 async def _holds(conn: Any, person_id: str, entra_object_id: str) -> bool:
     """Whether ``person_id`` is enabled and holds ``entra_object_id`` as their ``teams`` identity, read in the
-    transaction that links them; the person and the identity are held until it commits, so no removal or disabling
-    can slip in between."""
-    if not await _enabled(conn, person_id):
+    transaction that links them; the person (:func:`_lock_person`) and the identity are held until it commits, so no
+    removal or disabling can slip in between."""
+    if not await _lock_person(conn, person_id):
         return False
     held = await conn.fetchval(
         """
@@ -116,8 +118,9 @@ async def _holds(conn: Any, person_id: str, entra_object_id: str) -> bool:
     return held is not None
 
 
-async def _declined_on(conn: Any, channel: str, person_id: str, entra_object_id: str) -> bool:
-    """Whether an admin took the account ``entra_object_id`` from ``person_id``, read in the linking transaction."""
+async def declined_on(conn: Any, channel: str, person_id: str, entra_object_id: str) -> bool:
+    """Whether an admin took the account ``entra_object_id`` from ``person_id``, read on the transaction that links
+    them (:func:`~embry0.storage.repositories.people.give_identity_by_email`)."""
     found = await conn.fetchval(
         "SELECT 1 FROM chat_account_declines WHERE channel = $1 AND entra_object_id = LOWER($2) AND person_id = $3",
         channel,
@@ -319,6 +322,11 @@ class ChatConversationsRepository:
                 actor=actor,
             )
         except asyncpg.UniqueViolationError:
+            # One retry is enough. The only index this write can collide on is the conversation's own: a person's
+            # slot cannot be taken from under it, as it holds the person's lock (_lock_person) and any other write of
+            # a conversation of theirs needs a lock that conflicts with it. So the collision is the twin event's row,
+            # committed, and a row with a conversation is never deleted (only a waiting row, which has none, is
+            # dropped): the retry reads it and records itself on it.
             logger.info("chat_conversation_recorded_meanwhile", channel=channel)
             return await self._record_personal(
                 conversation_id,
@@ -483,10 +491,12 @@ class ChatConversationsRepository:
         one), or the person already has an active conversation: they keep it, and the account stays listed. Audited,
         with ``via``.
 
-        What the account was found by is checked again in this transaction, so a change an admin made since cannot be
-        undone by it: with ``held`` (found by the person's ``teams`` identity), the person must still be enabled and
-        hold it; else (found by their email), they must be enabled and no admin may have taken the account from
-        them."""
+        What the account was found by is checked again in this transaction, under the person's lock
+        (:func:`_lock_person`), so a change an admin made since cannot be undone by it: with ``held`` (found by the
+        person's ``teams`` identity), the person must still be enabled and hold it. Else (found by their email) the
+        account must be a member's, and the identity is given to them here, with the link, under the rules of
+        :func:`~embry0.storage.repositories.people.give_identity_by_email`: the conversation is never theirs while
+        the account is another person's, nor is the identity theirs without the conversation."""
         written: Written = []
         async with self._db.transaction() as conn:
             row = await conn.fetchrow(
@@ -506,14 +516,30 @@ class ChatConversationsRepository:
             if held:
                 if not await _holds(conn, person_id, object_id):
                     return None
-            elif not await _enabled(conn, person_id) or await _declined_on(conn, channel, person_id, object_id):
+            elif row["account_role"] != "user" or not await _lock_person(conn, person_id):
                 return None
             theirs = await _personal_for_update(conn, channel, person_id)
+            if theirs is not None and theirs["conversation_id"] is not None and theirs["state"] == "active":
+                return None
+            if not held:
+                from embry0.storage.repositories.people import give_identity_by_email
+
+                given = await give_identity_by_email(
+                    conn,
+                    person_id,
+                    channel,  # a person's identity of a channel's kind: kind 'teams' for channel 'teams'
+                    object_id,
+                    email=str(row["account_email"] or ""),
+                    actor=actor,
+                    via=via,
+                    into=written,
+                )
+                if given not in ("added", "theirs"):
+                    logger.warning("chat_conversation_not_linked_by_email", channel=channel, why=given)
+                    return None
             if theirs is not None:
                 if theirs["conversation_id"] is None:
                     await _drop_waiting(conn, theirs, reason="linked", actor=actor, into=written)
-                elif theirs["state"] == "active":
-                    return None
                 else:
                     await _unlink(conn, theirs, now, reason="replaced", actor=actor, into=written)
             linked = await conn.fetchrow(
@@ -581,7 +607,7 @@ class ChatConversationsRepository:
         """The unlinked active personal conversation whose account is one of ``entra_object_ids``, else the one whose
         email is ``email`` and whose account is a member's (a guest's email is only the address it was invited
         with): the account a person's identity or email says is theirs. None when there is none, or several have
-        that email. By email, an account an admin took from ``person_id`` (:meth:`decline`) is never theirs."""
+        that email. By email, an account an admin took from ``person_id`` (:func:`decline_on`) is never theirs."""
         ids = [i.lower() for i in entra_object_ids if i]
         if ids:
             row = await self._db.fetchrow(
@@ -616,69 +642,47 @@ class ChatConversationsRepository:
         )
         return dict(rows[0]) if len(rows) == 1 else None
 
-    async def decline(self, person_id: str, entra_object_id: str, *, channel: str, actor: str, now: datetime) -> None:
-        """An admin's decision that the account ``entra_object_id`` is not ``person_id``'s: they took its ``teams``
-        identity from them. No email path links it to them again (:meth:`unlinked_matching`, :meth:`declined`);
-        giving them the identity again still does. The people repository writes it with the removal itself
-        (:func:`decline_on`); this is the same write on its own."""
-        written: Written = []
-        async with self._db.transaction() as conn:
-            await decline_on(
-                conn,
-                channel=channel,
-                entra_object_id=entra_object_id,
-                person_id=person_id,
-                actor=actor,
-                now=now,
-                into=written,
-            )
-        self._appended(written)
-
     async def has_declines(self, person_id: str, *, channel: str) -> bool:
-        """Whether an admin took any account from ``person_id`` (:meth:`decline`)."""
+        """Whether an admin took any account from ``person_id`` (:func:`decline_on`)."""
         found = await self._db.fetchval(
             "SELECT 1 FROM chat_account_declines WHERE channel = $1 AND person_id = $2 LIMIT 1", channel, person_id
         )
         return found is not None
 
-    async def declined(self, person_id: str, entra_object_id: str, *, channel: str) -> bool:
-        """Whether an admin took the account ``entra_object_id`` from ``person_id`` (:meth:`decline`)."""
-        found = await self._db.fetchval(
-            """
-            SELECT 1 FROM chat_account_declines
-             WHERE channel = $1 AND entra_object_id = LOWER($2) AND person_id = $3
-            """,
-            channel,
-            entra_object_id,
-            person_id,
-        )
-        return found is not None
-
     async def unreachable(self, *, channel: str, now: datetime, after: timedelta) -> list[dict[str, Any]]:
-        """The people not reachable: an install was asked for whose install event has not come (at once when the
-        asking failed for a reason the platform gave, else ``after`` it was asked for), and the enabled people an
-        admin took an account from who have no ``teams`` identity and no active personal conversation, whom nothing
-        installs for by email (``account_declined``: give them their own identity). Each with their name, email and
-        the problem, oldest first."""
+        """The people not reachable, each once, with their name, email and the problem, oldest first:
+
+        - ``account_declined``: what the installer refuses (:class:`~embry0.interactive.teams.installer.
+          PersonInstaller`), by its own rule: an enabled person an admin took an account from, who has no ``teams``
+          identity, and whose personal conversation is none, or one still waiting (a conversation of theirs that is
+          active reaches them; one that is gone, they removed the app themselves). Nothing installs for them by
+          email: give them their own identity. ``install_attempted_at`` is when the account was last taken;
+        - anyone else whose install was asked for and whose install event has not come: at once when the asking
+          failed for a reason the platform gave (``install_problem``), else ``after`` it was asked for."""
         rows = await self._db.fetch(
             """
+            WITH declined AS (
+                SELECT d.person_id, max(d.declined_at) AS declined_at
+                  FROM chat_account_declines d JOIN people p ON p.id = d.person_id
+                 WHERE d.channel = $1 AND NOT p.disabled
+                   -- a person's identity of a channel's kind: kind 'teams' for channel 'teams'
+                   AND NOT EXISTS (SELECT 1 FROM person_identities i WHERE i.person_id = p.id AND i.kind = $1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM chat_conversations c
+                        WHERE c.channel = $1 AND c.kind = 'personal' AND c.person_id = p.id
+                          AND c.state <> 'installing'
+                   )
+                 GROUP BY d.person_id
+            )
             SELECT c.id, c.person_id, c.install_attempted_at, c.install_problem, p.name, p.email
               FROM chat_conversations c JOIN people p ON p.id = c.person_id
              WHERE c.channel = $1 AND c.kind = 'personal' AND c.state = 'installing'
                AND ((c.install_problem IS NOT NULL AND c.install_problem <> 'unavailable')
                     OR c.install_attempted_at <= $2::timestamptz - $3::interval)
+               AND NOT EXISTS (SELECT 1 FROM declined x WHERE x.person_id = c.person_id)
             UNION ALL
-            SELECT NULL, p.id, max(d.declined_at), 'account_declined', p.name, p.email
-              FROM chat_account_declines d JOIN people p ON p.id = d.person_id
-             WHERE d.channel = $1 AND NOT p.disabled
-               -- a person's identity of a channel's kind: kind 'teams' for channel 'teams'
-               AND NOT EXISTS (SELECT 1 FROM person_identities i WHERE i.person_id = p.id AND i.kind = $1)
-               AND NOT EXISTS (
-                   SELECT 1 FROM chat_conversations c
-                    WHERE c.channel = $1 AND c.kind = 'personal' AND c.person_id = p.id
-                      AND c.state IN ('active', 'installing')
-               )
-             GROUP BY p.id, p.name, p.email
+            SELECT NULL, p.id, x.declined_at, 'account_declined', p.name, p.email
+              FROM declined x JOIN people p ON p.id = x.person_id
              ORDER BY install_attempted_at, person_id
             """,
             channel,
@@ -693,30 +697,35 @@ class ChatConversationsRepository:
         """``person_id``'s waiting personal conversation, stamped ``now`` with its problem cleared, when embry0 may
         ask for its app to be installed for them: they have no conversation yet, or theirs is still ``installing``
         and was last asked for at least ``every`` ago (``retry_every`` when the platform could not be reached then).
-        None otherwise: it is active, it is gone, or it was asked for too lately. Two callers never both win."""
-        row = await self._db.fetchrow(
-            """
-            INSERT INTO chat_conversations
-                   (id, channel, kind, person_id, state, install_attempted_at, created_at, updated_at)
-            VALUES ($1, $2, 'personal', $3, 'installing', $4, $4, $4)
-            ON CONFLICT (channel, person_id) WHERE kind = 'personal' AND person_id IS NOT NULL DO UPDATE
-               SET install_attempted_at = EXCLUDED.install_attempted_at,
-                   install_problem = NULL,
-                   updated_at = EXCLUDED.updated_at
-             WHERE chat_conversations.state = 'installing'
-               AND (chat_conversations.install_attempted_at IS NULL
-                    OR chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $5::interval
-                    OR (chat_conversations.install_problem = 'unavailable'
-                        AND chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $6::interval))
-            RETURNING *
-            """,
-            new_conversation_ref(),
-            channel,
-            person_id,
-            now,
-            every,
-            retry_every,
-        )
+        None otherwise: it is active, it is gone, it was asked for too lately, or there is no such person (deleted
+        meanwhile) or they are disabled. Two callers never both win. The person is locked first
+        (:func:`_lock_person`), as every write to their conversation does."""
+        async with self._db.transaction() as conn:
+            if not await _lock_person(conn, person_id):
+                return None
+            row = await conn.fetchrow(
+                """
+                INSERT INTO chat_conversations
+                       (id, channel, kind, person_id, state, install_attempted_at, created_at, updated_at)
+                VALUES ($1, $2, 'personal', $3, 'installing', $4, $4, $4)
+                ON CONFLICT (channel, person_id) WHERE kind = 'personal' AND person_id IS NOT NULL DO UPDATE
+                   SET install_attempted_at = EXCLUDED.install_attempted_at,
+                       install_problem = NULL,
+                       updated_at = EXCLUDED.updated_at
+                 WHERE chat_conversations.state = 'installing'
+                   AND (chat_conversations.install_attempted_at IS NULL
+                        OR chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $5::interval
+                        OR (chat_conversations.install_problem = 'unavailable'
+                            AND chat_conversations.install_attempted_at <= EXCLUDED.install_attempted_at - $6::interval))
+                RETURNING *
+                """,
+                new_conversation_ref(),
+                channel,
+                person_id,
+                now,
+                every,
+                retry_every,
+            )
         return dict(row) if row else None
 
     async def note_install_problem(self, conversation_ref: str, problem: str, *, now: datetime) -> None:

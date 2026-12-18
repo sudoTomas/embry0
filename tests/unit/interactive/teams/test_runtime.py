@@ -499,7 +499,9 @@ async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_l
         async def by_email(self, email: str) -> Any:
             return person if email == "pat@example.com" else None
 
-        async def add_identity(self, person_id: str, kind: str, value: str, *, actor: str, via: str | None) -> Any:
+        async def add_identity_by_email(
+            self, person_id: str, kind: str, value: str, *, email: str, actor: str, via: str
+        ) -> Any:
             linked.append((person_id, kind, value, via))
             return person
 
@@ -556,14 +558,15 @@ async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_l
 async def test_the_identity_mapper_checks_the_app_s_own_chats_and_the_declines_as_built(
     db_with_migrations: Any,
 ) -> None:
-    """Built over the real conversations, the mapper reads the configured app id (a chat named by the account's and
-    the app's ids is the account's personal chat) and the admins' decisions (an account taken from a person is not
-    linked to them by email again). Each would construct without the other."""
+    """Built over the real repositories, the mapper reads the configured app id (a chat named by the account's and
+    the app's ids is the account's personal chat), and links by email through the people repository, which reads
+    the admins' decisions as it writes (an account taken from a person is not linked to them by email again)."""
     from datetime import UTC, datetime
 
     from embry0.interactive.channel import Address, PlatformIdentity
     from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
     from embry0.storage.repositories.people import PeopleRepository
+    from tests.fixtures.chat_declines import decline
 
     taken, own = "00000000-aaaa-bbbb-cccc-000000000002", "00000000-aaaa-bbbb-cccc-000000000001"
 
@@ -587,7 +590,7 @@ async def test_the_identity_mapper_checks_the_app_s_own_chats_and_the_declines_a
 
     people, conversations = PeopleRepository(db_with_migrations), ChatConversationsRepository(db_with_migrations)
     pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
-    await conversations.decline(pat.id, taken, channel="teams", actor="admin", now=datetime.now(UTC))
+    await decline(db_with_migrations, pat.id, taken, now=datetime.now(UTC))
     runtime = teams("runtime").build_teams(
         integration=_Integration(),
         credentials=_Credentials(keys.client_secret()),

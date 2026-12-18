@@ -23,7 +23,10 @@ of their own making (section 15), so nothing it says is taken as given:
    is only the address it was invited with; an account whose role is not
    given counts as one), exactly one enabled person has that email, it is
    ASCII on their side too, that person has no ``teams`` identity yet, and
-   no admin took this account from them;
+   no admin took this account from them. The people repository checks the
+   person's side again, under their lock, as it writes the identity
+   (``add_identity_by_email``), so no change an admin makes meanwhile is
+   undone by it;
 5. otherwise nobody is linked: the account's conversation keeps the email,
    name and role it was given, and is listed on the People page for an
    admin to link.
@@ -107,14 +110,12 @@ class IdentityMapper:
         lookup: Lookup,
         tenant: Callable[[], Awaitable[str]] | None = None,
         app_id: Callable[[], Awaitable[str]] | None = None,
-        declined: Callable[[str, str], Awaitable[bool]] | None = None,
         kind: str = "teams",
     ) -> None:
         self._people = people
         self._lookup = lookup
         self._tenant = tenant
         self._app_id = app_id
-        self._declined = declined
         self._kind = kind
 
     async def identify(self, actor: PlatformIdentity | None, address: Address) -> Identified:
@@ -177,14 +178,14 @@ class IdentityMapper:
             return None
         if not (person.email or "").isascii():
             return None  # the database's case folding could have made the account's address of another one
-        if self._declined is not None and await self._declined(person.id, account.object_id):
-            return None  # an admin took this account from them
         from embry0.services.people import PersonInvalid
         from embry0.storage.repositories.people import PersonConflict
 
         try:
-            linked = await self._people.add_identity(
-                person.id, self._kind, account.object_id, actor=SYSTEM_ACTOR, via=VIA_INSTALL
+            # Written with its checks, under the person's lock: enabled, the same ASCII email, no identity of the kind
+            # yet, and no admin took this account from them (they may have meanwhile).
+            linked = await self._people.add_identity_by_email(
+                person.id, self._kind, account.object_id, email=account.email, actor=SYSTEM_ACTOR, via=VIA_INSTALL
             )
         except PersonConflict:
             # Another install of the same account linked it meanwhile: it maps to them only if it is this person.

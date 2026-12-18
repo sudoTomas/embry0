@@ -49,7 +49,7 @@ const INSTALL_PROBLEMS: Record<InstallProblem | "none", string> = {
   installed_without_event:
     "The app is installed for them, but its install event never reached embry0. Removing and adding the app again sends it.",
   account_declined:
-    "An account their email led to was taken from them, so nothing installs for them by email. Give them their own Teams identity.",
+    "An account was taken from them, so nothing installs for them by email. Give them their own Teams identity.",
 };
 
 export function PeoplePage() {
@@ -294,7 +294,8 @@ export function PeoplePage() {
           <div className="space-y-2" data-testid="unreachable-in-teams">
             <h3 className="text-sm font-semibold">Not reachable in Teams</h3>
             <p className="text-sm text-muted-foreground">
-              embry0 asked Teams to install its app for them and it has not arrived. Their cards wait until it does.
+              embry0 cannot reach them in Teams yet: an install it asked for has not arrived, or it will not install
+              for them until an admin acts. Each says why. Their cards wait meanwhile.
               {installLink ? (
                 <>
                   {" "}
