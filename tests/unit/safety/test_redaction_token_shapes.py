@@ -87,6 +87,7 @@ TOKENS = [
     (f"AWS_SECRET_KEY {AWS_FORTY}", AWS_FORTY),
     # The STS answer botocore's debug log prints, Ruby's "=>", a CSV row, a table, and a column far to the right.
     (f"<Credentials><SecretAccessKey>{AWS_FORTY}</SecretAccessKey></Credentials>", AWS_FORTY),
+    (f":SecretAccessKey => {AWS_FORTY},", AWS_FORTY),
     (f"aws_access_key_id,aws_secret_access_key,{AWS_FORTY}", AWS_FORTY),
     (f"| aws_secret_access_key | {AWS_FORTY} |", AWS_FORTY),
     ("aws_secret_access_key" + " " * 200 + AWS_FORTY, AWS_FORTY),
@@ -201,6 +202,22 @@ def test_a_stripe_key_right_after_an_escape_is_redacted(text: str, secret: str, 
 @pytest.mark.parametrize(("text", "secret"), URLS, ids=_ids(URLS))
 def test_a_url_password_with_an_empty_user_is_redacted(text: str, secret: str, redact: tuple[str, Redactor]) -> None:
     _assert_gone(redact, text, secret)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("password => " + PASSWORD, f"password => {REDACTED}"),
+        (
+            "{'password' => '" + PASSWORD + "', :token => '" + PASSWORD + "'}",
+            f"{{'password' => '{REDACTED}', :token => '{REDACTED}'}}",
+        ),
+        ("db_password=" + PASSWORD, f"db_password={REDACTED}"),
+    ],
+)
+def test_a_secret_name_s_arrow_takes_the_value_after_it(text: str, redacted: str) -> None:
+    """Ruby's and PHP's "=>": read as "=", the name rule redacted the ">" and left the value after it readable."""
+    assert redact_secrets(text) == redacted
 
 
 def test_the_url_rule_keeps_the_scheme_and_the_host() -> None:
@@ -326,5 +343,84 @@ def test_the_new_rules_stay_linear(name: str) -> None:
     text = HOSTILE[name]
     measured = cost(same(lambda: (redact_secrets(text), redact_token_shapes(text), scrub_output(text))), [text])
     assert measured < REDACTION_COST, f"redacting and scrubbing cost {measured:.0f} passes of re over {name!r}"
+
+
+#: Every redactor.
+ALL_FOUR: list[tuple[str, Redactor]] = [
+    ("redact_secrets", lambda t: redact_secrets(t)),
+    ("redact_log_text", lambda t: redact_log_text(t, [])),
+    ("redact_token_shapes", redact_token_shapes),
+    ("scrub_output", lambda t: scrub_output(t)),
+]
+
+
+def test_a_list_with_no_string_under_a_secret_name_still_parses() -> None:
+    import json
+
+    for name, function in ALL_FOUR[:2]:
+        out = function('{"token": [true, 5], "n": 1}')
+        assert json.loads(out) == {"token": [REDACTED], "n": 1}, f"{name}: {out!r}"
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("{'password': b'" + PASSWORD + "'}", f"{{'password': b'{REDACTED}'}}"),  # the prefix stays after a quoted name
+        ('{"token": []}', '{"token": []}'),  # an empty list after a quoted name holds nothing
+        ("password: []", f"password: {REDACTED}"),  # after a bare name the word goes, as on main
+        ("DB_PASSWORD=(Ab)c9dE" + PASSWORD, f"DB_PASSWORD={REDACTED}"),  # a word that only starts with a bracket
+        ("connect(password=('bob', '" + PASSWORD + "'))", f"connect(password={REDACTED}"),
+    ],
+)
+def test_redact_secrets_list_and_literal_forms(text: str, redacted: str) -> None:
+    assert redact_secrets(text) == redacted
+
+
+@pytest.mark.parametrize(
+    ("line", "redacted"),
+    [
+        ('{"cmd": "DB_PASSWORD=[x] ./run.sh"}', f'{{"cmd": "DB_PASSWORD={REDACTED} ./run.sh"}}'),
+        ('{"env": "API_KEY=[a, b] rest", "rc": 0}', f'{{"env": "API_KEY={REDACTED} rest", "rc": 0}}'),
+        ('{"cmd": "DB_PASSWORD=();s$+k ./run.sh"}', f'{{"cmd": "DB_PASSWORD={REDACTED};s$+k ./run.sh"}}'),
+    ],
+)
+def test_an_assignment_inside_a_json_string_keeps_the_json_valid(line: str, redacted: str) -> None:
+    """The quote that opens the string an assignment stands in is no quoted name's: the value goes as after a bare
+    name, and the line still parses as JSON."""
+    import json
+
+    for name, function in ALL_FOUR[:2]:
+        out = function(line)
+        assert out == redacted, f"{name}: {out!r}"
+        json.loads(out)
+
+
+@pytest.mark.parametrize(
+    ("line", "redacted"),
+    [
+        ('token=>"password": ' + PASSWORD, f'token={REDACTED}"password": {REDACTED}'),
+        ('GITHUB_TOKEN="password": ' + PASSWORD, f'GITHUB_TOKEN="password": {REDACTED}'),
+        ('api_key => "token": ' + PASSWORD, f'api_key ={REDACTED} "token": {REDACTED}'),
+        ("secret='token': " + PASSWORD, f"secret='token': {REDACTED}"),  # in single quotes
+        ('{"password": "token"}', f'{{"password": "{REDACTED}"}}'),  # a value that only reads as a name
+    ],
+)
+def test_a_quoted_secret_name_is_never_taken_for_the_value_before_it(line: str, redacted: str) -> None:
+    """A quoted secret name with its own separator after it is the next name, not the value of the one before: taken
+    as that value, it left its own value readable."""
+    for name, function in ALL_FOUR[:2]:
+        assert function(line) == redacted, f"{name}: {function(line)!r}"
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        ("{'password': ['bob', '" + PASSWORD + "']}", f"{{'password': ['{REDACTED}']}}"),
+        ('{"password": ["bob", "' + PASSWORD + '"]}', f'{{"password": ["{REDACTED}"]}}'),
+        ("{'password': ('bob', '" + PASSWORD + "')}", f"{{'password': ('{REDACTED}')}}"),
+    ],
+)
+def test_a_list_after_a_quoted_name_keeps_the_brackets_that_close_around_it(text: str, redacted: str) -> None:
+    assert redact_secrets(text) == redacted
 
 
