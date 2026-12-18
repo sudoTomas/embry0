@@ -60,10 +60,40 @@ _SECRET_KEY_NAME = (
 )
 
 
+#: A string literal's prefix and quote: b'...', r"...".
+_STRING_PREFIX = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+#: A quoted value, unless it is a quoted secret name with its own separator after it: in token=>"password": x9...,
+#: "password" is the next name, and taken as the value it left that name's value readable.
+_QUOTED_VALUE = rf""""(?!{_SECRET_KEY_NAME}"\s*(?:=>|[:=]))[^"\n]*"|'(?!{_SECRET_KEY_NAME}'\s*(?:=>|[:=]))[^'\n]*'"""
+#: The end of a quoted name's prefix: the name's closing quote, then the separator. A quote before the name alone is
+#: no quoted name's: it may open the string the assignment stands in ({"cmd": "DB_PASSWORD=[x] ./run.sh"}).
+_QUOTED_NAME_END = re.compile(r"""["']\s*(?:=>|[:=])\s*$""")
+
+
 def _keep_quotes(match: re.Match[str]) -> str:
     """``key=<value>`` -> ``key=REDACTED``, keeping a quoted value's quotes so
-    a JSON line still reads as JSON."""
+    a JSON line still reads as JSON. After a quoted name (JSON, a repr), a
+    list's or a tuple's brackets and a string literal's prefix (b'...') are
+    kept too, where the rule read one (its group 3): a word such as "(]]" is a
+    word, and keeping its brackets made the next pass read it differently.
+    After a bare name (an env line) the whole value goes, brackets and all,
+    since there they may be the secret's own characters."""
     prefix, value = match.group(1), match.group(2)
+    listed = match.group(3) if match.re.groups >= 3 else None
+    if listed is not None:
+        # The value is the list or the literal and the closing brackets after it, up to a separator.
+        if not _QUOTED_NAME_END.search(prefix):
+            return f"{prefix}{REDACTED}"
+        closers = value[len(listed) :]
+        literal = _STRING_PREFIX.match(listed)
+        if literal:
+            return f"{prefix}{literal.group(1)}{literal.group(2)}{REDACTED}{literal.group(2)}{closers}"
+        inner = listed[1:-1]
+        if not inner.strip(" \t\"',"):
+            return match.group(0)  # an empty list holds nothing
+        # The marker takes a string's quote, or the name's when the list holds none ([true] after "token":).
+        mark = next((c for c in inner if c in "'\""), "") or next((c for c in prefix if c in "'\""), "")
+        return f"{prefix}{listed[0]}{mark}{REDACTED}{mark}{listed[-1]}{closers}"
     if value[:1] in "\"'":
         return f"{prefix}{value[0]}{REDACTED}{value[0]}"
     return f"{prefix}{REDACTED}"
@@ -227,9 +257,22 @@ _PATTERNS: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     # exactly that) took 16s. A scheme is a handful of characters and neither
     # a userinfo nor a password runs to 256.
     (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^/\s:@]{0,256}:[^/\s@]{1,256}@"), rf"\1{REDACTED}@"),
-    # KEY=value / KEY: value / "key": "value" with a secret-looking key name.
+    # KEY=value / KEY: value / "key": "value" / key => value with a secret-looking key name. "=>" is one
+    # separator: read as "=", its ">" was taken for the value and the value after it stayed (#826). A list, a tuple
+    # or a string literal with a prefix (Django's QueryDict, parse_qs, b'...') is taken whole when the word ends with
+    # it, with only closing brackets (a repr's ">" too) and then a separator or the line's end after it: read as a
+    # word, only its "[" or "b" went, and the marker stood before the secret (#826). A word that only starts with
+    # one ("[Ab3]x9...", "[ab]}cd", a password that begins with a bracket) is a word, taken as main takes it. The
+    # closing brackets go with the value after a bare name (an env line), where they may be the secret's own. The
+    # repeats in a list and a tuple are possessive: one that could give back its turns kept the state to do so for
+    # each, about 200 bytes for each character of a long list.
     (
-        re.compile(rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&\"']+)"),
+        re.compile(
+            rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*(?:=>|[:=])\s*)"
+            r"""((\[(?:"[^"\n]*"|'[^'\n]*'|[^\[\]"'\n])*+\]|\((?:"[^"\n]*"|'[^'\n]*'|[^()"'\n])*+\)"""
+            r"""|[bBrRuUfF]{1,2}(?:"[^"\n]*"|'[^'\n]*'))[)\]}>]*(?=[\s,;&]|$)|"""
+            rf"""{_QUOTED_VALUE}|[^\s,;&"']+)"""
+        ),
         _keep_quotes,
     ),
     *_TOKEN_SHAPES,
