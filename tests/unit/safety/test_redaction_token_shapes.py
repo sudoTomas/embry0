@@ -1,0 +1,330 @@
+"""#826: token shapes the redactor did not know, and a URL password with an empty user.
+
+Stripe secret and restricted keys, Google API keys, npm tokens, Slack app-level tokens, and a 40-character AWS
+secret access key after an AWS secret name or flag were kept as written by every redactor, unless they followed a
+secret-sounding name with ``=`` or ``:``; and ``redis://:pw@host``, a password with an empty user, by every one.
+Each shape has its positive cases here, through each redactor that applies it, and its near misses, which every
+redactor leaves as written.
+
+Every token value is built from pieces at import, so a secret scanner reading this file sees no token. None is a
+real credential.
+
+Every test here runs with the process's memory capped (tests/fixtures/memory_cap.py): a rule that grew without
+bound on the long inputs below fails at once with MemoryError instead of taking the host's memory first.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+
+from embry0.safety.redaction import (
+    REDACTED,
+    redact_bounded,
+    redact_event,
+    redact_log_text,
+    redact_secrets,
+    redact_token_shapes,
+)
+from embry0.workflows.verification.scrub import scrub_output
+from tests.fixtures.cpu_cost import cost, same
+from tests.unit.safety.test_redaction import REDACTION_COST
+
+pytestmark = pytest.mark.memory_capped
+
+#: Prefixes a secret scanner reads, kept apart from their values.
+SK_LIVE, RK_LIVE, SK_TEST, RK_TEST, PK_LIVE = (
+    "sk" + "_live_",
+    "rk" + "_live_",
+    "sk" + "_test_",
+    "rk" + "_test_",
+    "pk" + "_live_",
+)
+AIZA, NPM, XAPP = "AI" + "za", "npm" + "_", "xapp" + "-"
+#: The escape character that starts a terminal colour code.
+ESC = "\x1b"
+
+STRIPE_SECRET = SK_LIVE + "Zq8Vw2xK9mN4pR7sT1vA3bC5"  # 24 characters, as older keys run
+STRIPE_RESTRICTED = RK_LIVE + "51H8aBcDeF" + "gHiJkLmNoPqRsTuV"
+STRIPE_LONG = SK_LIVE + "51Hq" + "aB3cD4eF5g" * 9 + "x2y3z"  # 99 characters, as newer keys run
+STRIPE_TEST = SK_TEST + "4eQ39HqLyjWDarjtT1zdp7dc"
+STRIPE_TEST_RESTRICTED = RK_TEST + "9mN4pR7sT1vA3bC5dE7fG9hJ"
+GOOGLE = AIZA + "SyBx9kL2mN7p" + "Bx9kL2-N7pBx" + "9kL2mN7pR4_"  # AIza and 35 characters
+NPM_TOKEN = NPM + "a1B2c3D4e5F6g7H8i9J0" + "k1L2m3N4o5P6q7R8"  # npm_ and 36 characters
+SLACK_APP = XAPP + "1-A0123456789-1234567890123-" + "0f1e2d3c4b5a6978" * 4
+#: Forty characters of an AWS secret access key's alphabet.
+AWS_FORTY = "Zq8Vw2xK9m/N4pR7sT1v" + "+A3bC5dE7fG9hJ2kL4mN"
+PASSWORD = "Zq8Vw2xK" + "p%40ss"
+
+
+def test_the_fixtures_have_the_shapes_they_stand_for() -> None:
+    assert len(GOOGLE) == 39 and len(NPM_TOKEN) == 40 and len(AWS_FORTY) == 40
+    assert len(STRIPE_SECRET) == 32 and len(STRIPE_LONG) == 107
+
+
+#: (text, the token in it): each found by its shape alone, wherever it turns up.
+TOKENS = [
+    (f"stripe rejected {STRIPE_SECRET} with 401", STRIPE_SECRET),
+    (f"restricted key {STRIPE_RESTRICTED} expired", STRIPE_RESTRICTED),
+    (f"Authorization header carried {STRIPE_LONG}", STRIPE_LONG),
+    (f'{{"key": "x", "raw": "{STRIPE_TEST}"}}', STRIPE_TEST),
+    (f"retry with {STRIPE_TEST_RESTRICTED}.", STRIPE_TEST_RESTRICTED),
+    (f"GET https://maps.googleapis.com/maps/api/geocode/json?key={GOOGLE}&address=x 403", GOOGLE),
+    (f"firebase init with {GOOGLE}", GOOGLE),
+    (f"//registry.npmjs.org/:_authToken {NPM_TOKEN}", NPM_TOKEN),
+    (f"npm ERR! 403 token {NPM_TOKEN} has no publish rights", NPM_TOKEN),
+    (f"socket mode connect with {SLACK_APP} failed", SLACK_APP),
+    # A 40-character AWS secret after an AWS secret name or flag, however it is separated from it.
+    (f"aws configure set aws_secret_access_key {AWS_FORTY}", AWS_FORTY),
+    (f"aws s3 ls --aws-secret-access-key {AWS_FORTY}", AWS_FORTY),
+    (f"rclone copy --s3-secret-access-key {AWS_FORTY} src dst", AWS_FORTY),
+    (f"export MY_AWS_SECRET_ACCESS_KEY={AWS_FORTY}", AWS_FORTY),
+    (f'{{"AccessKeyId": "x", "SecretAccessKey": "{AWS_FORTY}", "Expiration": "y"}}', AWS_FORTY),
+    (f'"{{\\"SecretAccessKey\\": \\"{AWS_FORTY}\\"}}"', AWS_FORTY),  # a JSON document inside a JSON string
+    (f"secret_access_key: {AWS_FORTY}", AWS_FORTY),
+    (f"awsSecretAccessKey='{AWS_FORTY}'", AWS_FORTY),
+    (f"AWS_SECRET_KEY {AWS_FORTY}", AWS_FORTY),
+    # The STS answer botocore's debug log prints, Ruby's "=>", a CSV row, a table, and a column far to the right.
+    (f"<Credentials><SecretAccessKey>{AWS_FORTY}</SecretAccessKey></Credentials>", AWS_FORTY),
+    (f"aws_access_key_id,aws_secret_access_key,{AWS_FORTY}", AWS_FORTY),
+    (f"| aws_secret_access_key | {AWS_FORTY} |", AWS_FORTY),
+    ("aws_secret_access_key" + " " * 200 + AWS_FORTY, AWS_FORTY),
+]
+#: An AWS secret on the line after its name: after a colon (YAML), or indented. The verification scrubber reads one
+#: line at a time, so these are the whole-text redactors' alone.
+NEXT_LINE = [
+    (f"default:\n  aws_secret_access_key:\n    {AWS_FORTY}\n", AWS_FORTY),
+    (f"aws_secret_access_key\n    {AWS_FORTY}", AWS_FORTY),
+    (f"SecretAccessKey =\r\n  {AWS_FORTY}", AWS_FORTY),
+]
+#: The same tokens glued to the word before them (#57), where no word boundary precedes their prefix.
+GLUED = [
+    (f"STRIPE_KEY_{STRIPE_SECRET}", STRIPE_SECRET),  # after an underscore
+    (f"v2{STRIPE_SECRET}", STRIPE_SECRET),  # after a digit
+    (f"令牌{STRIPE_RESTRICTED}", STRIPE_RESTRICTED),
+    (f"key{GOOGLE}", GOOGLE),
+    (f"token{NPM_TOKEN}", NPM_TOKEN),
+    (f"app{SLACK_APP}", SLACK_APP),
+]
+#: A Stripe key right after an escape that ends in an ASCII letter: no word boundary before its prefix, and an ASCII
+#: letter before it, yet no word of a name. JSON's "\\n" and "\\t" and "\\u003e", and a URL's "%3D", "%3A", "%0A".
+ESCAPED = [
+    (f"line one\\n{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"name\\t{STRIPE_LONG}", STRIPE_LONG),
+    (f"carriage\\r{STRIPE_RESTRICTED}", STRIPE_RESTRICTED),
+    (f"key%3D{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"key%3A{STRIPE_TEST}", STRIPE_TEST),
+    (f"a%0A{STRIPE_LONG}", STRIPE_LONG),
+    (f"prompt\\u003e{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"prompt>{STRIPE_SECRET}", STRIPE_SECRET),
+    # JSON's other escapes, a lowercase percent escape and other \u escapes.
+    (f"bell\\b{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"page\\f{STRIPE_LONG}", STRIPE_LONG),
+    (f"key%3d{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"quote\\u0022{STRIPE_TEST}", STRIPE_TEST),
+    (f"name\\u00e9{STRIPE_RESTRICTED}", STRIPE_RESTRICTED),
+    (f"b'\\x1b{STRIPE_SECRET}", STRIPE_SECRET),  # a Python bytes repr
+    (f"'\\x0c{STRIPE_LONG}", STRIPE_LONG),
+    (f"\\U0000003e{STRIPE_SECRET}", STRIPE_SECRET),
+    (f"bell\\a{STRIPE_SECRET}", STRIPE_SECRET),  # any letter after a backslash, not only JSON's
+    (f"tab\\v{STRIPE_LONG}", STRIPE_LONG),
+    (f"odd\\q{STRIPE_SECRET}", STRIPE_SECRET),
+]
+#: (text, the password in it): a URL password with an empty user.
+URLS = [
+    (f"redis-cli -u redis://:{PASSWORD}@cache:6379/0 ping", PASSWORD),
+    (f"connecting to rediss://:{PASSWORD}@cache.example.com:6380 failed", PASSWORD),
+    (f"amqp://:{PASSWORD}@mq/vhost refused", PASSWORD),
+    (f"DATABASE_URL is postgres://:{PASSWORD}@db:5432/app", PASSWORD),
+]
+
+Redactor = Callable[[str], str]
+#: Each redactor that applies the token rules, and the name a failure reads with.
+TOKEN_REDACTORS: list[tuple[str, Redactor]] = [
+    ("redact_secrets", lambda t: redact_secrets(t)),
+    ("redact_log_text", lambda t: redact_log_text(t, [])),
+    ("redact_bounded", lambda t: redact_bounded(t, 4000, redact=lambda s: redact_log_text(s, []))),
+    ("redact_token_shapes", redact_token_shapes),
+    ("scrub_output", lambda t: scrub_output(t)),
+    ("redact_event", lambda t: str(redact_event({"type": "tool_result", "content": t}, [])["content"])),
+]
+#: The redactors that apply the URL rule: the token rules alone (the verification scrubber's) do not.
+URL_REDACTORS = [entry for entry in TOKEN_REDACTORS if entry[0] not in ("redact_token_shapes", "scrub_output")]
+GLUED_REDACTORS = [entry for entry in TOKEN_REDACTORS if entry[0] in ("redact_secrets", "redact_token_shapes")]
+#: The redactors without redact_log_text's PII rules, which redact any long opaque run by design.
+WHOLE_TEXT_REDACTORS = [entry for entry in TOKEN_REDACTORS if entry[0] != "scrub_output"]
+EXACT_REDACTORS = [entry for entry in TOKEN_REDACTORS if entry[0] not in ("redact_log_text", "redact_bounded")]
+
+
+def _ids(cases: list[tuple[str, str]]) -> list[str]:
+    return [f"{index}-{secret[:6]}" for index, (_, secret) in enumerate(cases)]
+
+
+def _assert_gone(redact: tuple[str, Redactor], text: str, secret: str) -> None:
+    name, function = redact
+    out = function(text)
+    left = [part for part in (secret, secret[-12:], secret[:12]) if part in out]
+    assert not left, f"{name} left {left} readable in {out!r}"
+    assert REDACTED in out, f"{name}: {out!r}"
+
+
+@pytest.mark.parametrize("redact", TOKEN_REDACTORS, ids=[name for name, _ in TOKEN_REDACTORS])
+@pytest.mark.parametrize(("text", "secret"), TOKENS, ids=_ids(TOKENS))
+def test_each_new_token_shape_is_redacted(text: str, secret: str, redact: tuple[str, Redactor]) -> None:
+    _assert_gone(redact, text, secret)
+
+
+@pytest.mark.parametrize("redact", WHOLE_TEXT_REDACTORS, ids=[name for name, _ in WHOLE_TEXT_REDACTORS])
+@pytest.mark.parametrize(("text", "secret"), NEXT_LINE, ids=_ids(NEXT_LINE))
+def test_an_aws_secret_on_the_line_after_its_name_is_redacted(
+    text: str, secret: str, redact: tuple[str, Redactor]
+) -> None:
+    _assert_gone(redact, text, secret)
+
+
+@pytest.mark.parametrize("redact", GLUED_REDACTORS, ids=[name for name, _ in GLUED_REDACTORS])
+@pytest.mark.parametrize(("text", "secret"), GLUED, ids=_ids(GLUED))
+def test_each_new_token_shape_is_redacted_glued_to_the_word_before_it(
+    text: str, secret: str, redact: tuple[str, Redactor]
+) -> None:
+    _assert_gone(redact, f"rejected {text} today", secret)
+
+
+@pytest.mark.parametrize("redact", EXACT_REDACTORS, ids=[name for name, _ in EXACT_REDACTORS])
+@pytest.mark.parametrize(("text", "secret"), ESCAPED, ids=_ids(ESCAPED))
+def test_a_stripe_key_right_after_an_escape_is_redacted(text: str, secret: str, redact: tuple[str, Redactor]) -> None:
+    _assert_gone(redact, f'{{"prompt": "{text} rejected"}}', secret)
+
+
+@pytest.mark.parametrize("redact", URL_REDACTORS, ids=[name for name, _ in URL_REDACTORS])
+@pytest.mark.parametrize(("text", "secret"), URLS, ids=_ids(URLS))
+def test_a_url_password_with_an_empty_user_is_redacted(text: str, secret: str, redact: tuple[str, Redactor]) -> None:
+    _assert_gone(redact, text, secret)
+
+
+def test_the_url_rule_keeps_the_scheme_and_the_host() -> None:
+    assert redact_secrets(f"redis://:{PASSWORD}@cache:6379/0") == f"redis://{REDACTED}@cache:6379/0"
+
+
+def test_an_aws_secret_keeps_its_name_so_the_line_still_reads() -> None:
+    assert redact_token_shapes(f"aws configure set aws_secret_access_key {AWS_FORTY}") == (
+        f"aws configure set aws_secret_access_key {REDACTED}"
+    )
+    assert redact_token_shapes(f'"SecretAccessKey": "{AWS_FORTY}"') == f'"SecretAccessKey": "{REDACTED}"'
+
+
+#: Near misses of each shape: ordinary words, identifiers, hashes and public keys, which every redactor without
+#: redact_log_text's PII rules leaves as written.
+NEAR_MISSES = [
+    # Stripe: a publishable key is public; too short; an identifier that holds the prefix.
+    PK_LIVE + "Zq8Vw2xK9mN4pR7sT1vA3bC5",
+    SK_LIVE + "Zq8Vw2xK9mN4pR7sT1v",  # 19 characters
+    SK_LIVE + "mode_enabled_for_this_account",
+    SK_TEST + "suite_runner_configuration",
+    "task" + "_live_" + "ConfigurationHandlerForTheQueue",  # glued, but no digit
+    "risk" + "_test_" + "a1b2",
+    # Names that end in "sk" or "rk" and go on in camelCase with a digit: glued to an ASCII letter, not a key.
+    "framework" + "_test_" + "handlesLargeUploadsOver10MB",
+    "network" + "_test_" + "shouldReconnectAfter30Seconds",
+    "bark" + "_live_" + "streamEventsForVersion2Plus",
+    "FAILED tests/test_upload.py::framework" + "_test_" + "handlesLargeUploadsOver10MB - AssertionError",
+    # A name after the prefix itself, with no digit.
+    SK_TEST + "parsesConfigFromTheEnvironment",
+    "def " + SK_TEST + "parsesConfigFromTheEnvironment():",
+    # Google: one short of 39, one past it, a word that starts with the prefix, glued with no digit.
+    AIZA + "SyBx9kL2mN7pBx9kL2mN7pBx9kL2mN7pR4",
+    AIZA + "SyBx9kL2mN7pBx9kL2mN7pBx9kL2mN7pR4_x",
+    AIZA + "tionWorkflowStep",
+    AIZA + "ConfigurationHandlerForTheQueueXYZW",  # 39 characters, with no digit
+    "key" + AIZA + "SyBxqkLamNbpBxqkLamNbpBxqkLamNbpRc_",
+    # npm: its own variables, one short of 36, one past it, glued with no digit.
+    NPM + "config_registry=https://registry.npmjs.org/",
+    NPM + "package_version=1.2.3",
+    NPM + "lifecycle_event=test",
+    NPM + "package_devDependencies_typescript_x=5.4.0",  # 36 after the prefix, underscores among them
+    NPM + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R",
+    NPM + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8x",
+    "p" + NPM + "ConfigurationHandlerForTheQueueNowXy",  # 36, no digit
+    # Slack app-level: a host name and a word that start with the prefix, a last part too short.
+    XAPP + "production-server-01",
+    XAPP + "1-config",
+    XAPP + "1-A0123456789-1234567890123-0f1e2d3c",
+    # AWS: a commit hash is 40 characters, so it is only the name before one that makes a secret of it. A hash after
+    # any other word, with each separator the rule takes, and one alone.
+    "commit 0123456789abcdef0123456789abcdef01234567 merged",
+    '{"sha": "0123456789abcdef0123456789abcdef01234567", "ref": "main"}',
+    "sha: 0123456789abcdef0123456789abcdef01234567",
+    "sha=0123456789abcdef0123456789abcdef01234567",
+    "sha => 0123456789abcdef0123456789abcdef01234567",
+    "sha,0123456789abcdef0123456789abcdef01234567,main",
+    "| sha | 0123456789abcdef0123456789abcdef01234567 |",
+    "<sha>0123456789abcdef0123456789abcdef01234567</sha>",
+    "sha:\n  0123456789abcdef0123456789abcdef01234567",
+    "  0123456789abcdef0123456789abcdef01234567 fix: thing",
+    "- 0123456789abcdef0123456789abcdef01234567",
+    "0123456789abcdef0123456789abcdef01234567",
+    # A hash at the start of the line after a name, with or without a separator: no format puts a value at column
+    # 0, under its name.
+    "missing aws_secret_access_key\n0123456789abcdef0123456789abcdef01234567 is the commit",
+    "checked aws_secret_access_key,\n0123456789abcdef0123456789abcdef01234567 merged",
+    "</SecretAccessKey>\n0123456789abcdef0123456789abcdef01234567",
+    # A ">" after a space is a shell's redirect, not a tag's end: this path is 40 characters.
+    "printenv AWS_SECRET_ACCESS_KEY > /github/workspace/infrastructure/secrets",
+    # The name with no value; values one short and one past 40.
+    "aws_secret_access_key is not set",
+    "aws configure set aws_secret_access_key " + AWS_FORTY[:39],
+    "aws configure set aws_secret_access_key " + AWS_FORTY + "Q",
+    "AWS secret access key " + AWS_FORTY[:8] + " rotated",
+    # URLs: a port with no user, an empty password, no password at all, an IPv6 host.
+    "listening on http://:8080/health",
+    "scheme://:@host/path",
+    "ftp://@host/pub",
+    "http://[::1]:8080/x",
+]
+
+
+@pytest.mark.parametrize("redact", EXACT_REDACTORS, ids=[name for name, _ in EXACT_REDACTORS])
+@pytest.mark.parametrize("text", NEAR_MISSES, ids=[f"{index}-{text[:10]}" for index, text in enumerate(NEAR_MISSES)])
+def test_near_misses_of_the_new_shapes_are_left_alone(text: str, redact: tuple[str, Redactor]) -> None:
+    name, function = redact
+    assert function(text) == text, f"{name} changed {text!r}"
+
+
+#: Text built to make a rule backtrack: runs of each new rule's prefix, and one prefix before a long run. About 40,000
+#: characters each: a rule with an unbounded lazy run before the AWS names costs about 3,500 passes of re on 36,000
+#: characters, past REDACTION_COST, so a rule that backtracks fails here in seconds rather than running for minutes.
+HOSTILE = {
+    "sk_live runs": SK_LIVE * 5_000,
+    "sk_live then a run": "x " + SK_LIVE + "a" * 40_000,
+    "glued sk_live then a run": "x" * 1_000 + SK_LIVE + "a" * 40_000,
+    "sk_live after underscores": ("_" + SK_LIVE) * 4_500,
+    "sk_live after an underscore then a run": "_" + SK_LIVE + "a" * 40_000,
+    "AIza runs": AIZA * 10_000,
+    "AIza then a run": AIZA + "a" * 40_000,
+    "glued AIza runs": ("k" + AIZA) * 8_000,
+    "npm runs": NPM * 10_000,
+    "npm then a run": NPM + "a" * 40_000,
+    "xapp runs": (XAPP + "1-") * 5_700,
+    "xapp parts": (XAPP + "1-AAAAAAAA-11111111-") * 1_600,
+    "xapp then a run": XAPP + "1-" + "A" * 20_000 + "-" + "1" * 20_000,
+    "aws names": "aws_secret_access_key " * 1_800,
+    "aws name then spaces": "aws_secret_access_key" + " " * 40_000,
+    "aws name then a run": "aws_secret_access_key " + "a" * 40_000,
+    "secret access key runs": "secret-access-key-" * 2_200,
+    "aws names, far columns and breaks": ("aws_secret_access_key" + " " * 256 + "\n" + " " * 255 + "x") * 70,
+    "aws names, colons, breaks": ("aws_secret_access_key:" + " " * 256 + "\n" + " " * 256) * 70,
+    "aws names and separators": "aws_secret_access_key=>,|>:= " * 1_300,
+    "xml names": "<SecretAccessKey>" * 2_300,
+    "empty users": "a://:" * 8_000,
+    "empty user then a run": "a://:" + "b" * 40_000,
+}
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE))
+def test_the_new_rules_stay_linear(name: str) -> None:
+    text = HOSTILE[name]
+    measured = cost(same(lambda: (redact_secrets(text), redact_token_shapes(text), scrub_output(text))), [text])
+    assert measured < REDACTION_COST, f"redacting and scrubbing cost {measured:.0f} passes of re over {name!r}"
+
+
