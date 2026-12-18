@@ -400,3 +400,32 @@ async def test_after_a_restart_the_sweep_waits_on_the_ask_s_run_again(db_with_mi
         waiting_after_decide,
     )
     assert (attached, await _run_status(db)) == (1, "passed"), "nobody waited on the run after the restart"
+
+
+async def _aged(db: DatabasePool, approval_id: str, minutes: int = 50) -> None:
+    await db.execute(
+        "UPDATE merge_approvals SET created_at = created_at - make_interval(mins => $2) WHERE id = $1",
+        approval_id,
+        minutes,
+    )
+
+
+@pg
+async def test_the_ask_waits_for_the_retry_it_started(db_with_migrations: DatabasePool) -> None:
+    """Spec 9.5: the ask waits for an active run's verdict, to its deadline; a retry the sweep starts is one, from
+    the pass that starts it, so the ask is not posted while it runs."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 100000), Exited(0))
+    runs = MergeRuns(_live_engine(db, backend), _Store({**SECTION, "error_retries": 1}))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _aged(db, ask["id"])
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    try:
+        done = await svc.sweep_once()
+        assert (done["posted"], done["waiting"]) == (0, 1), f"posted while the retry it started runs: {done}"
+    finally:
+        await runs.aclose()

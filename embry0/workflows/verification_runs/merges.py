@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
 import structlog
@@ -25,7 +25,12 @@ from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, Verifi
 from embry0.storage.repo_renames import repo_slug_variants
 from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, RUN_ID, STOPPING
 from embry0.workflows.verification_runs.config import configuration_refusal
-from embry0.workflows.verification_runs.engine import VerificationRunEngine, new_request, request_of
+from embry0.workflows.verification_runs.engine import (
+    DEADLINE_SLACK,
+    VerificationRunEngine,
+    new_request,
+    request_of,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -124,10 +129,11 @@ class MergeRuns:
         branch: str,
         base_branch: str,
         pr_number: int | None,
-    ) -> str | None:
+    ) -> RunCheck | None:
         """Start a run of ``head_sha`` when it has none, or run an error again within ``error_retries``, in the
-        background; the run id, or None when nothing was started (the runs are off, the ask names no job, or the
-        head has a run that needs none)."""
+        background, under the job's own copy of the section; the started run's entry (pending, to the deadline the
+        engine gives it, so the ask waits for its verdict), or None when nothing was started (the runs are off, the
+        ask names no job, or the head has a run that needs none)."""
         if not job_id or not branch or len(head_sha) != 40:
             return None
         settings = await self._section(repo, job_id)
@@ -142,6 +148,19 @@ class MergeRuns:
             if row["status"] != "error" or int(row.get("attempt") or 1) > settings.error_retries:
                 return None
             attempt = int(row.get("attempt") or 1) + 1
+        return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+
+    def _start(
+        self,
+        repo: str,
+        head_sha: str,
+        job_id: str,
+        branch: str,
+        base_branch: str,
+        pr_number: int | None,
+        settings: VerificationRunsSettings,
+        attempt: int,
+    ) -> RunCheck:
         request = new_request(
             job_id=job_id,
             repo=repo,
@@ -156,7 +175,18 @@ class MergeRuns:
         # Round 0 on a head no job pushed: no fix round follows it (9.5).
         self._spawn(request, round=0, attempt=attempt)
         logger.info("verification_run_started_for_merge", repo=repo, head_sha=head_sha, job_id=job_id, attempt=attempt)
-        return request.run_id
+        deadline = (
+            self.engine.now()
+            + timedelta(minutes=settings.queue_timeout_minutes + settings.timeout_minutes)
+            + DEADLINE_SLACK
+        )
+        return RunCheck(
+            settings.status_context or DEFAULT_NAME,
+            "pending",
+            f"run {request.run_id} started for this commit",
+            request.run_id,
+            deadline,
+        )
 
     async def attach(self, *, repo: str, head_sha: str, job_id: str | None) -> str | None:
         """Wait in this process on the ask's head's active run of the ask's job when nothing here does: one a restart

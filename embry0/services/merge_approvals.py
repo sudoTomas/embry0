@@ -503,8 +503,9 @@ class MergeApprovalService:
 
     async def _run_check(self, row: dict[str, Any], *, pr: dict[str, Any] | None, start: bool) -> RunCheck | None:
         """The ask's head's verification run entry, or None when the repository's runs are off. With ``start`` (the
-        sweep), a head with no run gets one, attributed to the ask's job (9.5). Never raises: a run that cannot be
-        read is a pending entry, so it never reads as passed."""
+        sweep), a head with no run gets one, and a run with no verdict is run again within its retries, attributed to
+        the ask's job (9.5): the entry is then the started run's, pending to its deadline, so the ask waits for it.
+        Never raises: a run that cannot be read is a pending entry, so it never reads as passed."""
         if self._verification_runs is None:
             return None
         try:
@@ -521,8 +522,8 @@ class MergeApprovalService:
                     base_branch=str(ask.get("base_ref") or ((pr or {}).get("base") or {}).get("ref") or ""),
                     pr_number=int(row["pr_number"]),
                 )
-                if started:
-                    run = RunCheck(run.name, "pending", f"run {started} started for this commit", started)
+                if started is not None:
+                    run = started  # the started run's entry, pending to its deadline: the ask waits for it
             return run
         except Exception:
             logger.warning("merge_approval_verification_run_unreadable", approval_id=row.get("id"), exc_info=True)
