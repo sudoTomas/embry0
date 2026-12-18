@@ -426,6 +426,76 @@ class _ReadButStartRaises:
         raise RuntimeError("the database blinked")
 
 
+async def _active_run(engine: VerificationRunEngine, backend: FakeBackend, job_id: str) -> str:
+    """A run of the ask's head for ``job_id``, dispatched, with nobody in this process waiting on it (a restart)."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+    from embry0.workflows.verification_runs.engine import _kept_request, new_request
+
+    request = new_request(
+        job_id=job_id,
+        repo=REPO,
+        forge="github",
+        branch="embry0/fix-rounding",
+        base_branch="main",
+        head_sha=HEAD,
+        pr_number=42,
+        settings=VERIFICATION_RUNS.validate(SECTION),
+    )
+    now = datetime.now(UTC)
+    await engine._insert(request, round=0, attempt=1, queued_at=now, deadline=now + timedelta(hours=2))
+    await engine.repo.note(request.run_id, {"request": _kept_request(request)})
+    handle = await backend.start(request)
+    await engine.repo.dispatched(request.run_id, external_id=handle.external_id, external_url=handle.external_url)
+    return request.run_id
+
+
+@pg
+@pytest.mark.parametrize("posted", [False, True])
+async def test_the_sweep_waits_on_the_ask_s_run_once(db_with_migrations: DatabasePool, posted: bool) -> None:
+    """A run of the ask's head for the ask's job with nobody waiting on it: the sweep waits on it, a posted ask's
+    sweep too, and only once however many passes see it."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 30), Exited(0))
+    engine = _live_engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    if posted:
+        # Posted, and last looked at more than the sweep's ten minutes ago.
+        await db.execute(
+            "UPDATE merge_approvals SET posted_at = NOW(), updated_at = NOW() - interval '11 minutes' WHERE id = $1",
+            ask["id"],
+        )
+    await _active_run(engine, backend, "job-1")
+    await svc.sweep_once()
+    await svc.sweep_once()
+    waiting = len(runs._tasks)
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    assert (waiting, await _run_status(db)) == (1, "passed"), f"{waiting} waiters; the run is {await _run_status(db)}"
+
+
+@pg
+async def test_the_sweep_never_waits_on_another_job_s_run(db_with_migrations: DatabasePool) -> None:
+    """A run of the ask's head that another job started is that job's to wait on: the sweep leaves it alone."""
+    db = db_with_migrations
+    await _job(db)
+    await db.execute(
+        "INSERT INTO jobs (job_id, repo, task, status) VALUES ('job-2', $1, 'fix', 'running') ON CONFLICT DO NOTHING",
+        REPO,
+    )
+    backend = FakeBackend()
+    engine = _live_engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    await _active_run(engine, backend, "job-2")
+    await svc.sweep_once()
+    assert runs._tasks == set(), "the sweep waits on another job's run"
+
+
 @pg
 async def test_an_active_run_is_waited_for_and_never_asked_to_start_again(db_with_migrations: DatabasePool) -> None:
     """An active run of the head is waited for to its deadline; the sweep never asks to start one over it, so a
