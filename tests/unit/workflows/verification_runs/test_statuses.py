@@ -52,6 +52,28 @@ class Poster:
         return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
 
 
+async def _until(condition: Any, what: str, seconds: float = 10) -> None:
+    """Wait for ``condition`` (an async callable) to hold, failing the test with ``what`` after ``seconds``: a wait
+    that never ends would hang the run under the very regression it guards."""
+
+    async def poll() -> None:
+        while not await condition():
+            await asyncio.sleep(0.005)
+
+    try:
+        await asyncio.wait_for(poll(), seconds)
+    except TimeoutError:
+        pytest.fail(f"timed out waiting for {what}")
+
+
+async def _status_of(engine: Any, run_id: str, status: str) -> bool:
+    return ((await engine.repo.get(run_id)) or {}).get("status") == status
+
+
+async def _posted_on(poster: Poster, sha: str) -> bool:
+    return any(p["sha"] == sha for p in poster.posts)
+
+
 def _with_poster(db: DatabasePool, backend: FakeBackend, poster: Poster) -> Any:
     engine, clock, counted = _engine(db, backend)
     engine.statuses = poster
@@ -190,8 +212,8 @@ async def test_a_post_made_at_once_with_the_run_s_end_never_lands_after_it(db_wi
     a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
     await asyncio.wait_for(holding.wait(), 10)
     await asyncio.wait_for(engine.run(b, round=0, attempt=1), 10)
-    while ((await engine.repo.get(a.run_id)) or {}).get("status") != "superseded":
-        await asyncio.sleep(0.005)  # A's stop has recorded its end, and its post waits for A's pending one
+    # A's stop has recorded its end, and its post waits for A's pending one.
+    await _until(lambda: _status_of(engine, a.run_id, "superseded"), "A's stop to record its end")
     released.set()
     await asyncio.wait_for(a_task, 10)
     await asyncio.wait_for(engine.settle(), 10)
@@ -246,8 +268,7 @@ async def test_a_refused_start_posts_its_end_and_leaves_the_run_it_gave_back_pen
     backend.start = start  # type: ignore[method-assign]
     a_task = asyncio.create_task(engine.run(a, round=0, attempt=1))
     await _live(engine, a)
-    while not [p for p in poster.posts if p["sha"] == HEAD]:
-        await asyncio.sleep(0.005)
+    await _until(lambda: _posted_on(poster, HEAD), "A's pending post")
     verdict = await asyncio.wait_for(engine.run(b, round=0, attempt=1), 10)
     await asyncio.wait_for(engine.settle(), 10)
     a_waiting = not a_task.done()
@@ -336,8 +357,7 @@ async def test_an_older_run_s_late_end_never_shows_over_the_head_s_newest_run(db
 
     backend.poll, backend.find, backend.cancel = poll, find, cancel  # type: ignore[method-assign]
     task = asyncio.create_task(engine.run(first, round=0, attempt=1))
-    while not poster.posts:
-        await asyncio.sleep(0.005)
+    await _until(lambda: _posted_on(poster, HEAD), "attempt 1's pending post")
     clock.at = START + timedelta(minutes=31)  # past its queue time, every poll having raised
     v1 = await asyncio.wait_for(task, 20)
     v2 = await asyncio.wait_for(engine.run(_request(status_context="ci/gate"), round=0, attempt=2), 20)
