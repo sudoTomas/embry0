@@ -986,7 +986,11 @@ async def _init_app_state(
                 credential_resolver=app.state.credential_resolver,
             )
         )
-        dashboard = str(getattr(app.state.config, "dashboard_public_url", "") or "").strip().rstrip("/")
+        from embry0.services.linear_sync import public_dashboard_url
+
+        # A commit status, and the pull request's block, are read on the forge, perhaps in public: the dashboard's
+        # address only when a reader could open it, never a loopback one (which is the default), else no link.
+        dashboard = public_dashboard_url(str(getattr(app.state.config, "dashboard_public_url", "") or ""))
         engine.job_page = (
             (lambda job_id: f"{dashboard}/jobs/{quote(job_id, safe='')}") if dashboard else (lambda _job_id: "")
         )
