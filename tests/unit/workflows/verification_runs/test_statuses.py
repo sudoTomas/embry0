@@ -477,6 +477,27 @@ async def test_an_older_run_of_a_head_owes_no_post(db_with_migrations: DatabaseP
     assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
 
 
+@pg
+async def test_an_owed_post_whose_try_cannot_be_counted_is_not_made(db_with_migrations: DatabasePool) -> None:
+    """The tries are counted on the row before each post: when that record cannot be written, the post is not made,
+    so a forge that keeps failing is never posted to more than the tries allow, whatever the database does."""
+    poster = _Failing(times=None)
+    engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+    note = engine.repo.note
+
+    async def unwritable(run_id: str, values: Any) -> Any:
+        if "status_post" in dict(values):
+            raise RuntimeError("the report cannot be written")
+        return await note(run_id, values)
+
+    engine.repo.note = unwritable  # type: ignore[method-assign]
+    for _ in range(30 * 6):  # thirty hours of reconciles, every ten minutes
+        clock.at += timedelta(minutes=10)
+        await engine.reconcile()
+    ends = [p for p in poster.posts if p["state"] == "success"]
+    assert len(ends) == 1, f"{len(ends)} posts of one end while its tries could not be counted"
+
+
 @pytest.mark.parametrize(
     ("status", "state"),
     [
