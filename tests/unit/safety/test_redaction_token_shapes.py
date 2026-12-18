@@ -558,3 +558,31 @@ def test_a_list_after_a_quoted_name_keeps_the_brackets_that_close_around_it(text
     assert redact_secrets(text) == redacted
 
 
+def test_redact_secrets_takes_known_values_longest_first_in_any_order_given() -> None:
+    assert redact_secrets("x abcdefgh12345678 y", ["abcdefgh", "abcdefgh12345678"]) == f"x {REDACTED} y"
+
+
+def test_overlapping_known_values_of_one_length_go_in_one_order_under_any_hash_seed() -> None:
+    """Two known values of one length that overlap: which goes first decides what stays, so the order is the values'
+    own, not a set's, which changes with PYTHONHASHSEED."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "from embry0.safety.redaction import redact_secrets\n"
+        "from embry0.workflows.verification.scrub import scrub_output\n"
+        "known = ['abcdefgh12', 'cdefgh12XY']\n"
+        "print(redact_secrets('x abcdefgh12XY y', known), scrub_output('x abcdefgh12XY y', known), sep='|')\n"
+    )
+    outputs = {
+        subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        for seed in range(8)
+    }
+    assert outputs == {f"x {REDACTED}XY y|x {REDACTED}XY y"}

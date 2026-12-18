@@ -367,12 +367,15 @@ def job_secret_values(env_vars: Iterable[Mapping[str, Any]] | Mapping[str, Any] 
 
 def redact_secrets(text: str, known_values: Iterable[str] = ()) -> str:
     """``text`` with secrets replaced by ``***REDACTED***``. Exact known
-    values go first (a pattern could otherwise leave half of one behind)."""
+    values go first (a pattern could otherwise leave half of one behind),
+    the longest first, so a value never survives as the tail of a shorter
+    one's redaction, and two of one length in their own order, so the result
+    never depends on a set's."""
     if not text:
         return text
-    for value in known_values:
-        if value and len(value) >= _MIN_KNOWN_VALUE_LEN:
-            text = text.replace(value, REDACTED)
+    values = sorted({v for v in known_values if v and len(v) >= _MIN_KNOWN_VALUE_LEN}, key=_scrub_order)
+    for value in values:
+        text = text.replace(value, REDACTED)
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text

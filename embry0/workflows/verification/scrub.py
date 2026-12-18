@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from embry0.safety.redaction import PRIVATE_KEY_BLOCK, redact_token_shapes
+from embry0.safety.redaction import PRIVATE_KEY_BLOCK, _scrub_order, redact_token_shapes
 from embry0.safety.redaction import REDACTED as REDACTED  # the one placeholder; render.py reads it from here
 
 # A name means "this value is a credential" when its LAST underscore-delimited
@@ -95,6 +95,8 @@ _ASSIGNMENT_RE = re.compile(
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""
 )
 _PREFIX_RE = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+#: The line breaks str.splitlines() splits at (group 1), or a run of anything else: a known value's lines.
+_LINE_BREAK = re.compile(r"(\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])|[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 #: The most passes of the assignment rule over one line (see _redact_assignments).
 _ASSIGNMENT_PASSES = 8
 # Credential shapes that are secret wherever they appear, named or not, come from the one set of token rules
@@ -157,15 +159,18 @@ def scrub_output(text: str, known_values: Iterable[str] = ()) -> str:
     ``known_values`` are secrets known by value — the credential registry's
     plaintexts (spec 2026-09-29 §5), which have no recognisable shape. They
     are replaced verbatim, longest first so a value never survives as the
-    tail of a shorter one's redaction.
+    tail of a shorter one's redaction, over the whole text, so a value that
+    spans lines goes too, with a marker for each of its lines.
     """
     if not text:
         return text
-    values = sorted({v for v in known_values if v}, key=len, reverse=True)
+    values = sorted({v for v in known_values if v}, key=_scrub_order)
+    # The known values go over the whole text, since one may span lines. Each line of a value becomes a marker, so the
+    # output keeps its lines.
+    for value in values:
+        text = text.replace(value, _LINE_BREAK.sub(lambda m: m.group(1) or REDACTED, value))
     lines = []
     for line in _redact_private_keys(text).splitlines():
-        for value in values:
-            line = line.replace(value, REDACTED)
         scrubbed = _redact_assignments(line)
         scrubbed = redact_token_shapes(_BEARER_RE.sub(REDACTED, scrubbed))
         lines.append(scrubbed)

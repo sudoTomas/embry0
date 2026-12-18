@@ -587,3 +587,20 @@ def test_the_check_for_an_assignment_in_a_value_stays_linear(name: str) -> None:
     assert measured < SCRUB_COST, f"scrubbing cost {measured:.0f} passes of re over {name!r}, at most {SCRUB_COST:.0f}"
 
 
+#: A known value across two lines, and one holding a control sequence across two lines.
+_ACROSS = "Hq7" + "zT2vK9m\nW4xQ" + _VALUE
+_ACROSS_WITH_A_CODE = "pass" + ESC + "[0mword=Hq7" + "zT2vK9m\nW4xQ"
+
+
+@pytest.mark.parametrize(
+    ("text", "known", "scrubbed"),
+    [
+        (f"x {_ACROSS} y", _ACROSS, f"x {REDACTED}\n{REDACTED} y"),
+        (f"x {_ACROSS_WITH_A_CODE} y", _ACROSS_WITH_A_CODE, f"x {REDACTED}\n{REDACTED} y"),
+        ("a\nb", "\n", "a\nb"),  # a value of line breaks alone leaves the lines as they were
+    ],
+)
+def test_a_known_value_across_lines_goes_and_the_lines_stay(text: str, known: str, scrubbed: str) -> None:
+    out = scrub_output(text, [known])
+    assert out == scrubbed
+    assert scrub_output(out, [known]) == out
