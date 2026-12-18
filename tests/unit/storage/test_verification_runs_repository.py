@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import random
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -367,3 +368,38 @@ async def test_the_latest_status_post_read_is_the_latest_answer_about_the_creden
     taken = {"state": "success", "ok": True, "refused": False, "http_status": 201, "at": "2026-12-18T12:00:00+00:00"}
     await repo.note(newer, {"status_post": taken})
     assert (await repo.latest_status_post(["acme/backend"]) or {}).get("http_status") == 201
+
+
+async def test_the_owed_status_posts_are_those_of_each_head_s_newest_run(db_with_migrations: DatabasePool) -> None:
+    """An ended run under a status context whose end the forge has not taken owes a post, if it is its head's newest
+    run and ended since ``since``: an older run of its head owes nothing (the head shows the newer run's state), and
+    neither does a run with no status context, one posted already, or one that ended too long ago."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    kept = {"repo": "acme/backend", "forge": "github", "settings": {"status_context": "ci/gate"}}
+
+    async def ended(branch: str, *, context: bool = True, posted: str | None = None, at: datetime = NOW) -> str:
+        run_id = await _run(db, branch=branch)
+        head = hashlib.sha1(branch.encode()).hexdigest()  # a head of its own
+        await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", run_id, head)
+        await repo.note(run_id, {"request": kept if context else {**kept, "settings": {}}})
+        assert await repo.finish(run_id, status="passed", exit_code=0, finished_at=at)
+        if posted:
+            await repo.status_posted(run_id, posted)
+        return run_id
+
+    owes = await ended("owes")
+    await ended("posted", posted="success")
+    await ended("no-context", context=False)
+    await ended("too-old", at=NOW - timedelta(days=2))
+    older = await ended("feature-head")  # an older run of a head...
+    await _run(db, branch="feature-head-again")  # ...and a newer one of the same head
+    await db.execute(
+        "UPDATE verification_runs SET head_sha = (SELECT head_sha FROM verification_runs WHERE id = $1) "
+        "WHERE branch = 'feature-head-again'",
+        older,
+    )
+    owed = getattr(repo, "owed_status_posts", None)
+    assert owed is not None, "the runs' table says of no run that its end's post is owed"
+    found = [r["id"] for r in await owed(["passed"], since=NOW - timedelta(days=1))]
+    assert found == [owes], f"owed: {found}, older run {older}"

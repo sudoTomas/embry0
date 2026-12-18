@@ -385,6 +385,78 @@ async def test_the_posts_of_a_head_s_runs_land_in_the_order_they_were_made(db_wi
     assert states == ["pending", "failure", "pending", "success"], f"the head's posts landed out of order: {states}"
 
 
+@dataclass
+class _Failing(Poster):
+    """Takes ``pending``; answers ``code`` to every end, ``times`` times (always, for None), then takes it."""
+
+    code: int = 502
+    times: int | None = 1
+
+    async def post(self, **kwargs: Any) -> StatusPost:
+        self.posts.append(kwargs)
+        ends = [p for p in self.posts if p["state"] != "pending"]
+        if kwargs["state"] != "pending" and (self.times is None or len(ends) <= self.times):
+            return StatusPost(kwargs["state"], ok=False, http_status=self.code, detail=f"HTTP {self.code}")
+        return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
+
+
+async def _passed_with_its_end_owed(db: DatabasePool, poster: Poster) -> tuple[Any, Any, Any]:
+    await _job(db)
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db, backend, poster)
+    backend.script(Running(), Exited(0))
+    request = _request(status_context="ci/gate")
+    verdict = await asyncio.wait_for(engine.run(request, round=0, attempt=1), 10)
+    assert verdict.status == "passed", verdict
+    return engine, clock, request
+
+
+@pg
+async def test_an_end_whose_post_failed_is_posted_again_by_the_reconcile(db_with_migrations: DatabasePool) -> None:
+    """The run passes and the forge answers 502 to its end's post: the head would show pending for good. The
+    reconcile's pass posts it again once the backoff since that try has passed, and then owes nothing more."""
+    poster = _Failing()
+    engine, clock, request = await _passed_with_its_end_owed(db_with_migrations, poster)
+    (row,) = await _rows(db_with_migrations)
+    assert row["status_posted"] == "pending", row["status_posted"]
+    clock.at += timedelta(minutes=5)
+    await engine.reconcile()
+    assert [p["state"] for p in poster.posts] == ["pending", "success"], "posted again before its backoff"
+    clock.at += timedelta(minutes=6)
+    await engine.reconcile()
+    await engine.reconcile()
+    (row,) = await _rows(db_with_migrations)
+    assert [p["state"] for p in poster.posts] == ["pending", "success", "success"], poster.posts
+    assert row["status_posted"] == "success", row["status_posted"]
+
+
+@pg
+@pytest.mark.parametrize(("code", "tries"), [(502, 6), (403, 1)])
+async def test_an_owed_post_backs_off_and_gives_up(db_with_migrations: DatabasePool, code: int, tries: int) -> None:
+    """A post that keeps failing is tried again on a backoff that doubles, at most six tries in all; one the forge
+    refused (the credential may not post) is not made again: the readiness check says why."""
+    poster = _Failing(code=code, times=None)
+    engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+    for _ in range(40):
+        clock.at += timedelta(hours=1)
+        await engine.reconcile()
+    ends = [p for p in poster.posts if p["state"] == "success"]
+    assert len(ends) == tries, f"HTTP {code}: {len(ends)} tries"
+
+
+@pg
+async def test_an_older_run_of_a_head_owes_no_post(db_with_migrations: DatabasePool) -> None:
+    """An older run's end whose post failed owes nothing once a newer run of its head exists: the head shows the
+    newer run's state."""
+    poster = _Failing()
+    engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+    newer = _request(status_context="ci/gate")
+    await engine._insert(newer, round=0, attempt=2, queued_at=START, deadline=START + timedelta(hours=2))
+    clock.at += timedelta(hours=1)
+    await engine.reconcile()
+    assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
+
+
 @pytest.mark.parametrize(
     ("status", "state"),
     [

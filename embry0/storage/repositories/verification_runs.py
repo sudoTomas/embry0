@@ -364,6 +364,29 @@ class VerificationRunsRepository:
         )
         return dict(row) if row else None
 
+    async def owed_status_posts(
+        self, ended: Collection[str], *, since: datetime, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Runs whose end the forge has not taken yet (``status_posted`` still ``pending``, or none) under a status
+        context, that ended at ``since`` or later and are their head's newest run: the posts a failed try left owed
+        (section 11). An older run of a head owes nothing, its head showing a newer run's state."""
+        rows = await self._db.fetch(
+            f"""
+            SELECT {_COLUMNS} FROM verification_runs v
+            WHERE v.status = ANY($1::text[]) AND v.finished_at >= $2
+              AND (v.status_posted IS NULL OR v.status_posted = 'pending')
+              AND coalesce(v.report -> 'request' -> 'settings' ->> 'status_context', '') <> ''
+              AND NOT EXISTS (
+                SELECT 1 FROM verification_runs n WHERE n.repo = v.repo AND n.head_sha = v.head_sha AND n.id > v.id
+              )
+            ORDER BY v.finished_at, v.id LIMIT $3
+            """,
+            sorted({str(s) for s in ended}),
+            since,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
     async def latest_status_post(self, repos: Collection[str]) -> dict[str, Any] | None:
         """The newest record of a commit status post on any run of ``repos`` (``report.status_post``) that the forge
         took or refused, or None when it took or refused none: what the readiness check says of the forge

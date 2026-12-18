@@ -82,6 +82,12 @@ logger = structlog.get_logger(__name__)
 
 #: What the deadline adds past the command's own time and the queue's (spec 7.6).
 DEADLINE_SLACK: Final = timedelta(minutes=10)
+#: How long after its end a run's owed commit status is still posted again, and how often (section 11): the reconcile
+#: tries a run whose post failed once its backoff has passed, doubling per try up to the most, then gives up.
+OWED_POST_WINDOW: Final = timedelta(hours=24)
+OWED_POST_BACKOFF: Final = timedelta(minutes=10)
+OWED_POST_BACKOFF_MAX: Final = timedelta(hours=4)
+OWED_POST_TRIES: Final = 6
 #: Most failing test names a run keeps.
 MAX_FAILING_TESTS: Final = 50
 #: An out file's excerpt: its last lines, and at most this many bytes of them.
@@ -935,7 +941,38 @@ class VerificationRunEngine:
                 taken += 1
         if taken:
             logger.info("verification_runs_reconciled", runs=taken)
+        reposted = await self._post_owed()
+        if reposted:
+            logger.info("verification_status_posts_retried", runs=reposted)
         return taken
+
+    async def _post_owed(self) -> int:
+        """Post again the ends a failed try left owed (section 11): a head's newest run that ended within
+        :data:`OWED_POST_WINDOW` whose end the forge has not taken. Each run waits :data:`OWED_POST_BACKOFF`, doubled
+        per try and at most :data:`OWED_POST_BACKOFF_MAX`, since its last try, and gives up after
+        :data:`OWED_POST_TRIES`; a post the forge refused is not made again (the readiness check says why). The
+        count of posts made."""
+        if self.statuses is None:
+            return 0
+        now = self.now()
+        made = 0
+        for row in await self.repo.owed_status_posts(ENDED_STATUSES, since=now - OWED_POST_WINDOW):
+            kept = request_of(row)
+            report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+            last = (report or {}).get("status_post")
+            if kept is None:
+                continue
+            if isinstance(last, Mapping) and last.get("state") == state_of(str(row["status"])):
+                tries = int(last.get("tries") or 1)
+                if last.get("refused") or tries >= OWED_POST_TRIES:
+                    continue
+                at = _parsed(last.get("at"))
+                wait = min(OWED_POST_BACKOFF * 2 ** (tries - 1), OWED_POST_BACKOFF_MAX)
+                if at is not None and now - at < wait:
+                    continue
+            await self._post_status(kept, str(row["id"]))
+            made += 1
+        return made
 
     async def settle(self) -> None:
         """Wait for every background stop to end, for a test. A shutdown does not wait for them (a stop may last
@@ -1025,7 +1062,15 @@ class VerificationRunEngine:
                 )
                 if posted.ok:
                     await self.repo.status_posted(run_id, state)
-                await self.repo.note(run_id, {"status_post": posted.as_record(context=context, at=self.now())})
+                report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+                previous = (report or {}).get("status_post")
+                tries = (
+                    int(previous.get("tries") or 1) + 1
+                    if isinstance(previous, Mapping) and previous.get("state") == state
+                    else 1
+                )
+                record = {**posted.as_record(context=context, at=self.now()), "tries": tries}
+                await self.repo.note(run_id, {"status_post": record})
             if self.metrics is not None:
                 self.metrics.verification_status_posted(
                     forge=request.forge, result="posted" if posted.ok else ("refused" if posted.refused else "failed")
@@ -1123,6 +1168,14 @@ def _status_words(row: Mapping[str, Any], state: StatusState) -> str:
     if status == "cancelled":
         return "the verification run was cancelled"
     return f"the verification run gave no verdict ({row.get('reason') or 'error'})"
+
+
+def _parsed(value: Any) -> datetime | None:
+    """A recorded ISO time, or None when it is missing or unreadable."""
+    try:
+        return datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
 
 
 def _with_id(request: RunRequest, run_id: str) -> RunRequest:
