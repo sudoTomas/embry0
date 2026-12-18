@@ -852,12 +852,22 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
   - anything else fails.
 
   A commit status with the same context is skipped: the row is the source.
-- **A head with no run** (a person pushed after the job ended): the sweep starts a run for it, attributed to the job, with no fix rounds. A run of it that ended with no verdict is started again by the sweep up to `error_retries`. The section is the job's own copy (D13), the one its newest run kept on its row, else the repository's as it reads now; an ask with no job has no run to start, and its entry stays pending.
-- **The CI wait** for an ask whose run is active extends to the run's deadline, instead of `MERGE_APPROVAL_CI_WAIT_MINUTES` alone.
+- **A head with no run** (a person pushed after the job ended): the sweep starts a run for it, attributed to the job, with no fix rounds. A run of it that ended with no verdict is started again by the sweep up to `error_retries`; a failed run is a verdict and is not. The section is the job's own copy (D13), the one its newest run kept on its row, else the repository's as it reads now; an ask with no job has no run to start, and its entry stays pending. A decide only reads the run: it never starts one.
+- **The ask's run is the ask's.** An ask is for a completed job, so its run is a run of an ended job, which the engine's reconcile stops. The reconcile leaves it alone while an open ask of that job names its head, and stops it once the ask is gone. After a restart nothing waits on it, so the sweep waits on the ask's head's active run of the ask's job when nothing in the process does, on a posted ask too.
+- **The CI wait** for an ask whose run is active extends to the run's deadline, instead of `MERGE_APPROVAL_CI_WAIT_MINUTES` alone. A run the sweep starts is active from the pass that starts it: its entry carries the deadline the engine gives it, so the ask waits for it. A start that fails leaves the entry as read (an active run keeps its deadline, a failed one stays failed); a run that cannot be read is a pending entry, never dropped from the picture.
 - **A run being stopped** (`stopping`) is pending, to its deadline: it has no verdict yet, and a refused newer start may give it back.
 - **Approving.** `decide` refuses an approve while the entry has not passed, as for a red check. The ask stays `pending`.
 - **The recommendation** names the run.
 - **Its name** is the section's `status_context`, or "verification run" without one; the entry carries the run's id and its page, kept on the ask (`ask.verification_run`).
+- **Running it again.** `POST /merge-approvals/{id}/verification-run`, for whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to), runs the ask's head again: whatever its last run ended in, under the repository's section as it reads now. It is refused while the head's run is active, for a decided ask, and once the pull request's head moved. The run goes back through the gate: the sweep waits for it, and an approve needs it passed. Each writes a `merge.verification_run_again` audit row.
+- **How an ask a run blocks gets out**, each way the gate fails closed:
+  - the head's run gave no verdict and its retries are spent: run it again;
+  - the job's own copy of the section is refused (`verify_repository_refused`): fix the repository's section, then run it again, which reads the repository's;
+  - the head's run failed: a new push (a new ask), or run it again for a fail worth trying twice;
+  - an ask with no job (only rows from before asks named one): turn the repository's section off, or merge outside embry0;
+  - the run is still active, or being stopped: its verdict comes by its deadline.
+
+  Nothing in embry0 approves without a passed run.
 
 ### 9.6 Question cards
 
@@ -922,8 +932,10 @@ For a red run, the block also gives the failing test names.
 - `pending` at dispatch or start;
 - `success`, `failure` or `error` at the end, with `target_url` set to the GitHub run or the job page. `failed` and `timed_out` post `failure`; `error`, `superseded` and `cancelled` post `error`. On GitLab, whose commit statuses have no `error` or `failure`, both post `failed`.
 - Every end embry0 records posts, a run's that ran nothing included: a start its backend refused, one that never reached its backend (embry0's own failure, a cancel), and a run recorded with no verdict. A run given back to its branch keeps its `pending`.
-- A post reads the run's row under a lock of the run's own and posts the state the row records then. Posts made at once (a dispatch's `pending` and a stop's end) land in order, so the last one the forge holds is the row's latest, never a `pending` landed after an end.
-- Each state is posted once: `status_posted` holds the last one the forge took, so a waiter that re-attaches posts only what it still owes, an end a restart came before included. The latest attempt, taken or refused, is `report.status_post`, which the readiness check reads. A post that cannot be recorded never fails the run.
+- Only a head's newest run posts: an older run's end (a stop that gave up late, a retry's first try) is kept on its row and never shown over a newer run's state. A post reads its run's row under a lock of the head's (repository, head and context) and posts the state the row records then, so the posts of all the head's runs made at once land in order, and the last one the forge holds is the newest run's latest.
+- Each state is posted once: `status_posted` holds the last one the forge took, so a waiter that re-attaches posts only what it still owes, an end a restart came before included. The latest attempt, taken or refused, is `report.status_post`. A post that cannot be recorded never fails the run.
+- An end whose post failed (a 5xx, a timeout, a rate limit) is posted again by the reconcile, for a head's newest run that ended within a day: ten minutes after its last try, doubled per try up to four hours, at most six tries. A post the forge refused is not made again.
+- A refused post is a 401, 403 or 404 without a rate-limit signal; GitHub's rate-limited 403 is a failed post, made again. GitLab's answer to a state posted again has not been checked against a live GitLab.
 - Only the pull request embry0 opens carries the "Verification run" block. A pull request the job had before (a follow-up's) keeps its body, and shows the run through the commit status on its head.
 
 **API:**

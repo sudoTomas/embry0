@@ -91,9 +91,10 @@ describes what embry0 does rather than listing changes.
   no report from the developer; metrics and alerts, a run that never answers
   included. Outside the job: the run's commit status under the section's
   `status_context`, merge approvals that wait for the run and refuse an
-  approve until it passed, a "Verification run" block in the pull request
-  embry0 opens, and the readiness check of the latest status post. No
-  backend runs one yet: until `github_workflow` lands, a
+  approve until it passed (with a way for a person to run it again), a
+  "Verification run" block in the pull request embry0 opens, and the
+  readiness check of the latest status post. No backend runs one yet:
+  until `github_workflow` lands, a
   repository given a command and a `workflow_repository` has every run end
   without a verdict (`backend_down`), so leave the command empty
   ([the design](docs/superpowers/specs/2026-12-10-verification-runs-design.md)).
