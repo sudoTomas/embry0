@@ -793,6 +793,77 @@ async def _runs(db: DatabasePool) -> list[dict[str, Any]]:
 
 
 @pg
+async def test_two_run_agains_at_once_start_one_run(db_with_migrations: DatabasePool) -> None:
+    """Two people press it at once (or one presses twice) and both read the head before either one's run is
+    written: one run starts, the other is refused while it goes, and the head passes on it. Two would supersede each
+    other, and the newer-id one, superseded, would hold the gate red over the one that passed."""
+    from embry0.services.merge_approvals import DecisionRefused
+
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 3), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _row(db, "failed", deadline=datetime.now(UTC), exit_code=1)
+    read = engine.repo.latest_for_head
+    both_read = asyncio.Barrier(2)
+
+    async def latest_for_head(*a: Any, **kw: Any) -> Any:
+        row = await read(*a, **kw)
+        if not backend.started:  # hold each read until the other has read too, or half a second has passed
+            try:
+                await asyncio.wait_for(both_read.wait(), 0.5)
+            except TimeoutError:
+                pass
+        return row
+
+    engine.repo.latest_for_head = latest_for_head  # type: ignore[method-assign]
+    answers = await asyncio.gather(_run_again(svc, ask["id"]), _run_again(svc, ask["id"]), return_exceptions=True)
+    engine.repo.latest_for_head = read  # type: ignore[method-assign]
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    await engine.settle()
+    refused = [a.status_code for a in answers if isinstance(a, DecisionRefused)]
+    decided = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert (len(backend.started), refused) == (1, [409]), (answers, await _runs(db))
+    assert decided["outcome"] == "would_merge", (decided, await _runs(db))
+
+
+@pg
+async def test_the_sweep_waits_for_a_run_again_whose_row_is_not_written(db_with_migrations: DatabasePool) -> None:
+    """A person's run again and the sweep's retry of an error at once: the run again's run is not written yet when
+    the sweep reads the head, whose newest row is still the error. The sweep waits for the run again's run, to its
+    deadline, and starts no second one."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store({**SECTION, "error_retries": 1}))
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    insert, written = engine._insert, asyncio.Event()
+
+    async def held(*a: Any, **kw: Any) -> Any:
+        await written.wait()
+        return await insert(*a, **kw)
+
+    engine._insert = held  # type: ignore[method-assign]
+    head = {"repo": REPO, "head_sha": HEAD, "job_id": "job-1", "branch": "embry0/fix-rounding", "base_branch": "main"}
+    again = await runs.run_head_again(**head, pr_number=42)
+    retry = await runs.start_for_head(**head, pr_number=42)
+    written.set()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    entry = getattr(again, "entry", again)
+    assert len(backend.started) == 1, f"the sweep started a second run of the head: {await _runs(db)}"
+    assert retry is not None and (retry.run_id, retry.deadline) == (entry.run_id, entry.deadline), (
+        f"the sweep answered {retry}, not the run again's run {entry.run_id}"
+    )
+
+
+@pg
 async def test_a_stale_head_s_run_again_never_stops_the_live_head_s_run(db_with_migrations: DatabasePool) -> None:
     """The pull request moved to a new head whose run is active on the branch, and GitHub cannot be read: a run again
     of the old ask is refused, so it never starts on the old head, whose start would supersede the live head's run

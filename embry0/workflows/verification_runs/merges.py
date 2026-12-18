@@ -14,7 +14,8 @@ newest run kept, else the repository's as it reads now.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal
@@ -82,6 +83,10 @@ def _words(row: Mapping[str, Any]) -> str:
     return f"run {row['id']} {status.replace('_', ' ')}"
 
 
+def _head(repo: str, head_sha: str) -> tuple[str, str]:
+    return repo.lower(), head_sha
+
+
 @dataclass
 class MergeRuns:
     """The verification runs as merge approvals see them, over the engine's table and the settings document."""
@@ -92,6 +97,24 @@ class MergeRuns:
     _tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     #: The runs this process waits on for the merge approvals: started here, or attached to after a restart.
     _waiting: set[str] = field(default_factory=set)
+    #: The run this process started for a head (repository, commit), until its waiter ends: a start whose row is not
+    #: written yet is active as much as a written one, so a second start of the head waits for it.
+    _started: dict[tuple[str, str], RunCheck] = field(default_factory=dict)
+    #: A head's start lock, held across the read that decides a start and the start: two at once start one run.
+    _start_locks: dict[tuple[str, str], tuple[asyncio.Lock, list[int]]] = field(default_factory=dict)
+
+    @asynccontextmanager
+    async def _start_lock(self, head: tuple[str, str]) -> AsyncIterator[None]:
+        """The head's start lock; dropped once nobody holds or waits for it."""
+        lock, users = self._start_locks.setdefault(head, (asyncio.Lock(), [0]))
+        users[0] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            users[0] -= 1
+            if not users[0]:
+                self._start_locks.pop(head, None)
 
     async def _section(self, repo: str, job_id: str | None) -> VerificationRunsSettings:
         """The job's copy of the section, from its newest run's row, else the repository's as it reads now."""
@@ -145,7 +168,8 @@ class MergeRuns:
         """Start a run of ``head_sha`` when it has none, or run an error again within ``error_retries``, in the
         background, under the job's own copy of the section; the started run's entry (pending, to the deadline the
         engine gives it, so the ask waits for its verdict), or None when nothing was started (the runs are off, the
-        ask names no job, or the head has a run that needs none)."""
+        ask names no job, or the head has a run that needs none). A run this process started for the head and still
+        waits on is that run's entry: nothing more starts."""
         if not job_id or not branch or len(head_sha) != 40:
             return None
         settings = await self._section(repo, job_id)
@@ -154,13 +178,18 @@ class MergeRuns:
         refusal = configuration_refusal(repo, "github", settings)
         if refusal is not None and refusal.reason == "not_configured":
             return None
-        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
-        attempt = 1
-        if row is not None:
-            if row["status"] != "error" or int(row.get("attempt") or 1) > settings.error_retries:
-                return None
-            attempt = int(row.get("attempt") or 1) + 1
-        return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+        head = _head(repo, head_sha)
+        async with self._start_lock(head):
+            started = self._started.get(head)
+            if started is not None:
+                return started
+            row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+            attempt = 1
+            if row is not None:
+                if row["status"] != "error" or int(row.get("attempt") or 1) > settings.error_retries:
+                    return None
+                attempt = int(row.get("attempt") or 1) + 1
+            return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
 
     async def run_head_again(
         self,
@@ -176,7 +205,7 @@ class MergeRuns:
         ended in, its retries spent or not, under the repository's section as it reads now, so a section an operator
         fixed since the job read its own copy (D13) takes effect. The run goes back through the gate like any: an
         approve needs it passed. Raises :class:`RunRefused` for an ask with no job or branch, a head whose run is
-        active, or a repository whose runs are off."""
+        active (a start of it in flight included), or a repository whose runs are off."""
         if not job_id or not branch or len(head_sha) != 40:
             raise RunRefused("the ask names no job or branch to run its head for")
         settings = await self._repository_section(repo)
@@ -185,11 +214,16 @@ class MergeRuns:
         refusal = configuration_refusal(repo, "github", settings)
         if refusal is not None and refusal.reason == "not_configured":
             raise RunRefused(refusal.detail)
-        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
-        if row is not None and (row["status"] in ACTIVE_STATUSES or row["status"] == STOPPING):
-            raise RunRefused(f"run {row['id']} of this commit is {row['status']}: wait for its verdict")
-        attempt = int(row.get("attempt") or 1) + 1 if row is not None else 1
-        return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+        head = _head(repo, head_sha)
+        async with self._start_lock(head):
+            started = self._started.get(head)
+            if started is not None:
+                raise RunRefused(f"run {started.run_id} of this commit is going: wait for its verdict")
+            row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+            if row is not None and (row["status"] in ACTIVE_STATUSES or row["status"] == STOPPING):
+                raise RunRefused(f"run {row['id']} of this commit is {row['status']}: wait for its verdict")
+            attempt = int(row.get("attempt") or 1) + 1 if row is not None else 1
+            return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
 
     def _start(
         self,
@@ -213,21 +247,30 @@ class MergeRuns:
             settings=settings,
         )
         assert RUN_ID.fullmatch(request.run_id)  # noqa: S101 - new_request makes one
-        # Round 0 on a head no job pushed: no fix round follows it (9.5).
-        self._spawn(request, round=0, attempt=attempt)
-        logger.info("verification_run_started_for_merge", repo=repo, head_sha=head_sha, job_id=job_id, attempt=attempt)
         deadline = (
             self.engine.now()
             + timedelta(minutes=settings.queue_timeout_minutes + settings.timeout_minutes)
             + DEADLINE_SLACK
         )
-        return RunCheck(
+        entry = RunCheck(
             settings.status_context or DEFAULT_NAME,
             "pending",
             f"run {request.run_id} started for this commit",
             request.run_id,
             deadline,
         )
+        # Round 0 on a head no job pushed: no fix round follows it (9.5).
+        task = self._spawn(request, round=0, attempt=attempt)
+        head = _head(repo, head_sha)
+        self._started[head] = entry
+
+        def ended(_finished: asyncio.Task[Any]) -> None:
+            if self._started.get(head) is entry:
+                del self._started[head]
+
+        task.add_done_callback(ended)
+        logger.info("verification_run_started_for_merge", repo=repo, head_sha=head_sha, job_id=job_id, attempt=attempt)
+        return entry
 
     async def attach(self, *, repo: str, head_sha: str, job_id: str | None) -> str | None:
         """Wait in this process on the ask's head's active run of the ask's job when nothing here does: one a restart
@@ -248,7 +291,7 @@ class MergeRuns:
         logger.info("verification_run_attached_for_merge", run_id=run_id, repo=repo, head_sha=head_sha)
         return run_id
 
-    def _spawn(self, request: Any, *, round: int, attempt: int) -> None:  # noqa: A002 - the column's name
+    def _spawn(self, request: Any, *, round: int, attempt: int) -> asyncio.Task[None]:  # noqa: A002 - a column
         task = asyncio.create_task(self._run(request, round, attempt))
         self._tasks.add(task)
         self._waiting.add(request.run_id)
@@ -258,6 +301,7 @@ class MergeRuns:
             self._waiting.discard(request.run_id)
 
         task.add_done_callback(done)
+        return task
 
     async def _run(self, request: Any, round: int, attempt: int) -> None:  # noqa: A002 - the column's name
         try:
