@@ -83,10 +83,10 @@ logger = structlog.get_logger(__name__)
 #: What the deadline adds past the command's own time and the queue's (spec 7.6).
 DEADLINE_SLACK: Final = timedelta(minutes=10)
 #: How long after its end a run's owed commit status is still posted again, and how often (section 11): the reconcile
-#: tries a run whose post failed once its backoff has passed, doubling per try up to the most, then gives up.
+#: tries a run whose post failed once its backoff has passed, doubling per try, and gives up after the last try. Six
+#: tries wait 10, 20, 40, 80 and 160 minutes between them: the last is made about 5 hours 10 minutes after the first.
 OWED_POST_WINDOW: Final = timedelta(hours=24)
 OWED_POST_BACKOFF: Final = timedelta(minutes=10)
-OWED_POST_BACKOFF_MAX: Final = timedelta(hours=4)
 OWED_POST_TRIES: Final = 6
 #: Most failing test names a run keeps.
 MAX_FAILING_TESTS: Final = 50
@@ -949,9 +949,8 @@ class VerificationRunEngine:
     async def _post_owed(self) -> int:
         """Post again the ends a failed try left owed (section 11): a head's newest run that ended within
         :data:`OWED_POST_WINDOW` whose end the forge has not taken. Each run waits :data:`OWED_POST_BACKOFF`, doubled
-        per try and at most :data:`OWED_POST_BACKOFF_MAX`, since its last try, and gives up after
-        :data:`OWED_POST_TRIES`; a post the forge refused is not made again (the readiness check says why). The
-        count of posts made."""
+        per try, since its last try, and gives up after :data:`OWED_POST_TRIES`; a post the forge refused is not made
+        again (the readiness check says why). The count of posts made."""
         if self.statuses is None:
             return 0
         now = self.now()
@@ -967,8 +966,7 @@ class VerificationRunEngine:
                 if last.get("refused") or tries >= OWED_POST_TRIES:
                     continue
                 at = _parsed(last.get("at"))
-                wait = min(OWED_POST_BACKOFF * 2 ** (tries - 1), OWED_POST_BACKOFF_MAX)
-                if at is not None and now - at < wait:
+                if at is not None and now - at < OWED_POST_BACKOFF * 2 ** (tries - 1):
                     continue
             await self._post_status(kept, str(row["id"]))
             made += 1
