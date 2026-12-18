@@ -212,8 +212,9 @@ async def decide_merge_approval(approval_id: str, body: DecideBody, request: Req
 async def run_merge_approval_verification_again(approval_id: str, request: Request) -> dict[str, Any]:
     """Run the ask's head's verification run again (spec 2026-12-10, 9.5): the way out of an ask a run blocks. For
     whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to). The run goes back
-    through the gate: an approve needs it passed. 409 when the ask is decided, its head moved, or its head cannot be
-    run now; another repository's ask answers 404 to a key that does not cover it."""
+    through the gate: an approve needs it passed. 409 when the ask is decided, its pull request is not open or its
+    head moved, or its head cannot be run now; 503 while GitHub cannot say the pull request's head; another
+    repository's ask answers 404 to a key that does not cover it."""
     service = _service(request)
     try:
         await ensure_admin(request)

@@ -541,9 +541,9 @@ class MergeApprovalService:
         blocks, whatever that run ended in (its retries spent, no verdict, a fail to try again) and under the
         repository's section as it reads now. It goes back through the gate: an approve needs it passed, and the
         sweep waits for it. ``hidden`` says whether the caller may not see the ask's repository (it then answers as
-        one that does not exist). Raises :class:`DecisionRefused`: 404 for an unknown ask, 409 for one that is
-        decided, whose pull request's head moved, or whose head cannot be run now (an active run, no job, the
-        repository's runs off)."""
+        one that does not exist). Raises :class:`DecisionRefused`: 404 for an unknown ask; 503 while GitHub cannot
+        say the pull request's head; 409 for an ask that is decided, whose pull request is not open or whose head
+        moved, or whose head cannot be run now (an active run, no job, the repository's runs off)."""
         row = await self._repo.get(approval_id)
         if row is None or (hidden is not None and await hidden(row)):
             raise DecisionRefused(404, f"no merge approval {approval_id!r}")
@@ -553,9 +553,14 @@ class MergeApprovalService:
         if runs is None or not hasattr(runs, "run_head_again"):
             raise DecisionRefused(409, "verification runs are off on this deployment")
         ask = row.get("ask") or {}
+        # Never run a head GitHub cannot vouch for: a run of a stale head stops the live head's on the same branch.
         pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
         head = str(((pr or {}).get("head") or {}).get("sha") or "")
-        if head and head != row["head_sha"]:
+        if pr is None or not head:
+            raise DecisionRefused(503, "GitHub could not be read for the pull request's head: try again")
+        if pr.get("merged") or pr.get("state") != "open":
+            raise DecisionRefused(409, "the pull request is no longer open")
+        if head != row["head_sha"]:
             raise DecisionRefused(409, "the pull request's head moved since the ask: a new ask follows it")
         from embry0.workflows.verification_runs.merges import RunRefused
 
@@ -564,8 +569,8 @@ class MergeApprovalService:
                 repo=row["repo"],
                 head_sha=row["head_sha"],
                 job_id=row.get("job_id"),
-                branch=str(ask.get("head_ref") or ((pr or {}).get("head") or {}).get("ref") or ""),
-                base_branch=str(ask.get("base_ref") or ((pr or {}).get("base") or {}).get("ref") or ""),
+                branch=str(ask.get("head_ref") or (pr.get("head") or {}).get("ref") or ""),
+                base_branch=str(ask.get("base_ref") or (pr.get("base") or {}).get("ref") or ""),
                 pr_number=int(row["pr_number"]),
             )
         except RunRefused as refused:

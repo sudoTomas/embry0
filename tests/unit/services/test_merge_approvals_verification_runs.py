@@ -610,11 +610,33 @@ async def test_a_person_s_run_again_reads_the_repository_s_section_as_it_reads_n
     assert approved["outcome"] == "would_merge", approved
 
 
+class _UnreadableGitHub(FakeGitHub):
+    """GitHub answers the pull request with an error: ``get_pull`` reads None on any answer but a 200."""
+
+    async def get_pull(self, repo: str, number: int) -> dict[str, Any] | None:
+        self.get_pull_calls += 1
+        return None
+
+
 @pg
-@pytest.mark.parametrize("why", ["active", "decided", "unknown", "hidden", "head_moved", "off"])
+@pytest.mark.parametrize(
+    "why",
+    [
+        "active",
+        "decided",
+        "unknown",
+        "hidden",
+        "unreadable",
+        "closed",
+        "merged",
+        "head_moved",
+        "off",
+    ],
+)
 async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: DatabasePool, why: str) -> None:
     """A run again is refused while the head's run is active (wait for it), for an ask that is decided, unknown or
-    of a repository the caller may not see (404), for one whose pull request's head moved, and with the runs off."""
+    of a repository the caller may not see (404), while GitHub cannot say the pull request's head (503), for a pull
+    request that is not open or whose head moved, and with the runs off."""
     from embry0.services.merge_approvals import DecisionRefused
 
     db = db_with_migrations
@@ -628,6 +650,12 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
     approval_id, hidden = ask["id"], None
     if why == "active":
         await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+    elif why == "unreadable":
+        svc._github = _UnreadableGitHub()
+    elif why == "closed":
+        github.pr = {**github.pr, "state": "closed"}
+    elif why == "merged":
+        github.pr = {**github.pr, "state": "closed", "merged": True}
     elif why == "decided":
         await MergeApprovalsRepository(db).retire(ask["id"], status="expired", detail="no answer in time")
     elif why == "unknown":
@@ -639,10 +667,14 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
         async def hidden(_row: Any) -> bool:
             return True
 
-    with pytest.raises(DecisionRefused) as refused:
+    try:
         await _run_again(svc, approval_id, hidden=hidden)
-    want = 404 if why in ("unknown", "hidden") else 409
-    assert refused.value.status_code == want, (why, refused.value.status_code, refused.value.detail)
+    except DecisionRefused as refused:
+        code, detail = refused.status_code, refused.detail
+    else:
+        pytest.fail(f"a run again started ({why}): nothing refused it")
+    want = {"unknown": 404, "hidden": 404, "unreadable": 503}.get(why, 409)
+    assert code == want, (why, code, detail)
     assert backend.started == [] and runs._tasks == set(), why
 
 
@@ -749,3 +781,43 @@ async def test_a_head_with_no_branch_gets_no_run(db_with_migrations: DatabasePoo
         repo=REPO, head_sha=HEAD, job_id="job-1", branch="", base_branch="main", pr_number=42
     )
     assert started is None and backend.started == [] and runs._tasks == set(), started
+
+
+# --- review round 2: run again at once, GitHub unreadable, the gate's record ------------------------------------------
+
+
+async def _runs(db: DatabasePool) -> list[dict[str, Any]]:
+    return [dict(r) for r in await db.fetch("SELECT id, head_sha, attempt, status FROM verification_runs ORDER BY id")]
+
+
+@pg
+async def test_a_stale_head_s_run_again_never_stops_the_live_head_s_run(db_with_migrations: DatabasePool) -> None:
+    """The pull request moved to a new head whose run is active on the branch, and GitHub cannot be read: a run again
+    of the old ask is refused, so it never starts on the old head, whose start would supersede the live head's run
+    (the engine supersedes per branch)."""
+    from embry0.services.merge_approvals import DecisionRefused
+
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _row(db, "failed", deadline=datetime.now(UTC), exit_code=1)
+    live = await _active_run(engine, backend, "job-1")
+    await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", live, "f" * 40)
+    svc._github = _UnreadableGitHub()
+    try:
+        await _run_again(svc, ask["id"])
+    except DecisionRefused:
+        pass
+    else:
+        await asyncio.gather(*runs._tasks)
+        await engine.settle()
+        pytest.fail(f"a run again started on a head GitHub could not vouch for: {await _runs(db)}")
+    await asyncio.gather(*runs._tasks)
+    await engine.settle()
+    status = (await engine.repo.get(live) or {}).get("status")
+    assert status == "dispatched", f"the old head's run again stopped the live head's run: {status}"
