@@ -239,3 +239,18 @@ async def test_an_operator_session_cannot_run_an_ask_s_verification_again(app):
     resp = await _run_again(app, tier="operator")
     assert resp.status_code == 403, resp.text
     app.state.merge_approvals.run_verification_again.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("holder", "want"), [("ops@example.test", 200), ("someone.else@example.test", 403)])
+async def test_the_person_the_ask_is_handed_to_runs_its_verification_again(app, holder, want):
+    """The route's second caller (spec 9.5): an operator whom the ask's quest is handed to may run it again; another
+    operator may not."""
+    app.state.merge_approvals.get = AsyncMock(
+        return_value={"id": "mrg-1", "repo": "acme/widgets", "status": "pending", "job_id": "job-1"}
+    )
+    handoffs = MagicMock()
+    handoffs.open_for = AsyncMock(return_value={"done:job-1": {"to_email": holder}})
+    app.state.handoffs_repo = handoffs
+    resp = await _run_again(app, tier="operator")
+    assert resp.status_code == want, f"the hand-off held by {holder}: {resp.status_code} {resp.text}"
+    assert app.state.merge_approvals.run_verification_again.await_count == (1 if want == 200 else 0)

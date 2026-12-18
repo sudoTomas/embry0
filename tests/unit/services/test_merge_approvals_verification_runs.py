@@ -620,38 +620,56 @@ class _UnreadableGitHub(FakeGitHub):
         return None
 
 
+#: A section for each way a repository's runs are off, or cannot run.
+_SECTIONS = {
+    "off": {"command": ""},
+    "no_command": {**SECTION, "command": ""},
+    "not_configured": {**SECTION, "workflow_repository": ""},
+}
+
+
 @pg
 @pytest.mark.parametrize(
     "why",
     [
         "active",
+        "stopping",
         "decided",
         "unknown",
         "hidden",
+        "no_job",
         "unreadable",
         "closed",
         "merged",
         "head_moved",
         "off",
+        "no_command",
+        "not_configured",
     ],
 )
 async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: DatabasePool, why: str) -> None:
-    """A run again is refused while the head's run is active (wait for it), for an ask that is decided, unknown or
-    of a repository the caller may not see (404), while GitHub cannot say the pull request's head (503), for a pull
-    request that is not open or whose head moved, and with the runs off."""
+    """A run again is refused while the head's run is active or being stopped (wait for it), for an ask that is
+    decided, unknown or of a repository the caller may not see (404), for one with no job, while GitHub cannot say
+    the pull request's head (503), for a pull request that is not open or whose head moved, and with the runs off:
+    no command, or no verify repository."""
     from embry0.services.merge_approvals import DecisionRefused
 
     db = db_with_migrations
     await _job(db)
     backend = FakeBackend()
     github = FakeGitHub()
-    runs = MergeRuns(_engine(db, backend), _Store(SECTION if why != "off" else {"command": ""}))
+    runs = MergeRuns(_engine(db, backend), _Store(_SECTIONS.get(why, SECTION)))
     svc = _service(db, github, runs)
     ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
     assert ask is not None
     approval_id, hidden = ask["id"], None
     if why == "active":
         await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+    elif why == "stopping":
+        run_id = await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+        assert await VerificationRunsRepository(db).stopping(run_id, {"status": "superseded", "reason": None})
+    elif why == "no_job":
+        await db.execute("UPDATE merge_approvals SET job_id = NULL WHERE id = $1", ask["id"])
     elif why == "unreadable":
         svc._github = _UnreadableGitHub()
     elif why == "closed":
@@ -954,3 +972,140 @@ async def test_a_run_again_says_what_its_audit_row_keeps(db_with_migrations: Dat
     await asyncio.gather(*runs._tasks)
     kept = tuple(again.get(k) for k in ("section_changed", "previous_run_id", "previous_status"))
     assert kept == (changed, failed, "failed"), again
+
+
+@pg
+async def test_a_waiter_that_dies_is_started_again_by_the_next_sweep(db_with_migrations: DatabasePool) -> None:
+    """A waiter that ends with its run still active (its engine call raised: a database blink) leaves nobody in the
+    process waiting on the run, and the reconcile leaves it to the open ask: the next sweep waits on it again."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(*([Running()] * 30), Exited(0))
+    engine = _live_engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    await _active_run(engine, backend, "job-1")
+    run, calls = engine.run, [0]
+
+    async def blinks(*a: Any, **kw: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("the database blinked")
+        return await run(*a, **kw)
+
+    engine.run = blinks  # type: ignore[method-assign]
+    await svc.sweep_once()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 5)  # the first waiter died
+    await svc.sweep_once()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    assert (calls[0], await _run_status(db)) == (2, "passed"), f"{calls[0]} waiters; the run is {await _run_status(db)}"
+
+
+@pg
+async def test_the_sweep_waits_on_no_ended_run(db_with_migrations: DatabasePool) -> None:
+    """The sweep waits on the ask's run only while it is active: a run that ended has nothing left to record."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    run_id = await _row(db, "passed", deadline=datetime.now(UTC), exit_code=0)
+    kept = VERIFICATION_RUNS.validate(SECTION).model_dump(mode="json")
+    await engine.repo.note(run_id, {"request": {"repo": REPO, "forge": "github", "settings": kept}})
+    run, waited = engine.run, []
+
+    async def waits(request: Any, **kw: Any) -> Any:
+        waited.append(request.run_id)
+        return await run(request, **kw)
+
+    engine.run = waits  # type: ignore[method-assign]
+    await svc.sweep_once()
+    await asyncio.gather(*runs._tasks)
+    assert waited == [], f"the sweep waited on run {waited}, which had ended"
+
+
+async def _queued(db: DatabasePool, *, job_id: str, head: str, branch: str) -> str:
+    run_id = new_run_id()
+    now = datetime.now(UTC)
+    await VerificationRunsRepository(db).insert(
+        NewRun(
+            id=run_id,
+            job_id=job_id,
+            repo=REPO,
+            branch=branch,
+            head_sha=head,
+            base_branch="main",
+            pr_number=42,
+            backend="github_workflow",
+            command_digest="a" * 64,
+            round=0,
+            attempt=1,
+            queued_at=now,
+            deadline_at=now + timedelta(hours=2),
+        )
+    )
+    return run_id
+
+
+@pg
+async def test_an_open_ask_leaves_only_its_job_s_run_of_its_head_to_it(db_with_migrations: DatabasePool) -> None:
+    """The reconcile leaves to an open ask the run of the ask's head by the ask's job, and nothing else: the job's
+    run of another head, and another ended job's run of the ask's head, are stopped as before."""
+    db = db_with_migrations
+    await _job(db)
+    await db.execute("INSERT INTO jobs (job_id, repo, task, status) VALUES ('job-2', $1, 'fix', 'completed')", REPO)
+    engine = _engine(db, FakeBackend())
+    svc = _service(db, FakeGitHub(), MergeRuns(engine, _Store(SECTION)))
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    own = await _queued(db, job_id="job-1", head=HEAD, branch="embry0/fix-rounding")
+    other_head = await _queued(db, job_id="job-1", head="e" * 40, branch="embry0/fix-rounding-2")
+    other_job = await _queued(db, job_id="job-2", head=HEAD, branch="embry0/other")
+    taken = await engine.reconcile()
+    status = {run_id: (await engine.repo.get(run_id) or {}).get("status") for run_id in (own, other_head, other_job)}
+    assert (taken, status[own]) == (2, "queued"), status
+    assert (status[other_head], status[other_job]) == ("cancelled", "cancelled"), status
+
+
+@pg
+async def test_the_started_run_s_entry_waits_for_its_queue_and_its_run(db_with_migrations: DatabasePool) -> None:
+    """The entry of a run the sweep starts carries the deadline the engine gives it: the queue's wait, the run's
+    time and the slack, so an ask is not posted while its run still waits for a runner."""
+    from embry0.workflows.verification_runs.engine import DEADLINE_SLACK
+
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "queue_timeout_minutes": 30, "timeout_minutes": 60}))
+    at = runs.engine.now()
+    started = await runs.start_for_head(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="embry0/fix-rounding", base_branch="main", pr_number=42
+    )
+    await asyncio.gather(*runs._tasks)
+    assert started is not None and started.deadline == at + timedelta(minutes=90) + DEADLINE_SLACK, started
+
+
+@pg
+async def test_the_job_s_newest_run_s_copy_of_the_section_is_the_one_read(db_with_migrations: DatabasePool) -> None:
+    """D13: the job's copy of the section is the one its newest run kept, so a run again that read a fixed section
+    is the gate's section from then on; an older run's copy never comes back."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    db = db_with_migrations
+    await _job(db)
+    repo = VerificationRunsRepository(db)
+    older = await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    await asyncio.sleep(0.01)
+    newer = await _row(db, "passed", deadline=datetime.now(UTC), exit_code=0, attempt=2)
+    for run_id, context in ((older, "ci/old"), (newer, "ci/new")):
+        kept = VERIFICATION_RUNS.validate({**SECTION, "status_context": context}).model_dump(mode="json")
+        await repo.note(run_id, {"request": {"repo": REPO, "forge": "github", "settings": kept}})
+    runs = MergeRuns(VerificationRunEngine(repo, fake_backends(FakeBackend())), _Store(SECTION))
+    check = await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1")
+    assert check is not None and check.name == "ci/new", f"not the newest run's copy: {check}"

@@ -10,6 +10,7 @@ on. A superseded run's head gets ``error`` naming the newer head.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -483,6 +484,38 @@ async def test_an_older_run_of_a_head_owes_no_post(db_with_migrations: DatabaseP
     clock.at += timedelta(hours=1)
     await _reconcile(engine)
     assert [p["state"] for p in poster.posts] == ["pending", "success"], poster.posts
+
+
+@pg
+async def test_an_owed_post_waits_twice_as_long_after_each_try(db_with_migrations: DatabasePool) -> None:
+    """The backoff doubles: ten minutes after the end's failed post, then twenty after that try."""
+    poster = _Failing(times=None)
+    engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+
+    def ends() -> int:
+        return len([p for p in poster.posts if p["state"] == "success"])
+
+    clock.at += timedelta(minutes=11)
+    await _reconcile(engine)
+    clock.at += timedelta(minutes=19)
+    await _reconcile(engine)
+    before_twenty = ends()
+    clock.at += timedelta(minutes=2)
+    await _reconcile(engine)
+    assert (before_twenty, ends()) == (2, 3), f"{before_twenty} ends 19 minutes after the try, then {ends()}"
+
+
+@pg
+async def test_an_end_posted_again_by_a_replay_counts_as_a_try(db_with_migrations: DatabasePool) -> None:
+    """The end's post failed, and the job's replay of the attempt (a restart) posts it again: that post is a try of
+    the six too, so the reconcile's re-posts never add up past them."""
+    poster = _Failing(times=None)
+    engine, _clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
+    await engine.run(_request(status_context="ci/gate"), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    report = row["report"] if isinstance(row["report"], dict) else json.loads(row["report"])
+    ends = [p["state"] for p in poster.posts if p["state"] != "pending"]
+    assert (ends, report["status_post"]["tries"]) == (["success", "success"], 2), (ends, report["status_post"])
 
 
 @pg
