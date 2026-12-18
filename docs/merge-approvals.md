@@ -102,12 +102,15 @@ prefix and all (`embry0/api/deps.py:MERGE_SCOPE_MUTATIONS`, read through
   - the dashboard's: `{decision}` alone, admin tier (an admin session or an admin-scope key); the actor is who authenticated, the stored `chat_id` is the literal `dashboard`, and no chat needs to be configured.
   A body with one of `decided_by` and `chat_id` but not the other is 422.
   Each decision writes a `merge.decided` audit row carrying `via` (`chat` or `dashboard`).
-- `POST /api/v1/merge-approvals/{id}/verification-run` → `{approval_id, run_id, head_sha, detail, deadline}`: runs the
-  ask's head's verification run again, whatever its last run ended in, under the repository's section as it reads
-  now (spec 2026-12-10, 9.5): the way out of an ask whose run left it blocked. For whoever may decide from the
-  dashboard (an admin, or the person the ask's quest is handed to); not the `merge` key's. 409 while the head's run is
-  active, for a decided ask, once the pull request's head moved, and with the runs off. The run goes back through the
-  gate: an approve needs it passed. Each writes a `merge.verification_run_again` audit row.
+- `POST /api/v1/merge-approvals/{id}/verification-run` → `{approval_id, run_id, head_sha, detail, deadline,
+  section_changed, previous_run_id, previous_status}`: runs the ask's head's verification run again, whatever its last
+  run ended in, under the repository's section as it reads now (spec 2026-12-10, 9.5): the way out of an ask whose run
+  left it blocked. For whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to);
+  not the `merge` key's. 503 while GitHub cannot say the pull request's head; 409 while the head's run is active or
+  starting, for a decided ask, for a pull request that is not open or whose head moved, and with the runs off. The run
+  goes back through the gate: an approve needs it passed. Each writes a `merge.verification_run_again` audit row,
+  which keeps whether the run read a section other than the job's own copy (`section_changed`) and how the head's run
+  before it ended.
 - A key limited to a [repository allowlist](api.md#repository-allowlist) lists and reads only the approvals of the
   repositories it covers; another repository's approval reads, and is decided, as one that does not exist (404),
   the decision's refusal logged and audited. An approval names no healing case the key does not read: its `case_id`

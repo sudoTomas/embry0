@@ -1715,7 +1715,8 @@ Everything below narrows to the repositories the key covers:
   refusal names `<owner>/*` or `(no repository)`),
   `POST /merge-approvals/{id}/decide` with 404 (after the
   checks a decision of a missing approval answers first, its form, its
-  word and its chat), and every action on one job with the job's 404:
+  word and its chat), `POST /merge-approvals/{id}/verification-run` with
+  404, and every action on one job with the job's 404:
   `POST /jobs/{id}/resume`, `/cancel` and `/inputs/{input_id}/answer`,
   `PUT /jobs/{id}/done-when`, and the [review](#reviewing-a-job)
   `PUT /jobs/{id}/evaluation`, `POST /jobs/{id}/send-back`, `/run-again`,
