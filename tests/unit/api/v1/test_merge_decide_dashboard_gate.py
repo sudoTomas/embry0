@@ -89,6 +89,9 @@ def app():
     service.mode = "dry_run"
     service.get = AsyncMock(return_value={"id": "mrg-1", "repo": "acme/widgets", "status": "pending"})
     service.decide = AsyncMock(side_effect=lambda *_a, **kw: {**RESULT, "decided_by": kw["decided_by"]})
+    service.run_verification_again = AsyncMock(
+        return_value={"approval_id": "mrg-1", "run_id": "vr_x", "head_sha": "a" * 40, "detail": "", "deadline": None}
+    )
     app.state.merge_approvals = service
     app.state.db = None  # emit_audit without a database only logs
     bust_api_key_cache()
@@ -203,3 +206,36 @@ async def test_no_credentials_is_401(app):
             headers={"X-Requested-With": "XMLHttpRequest"},
         )
     assert resp.status_code == 401, resp.text
+
+
+async def _run_again(app, token: str | None = None, tier: str | None = None):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"X-Requested-With": "XMLHttpRequest"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if tier is not None:
+            client.cookies.set(SESSION_COOKIE, _cookie(tier))
+        return await client.post("/api/v1/merge-approvals/mrg-1/verification-run", headers=headers)
+
+
+@pytest.mark.parametrize("token", ["emb_read", "emb_merge", "emb_operate"])
+async def test_a_key_below_admin_cannot_run_an_ask_s_verification_again(app, token):
+    """Running the gate's run again is for whoever may decide from the dashboard: not the relay's merge key, nor
+    an operate key."""
+    resp = await _run_again(app, token=token)
+    assert resp.status_code == 403, f"a {KEYS[token]} key ran it again: {resp.status_code} {resp.text}"
+    app.state.merge_approvals.run_verification_again.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("token", "tier"), [("emb_admin", None), ("master-key", None), (None, "admin")])
+async def test_an_admin_runs_an_ask_s_verification_again(app, token, tier):
+    resp = await _run_again(app, token=token, tier=tier)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["run_id"] == "vr_x"
+    app.state.merge_approvals.run_verification_again.assert_awaited_once()
+
+
+async def test_an_operator_session_cannot_run_an_ask_s_verification_again(app):
+    resp = await _run_again(app, tier="operator")
+    assert resp.status_code == 403, resp.text
+    app.state.merge_approvals.run_verification_again.assert_not_awaited()

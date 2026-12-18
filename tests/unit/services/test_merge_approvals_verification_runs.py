@@ -478,3 +478,99 @@ async def test_the_ask_waits_for_the_retry_it_started(db_with_migrations: Databa
         assert (done["posted"], done["waiting"]) == (0, 1), f"posted while the retry it started runs: {done}"
     finally:
         await runs.aclose()
+
+
+async def _run_again(svc: MergeApprovalService, approval_id: str, **kw: Any) -> Any:
+    """``svc.run_verification_again``, failing on its own message where the merge approvals have no way out."""
+    run_again = getattr(svc, "run_verification_again", None)
+    assert run_again is not None, "the merge approvals give a person no way to run an ask's head again"
+    return await run_again(approval_id, **kw)
+
+
+@pg
+async def test_a_person_runs_the_head_again_once_its_retries_are_spent(db_with_migrations: DatabasePool) -> None:
+    """Spec 9.5's way out: the head's run gave no verdict and its retries are spent, so its entry is red and every
+    approve is refused. A person runs it again; the run goes back through the gate, and once it passed the approve
+    goes through."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "error_retries": 0}))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    refused = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    again = await _run_again(svc, ask["id"])
+    await asyncio.gather(*runs._tasks)
+    approved = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    attempts = [(r["attempt"], r["status"]) for r in await db.fetch("SELECT attempt, status FROM verification_runs")]
+    assert refused["outcome"] == "refused" and again["run_id"].startswith("vr_"), (refused, again)
+    assert sorted(attempts) == [(1, "error"), (2, "passed")], attempts
+    assert approved["outcome"] == "would_merge", approved
+
+
+@pg
+async def test_a_person_s_run_again_reads_the_repository_s_section_as_it_reads_now(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The job kept a copy of the section that is refused (D13: a verify repository that is the repository itself),
+    so its run gave no verdict and every later read keeps that copy. Once the operator fixes the repository's
+    section, a person's run again reads it as it reads now, and the head can pass."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    db = db_with_migrations
+    await _job(db)
+    run_id = await _row(db, "error", deadline=datetime.now(UTC), reason="verify_repository_refused")
+    refused = VERIFICATION_RUNS.validate({**SECTION, "workflow_repository": REPO}).model_dump(mode="json")
+    await VerificationRunsRepository(db).note(
+        run_id, {"request": {"repo": REPO, "forge": "github", "settings": refused}}
+    )
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    runs = MergeRuns(_engine(db, backend), _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    await _run_again(svc, ask["id"])
+    await asyncio.gather(*runs._tasks)
+    assert backend.started[0].settings.workflow_repository == SECTION["workflow_repository"], backend.started[0]
+    approved = await svc.decide(ask["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert approved["outcome"] == "would_merge", approved
+
+
+@pg
+@pytest.mark.parametrize("why", ["active", "decided", "unknown", "hidden", "head_moved", "off"])
+async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: DatabasePool, why: str) -> None:
+    """A run again is refused while the head's run is active (wait for it), for an ask that is decided, unknown or
+    of a repository the caller may not see (404), for one whose pull request's head moved, and with the runs off."""
+    from embry0.services.merge_approvals import DecisionRefused
+
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    github = FakeGitHub()
+    runs = MergeRuns(_engine(db, backend), _Store(SECTION if why != "off" else {"command": ""}))
+    svc = _service(db, github, runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    approval_id, hidden = ask["id"], None
+    if why == "active":
+        await _row(db, "queued", deadline=datetime.now(UTC) + timedelta(hours=2))
+    elif why == "decided":
+        await MergeApprovalsRepository(db).retire(ask["id"], status="expired", detail="no answer in time")
+    elif why == "unknown":
+        approval_id = "mrg-nope"
+    elif why == "head_moved":
+        github.pr = {**github.pr, "head": {**github.pr["head"], "sha": "f" * 40}}
+    elif why == "hidden":
+
+        async def hidden(_row: Any) -> bool:
+            return True
+
+    with pytest.raises(DecisionRefused) as refused:
+        await _run_again(svc, approval_id, hidden=hidden)
+    want = 404 if why in ("unknown", "hidden") else 409
+    assert refused.value.status_code == want, (why, refused.value.status_code, refused.value.detail)
+    assert backend.started == [] and runs._tasks == set(), why

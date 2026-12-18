@@ -534,6 +534,51 @@ class MergeApprovalService:
                 run = started
         return run
 
+    async def run_verification_again(
+        self, approval_id: str, *, hidden: Callable[[Mapping[str, Any]], Awaitable[bool]] | None = None
+    ) -> dict[str, Any]:
+        """Run the ask's head's verification run again, at a person's word (spec 9.5): the way out of an ask a run
+        blocks, whatever that run ended in (its retries spent, no verdict, a fail to try again) and under the
+        repository's section as it reads now. It goes back through the gate: an approve needs it passed, and the
+        sweep waits for it. ``hidden`` says whether the caller may not see the ask's repository (it then answers as
+        one that does not exist). Raises :class:`DecisionRefused`: 404 for an unknown ask, 409 for one that is
+        decided, whose pull request's head moved, or whose head cannot be run now (an active run, no job, the
+        repository's runs off)."""
+        row = await self._repo.get(approval_id)
+        if row is None or (hidden is not None and await hidden(row)):
+            raise DecisionRefused(404, f"no merge approval {approval_id!r}")
+        if row["status"] != "pending":
+            raise DecisionRefused(409, f"the ask is {row['status']}: only an open ask's run is run again")
+        runs = self._verification_runs
+        if runs is None or not hasattr(runs, "run_head_again"):
+            raise DecisionRefused(409, "verification runs are off on this deployment")
+        ask = row.get("ask") or {}
+        pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
+        head = str(((pr or {}).get("head") or {}).get("sha") or "")
+        if head and head != row["head_sha"]:
+            raise DecisionRefused(409, "the pull request's head moved since the ask: a new ask follows it")
+        from embry0.workflows.verification_runs.merges import RunRefused
+
+        try:
+            started = await runs.run_head_again(
+                repo=row["repo"],
+                head_sha=row["head_sha"],
+                job_id=row.get("job_id"),
+                branch=str(ask.get("head_ref") or ((pr or {}).get("head") or {}).get("ref") or ""),
+                base_branch=str(ask.get("base_ref") or ((pr or {}).get("base") or {}).get("ref") or ""),
+                pr_number=int(row["pr_number"]),
+            )
+        except RunRefused as refused:
+            raise DecisionRefused(409, refused.detail) from None
+        logger.info("merge_approval_verification_run_again", approval_id=approval_id, run_id=started.run_id)
+        return {
+            "approval_id": approval_id,
+            "run_id": started.run_id,
+            "head_sha": row["head_sha"],
+            "detail": started.detail,
+            "deadline": started.deadline.isoformat() if started.deadline else None,
+        }
+
     async def _advance_posted(self, row: dict[str, Any], now: datetime, done: dict[str, int]) -> None:
         if (now - row["posted_at"]).total_seconds() >= self.expiry_seconds:
             days = self.expiry_seconds // 86400

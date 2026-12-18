@@ -38,6 +38,14 @@ logger = structlog.get_logger(__name__)
 DEFAULT_NAME: Final = "verification run"
 
 
+class RunRefused(Exception):
+    """A person's run again that cannot start, and why (the route answers 409)."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
 @dataclass(frozen=True)
 class RunCheck:
     """The verification run's entry in an ask's CI picture."""
@@ -93,6 +101,10 @@ class MergeRuns:
                 kept = request_of(full or {})
                 if kept is not None:
                     return kept.settings
+        return await self._repository_section(repo)
+
+    async def _repository_section(self, repo: str) -> VerificationRunsSettings:
+        """The repository's section as it reads now."""
         if self.settings_store is None:
             return VERIFICATION_RUNS.defaults()
         snapshot = await self.settings_store.snapshot()
@@ -148,6 +160,35 @@ class MergeRuns:
             if row["status"] != "error" or int(row.get("attempt") or 1) > settings.error_retries:
                 return None
             attempt = int(row.get("attempt") or 1) + 1
+        return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
+
+    async def run_head_again(
+        self,
+        *,
+        repo: str,
+        head_sha: str,
+        job_id: str | None,
+        branch: str,
+        base_branch: str,
+        pr_number: int | None,
+    ) -> RunCheck:
+        """A person's run of ``head_sha`` again (spec 9.5, the way out of an ask a run blocks): whatever its last run
+        ended in, its retries spent or not, under the repository's section as it reads now, so a section an operator
+        fixed since the job read its own copy (D13) takes effect. The run goes back through the gate like any: an
+        approve needs it passed. Raises :class:`RunRefused` for an ask with no job or branch, a head whose run is
+        active, or a repository whose runs are off."""
+        if not job_id or not branch or len(head_sha) != 40:
+            raise RunRefused("the ask names no job or branch to run its head for")
+        settings = await self._repository_section(repo)
+        if not settings.command:
+            raise RunRefused("the repository's verification runs are off")
+        refusal = configuration_refusal(repo, "github", settings)
+        if refusal is not None and refusal.reason == "not_configured":
+            raise RunRefused(refusal.detail)
+        row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
+        if row is not None and (row["status"] in ACTIVE_STATUSES or row["status"] == STOPPING):
+            raise RunRefused(f"run {row['id']} of this commit is {row['status']}: wait for its verdict")
+        attempt = int(row.get("attempt") or 1) + 1 if row is not None else 1
         return self._start(repo, head_sha, job_id, branch, base_branch, pr_number, settings, attempt)
 
     def _start(
