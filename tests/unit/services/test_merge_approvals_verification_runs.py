@@ -574,3 +574,108 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
     want = 404 if why in ("unknown", "hidden") else 409
     assert refused.value.status_code == want, (why, refused.value.status_code, refused.value.detail)
     assert backend.started == [] and runs._tasks == set(), why
+
+
+# --- the gate fails closed (review of 2b): every way an approve could go through without a passed run ------------------
+
+
+@pg
+@pytest.mark.parametrize(
+    ("run_status", "extra"),
+    [("cancelled", {}), ("superseded", {}), ("timed_out", {}), ("error", {"reason": "queue_timeout"})],
+)
+async def test_an_approve_is_refused_for_every_run_that_did_not_pass(
+    db_with_migrations: DatabasePool, run_status: str, extra: dict[str, Any]
+) -> None:
+    """Only a passed run lets an approve through: a cancelled, superseded or timed-out run, or one with no verdict,
+    reads as failed."""
+    db = db_with_migrations
+    await _job(db)
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store({**SECTION, "error_retries": 0}))
+    svc = _service(db, FakeGitHub(), runs)
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    await _row(db, run_status, deadline=datetime.now(UTC) + timedelta(hours=1), **extra)
+    result = await svc.decide(row["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert result["outcome"] == "refused", f"a {run_status} run let the approve through: {result}"
+
+
+class _Unreadable:
+    """The runs, when their table cannot be read."""
+
+    async def check(self, **_kw: Any) -> Any:
+        raise RuntimeError("the runs' table cannot be read")
+
+    async def start_for_head(self, **_kw: Any) -> Any:
+        raise RuntimeError("the runs' table cannot be read")
+
+
+@pg
+async def test_a_run_that_cannot_be_read_never_lets_an_approve_through(db_with_migrations: DatabasePool) -> None:
+    """A run that cannot be read is a pending entry in the picture, never one dropped from it: the approve is refused
+    rather than decided on the other checks alone."""
+    db = db_with_migrations
+    await _job(db)
+    svc = _service(db, FakeGitHub(), _Unreadable())  # type: ignore[arg-type]
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    result = await svc.decide(row["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert result["outcome"] == "refused", f"an unreadable run let the approve through: {result}"
+
+
+@pg
+async def test_a_refused_configuration_keeps_the_gate(db_with_migrations: DatabasePool) -> None:
+    """Only not_configured is "off" (section 17): a refused verify repository is a run that gives no verdict, so
+    the entry stays and the approve is refused."""
+    db = db_with_migrations
+    await _job(db)
+    runs = MergeRuns(_engine(db, FakeBackend()), _Store({**SECTION, "workflow_repository": REPO}))
+    svc = _service(db, FakeGitHub(), runs)
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    result = await svc.decide(row["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert result["outcome"] == "refused", f"a refused verify repository turned the gate off: {result}"
+
+
+@pg
+async def test_the_sweep_runs_a_head_s_error_again(db_with_migrations: DatabasePool) -> None:
+    """The sweep, not only start_for_head called by itself, runs a head's run with no verdict again within its
+    retries."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store({**SECTION, "error_retries": 1}))
+    svc = _service(db, FakeGitHub(), runs)
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    await _row(db, "error", deadline=datetime.now(UTC), reason="queue_timeout")
+    await svc.sweep_once()
+    await asyncio.gather(*runs._tasks)
+    assert len(backend.started) == 1, "the sweep did not run the head's no-verdict run again"
+
+
+@pg
+async def test_a_decide_never_starts_a_run(db_with_migrations: DatabasePool) -> None:
+    """An approve reads the head's run and never starts one (9.5: the sweep does): a head with no run stays pending
+    and the approve is refused, with nothing started."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    row = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert row is not None
+    result = await svc.decide(row["id"], decision="approve", decided_by="Alex", chat_id=CHAT)
+    assert result["outcome"] == "refused" and backend.started == [] and runs._tasks == set(), result
+
+
+@pg
+async def test_a_head_with_no_branch_gets_no_run(db_with_migrations: DatabasePool) -> None:
+    """A run is started for a branch: an ask that names none (an old row) starts nothing."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    runs = MergeRuns(_engine(db, backend), _Store(SECTION))
+    started = await runs.start_for_head(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="", base_branch="main", pr_number=42
+    )
+    assert started is None and backend.started == [] and runs._tasks == set(), started
