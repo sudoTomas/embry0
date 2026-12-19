@@ -1,0 +1,174 @@
+# The verify workflow embry0's github_workflow backend dispatches (docs/verification-runs.md).
+#
+# Copy it into the private verify repository as .github/workflows/verify.yml, through a reviewed pull request
+# on its protected default branch. It needs, in that repository:
+#   - an environment named `verify`, whose deployment branches are the default branch only, holding the
+#     secret VERIFY_APP_PRIVATE_KEY: the private key of a GitHub App installed on the target repositories only,
+#     with Contents: read (and Commit statuses: write only if the optional `report` job is used);
+#   - the Actions variables VERIFY_APP_CLIENT_ID (that App's client id) and VERIFY_TARGETS (the repositories it
+#     may verify, owner/name, separated by commas or spaces).
+# Each action is pinned by its full commit sha; the comment names the release it was.
+
+name: verify
+run-name: verify ${{ inputs.repository }}@${{ inputs.sha }} (${{ inputs.run_id }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository: {type: string, required: true, description: "owner/name of the repository to verify"}
+      sha: {type: string, required: true, description: "the commit, 40 hex"}
+      branch: {type: string, required: true}
+      base: {type: string, required: true}
+      pr: {type: string, required: false, default: ""}
+      run_id: {type: string, required: true, description: "embry0's id for this run"}
+      command: {type: string, required: true}
+      timeout_minutes: {type: number, required: true}
+      status_context: {type: string, required: false, default: "", description: "only for a run dispatched by hand"}
+
+permissions: {}
+
+concurrency:
+  group: verify-${{ inputs.repository }}-${{ inputs.branch }}
+  cancel-in-progress: true
+
+jobs:
+  fetch:                       # runs no code of the target
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: verify        # holds the App key; deployment branches: the default branch only
+    outputs:
+      name: ${{ steps.check.outputs.name }}
+    steps:
+      - id: check
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          SHA: ${{ inputs.sha }}
+          OWNER: ${{ github.repository_owner }}
+          TARGETS: ${{ vars.VERIFY_TARGETS }}
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha is not 40 hex"; exit 1; }
+          [[ ${REPOSITORY%%/*} == "$OWNER" ]] || { echo "::error::not this owner's repository"; exit 1; }
+          tr ',' ' ' <<<"$TARGETS" | tr -s ' ' '\n' | grep -qxF "$REPOSITORY" || { echo "::error::not in VERIFY_TARGETS"; exit 1; }
+          echo "name=${REPOSITORY#*/}" >>"$GITHUB_OUTPUT"
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.VERIFY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VERIFY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.check.outputs.name }}
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          token: ${{ steps.token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: src
+      - env:
+          SHA: ${{ inputs.sha }}
+          BASE: ${{ inputs.base }}
+        run: |
+          cd src
+          [[ $(git rev-parse HEAD) == "$SHA" ]] || { echo "::error::HEAD is not $SHA"; exit 1; }
+          git rev-parse -q --verify "refs/remotes/origin/$BASE" >/dev/null || { echo "::error::no branch $BASE"; exit 1; }
+          git update-ref refs/verify/head "$SHA"
+          git bundle create "$RUNNER_TEMP/target.bundle" refs/verify/head "refs/remotes/origin/$BASE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: target, path: "${{ runner.temp }}/target.bundle", retention-days: 1}
+
+  run:                         # runs the target's code: no secret, no token permission
+    needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions: {}
+    env:
+      SHA: ${{ inputs.sha }}
+      BRANCH: ${{ inputs.branch }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with: {name: target, path: "${{ runner.temp }}"}
+      - name: rebuild the repository with a local origin
+        run: |
+          origin="$RUNNER_TEMP/origin.git"
+          git init -q --bare "$origin"
+          git -C "$origin" fetch -q "$RUNNER_TEMP/target.bundle" \
+            "refs/verify/head:refs/heads/$BRANCH" "refs/remotes/origin/$BASE:refs/heads/$BASE"
+          git clone -q --no-checkout "$origin" work
+          git -C work checkout -q --detach "$SHA"
+          [[ $(git -C work rev-parse HEAD) == "$SHA" ]]
+      # Install what the command needs, each action pinned by commit sha, for example:
+      # - uses: actions/setup-java@<commit-sha>
+      #   with: {distribution: temurin, java-version: '21'}
+      # - uses: actions/setup-node@<commit-sha>
+      #   with: {node-version: '22'}
+      - name: run the command
+        id: command
+        working-directory: work
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+          EMBRY0_VERIFY_RUN_ID: ${{ inputs.run_id }}
+          EMBRY0_VERIFY_HEAD: ${{ inputs.sha }}
+          EMBRY0_VERIFY_BRANCH: ${{ inputs.branch }}
+          EMBRY0_VERIFY_BASE: ${{ inputs.base }}
+          EMBRY0_VERIFY_PR: ${{ inputs.pr }}
+          CI: "true"
+        run: |
+          export EMBRY0_VERIFY_OUT="$RUNNER_TEMP/result/out"
+          mkdir -p "$EMBRY0_VERIFY_OUT"
+          set +e
+          bash -c "$VERIFY_COMMAND" >"$RUNNER_TEMP/output.log" 2>&1
+          code=$?
+          set -e
+          tail -c 65536 "$RUNNER_TEMP/output.log" | iconv -f utf-8 -t utf-8 -c >"$RUNNER_TEMP/tail.txt"
+          # embry0 checks the run, the commit and the command it asked for against these.
+          digest=$(printf %s "$VERIFY_COMMAND" | sha256sum | cut -d' ' -f1)
+          jq -n --arg run_id "$EMBRY0_VERIFY_RUN_ID" --arg sha "$SHA" --argjson exit_code "$code" \
+            --arg command_digest "$digest" --rawfile tail "$RUNNER_TEMP/tail.txt" \
+            '{schema: 1, run_id: $run_id, sha: $sha, exit_code: $exit_code, tail: $tail, command_digest: $command_digest}' \
+            >"$RUNNER_TEMP/result/result.json"
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: verification-result
+          path: ${{ runner.temp }}/result
+          retention-days: 3
+          if-no-files-found: error
+      - name: end with the command's status
+        if: always()
+        env:
+          CODE: ${{ steps.command.outputs.code }}
+        run: exit "${CODE:-1}"
+
+  report:                      # optional; embry0 posts its own status and never sets status_context
+    needs: [fetch, run]
+    if: always() && needs.fetch.result == 'success' && inputs.status_context != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: verify
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.VERIFY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.VERIFY_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.fetch.outputs.name }}
+          permission-statuses: write
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with: {name: verification-result, path: "${{ runner.temp }}/result"}
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ inputs.repository }}
+          SHA: ${{ inputs.sha }}
+          CONTEXT: ${{ inputs.status_context }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # result.json was written next to the target's code: read one integer from it, nothing else.
+          code=$(jq -er '.exit_code | numbers' "$RUNNER_TEMP/result/result.json" 2>/dev/null) || code=""
+          case $code in 0) state=success ;; "") state=error ;; *) state=failure ;; esac
+          gh api -X POST "repos/$REPOSITORY/statuses/$SHA" -f state="$state" -f context="$CONTEXT" \
+            -f description="verify run: $state" -f target_url="$URL" >/dev/null
