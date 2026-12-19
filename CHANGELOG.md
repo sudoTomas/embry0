@@ -7,7 +7,61 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as
 
 ## [Unreleased]
 
-Nothing yet. Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
+Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
+
+### Changed
+
+- **One rule for who may answer, for every caller** (question cards step 3b).
+  The dashboard, an API key, the chat relay, a forge comment and Telegram are
+  all judged on the person behind them:
+  - an agent's question or a pause: the person who started the job, an owner
+    of its repository, or an admin. A job no person started (the watcher's, the
+    scout's, a webhook's, a key's) is anyone's embry0 knows while
+    `asks.unowned_group` is set, else its owners' or an admin's;
+  - a merge approval: the repository's named approvers
+    (`question_cards.merge_approvers`, new) when it names any, else an owner;
+    an admin, and the person its decision was handed to, either way.
+
+  Each answer writes an audit row with how it came (`via`): `job.question.answered`,
+  `job.question.skipped`, `job.pause.answered`, `merge.acknowledged`.
+
+### Added
+
+- `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
+  that is still pending, under the same rule as an answer.
+- `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a
+  pending merge approval. It decides nothing, and spares the ask's next
+  reminder.
+- `question_cards.merge_approvers`, a repository setting naming the people who
+  decide its merge approvals, by person id or email.
+
+### Upgrade notes
+
+The rule takes answers away from some callers who have them today:
+
+- **Signed-in users who are not the job's starter, an owner of its repository
+  or an admin** can no longer answer its agent questions or pauses on the
+  dashboard (403, saying why). Before, any operator could.
+- **Merge approvals** on the dashboard were an admin's or the hand-off's
+  person's. Now an owner of the repository decides them too, and where the
+  repository names approvers, only those approvers (and an admin, and the
+  hand-off's person) do: an admin who is not one of them keeps deciding.
+- **Telegram replies answer nothing.** Nothing ties a Telegram sender to a
+  person, so a reply to a question message is refused and logged
+  (`telegram_reply_refused`); answer on the dashboard, in a chat or a forge
+  comment instead.
+- **A forge comment's `/answer` or `/skip`** is applied only for the person
+  holding the commenter's login, by the same rule. Others are refused and
+  logged (`inbound_directive_refused`), as an untrusted author is; no reply is
+  posted.
+- **An operator key with no user can no longer answer** a question, a pause or
+  a merge: it is no person. Bind the key to a user (it then acts as that user's
+  person), or use an admin-scope key. The master key and admin-scope keys count
+  as an admin.
+- **The chat relay** still names the person it verified; that person is judged
+  by the rule, so its job routes now also let a repository's owners answer.
+- A forge `/skip` now skips only a question still pending; one answered first
+  is left as it is.
 
 ## [0.1.0] - not yet tagged
 

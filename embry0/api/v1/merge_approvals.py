@@ -34,12 +34,14 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from embry0.api.actor_visibility import Shown, actor_shown, with_actors
+from embry0.api.answers import audit_answer, refuse_unless_merge_theirs, request_answerer, request_via
 from embry0.api.case_allowlist import without_hidden_cases
 from embry0.api.deps import TIER_MERGE, ensure_admin, request_actor
 from embry0.api.repo_allowlist import covered_slugs, hide_unless_covered, key_covers, record_refusal
 from embry0.api.schemas.person_name import PersonName
 from embry0.api.served import ServedRoute
 from embry0.audit.helpers import emit_audit
+from embry0.services.answer_rule import Answerer, person_answerer
 from embry0.services.merge_approvals import DASHBOARD_CHANNEL, DecisionRefused, MergeApprovalService
 
 router = APIRouter(route_class=ServedRoute)
@@ -48,6 +50,8 @@ router = APIRouter(route_class=ServedRoute)
 DECIDE_PATH = "/merge-approvals/{approval_id}/decide"
 #: A person's run again of the ask's head's verification run (spec 2026-12-10, 9.5); not the merge key's.
 RUN_AGAIN_PATH = "/merge-approvals/{approval_id}/verification-run"
+#: Hold on a merge card (plan decision 4): the person saw it; nothing is decided.
+ACKNOWLEDGE_PATH = "/merge-approvals/{approval_id}/acknowledge"
 
 
 class DecideBody(BaseModel):
@@ -97,7 +101,7 @@ def _service(request: Request) -> MergeApprovalService:
 
 def _serialize(row: dict[str, Any], shown: Shown) -> dict[str, Any]:
     out = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in row.items()}
-    return with_actors(out, shown, "decided_by")
+    return with_actors(out, shown, "decided_by", "acknowledged_by")
 
 
 @router.get("/merge-approvals")
@@ -139,18 +143,20 @@ async def decide_merge_approval(approval_id: str, body: DecideBody, request: Req
     decided_by: str
     chat_id: str
     if body.decided_by is None or body.chat_id is None:
-        # The dashboard's form: an admin, or the person the quest was handed to (spec
-        # 2026-10-27), named by the route, with no chat in the loop.
-        try:
-            await ensure_admin(request)
-        except HTTPException:
-            if not await _holds_handoff(request, service, approval_id):
-                raise
-        via, decided_by, chat_id = "dashboard", request_actor(request), DASHBOARD_CHANNEL
+        # The dashboard's form: who authenticated, judged by the merge rule (the repository's named approvers when
+        # it names any, else an owner; the person it was handed to; an admin), with no chat in the loop.
+        answerer = await request_answerer(request)
+        via, decided_by, chat_id = "dashboard", answerer.actor, DASHBOARD_CHANNEL
     else:
-        # The relay's form: the relay's key, or an admin standing in for it.
+        # The relay's form: the relay's key, or an admin standing in for it, for the person it verified, who is
+        # judged by the same rule.
         await _ensure_relay(request)
+        answerer = await person_answerer(request.app.state, body.decided_by)
         via, decided_by, chat_id = "chat", body.decided_by, body.chat_id
+    row = await service.get(approval_id)
+    if row is not None and key_covers(request, row.get("repo")):
+        # An unknown ask, or another repository's for a key that does not cover it, is left to decide()'s 404.
+        await refuse_unless_merge_theirs(request, answerer, row)
 
     async def hidden(row: Mapping[str, Any]) -> bool:
         """Another repository's ask answers as one that does not exist, where decide() answers an unknown id;
@@ -208,19 +214,65 @@ async def decide_merge_approval(approval_id: str, body: DecideBody, request: Req
     return result
 
 
+@router.post(ACKNOWLEDGE_PATH)
+async def acknowledge_merge_approval(approval_id: str, request: Request) -> dict[str, Any]:
+    """Say that the caller saw a pending merge approval: recorded, audited, and its next reminder spared. It decides
+    nothing. For whoever may decide the merge (the merge rule)."""
+    return await acknowledge_merge_as(approval_id, request, await request_answerer(request), via=request_via(request))
+
+
+async def acknowledge_merge_as(
+    approval_id: str, request: Request, answerer: Answerer, *, via: str, card_id: str | None = None
+) -> dict[str, Any]:
+    """The one path a merge approval is acknowledged by (Hold, plan decision 4), as ``answerer``, under the merge
+    rule. Records who saw it and when, spares the next reminder of each live ask about its decision, and writes
+    ``merge.acknowledged`` with ``via`` and ``card_id``. 404 for an unknown ask or one the key does not cover, 409
+    for one no longer pending."""
+    service = _service(request)
+    row = await service.get(approval_id)
+    if row is not None and key_covers(request, row.get("repo")):
+        await refuse_unless_merge_theirs(request, answerer, row)
+
+    async def hidden(found: Mapping[str, Any]) -> bool:
+        if key_covers(request, found.get("repo")):
+            return False
+        await record_refusal(request, str(found.get("repo") or "(no repository)"), "acknowledge a merge")
+        return True
+
+    try:
+        acknowledged = await service.acknowledge(
+            approval_id, by=answerer.actor, hidden=hidden if covered_slugs(request) is not None else None
+        )
+    except DecisionRefused as refused:
+        raise HTTPException(status_code=refused.status_code, detail=refused.detail) from None
+    asks = getattr(request.app.state, "asks_repo", None)
+    spared = 0
+    if asks is not None and acknowledged.get("job_id"):
+        spared = await asks.spare_reminder(f"done:{acknowledged['job_id']}")
+    await audit_answer(
+        request,
+        "merge.acknowledged",
+        answerer,
+        via=via,
+        card_id=card_id,
+        approval_id=approval_id,
+        reminders_spared=spared,
+    )
+    return _serialize(acknowledged, await actor_shown(request))
+
+
 @router.post(RUN_AGAIN_PATH)
 async def run_merge_approval_verification_again(approval_id: str, request: Request) -> dict[str, Any]:
     """Run the ask's head's verification run again (spec 2026-12-10, 9.5): the way out of an ask a run blocks. For
-    whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to). The run goes back
-    through the gate: an approve needs it passed. 409 when the ask is decided, its pull request is not open or its
-    head moved, or its head cannot be run now; 503 while GitHub cannot say the pull request's head; another
-    repository's ask answers 404 to a key that does not cover it."""
+    whoever may decide the merge (the merge rule: its repository's named approvers when it names any, else an
+    owner; the person it was handed to; an admin). The run goes back through the gate: an approve needs it passed.
+    409 when the ask is decided, its pull request is not open or its head moved, or its head cannot be run now; 503
+    while GitHub cannot say the pull request's head; another repository's ask answers 404 to a key that does not
+    cover it."""
     service = _service(request)
-    try:
-        await ensure_admin(request)
-    except HTTPException:
-        if not await _holds_handoff(request, service, approval_id):
-            raise
+    row = await service.get(approval_id)
+    if row is not None and key_covers(request, row.get("repo")):
+        await refuse_unless_merge_theirs(request, await request_answerer(request), row)
 
     async def hidden(row: Mapping[str, Any]) -> bool:
         if key_covers(request, row.get("repo")):
@@ -251,15 +303,3 @@ async def run_merge_approval_verification_again(approval_id: str, request: Reque
         audit_log_path=getattr(config, "audit_log_path", None),
     )
     return result
-
-
-async def _holds_handoff(request: Request, service: Any, approval_id: str) -> bool:
-    """Whether the caller is the recipient of the open hand-off of this approval's quest."""
-    repo = getattr(request.app.state, "handoffs_repo", None)
-    row = await service.get(approval_id)
-    # Another repository's ask is no one's to hold for a key that does not cover it: it answers as a missing one.
-    if repo is None or row is None or not row.get("job_id") or not key_covers(request, row.get("repo")):
-        return False
-    decision_id = f"done:{row['job_id']}"
-    held = (await repo.open_for([decision_id])).get(decision_id)
-    return held is not None and str(held.get("to_email") or "").lower() == request_actor(request).lower()

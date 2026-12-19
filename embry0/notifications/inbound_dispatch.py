@@ -50,6 +50,8 @@ class InboundResult:
     already_answered: int = 0
     # Answers to a question of a job that ended unfinished (#521): nothing would read them; not applied.
     job_ended: int = 0
+    # Answers and skips from someone the answer rule refuses for the question's job: not applied.
+    refused: int = 0
 
 
 async def _resolve(
@@ -87,6 +89,7 @@ async def apply_inbound_directives(
     record: Callable[[dict[str, Any], str], Awaitable[bool | None]] | None = None,
     resolve_sequence: Callable[[int], Awaitable[dict[str, Any] | None]] | None = None,
     jobs_repo: Any = None,
+    refusal: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> InboundResult:
     """For each (reference, action, value) directive, look up the
     corresponding pending input and apply.
@@ -103,6 +106,10 @@ async def apply_inbound_directives(
     jobs_repo: when given, an answer to a question of a job that ended
     unfinished is refused and counted in ``job_ended`` (#521): nothing would
     read it.
+
+    refusal: optional ``(input_row) -> reason | None`` coroutine: the answer rule for the question's job
+    (:func:`~embry0.services.answer_rule.job_refusal`, bound to the directive's author). A reason refuses that
+    answer or skip, which is counted in ``refused`` and not applied.
 
     resolve_sequence: optional ``(n) -> row | None`` coroutine mapping a
     1-based position back to the input it had **at render time** on the
@@ -129,6 +136,10 @@ async def apply_inbound_directives(
                 result.unresolved_sequence += 1
             continue
         input_id = row["id"]
+        if action in ("answer", "skip") and refusal is not None and (why := await refusal(row)) is not None:
+            logger.warning("inbound_directive_refused", issue_id=issue_id, input_id=input_id, reason=why)
+            result.refused += 1
+            continue
         if action == "answer" and await answer_refused_for_its_job(row, jobs_repo):
             # #521: the question's job ended unfinished; nothing would read the answer.
             logger.info("inbound_directive_job_ended", issue_id=issue_id, input_id=input_id)
@@ -145,7 +156,11 @@ async def apply_inbound_directives(
                 continue
             result.applied += 1
         elif action == "skip":
-            await inputs_repo.skip(input_id, skipped_by=answered_by)
+            # Only a pending question is skipped: one answered or skipped first is left as it is.
+            if not await inputs_repo.skip_pending(input_id, skipped_by=answered_by):
+                logger.info("inbound_directive_already_answered", issue_id=issue_id, input_id=input_id)
+                result.already_answered += 1
+                continue
             result.skipped += 1
         else:
             logger.warning("inbound_unknown_action", action=action, issue_id=issue_id)

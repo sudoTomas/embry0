@@ -5657,6 +5657,18 @@ deliverable under an "Assumptions" heading.$seed$
             'question cards: a chat account an admin took from a person (its teams identity removed): never linked to them again by email';
         """,
     ),
+    (
+        174,
+        "merge_approvals.acknowledged_by, acknowledged_at: a merge approval a person said they saw (question cards)",
+        # Question cards step 3b (plan decision 4): Hold on a merge card means
+        # "acknowledged". It records who saw the pending ask, and when, and
+        # spares the next reminder about it; it decides nothing. A later
+        # acknowledgement overwrites both. NULL on a row nobody acknowledged.
+        """
+        ALTER TABLE merge_approvals ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+        ALTER TABLE merge_approvals ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+        """,
+    ),
 ]
 
 

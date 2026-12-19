@@ -143,6 +143,9 @@ AuditAction = Literal[
     "job.budget_raised",
     "job.skipped_duplicate_pr",
     "job.cancelled",
+    "job.question.answered",
+    "job.question.skipped",
+    "job.pause.answered",
     # Done when (spec 2026-10-26): a person replaced a job's finish line.
     "job.done_when_edited",
     "qa_image_build",
@@ -156,6 +159,7 @@ AuditAction = Literal[
     "case_auto_accepted",
     "case_closed",
     "merge.decided",
+    "merge.acknowledged",
     # A person's run again of a merge ask's verification run (spec 2026-12-10, 9.5)
     "merge.verification_run_again",
     # Owner proposals (spec 2026-10-24)
@@ -290,6 +294,9 @@ AUDIT_ACTION_LABELS: Final[dict[AuditAction, str]] = {
     "job.budget_raised": "Job budget raised",
     "job.skipped_duplicate_pr": "Job skipped as a duplicate",
     "job.cancelled": "Job cancelled",
+    "job.question.answered": "Agent question answered",
+    "job.question.skipped": "Agent question skipped",
+    "job.pause.answered": "Pause answered",
     "job.done_when_edited": "Job done-when list edited",
     "qa_image_build": "QA image build",
     "watcher_stack_updated": "Watcher stack updated",
@@ -299,6 +306,7 @@ AUDIT_ACTION_LABELS: Final[dict[AuditAction, str]] = {
     "case_auto_accepted": "Case auto-accepted",
     "case_closed": "Case closed",
     "merge.decided": "Merge decided",
+    "merge.acknowledged": "Merge approval acknowledged",
     "merge.verification_run_again": "Merge verification run again",
     "proposal.answered": "Proposal answered",
     "job.review.evaluated": "Job evaluated",

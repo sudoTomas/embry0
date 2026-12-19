@@ -80,8 +80,8 @@ def test_callback_passes_when_secret_matches():
 
 
 def _answering_app(config=None):
-    """App whose repo resolves any replied-to message id to a pending input."""
-    inputs_repo = MagicMock()
+    """App whose repo resolves any replied-to message id to a pending input; every repository call is awaitable."""
+    inputs_repo = AsyncMock()
     inputs_repo.get_by_telegram_message = AsyncMock(
         return_value={"id": "inp-1", "issue_id": "iss-1", "status": "pending"}
     )
@@ -94,8 +94,10 @@ def _answering_app(config=None):
 
 @pytest.fixture
 def record_answer_spy(monkeypatch):
+    """The shared record path, which no Telegram reply reaches any more (every answer is judged by the answer rule,
+    and nothing ties a Telegram sender to a person)."""
     spy = AsyncMock()
-    monkeypatch.setattr("embry0.api.v1.telegram.record_answer", spy)
+    monkeypatch.setattr("embry0.services.answer_recorder.record_answer", spy)
     return spy
 
 
@@ -202,7 +204,7 @@ def test_non_dict_reply_to_after_gate_is_ignored_not_500(record_answer_spy):
     inputs_repo.get_by_telegram_message.assert_not_awaited()
 
 
-def test_reply_from_allowlisted_sender_is_answered(record_answer_spy):
+def test_reply_from_allowlisted_sender_is_refused(record_answer_spy):
     config = MagicMock(
         telegram_bot_token="",
         telegram_chat_id=CHAT_ID,
@@ -216,12 +218,12 @@ def test_reply_from_allowlisted_sender_is_answered(record_answer_spy):
         headers={"X-Telegram-Bot-Api-Secret-Token": "real-secret"},
     )
     assert resp.status_code == 200
-    assert resp.json()["status"] == "answered"
-    record_answer_spy.assert_awaited_once()
+    assert resp.json()["status"] == "refused", f"an allowlisted sender's reply was taken as an answer: {resp.json()}"
+    record_answer_spy.assert_not_awaited()
 
 
-def test_reply_from_configured_chat_is_answered(record_answer_spy):
-    """The happy path still records the answer and resumes when unblocked."""
+def test_a_reply_from_the_configured_chat_answers_nothing(record_answer_spy):
+    """The chat and sender gates pass, and the reply is still refused: nothing records it or resumes the job."""
     app, inputs_repo = _answering_app()
     inputs_repo.count_pending_blocking = AsyncMock(return_value=0)
     client = TestClient(app)
@@ -231,11 +233,11 @@ def test_reply_from_configured_chat_is_answered(record_answer_spy):
         headers={"X-Telegram-Bot-Api-Secret-Token": "real-secret"},
     )
     assert resp.status_code == 200
-    assert resp.json() == {"status": "answered", "input_id": "inp-1"}
-    record_answer_spy.assert_awaited_once()
-    assert record_answer_spy.await_args.kwargs["answer"] == "the answer"
-    assert record_answer_spy.await_args.kwargs["answered_by"] == "telegram:operator"
-    app.state.issue_executor.resume_for_issue.assert_awaited_once_with("iss-1")
+    body = resp.json()
+    assert (body.get("status"), body.get("input_id")) == ("refused", "inp-1"), f"a reply was taken as an answer: {body}"
+    assert "names no person" in body.get("reason", ""), body
+    record_answer_spy.assert_not_awaited()
+    app.state.issue_executor.resume_for_issue.assert_not_awaited()
 
 
 def test_reply_chat_id_compared_as_string(record_answer_spy):
@@ -248,8 +250,8 @@ def test_reply_chat_id_compared_as_string(record_answer_spy):
         headers={"X-Telegram-Bot-Api-Secret-Token": "real-secret"},
     )
     assert resp.status_code == 200
-    assert resp.json()["status"] == "answered"
-    record_answer_spy.assert_awaited_once()
+    assert resp.json()["status"] == "refused", "the chat gate passed, so the reply reached the answer rule"
+    record_answer_spy.assert_not_awaited()
 
 
 def test_already_answered_still_short_circuits(record_answer_spy):
@@ -287,22 +289,6 @@ def test_callback_query_from_foreign_chat_is_rejected():
     assert resp.status_code == 204
 
 
-def test_a_reply_another_answer_beat_to_the_question_is_already_answered(record_answer_spy):
-    """#499: the reply read the question pending, but another answer was written first: nothing of it goes on."""
-    app, inputs_repo = _answering_app()
-    inputs_repo.count_pending_blocking = AsyncMock(return_value=0)
-    record_answer_spy.return_value = False
-    client = TestClient(app)
-    resp = client.post(
-        "/api/v1/telegram/callback",
-        json=_reply_update(),
-        headers={"X-Telegram-Bot-Api-Secret-Token": "real-secret"},
-    )
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "already_answered"}, f"a reply that lost the question was taken: {resp.json()}"
-    app.state.issue_executor.resume_for_issue.assert_not_awaited()
-
-
 def test_a_reply_to_a_question_of_a_job_that_ended_is_not_taken(record_answer_spy):
     """#521: the question's job was cancelled (its issue closed, then reopened): the reply records nothing."""
     app, inputs_repo = _answering_app()
@@ -318,6 +304,6 @@ def test_a_reply_to_a_question_of_a_job_that_ended_is_not_taken(record_answer_sp
         headers={"X-Telegram-Bot-Api-Secret-Token": "real-secret"},
     )
     assert resp.status_code == 200
-    assert resp.json().get("status") == "job_ended", f"a reply to an ended job's question was taken: {resp.json()}"
+    assert resp.json().get("status") == "refused", f"a reply to an ended job's question was taken: {resp.json()}"
     record_answer_spy.assert_not_awaited()
     app.state.issue_executor.resume_for_issue.assert_not_awaited()

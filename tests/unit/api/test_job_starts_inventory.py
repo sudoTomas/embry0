@@ -147,6 +147,7 @@ _NOT_A_KEY = "reached by no key"
 SITES: dict[str, str] = {
     "embry0.api.v1.jobs:create_job": "walked: POST /jobs",
     "embry0.api.v1.jobs:answer_job_input_as": "walked: answering a job's question, on the dashboard or in a chat",
+    "embry0.api.v1.jobs:skip_job_input_as": "walked: skipping a job's question",
     "embry0.api.v1.jobs:resume_job_as": "walked: resuming or stopping a paused job, and one an account held",
     "embry0.api.v1.issues:_resume_pipeline": "walked: answering an issue's question",
     "embry0.api.v1.job_review:run_again": "walked: running a job again",
@@ -166,7 +167,6 @@ SITES: dict[str, str] = {
     "embry0.api.app:_start_recovered_jobs": f"{_NOT_A_KEY}: the jobs a restart left, at boot",
     "embry0.api.app:_resume_answered_waits": f"{_NOT_A_KEY}: the jobs whose answers a drain left, at boot",
     "embry0.services.account_waits:AccountWaitLoop.tick": f"{_NOT_A_KEY}: the account-wait loop",
-    "embry0.api.v1.telegram:telegram_callback": f"{_NOT_A_KEY}: a signed chat callback",
     "embry0.api.v1.webhooks:_handle_issue_comment.<locals>._resume": f"{_NOT_A_KEY}: a signed forge webhook",
     "embry0.services.watcher:WatcherService._run_analysis_job": (
         f"{_NOT_A_KEY} here: a stack's own watcher makes its analysis job in the stack's repository, and "
@@ -842,6 +842,7 @@ CALLS: dict[tuple[str, str], tuple[Call, ...]] = {
         Call("the key's question, a job elsewhere waits", body={"answer": "this one"}, setup=_crossed_answer),
     ),
     ("POST", "/api/v1/jobs/{job_id}/inputs/{input_id}/answer"): (Call(body={"answer": "this one"}, setup=_job_waits),),
+    ("POST", "/api/v1/jobs/{job_id}/inputs/{input_id}/skip"): (Call(setup=_job_waits),),
     ("POST", "/api/v1/jobs/{job_id}/resume"): (
         Call("paused", body={"choice": "abandon"}, setup=_job_paused),
         Call("held for its account", body={"choice": "continue_retrying"}, setup=_job_held),
@@ -971,6 +972,7 @@ STARTS: dict[tuple[str, str, str], frozenset[str]] = {
     ("POST", "/api/v1/jobs/{job_id}/inputs/{input_id}/answer", ""): frozenset(
         {"embry0.api.v1.jobs:answer_job_input_as"}
     ),
+    ("POST", "/api/v1/jobs/{job_id}/inputs/{input_id}/skip", ""): frozenset({"embry0.api.v1.jobs:skip_job_input_as"}),
     ("POST", "/api/v1/jobs/{job_id}/resume", "paused"): _RESUME,
     ("POST", "/api/v1/jobs/{job_id}/resume", "held for its account"): _RESUME,
     ("POST", "/api/v1/asks/jobs/{job_id}/answer", "an issue's question"): frozenset(
@@ -1392,7 +1394,11 @@ async def test_an_mcp_tool_starts_work_only_in_the_repositories_the_key_covers(
 
 #: The sites that go on with a job made earlier rather than start one: a removed organization's repository is refused a
 #: new job, not the end of one already running.
-_GOES_ON = _RESUME | {"embry0.api.v1.jobs:answer_job_input_as", "embry0.api.v1.issues:_resume_pipeline"}
+_GOES_ON = _RESUME | {
+    "embry0.api.v1.jobs:answer_job_input_as",
+    "embry0.api.v1.jobs:skip_job_input_as",
+    "embry0.api.v1.issues:_resume_pipeline",
+}
 #: Every call of the walk that starts a new job.
 NEW_STARTS = [
     (method, path, variant)

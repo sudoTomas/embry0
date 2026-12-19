@@ -455,6 +455,18 @@ async def _handle_issue_comment(request: Request, payload: dict[str, Any], actio
         row: dict[str, Any] | None = await inputs_repo.get_by_github_comment_sequence(issue_id, n)
         return row
 
+    from embry0.services.answer_rule import forge_answerer, job_refusal
+
+    # The commenter is judged by the one answer rule (spec D6): the person holding their login, as whoever
+    # started the question's job, an owner of its repository, or an admin. One it refuses is logged, as an
+    # author the gate above refuses is, and nothing of theirs is applied.
+    answerer = await forge_answerer(request.app.state, repo_name, "github", login)
+    jobs_repo = getattr(request.app.state, "jobs_repo", None)
+
+    async def _refusal(row: dict[str, Any]) -> str | None:
+        job = await jobs_repo.get(row["job_id"]) if row.get("job_id") and jobs_repo is not None else None
+        return await job_refusal(request.app.state, answerer, job or {"repo": repo_name})
+
     result = await apply_inbound_directives(
         issue_id=issue_id,
         directives=directives,
@@ -463,7 +475,8 @@ async def _handle_issue_comment(request: Request, payload: dict[str, Any], actio
         answered_by=f"github:{login}",
         record=_record,
         resolve_sequence=_resolve_sequence,
-        jobs_repo=getattr(request.app.state, "jobs_repo", None),
+        jobs_repo=jobs_repo,
+        refusal=_refusal,
     )
     if result.unresolved_sequence:
         await _reply_use_input_id(request, repo_name, gh_number)
@@ -474,6 +487,7 @@ async def _handle_issue_comment(request: Request, payload: dict[str, Any], actio
         "unmatched": result.unmatched,
         "already_answered": result.already_answered,
         "job_ended": result.job_ended,
+        "refused": result.refused,
     }
 
 

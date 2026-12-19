@@ -248,6 +248,7 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
         ),
     ),
     "merge_approvals.decided_by": (_HISTORY, ("/api/v1/merge-approvals", "/api/v1/merge-approvals/{approval_id}")),
+    "merge_approvals.acknowledged_by": (_HISTORY, ("/api/v1/merge-approvals", "/api/v1/merge-approvals/{approval_id}")),
     "repo_config_revisions.actor": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/history",)),
     "repo_qa_configs.updated_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}",)),
     "repo_setup_proposals.created_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/setup/proposal",)),

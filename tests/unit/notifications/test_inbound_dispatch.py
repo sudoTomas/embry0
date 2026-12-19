@@ -7,6 +7,7 @@ through ``inputs_repo.get``) or a position resolved through the caller's
 pending list.
 """
 
+import inspect
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,7 +23,7 @@ def _repo(rows: dict[str, dict] | None = None, *, pending_blocking: int = 0) -> 
     inputs_repo = MagicMock()
     inputs_repo.get = AsyncMock(side_effect=lambda input_id: rows.get(input_id))
     inputs_repo.answer = AsyncMock()
-    inputs_repo.skip = AsyncMock()
+    inputs_repo.skip_pending = AsyncMock(return_value=True)
     inputs_repo.count_pending_blocking = AsyncMock(return_value=pending_blocking)
     return inputs_repo
 
@@ -104,7 +105,7 @@ async def test_dispatch_answer_uses_record_callback_when_provided():
 
     record.assert_awaited_once_with(_ROWS["inp-1"], "PostgreSQL")
     inputs_repo.answer.assert_not_awaited()
-    inputs_repo.skip.assert_awaited_once_with("inp-2", skipped_by="github:someone")
+    inputs_repo.skip_pending.assert_awaited_once_with("inp-2", skipped_by="github:someone")
     assert result.applied == 1
     assert result.skipped == 1
 
@@ -126,7 +127,7 @@ async def test_dispatch_skip_marks_input_as_skipped():
         resolve_sequence=_by_sequence(_ROWS, ["inp-1"]),
     )
 
-    inputs_repo.skip.assert_awaited_once_with("inp-1", skipped_by="github:webhook")
+    inputs_repo.skip_pending.assert_awaited_once_with("inp-1", skipped_by="github:webhook")
     assert result.skipped == 1
     assert result.applied == 0
 
@@ -276,3 +277,56 @@ async def test_an_answer_another_one_beat_to_its_question_is_not_counted_as_appl
     assert (result.applied, getattr(result, "already_answered", None)) == (0, 1), (
         f"an answer that was not taken counted as applied ({through}): {result}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_skip_of_a_question_answered_first_is_left_as_it_is():
+    """The skip's guard: only a pending question is skipped; one answered or skipped first is counted, not changed."""
+    from embry0.notifications.inbound_dispatch import apply_inbound_directives
+
+    inputs_repo = _repo()
+    inputs_repo.skip_pending = AsyncMock(return_value=False)
+    inputs_repo.skip = AsyncMock()
+    result = await apply_inbound_directives(
+        issue_id="iss-1",
+        directives=[("1", "skip", "")],
+        inputs_repo=inputs_repo,
+        on_all_answered=AsyncMock(),
+        answered_by="github:webhook",
+        resolve_sequence=_by_sequence(_ROWS, ["inp-1"]),
+    )
+    assert (result.skipped, result.already_answered) == (0, 1), f"a question answered first was skipped: {result}"
+    inputs_repo.skip.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_author_the_answer_rule_refuses_answers_and_skips_nothing():
+    """Each directive is judged by the answer rule for its question's job (``refusal``): one it refuses is counted in
+    ``refused``, and neither its answer nor its skip is applied."""
+    from embry0.notifications.inbound_dispatch import apply_inbound_directives
+
+    inputs_repo = _repo()
+    record = AsyncMock()
+    seen: list[str] = []
+
+    async def refusal(row):
+        seen.append(row["id"])
+        return "it is not theirs to answer"
+
+    assert "refusal" in inspect.signature(apply_inbound_directives).parameters, (
+        "the directives are applied without asking the answer rule"
+    )
+    result = await apply_inbound_directives(
+        issue_id="iss-1",
+        directives=[("1", "answer", "PostgreSQL"), ("2", "skip", "")],
+        inputs_repo=inputs_repo,
+        on_all_answered=AsyncMock(),
+        answered_by="github:someone",
+        record=record,
+        refusal=refusal,
+        resolve_sequence=_by_sequence(_ROWS, ["inp-1", "inp-2"]),
+    )
+    assert seen == ["inp-1", "inp-2"], "each directive's question is judged"
+    record.assert_not_awaited()
+    inputs_repo.skip_pending.assert_not_awaited()
+    assert (result.refused, result.applied, result.skipped) == (2, 0, 0), result
