@@ -306,6 +306,8 @@ class VerificationRunEngine:
     #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
     #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
+    #: The waiters a webhook delivery may wake, by run id (7.3: a delivery only wakes; the waiter's poll decides).
+    _wakers: dict[str, asyncio.Event] = field(default_factory=dict)
     #: The owed posts whose kept request this release cannot read: no post can be made for them, so the owed pass
     #: notes each once and then skips it quietly for as long as it is listed (a day). Never pruned, safely: run ids are
     #: never reused, an entry is about 100 bytes, rows like these come only from a release that changed the section's
@@ -617,7 +619,44 @@ class VerificationRunEngine:
 
     # ---- waiting ---------------------------------------------------------------------------------------------
 
+    def wake(self, run_id: str) -> bool:
+        """Wake the waiter of ``run_id`` at once, if this process has one: a webhook delivery about its workflow run
+        (spec 7.3). The waiter then reads the run as on any poll: the delivery decides nothing. Whether one was woken."""
+        event = self._wakers.get(run_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    async def _nap(self, run_id: str, seconds: float) -> None:
+        """Sleep ``seconds`` between polls, or until :meth:`wake` wakes the run's waiter."""
+        event = self._wakers.get(run_id)
+        if event is None:
+            await self.sleep(seconds)
+            return
+        if event.is_set():
+            event.clear()
+            return
+        sleeper = asyncio.ensure_future(self.sleep(seconds))
+        woken = asyncio.ensure_future(event.wait())
+        try:
+            await asyncio.wait({sleeper, woken}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            woken.cancel()
+            event.clear()
+
     async def _wait(
+        self, request: RunRequest, row: Mapping[str, Any], known: list[str], say: Callable[[str], None]
+    ) -> RunVerdict:
+        """Wait on the run to its end (:meth:`_waiting`), wakeable by :meth:`wake` meanwhile."""
+        self._wakers.setdefault(request.run_id, asyncio.Event())
+        try:
+            return await self._waiting(request, row, known, say)
+        finally:
+            self._wakers.pop(request.run_id, None)
+
+    async def _waiting(
         self, request: RunRequest, row: Mapping[str, Any], known: list[str], say: Callable[[str], None]
     ) -> RunVerdict:
         settings = request.settings
@@ -704,7 +743,7 @@ class VerificationRunEngine:
                 if await self._lost_to_a_start_in_flight(request.run_id):
                     continue  # given back if that start is refused, when this run is stopped after all
                 return verdict
-            await self.sleep(delay)
+            await self._nap(request.run_id, delay)
             if started:
                 delay = min(delay * 2, float(settings.poll_seconds_max))
 

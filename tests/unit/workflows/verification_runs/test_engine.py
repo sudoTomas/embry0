@@ -289,6 +289,36 @@ async def test_a_run_past_its_deadline_is_stopped_and_timed_out(db_with_migratio
     assert max(clock.slept) == 60.0 and 30.0 in clock.slept, "a running run's polls back off to poll_seconds_max"
 
 
+async def test_a_webhook_wakes_the_waiter_which_then_reads_the_run_itself(db_with_migrations: DatabasePool) -> None:
+    """7.3 and 13: a delivery wakes the waiter at once instead of after its backoff; the waiter then polls as ever, so
+    what the delivery said decides nothing. A run nobody waits on, or one ended, wakes nothing."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Running(), Running(), Exited(0))
+    never = asyncio.Event()
+
+    async def backoff(_seconds: float) -> None:
+        await never.wait()  # only a wake ends a nap
+
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    engine.sleep = backoff
+    request = _request()
+    assert engine.wake(request.run_id) is False, "a run nobody waits on was woken"
+    waiting = asyncio.ensure_future(engine.run(request, round=0, attempt=1))
+    for polls in (1, 2):
+        for _ in range(500):
+            if backend.polls[request.run_id] == polls:
+                break
+            await asyncio.sleep(0.002)
+        assert backend.polls[request.run_id] == polls, f"the waiter did not poll a {polls}. time"
+        await asyncio.sleep(0.01)
+        assert not waiting.done() and backend.polls[request.run_id] == polls, "a poll came without a wake"
+        assert engine.wake(request.run_id) is True, "the waiting run was not woken"
+    verdict = await asyncio.wait_for(waiting, 5)
+    assert (verdict.status, backend.polls[request.run_id]) == ("passed", 3), (verdict, backend.polls)
+    assert engine.wake(request.run_id) is False, "an ended run still has a waiter to wake"
+
+
 # --- D11 and section 17: one active run per branch, stopping, renames ----------------------------------------------
 
 
