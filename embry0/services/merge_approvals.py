@@ -557,7 +557,11 @@ class MergeApprovalService:
             raise DecisionRefused(409, "verification runs are off on this deployment")
         ask = row.get("ask") or {}
         # Never run a head GitHub cannot vouch for: a run of a stale head stops the live head's on the same branch.
-        pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
+        try:
+            pr = await self._github.get_pull(row["repo"], int(row["pr_number"]))
+        except Exception:  # noqa: BLE001 - GitHub unreachable, or its credential unreadable: no answer is no head
+            logger.warning("merge_approval_run_again_unread", approval_id=approval_id, exc_info=True)
+            pr = None
         head = str(((pr or {}).get("head") or {}).get("sha") or "")
         if pr is None or not head:
             raise DecisionRefused(503, "GitHub could not be read for the pull request's head: try again")

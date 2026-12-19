@@ -620,6 +620,16 @@ class _UnreadableGitHub(FakeGitHub):
         return None
 
 
+class _UnreachableGitHub(FakeGitHub):
+    """GitHub cannot be reached: the forge client raises its last transport error after its retries."""
+
+    async def get_pull(self, repo: str, number: int) -> dict[str, Any] | None:
+        import httpx
+
+        self.get_pull_calls += 1
+        raise httpx.ConnectError("connection refused")
+
+
 #: A section for each way a repository's runs are off, or cannot run.
 _SECTIONS = {
     "off": {"command": ""},
@@ -639,6 +649,7 @@ _SECTIONS = {
         "hidden",
         "no_job",
         "unreadable",
+        "unreachable",
         "closed",
         "merged",
         "head_moved",
@@ -650,8 +661,8 @@ _SECTIONS = {
 async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: DatabasePool, why: str) -> None:
     """A run again is refused while the head's run is active or being stopped (wait for it), for an ask that is
     decided, unknown or of a repository the caller may not see (404), for one with no job, while GitHub cannot say
-    the pull request's head (503), for a pull request that is not open or whose head moved, and with the runs off:
-    no command, or no verify repository."""
+    the pull request's head, its answer an error or none at all (503), for a pull request that is not open or whose
+    head moved, and with the runs off: no command, or no verify repository."""
     from embry0.services.merge_approvals import DecisionRefused
 
     db = db_with_migrations
@@ -672,6 +683,8 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
         await db.execute("UPDATE merge_approvals SET job_id = NULL WHERE id = $1", ask["id"])
     elif why == "unreadable":
         svc._github = _UnreadableGitHub()
+    elif why == "unreachable":
+        svc._github = _UnreachableGitHub()
     elif why == "closed":
         github.pr = {**github.pr, "state": "closed"}
     elif why == "merged":
@@ -691,9 +704,11 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
         await _run_again(svc, approval_id, hidden=hidden)
     except DecisionRefused as refused:
         code, detail = refused.status_code, refused.detail
+    except Exception as raised:  # noqa: BLE001 - what the route would answer with a bare 500
+        pytest.fail(f"a run again ({why}) raised {type(raised).__name__}, not a refusal: {raised}")
     else:
         pytest.fail(f"a run again started ({why}): nothing refused it")
-    want = {"unknown": 404, "hidden": 404, "unreadable": 503}.get(why, 409)
+    want = {"unknown": 404, "hidden": 404, "unreadable": 503, "unreachable": 503}.get(why, 409)
     assert code == want, (why, code, detail)
     assert backend.started == [] and runs._tasks == set(), why
 
