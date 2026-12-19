@@ -399,9 +399,11 @@ async def test_the_not_reachable_list_says_account_declined_exactly_when_the_ins
 async def test_a_chat_whose_account_its_person_no_longer_holds_is_unlinked_by_the_installer(
     db_with_migrations: DatabasePool,
 ) -> None:
-    """A backstop: Pat's chat is linked to an account Pat no longer holds (an earlier release could commit the
-    identity's removal and the admin's decision, then fail to unlink the chat). The installer does not take it for
-    Pat's: it unlinks it, audited, and goes on as for anyone with no chat."""
+    """The installer repairs a person's chat when it runs for them. Pat's chat is linked to an account Pat no longer
+    holds, with the admin's decision kept: data written by hand here, as no write leaves it so (taking the identity
+    unlinks its chat in the same transaction). The installer does not answer active for it: it unlinks it, audited,
+    and goes on as for anyone with no chat. This is not a check on where a card goes: the sender asks the installer
+    only for someone with no chat or a waiting one (3c adds a send-time check)."""
     world = _World(db_with_migrations, _Graph())
     pat = await world.people.create(
         {"name": "Pat", "email": "pat@example.com"}, identities=[("teams", OID)], actor="admin"
@@ -411,7 +413,7 @@ async def test_a_chat_whose_account_its_person_no_longer_holds_is_unlinked_by_th
     await world.db.execute("DELETE FROM person_identities WHERE person_id = $1", pat.id)
     await decline(world.db, pat.id, OID, now=START)
     outcome = await world.installer.ensure(pat.id)
-    assert outcome.status != "active", "a chat of an account Pat does not hold reaches Pat"
+    assert outcome.status != "active", "the installer answers active for a chat of an account Pat does not hold"
     assert (await world.conversations.get(row["id"]))["person_id"] is None, "the chat is unlinked"
     reason = await world.db.fetchval(
         "SELECT details->>'reason' FROM audit_log WHERE action = 'chat_conversation.unlinked' ORDER BY id DESC LIMIT 1"

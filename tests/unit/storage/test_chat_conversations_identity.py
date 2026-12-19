@@ -886,3 +886,80 @@ async def test_a_chat_is_released_only_while_its_person_does_not_hold_its_accoun
         "system",
         {"conversation_ref": row["id"], "person_id": "per-pat", "reason": "not_held"},
     )
+
+
+async def test_the_installer_s_repair_sees_an_identity_given_meanwhile(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repair holds the person's lock from its read to its write: an identity given to them in between waits for
+    it, so a chat is never unlinked as not held while its person holds its account."""
+    import asyncio
+
+    from embry0.storage.repositories import chat_conversations as module
+
+    people, repo, pat = await _held_account(db_with_migrations)
+    row = await _install(repo, person_id=pat.id, holds=False)
+    assert row["person_id"] == pat.id
+    await db_with_migrations.execute("DELETE FROM person_identities WHERE person_id = $1", pat.id)  # by hand
+    real = module._unlink  # noqa: SLF001
+    granted: list[Any] = []
+
+    async def unlink(conn: Any, row: Any, now: Any, **kwargs: Any) -> Any:
+        if kwargs.get("reason") == "not_held" and not granted:
+            grant = asyncio.ensure_future(people.add_identity(pat.id, "teams", PAT_OID, actor="admin"))
+            granted.append(grant)
+            await asyncio.wait({grant}, timeout=1.0)  # the identity is given between the repair's read and write
+        return await real(conn, row, now, **kwargs)
+
+    monkeypatch.setattr(module, "_unlink", unlink)
+    assert await repo.release_unheld(pat.id, channel="teams", now=NOW, actor="system") is True
+    assert granted, "the identity was given during the repair"
+    await asyncio.wait_for(granted[0], 30)
+    order = await db_with_migrations.fetch(
+        "SELECT action FROM audit_log WHERE action IN ('chat_conversation.unlinked', 'person.identity.added')"
+        " AND details->>'person_id' = $1 ORDER BY id",
+        pat.id,
+    )
+    assert [r["action"] for r in order][-2:] == ["chat_conversation.unlinked", "person.identity.added"], (
+        "the chat was unlinked as not held after its account was given to its person"
+    )
+
+
+async def test_the_installer_s_repair_and_a_removal_never_deadlock(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repair takes the person before their chat, as the removal does: a removal started as the repair reads
+    the chat waits for it, and then unlinks the chat itself."""
+    import asyncio
+
+    import asyncpg
+
+    from embry0.storage.repositories import chat_conversations as module
+
+    people, repo, pat = await _held_account(db_with_migrations)
+    row = await _install(repo, person_id=pat.id, holds=False)
+    assert row["person_id"] == pat.id
+    real = module._personal_for_update  # noqa: SLF001
+    removals: list[Any] = []
+
+    async def personal_for_update(conn: Any, channel: str, person_id: str) -> Any:
+        theirs = await real(conn, channel, person_id)
+        if not removals:
+            removal = asyncio.ensure_future(people.remove_identity(pat.id, "teams", PAT_OID, actor="admin"))
+            removals.append(removal)
+            await asyncio.wait({removal}, timeout=1.0)
+        return theirs
+
+    monkeypatch.setattr(module, "_personal_for_update", personal_for_update)
+    results = await asyncio.gather(
+        asyncio.wait_for(repo.release_unheld(pat.id, channel="teams", now=NOW, actor="system"), 30),
+        return_exceptions=True,
+    )
+    monkeypatch.setattr(module, "_personal_for_update", real)
+    assert removals, "the removal ran during the repair"
+    removed = await asyncio.gather(asyncio.wait_for(removals[0], 30), return_exceptions=True)
+    failed = [r for r in [*results, *removed] if isinstance(r, BaseException)]
+    assert not [f for f in failed if isinstance(f, asyncpg.exceptions.DeadlockDetectedError)], f"deadlocked: {failed}"
+    assert failed == [], failed
+    assert results[0] is False, "held when the repair read it: kept"
+    assert (await repo.get(row["id"]))["person_id"] is None, "then unlinked by the removal"

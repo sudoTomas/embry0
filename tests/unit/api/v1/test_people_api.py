@@ -1077,3 +1077,59 @@ async def test_an_install_fills_the_waiting_row_while_the_installer_claims_it_ag
         claim = exc
     assert not isinstance(row, Exception) and not isinstance(claim, Exception), f"install {row!r}, claim {claim!r}"
     assert row["person_id"] == pat, "the install is Pat's"
+
+
+@pytest.mark.parametrize("taken_by", ["DELETE", "PATCH-none", "PATCH-another"])
+async def test_an_identity_held_in_another_case_takes_its_chat_with_it(
+    people_app: tuple[Any, Any], taken_by: str
+) -> None:
+    """An identity's value keeps the case it was given in: an admin gives Pat the account's object id upper-cased,
+    Teams sends it lower-cased, and the chat is linked by identity, whose compare ignores case. Taking the identity,
+    in any of the ways a request can, unlinks the chat with it."""
+    app, _keys = people_app
+    n = ["DELETE", "PATCH-none", "PATCH-another"].index(taken_by)
+    object_id, email = f"abcdef00-0000-0000-0451-{n + 1:012d}", f"pat451-{n}@example.com"
+    body = {"name": f"Pat{n}", "email": email, "identities": [{"kind": "teams", "value": object_id.upper()}]}
+    pat = (await _call(app, "POST", PEOPLE, MASTER, body)).json()["id"]
+    row = await _install_of(app, f"a:1C{n}", object_id, f"account{n}@example.com")()
+    assert (row["person_id"], row["entra_object_id"]) == (pat, object_id), "linked by identity, in Teams' case"
+    etag = (await _call(app, "GET", f"{PEOPLE}/{pat}", MASTER)).headers["etag"]
+    if taken_by == "DELETE":
+        taken = await _call(app, "DELETE", f"{PEOPLE}/{pat}/identities/teams/{object_id}", MASTER)
+    else:
+        identities = (
+            [] if taken_by == "PATCH-none" else [{"kind": "teams", "value": f"00000000-0000-0000-0452-{n:012d}"}]
+        )
+        taken = await _call(app, "PATCH", f"{PEOPLE}/{pat}", MASTER, {"identities": identities}, if_match=etag)
+    assert taken.status_code == 200, taken.text
+    assert object_id not in [v.lower() for v in await _teams_ids(app, pat)]
+    after = await app.state.chat_conversations_repo.get(row["id"])
+    assert after["person_id"] is None, f"{taken_by}: the identity went, yet its chat (another case) stays Pat's"
+
+
+async def test_taking_an_identity_unlinks_a_chat_its_person_removed_the_app_from(people_app: tuple[Any, Any]) -> None:
+    """Pat removed the app from the account's chat; an admin then takes the account from Pat. That chat goes with it,
+    so Pat is not left holding a chat they removed the app from, which would stop the installer from ever reaching
+    them by another account."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.teams.installer import PersonInstaller
+
+    app, _keys = people_app
+    conversations = app.state.chat_conversations_repo
+    object_id, email = "00000000-0000-0000-0453-000000000001", "pat453@example.com"
+    body = {"name": "Pat", "email": email, "identities": [{"kind": "teams", "value": object_id}]}
+    pat = (await _call(app, "POST", PEOPLE, MASTER, body)).json()["id"]
+    row = await _install_of(app, "a:1G453", object_id, email)()
+    assert row["person_id"] == pat
+    await conversations.mark_gone(row["id"], state="uninstalled_by_user", now=datetime.now(UTC))
+    taken = await _call(app, "DELETE", f"{PEOPLE}/{pat}/identities/teams/{object_id}", MASTER)
+    assert taken.status_code == 200, taken.text
+    assert (await conversations.get(row["id"]))["person_id"] is None, "a chat Pat removed the app from stays Pat's"
+
+    class Graph:
+        async def install(self, user: str) -> str:
+            return "requested"
+
+    outcome = await PersonInstaller(Graph(), conversations, app.state.people_repo).ensure(pat)
+    assert (outcome.status, outcome.reason) == ("refused", "account_declined"), outcome

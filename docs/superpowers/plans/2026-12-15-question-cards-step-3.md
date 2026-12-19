@@ -53,6 +53,8 @@ Step 3 is: card actions and the shared service functions (D6), identity mapping,
 
 ## 3c. Card actions, editing in place, the sweep
 
+- **A send-time check of the recipient's chat (from 3a's review).** When the sender gets its Teams channel, its read of a person's chat returns only a chat whose account they still hold, or it runs `release_unheld` before it sends. 3a's installer repairs such a chat only when it is asked for that person, which the sender does only for someone with no chat or a waiting one. No write leaves such a chat linked today: taking the identity unlinks it in the same transaction.
+
 - **`CardActions.handle` and `view_for`,** per section 8:
   - find the card under a row lock;
   - make the press idempotent;
