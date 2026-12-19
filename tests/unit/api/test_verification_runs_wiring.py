@@ -13,6 +13,8 @@ import asyncio
 from collections.abc import Mapping
 from unittest.mock import MagicMock
 
+import pytest
+
 from embry0.workflows.verification_runs.backend import BACKENDS, VerificationBackend
 
 
@@ -112,3 +114,35 @@ def test_production_hands_the_engine_its_metrics() -> None:
         )
     )
     assert app.state.verification_runs.metrics is app.state.loop_metrics, "the engine must count on the app's metrics"
+
+
+@pytest.mark.parametrize(
+    ("dashboard", "page"),
+    [
+        ("https://embry0.example/", "https://embry0.example/jobs/job-1"),
+        ("http://localhost:8200", ""),
+        ("http://127.0.0.1:8200", ""),
+        ("", ""),
+    ],
+)
+def test_production_posts_the_runs_commit_statuses_with_the_forge_credential(dashboard: str, page: str) -> None:
+    """Spec D4 and section 11: the engine posts a run's commit status; built without a poster it posts none. A run
+    with no page of its own links its job's page on the dashboard, only at an address a reader on the forge could
+    open: a loopback one (the default), or none, gives no link."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.workflows.verification_runs.statuses import ForgeStatusPoster
+
+    app = create_app()
+    app.state.config.dashboard_public_url = dashboard
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    engine = app.state.verification_runs
+    assert isinstance(engine.statuses, ForgeStatusPoster), "the engine must be handed the status poster"
+    assert engine.statuses.access.credential_resolver is app.state.credential_resolver, "the forge credential"
+    assert engine.job_page("job-1") == page, f"a dashboard at {dashboard!r} links {engine.job_page('job-1')!r}"

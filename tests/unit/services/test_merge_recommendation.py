@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from embry0.services.merge_recommendation import (
     SUMMARY_CHARS,
     ReviewFacts,
@@ -210,3 +212,21 @@ def test_dont_merge_wins_and_keeps_the_cautions() -> None:
     rec = recommend(**_facts(checks_state="red", checks_text="x", denylisted={"auth": {"count": 1, "paths": []}}))
     assert rec.verdict == "dont_merge"
     assert "touches auth" in rec.reasons
+
+
+@pytest.mark.parametrize(
+    ("state", "verdict"), [("passed", "merge"), ("failed", "dont_merge"), ("pending", "review_first")]
+)
+def test_the_verification_run_weighs_on_the_verdict_as_its_state_says(state: str, verdict: str) -> None:
+    """Spec 2026-12-10, 9.5: a passed run is a positive, a failed one a reason not to merge, one still going a reason
+    to look first; each is named."""
+    import inspect
+
+    run = {"name": "ci/gate", "state": state, "detail": f"run vr_x {state}"}
+    facts = _facts(verification_run=run)
+    if "verification_run" not in inspect.signature(recommend).parameters:
+        facts.pop("verification_run")  # a recommend that reads no run: the assertions then say what it lacks
+    rec = recommend(**facts)
+    named = f"the verification run (ci/gate): run vr_x {state}"
+    assert rec.verdict == verdict, rec
+    assert named in (rec.positives if state == "passed" else rec.reasons), rec

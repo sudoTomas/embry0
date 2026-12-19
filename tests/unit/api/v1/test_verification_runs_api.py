@@ -156,3 +156,40 @@ async def test_an_owner_binds_a_verify_credential_on_its_forge(client: AsyncClie
     assert host.status_code == 422 and "not valid for role 'verify'" in host.text, host.text
     resolved = await client.get("/api/v1/credentials/resolve", params={"repo": REPO, "role": "verify"})
     assert resolved.json()["label"] == "acme-verify", resolved.text
+
+
+async def test_readiness_reads_the_latest_status_post_from_the_runs(client: AsyncClient) -> None:
+    """Spec section 11: with a status context, the forge credential's right to post comes from the latest post,
+    kept on the runs' rows, which the route hands the check."""
+    from datetime import UTC, datetime
+
+    from embry0.storage.repositories.verification_runs import NewRun
+    from embry0.workflows.verification_runs.backend import new_run_id
+
+    await _configure(client, SECTION + "  status_context: ci/gate\n")
+    verify = await _token(client, "verify-bot")
+    await _bind(client, [{"credential_id": verify, "role": "verify"}])
+    client.app.state.verification_backends = fake_backends(FakeBackend())  # type: ignore[attr-defined]
+    engine = client.app.state.verification_runs  # type: ignore[attr-defined]
+    engine.backends = client.app.state.verification_backends  # type: ignore[attr-defined]
+    db = client.app.state.db  # type: ignore[attr-defined]
+    await db.execute("INSERT INTO jobs (job_id, repo, task) VALUES ('job-1', $1, 'fix') ON CONFLICT DO NOTHING", REPO)
+    run_id = new_run_id()
+    now = datetime.now(UTC)
+    await engine.repo.insert(
+        NewRun(run_id, "job-1", REPO, "b", "0" * 40, "main", None, "github_workflow", "a" * 64, 0, 1, now, now)
+    )
+    await engine.repo.note(
+        run_id,
+        {
+            "status_post": {
+                "state": "pending",
+                "ok": False,
+                "http_status": 403,
+                "detail": "the forge refused it",
+                "at": now.isoformat(),
+            }
+        },
+    )
+    body = (await client.get(READINESS)).json()
+    assert _checks(body)[-1] == ("status", False, None) and body["ready"] is False, body

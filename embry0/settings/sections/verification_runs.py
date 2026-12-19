@@ -177,8 +177,11 @@ class VerificationRunsSettings(SectionModel):
     status_context: str = Field(
         default="",
         description=(
-            "The commit status context embry0 posts a run's state under on the head, such as the repository's own "
-            "gate context; empty posts none. A letter or digit, then up to 99 of letters, digits and . _ / : -."
+            "The commit status context embry0 posts a run's state under on the head; empty posts none. Merge "
+            "approvals read the run itself for this context and leave out any commit status of the same name on the "
+            "head, so name a context nothing else posts: reuse one that branch protection requires only when the run "
+            "replaces that check, and stop the system that posted it first. A letter or digit, then up to 99 of "
+            "letters, digits and . _ / : -."
         ),
     )
     covers: tuple[Cover, ...] = Field(

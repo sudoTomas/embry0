@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import random
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -17,6 +20,14 @@ pytestmark = [pytest.mark.requires_postgres]
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 NOW = datetime.now(UTC)
+_LAST_MS = [0]
+
+
+def _later_id() -> str:
+    """A run id newer than every id made before it: ids sort by their millisecond, and at random within one, so a
+    test whose rows' order is the subject never leaves it to the clock."""
+    _LAST_MS[0] = max(_LAST_MS[0] + 1, int(time.time() * 1000))
+    return new_run_id(now_ms=_LAST_MS[0])
 
 
 async def _run(
@@ -343,3 +354,133 @@ async def test_every_writer_at_once_never_deadlocks(db_with_migrations: Database
 
     errors = [e for e in await asyncio.gather(*(go(op) for op in ops)) if e is not None]
     assert errors == [], f"{len(ops)} writes at once raised {[type(e).__name__ for e in errors]}"
+
+
+async def test_the_latest_status_post_read_is_the_latest_answer_about_the_credential(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A post the forge took or refused says whether the credential may post; one that failed otherwise (a 5xx, a
+    rate limit, no answer) does not, so the read goes past it to the latest answer that does."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    older, newer = await _run(db, branch="older"), await _run(db, branch="newer")
+    refused = {"state": "pending", "ok": False, "refused": True, "http_status": 403, "at": "2026-12-18T10:00:00+00:00"}
+    transient = {
+        "state": "success",
+        "ok": False,
+        "refused": False,
+        "http_status": 502,
+        "at": "2026-12-18T11:00:00+00:00",
+    }
+    await repo.note(older, {"status_post": refused})
+    await repo.note(newer, {"status_post": transient})
+    assert (await repo.latest_status_post(["acme/backend"]) or {}).get("http_status") == 403
+    taken = {"state": "success", "ok": True, "refused": False, "http_status": 201, "at": "2026-12-18T12:00:00+00:00"}
+    await repo.note(newer, {"status_post": taken})
+    assert (await repo.latest_status_post(["acme/backend"]) or {}).get("http_status") == 201
+
+
+async def test_the_owed_status_posts_are_those_of_each_head_s_newest_run(db_with_migrations: DatabasePool) -> None:
+    """An ended run under a status context whose end the forge has not taken owes a post, if it is its head's newest
+    run under that context and ended since ``since``: an older run of its head owes nothing while a newer one posts
+    under its context or is queued with no request written yet (just inserted), and neither does a run with no status
+    context, one posted already, or one that ended too long ago. An older run whose context no newer run of the head
+    posts under still owes its end there, as does one whose newer run ended without its request ever written."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    kept = {"repo": "acme/backend", "forge": "github", "settings": {"status_context": "ci/gate"}}
+
+    async def ended(branch: str, *, context: bool = True, posted: str | None = None, at: datetime = NOW) -> str:
+        run_id = await _run(db, branch=branch, run_id=_later_id())
+        head = hashlib.sha1(branch.encode()).hexdigest()  # a head of its own
+        await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", run_id, head)
+        await repo.note(run_id, {"request": kept if context else {**kept, "settings": {}}})
+        assert await repo.finish(run_id, status="passed", exit_code=0, finished_at=at)
+        if posted:
+            await repo.status_posted(run_id, posted)
+        return run_id
+
+    owes = await ended("owes")
+    await ended("posted", posted="success")
+    await ended("no-context", context=False)
+    await ended("too-old", at=NOW - timedelta(days=2))
+
+    async def newer(of: str, branch: str, settings: dict[str, Any] | None, *, ended: bool = False) -> None:
+        """A newer run of ``of``'s head, under ``settings`` (None: its request not written), queued or ``ended``."""
+        run_id = await _run(db, branch=branch, run_id=_later_id())
+        await db.execute(
+            "UPDATE verification_runs SET head_sha = (SELECT head_sha FROM verification_runs WHERE id = $1) "
+            "WHERE id = $2",
+            of,
+            run_id,
+        )
+        if settings is not None:
+            await repo.note(run_id, {"request": {**kept, "settings": settings}})
+        if ended:
+            assert await repo.finish(run_id, status="error", reason="engine_error", finished_at=NOW)
+
+    older = await ended("feature-head")  # an older run of a head, and a newer one under its context
+    await newer(older, "feature-head-again", {"status_context": "ci/gate"})
+    unwritten = await ended("unwritten")  # a newer one whose request is not written yet
+    await newer(unwritten, "unwritten-again", None)
+    old_context = await ended("old-context")  # a newer one under another context
+    await newer(old_context, "old-context-again", {"status_context": "ci/other"})
+    never_written = await ended("never-written")  # a newer one that ended with no request written
+    await newer(never_written, "never-written-again", None, ended=True)
+    owed = getattr(repo, "owed_status_posts", None)
+    assert owed is not None, "the runs' table says of no run that its end's post is owed"
+    found = [r["id"] for r in await owed(["passed"], since=NOW - timedelta(days=1))]
+    assert found == [owes, old_context, never_written], f"owed: {found}; older {older}, unwritten {unwritten}"
+
+
+async def test_the_newest_run_of_a_head_under_a_context(db_with_migrations: DatabasePool) -> None:
+    """The run that says what a head shows under a status context: the newest whose section names it, or that is
+    queued with its request not written yet (its context not known); without a context, the head's newest run. A run
+    that ended without its request ever written says nothing under any context."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    runs = []
+    for branch in ("under-a", "under-b", "unwritten", "never-written"):
+        run_id = await _run(db, branch=branch, run_id=_later_id())
+        await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", run_id, "c" * 40)
+        runs.append(run_id)
+    under_a, under_b, unwritten, never_written = runs
+    for run_id, context in ((under_a, "ci/a"), (under_b, "ci/b")):
+        await repo.note(run_id, {"request": {"repo": "acme/backend", "settings": {"status_context": context}}})
+    assert await repo.finish(never_written, status="error", reason="engine_error", finished_at=NOW)
+
+    if "context" not in inspect.signature(repo.latest_for_head).parameters:
+        pytest.fail("the runs' table reads no head's newest run under a status context")
+
+    async def newest(context: str | None) -> str:
+        row = await repo.latest_for_head(["acme/backend"], "c" * 40, context=context)
+        return str((row or {}).get("id"))
+
+    before = (await newest("ci/a"), await newest(None))
+    await repo.note(unwritten, {"request": {"repo": "acme/backend", "settings": {"status_context": "ci/b"}}})
+    after = (await newest("ci/a"), await newest("ci/b"))
+    assert before == (unwritten, never_written), (
+        f"not a run just inserted under every context, nor the newest of all without one: {before}"
+    )
+    assert after == (under_a, unwritten), f"not the newest under its own context: {after}"
+
+
+@pytest.mark.parametrize("end", ["error", "cancelled", "superseded"])
+async def test_a_run_that_ended_with_no_request_counts_under_no_context(
+    db_with_migrations: DatabasePool, end: str
+) -> None:
+    """A run with no request counts as the newest under every context only while it is queued, whatever it ended in:
+    the reconcile ends an ended job's request-less run ``cancelled``, a supersede ends one ``superseded``, and a
+    start whose request's write failed ends ``error``. None of them hides an older run's owed end."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    under_a = await _run(db, branch="under-a", run_id=_later_id())
+    await repo.note(
+        under_a, {"request": {"repo": "acme/backend", "forge": "github", "settings": {"status_context": "ci/a"}}}
+    )
+    assert await repo.finish(under_a, status="passed", finished_at=NOW)
+    ended = await _run(db, branch="ended", run_id=_later_id())
+    assert await repo.finish(ended, status=end, reason="engine_error" if end == "error" else None, finished_at=NOW)
+    newest = await repo.latest_for_head(["acme/backend"], HEAD, context="ci/a")
+    owed = [r["id"] for r in await repo.owed_status_posts(["passed"], since=NOW - timedelta(days=1))]
+    assert ((newest or {}).get("id"), owed) == (under_a, [under_a]), f"a request-less {end} run hides run {under_a}"

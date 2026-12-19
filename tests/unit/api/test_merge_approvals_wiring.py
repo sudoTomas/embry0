@@ -99,3 +99,13 @@ def test_an_empty_repo_list_is_warned_about() -> None:
     assert "not app.state.merge_approvals.repos" in warned_under, (
         "app.py never warns `merge_approvals_no_repos` when the configured repo list is empty"
     )
+
+
+def test_the_service_reads_the_verification_runs() -> None:
+    """Spec 2026-12-10, 9.5: the #369 class. The service constructs fine without them, and then no ask waits for a
+    verification run."""
+    passed = {kw.arg: kw.value for kw in _service_call().keywords if kw.arg}
+    assert "verification_runs" in passed, "MergeApprovalService is built without the verification runs"
+    assert ast.unparse(passed["verification_runs"]).startswith("MergeRuns(app.state.verification_runs"), ast.unparse(
+        passed["verification_runs"]
+    )

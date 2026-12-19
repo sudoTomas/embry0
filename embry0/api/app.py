@@ -970,6 +970,30 @@ async def _init_app_state(
         from embry0.services.credentials.health import CredentialHealth
 
         app.state.credential_health = CredentialHealth(app.state.credentials_repo, app.state.config)
+    # Spec 2026-12-10, D4 and section 11: the engine posts each run's commit status with the repository's own forge
+    # credential, linking a run with no page of its own to its job's page on the dashboard.
+    engine = app.state.verification_runs
+    if getattr(engine, "statuses", None) is None:
+        from urllib.parse import quote
+
+        from embry0.services.unfinished_note import ForgeAccess
+        from embry0.workflows.verification_runs.statuses import ForgeStatusPoster
+
+        engine.statuses = ForgeStatusPoster(
+            ForgeAccess(
+                github_token=github_token or "",
+                config=app.state.config,
+                credential_resolver=app.state.credential_resolver,
+            )
+        )
+        from embry0.services.linear_sync import public_dashboard_url
+
+        # A commit status, and the pull request's block, are read on the forge, perhaps in public: the dashboard's
+        # address only when a reader could open it, never a loopback one (which is the default), else no link.
+        dashboard = public_dashboard_url(str(getattr(app.state.config, "dashboard_public_url", "") or ""))
+        engine.job_page = (
+            (lambda job_id: f"{dashboard}/jobs/{quote(job_id, safe='')}") if dashboard else (lambda _job_id: "")
+        )
 
     # RAV-1251: repo registry + DB-backed QA config. Spec 1A §3.8: the
     # registry's fallback forge is config-driven — DEFAULT_FORGE="" makes
@@ -2802,6 +2826,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from embry0.services.merge_approvals import MergeApprovalService
         from embry0.storage.repositories.job_verifications import JobVerificationsRepository
         from embry0.storage.repositories.merge_approvals import MergeApprovalsRepository
+        from embry0.workflows.verification_runs.merges import MergeRuns
 
         app.state.merge_approvals = MergeApprovalService(
             repo=MergeApprovalsRepository(db),
@@ -2814,6 +2839,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             verifications=JobVerificationsRepository(db),
             cases=app.state.healing_cases_repo,
             jobs=app.state.jobs_repo,
+            # Spec 2026-12-10, 9.5: the verification run of an ask's head, and a run for a head that has none.
+            verification_runs=MergeRuns(app.state.verification_runs, app.state.settings),
         )
         app.state.issue_executor._merge_approvals = app.state.merge_approvals
         # The sweep posts recorded asks once CI settles and retires the ones

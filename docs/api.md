@@ -1143,6 +1143,7 @@ A check a job's sandbox cannot run, such as a gate that needs Docker, run by emb
 - `configuration`: what the section must say for the repository. `github_workflow` needs a `workflow_repository` of the repository's own owner that is not the repository itself, and a GitHub repository; `local_runner` needs a `runner_image`. `reason` is `not_configured`, `verify_repository_refused` or `forge_unsupported`.
 - `credential` (`github_workflow`): a forge token bound with role `verify` to the repository or its owner ([credentials.md](credentials.md#the-verify-role)), else `no_verify_credential`. `credential` is it, shown as every resolution is.
 - the backend: `backend` with `backend_down` when this process runs no such backend, else the backend's own checks.
+- `status`, when the section names a `status_context`, whatever the other checks say (a run posts whether a backend runs or not): whether the repository's forge credential may post the commit status, as embry0's latest post the forge took or refused said (a post is the only way to know, so none yet holds). Only a refused post fails it, with what the credential needs; a post that failed otherwise (a 5xx, a rate limit) says nothing about the credential. Its `reason` is null, since the runs go on without the status.
 
 The answer is the same with the runs off, so a repository can be made ready before its command turns them on. A repository nobody registered, or one the caller's key does not cover, answers 404.
 
@@ -1714,7 +1715,8 @@ Everything below narrows to the repositories the key covers:
   refusal names `<owner>/*` or `(no repository)`),
   `POST /merge-approvals/{id}/decide` with 404 (after the
   checks a decision of a missing approval answers first, its form, its
-  word and its chat), and every action on one job with the job's 404:
+  word and its chat), `POST /merge-approvals/{id}/verification-run` with
+  404, and every action on one job with the job's 404:
   `POST /jobs/{id}/resume`, `/cancel` and `/inputs/{input_id}/answer`,
   `PUT /jobs/{id}/done-when`, and the [review](#reviewing-a-job)
   `PUT /jobs/{id}/evaluation`, `POST /jobs/{id}/send-back`, `/run-again`,

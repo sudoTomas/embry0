@@ -40,7 +40,8 @@ cancel, or a run its job no longer waits on (:meth:`VerificationRunEngine.reconc
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
@@ -75,11 +76,18 @@ from embry0.workflows.verification_runs.backend import (
     new_run_id,
     trim_tail,
 )
+from embry0.workflows.verification_runs.statuses import StatusPoster, StatusState, state_of
 
 logger = structlog.get_logger(__name__)
 
 #: What the deadline adds past the command's own time and the queue's (spec 7.6).
 DEADLINE_SLACK: Final = timedelta(minutes=10)
+#: How long after its end a run's owed commit status is still posted again, and how often (section 11): the reconcile
+#: tries a run whose post failed once its backoff has passed, doubling per try, and gives up after the last try. Six
+#: tries wait 10, 20, 40, 80 and 160 minutes between them: the last is made about 5 hours 10 minutes after the first.
+OWED_POST_WINDOW: Final = timedelta(hours=24)
+OWED_POST_BACKOFF: Final = timedelta(minutes=10)
+OWED_POST_TRIES: Final = 6
 #: Most failing test names a run keeps.
 MAX_FAILING_TESTS: Final = 50
 #: An out file's excerpt: its last lines, and at most this many bytes of them.
@@ -93,6 +101,8 @@ ENDED_JOB_STATUSES: Final = tuple(sorted(str(s) for s in TERMINAL_JOB_STATUSES))
 
 class RunMetrics(Protocol):
     """What the engine counts (``LoopMetrics``)."""
+
+    def verification_status_posted(self, *, forge: str, result: str) -> None: ...
 
     def verification_run_started(self, *, backend: str, queue_seconds: float) -> None: ...
 
@@ -271,6 +281,9 @@ class VerificationRunEngine:
     #: The most stops the reconcile resumes at once: each may last until its run's deadline.
     reconcile_concurrency: int = 4
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    #: The reconcile's pass posting owed ends again, in the background and one at a time: a forge that answers
+    #: slowly never holds the reconcile's stops.
+    _reposting: asyncio.Task[None] | None = None
     #: The stops this process runs now, by run id: a stop is never started twice for one run.
     _stops: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     _reconcile_slots: asyncio.Semaphore | None = None
@@ -289,6 +302,13 @@ class VerificationRunEngine:
     #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
     #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
+    #: Posts the commit status under the section's ``status_context`` (spec D4, section 11); None posts none.
+    statuses: StatusPoster | None = None
+    #: The job's page on the dashboard, the link of a status whose run has no page of its own; "" for none.
+    job_page: Callable[[str], str] = lambda _job_id: ""
+    #: Each head's status lock, by repository, head and context, while a post holds or waits for it
+    #: (:meth:`_status_lock`).
+    _status_locks: dict[tuple[str, str, str], tuple[asyncio.Lock, list[int]]] = field(default_factory=dict)
 
     # ---- a run, from its row to its verdict --------------------------------------------------------------------
 
@@ -378,6 +398,7 @@ class VerificationRunEngine:
                 self._starting.discard(request.run_id)
         say(f"Verification run {request.run_id}: dispatched to {settings.backend} for {request.head_sha[:12]}.")
         row = await self.repo.get(request.run_id) or row
+        await self._post_status(request, request.run_id)
         return await self._wait(request, row, known, say)
 
     async def no_verdict(
@@ -417,6 +438,8 @@ class VerificationRunEngine:
         (section 17). A run stopping for a newer run whose start this process is still asking for is waited on as
         an active one: a refused start gives it back."""
         request = _with_id(request, str(found["id"]))
+        # Whatever the row says it still owes: a restart may have come between a state and its post.
+        await self._post_status(request, request.run_id)
         if found["status"] in ACTIVE_STATUSES or self._newer_start_in_flight(found):
             return await self._wait(request, found, known, say)
         if found["status"] == STOPPING:
@@ -475,6 +498,7 @@ class VerificationRunEngine:
                 self._spawn_stop(old_request, old_row)
         current = await self.repo.get(request.run_id) or row
         self._count(request.settings.backend, "error", refusal.reason, current)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended",
             run_id=request.run_id,
@@ -537,7 +561,7 @@ class VerificationRunEngine:
         ``cancelled``, whether it superseded any or none: it ran nothing, so it is never left queued for a stop or a
         replay to wait on. The ids given back; none when that cannot be written either (the caller stops them)."""
         try:
-            return await self.repo.end_unstarted(
+            restored = await self.repo.end_unstarted(
                 request.run_id,
                 reason=None if cancelled else "engine_error",
                 status="cancelled" if cancelled else "error",
@@ -558,6 +582,8 @@ class VerificationRunEngine:
         except Exception:  # noqa: BLE001 - the caller stops them instead
             logger.warning("verification_run_give_back_failed", run_id=request.run_id, exc_info=True)
             return []
+        await self._post_status(request, request.run_id)
+        return restored
 
     async def _ended_unasked(
         self,
@@ -574,6 +600,7 @@ class VerificationRunEngine:
         )
         row = await self.repo.get(request.run_id) or {}
         self._count(request.settings.backend, "error", reason, row)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended", run_id=request.run_id, job_id=request.job_id, status="error", reason=reason
         )
@@ -784,6 +811,7 @@ class VerificationRunEngine:
             if ended:
                 self._count(str(row["backend"]), ending.status, ending.reason, row)
                 logger.info("verification_run_stopped", run_id=run_id, status=ending.status, seen_ended=seen)
+                await self._post_status(request, run_id)
         except StoredValueTooDeep:
             raise  # a row embry0 cannot read is never stopped on a guess (#527)
         except Exception:  # noqa: BLE001 - the reconcile resumes what is left
@@ -916,7 +944,62 @@ class VerificationRunEngine:
                 taken += 1
         if taken:
             logger.info("verification_runs_reconciled", runs=taken)
+        if self.statuses is not None and (self._reposting is None or self._reposting.done()):
+            task = asyncio.create_task(self._repost())
+            self._reposting = task
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         return taken
+
+    async def _repost(self) -> None:
+        """The reconcile's pass of owed posts, in the background. Never raises."""
+        try:
+            reposted = await self._post_owed()
+        except Exception:  # noqa: BLE001 - the next reconcile's pass tries again
+            logger.warning("verification_status_posts_unretried", exc_info=True)
+            return
+        if reposted:
+            logger.info("verification_status_posts_retried", runs=reposted)
+
+    async def _post_owed(self) -> int:
+        """Post again the ends a failed try left owed (section 11): each status context's newest run of a head that
+        ended within :data:`OWED_POST_WINDOW` and whose end the forge has not taken. Each run waits
+        :data:`OWED_POST_BACKOFF`, doubled per try, since its last try, and gives up after :data:`OWED_POST_TRIES`; a
+        post the forge refused is not made again (the readiness check says why). Whether a run still owes a try is
+        read again under its head's lock when its turn comes (:meth:`_post_status`), and the try is counted there
+        before it is made. The count of posts made."""
+        if self.statuses is None:
+            return 0
+        made = 0
+        for row in await self.repo.owed_status_posts(ENDED_STATUSES, since=self.now() - OWED_POST_WINDOW):
+            kept = request_of(row)
+            if kept is not None and await self._post_status(kept, str(row["id"]), owed=True):
+                made += 1
+        return made
+
+    async def _owed_try(self, run_id: str, row: Mapping[str, Any], state: str) -> int | None:
+        """Count a re-post's try on the row as it reads now, before the post: the try's number, or None when the run
+        owes none now (refused, its tries spent, its backoff not passed) or the count cannot be written. A try that
+        cannot be counted is not made, so the bound holds whatever the database does with the post's own record."""
+        report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+        last = (report or {}).get("status_post")
+        tries = 0
+        if isinstance(last, Mapping) and last.get("state") == state:
+            tries = int(last.get("tries") or 1)
+            if last.get("refused") or tries >= OWED_POST_TRIES:
+                return None
+            at = _parsed(last.get("at"))
+            if at is not None and self.now() - at < OWED_POST_BACKOFF * 2 ** (tries - 1):
+                return None
+        base: Mapping[str, Any] = last if tries and isinstance(last, Mapping) else {"state": state, "ok": False}
+        try:
+            await self.repo.note(run_id, {"status_post": {**base, "tries": tries + 1, "at": self.now().isoformat()}})
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - not counted, not made: the next pass tries again
+            logger.warning("verification_status_post_uncounted", run_id=run_id, exc_info=True)
+            return None
+        return tries + 1
 
     async def settle(self) -> None:
         """Wait for every background stop to end, for a test. A shutdown does not wait for them (a stop may last
@@ -958,6 +1041,7 @@ class VerificationRunEngine:
             # Another writer ended it, or asked it to stop, first (a supersede, a cancel): its record is the run's.
             return self._verdict_of(current or row)
         self._count(request.settings.backend, status, reason, current or row)
+        await self._post_status(request, request.run_id)
         logger.info(
             "verification_run_ended",
             run_id=request.run_id,
@@ -968,6 +1052,86 @@ class VerificationRunEngine:
             exit_code=exit_code,
         )
         return self._verdict_of(current or row)
+
+    async def _post_status(self, request: RunRequest, run_id: str, *, owed: bool = False) -> bool:
+        """Post on the run's head, under the section's ``status_context``, the state its row records now: ``pending``
+        while it is active or stopping, its end's once it has ended (spec D4, section 11). Only the newest run of the
+        head under that context posts: an older run's end (a stop that gave up late, a retry's first try) is kept on
+        its row, never shown over a newer run's state. The row is read under a lock of the head's (repository, head
+        and context), so the posts of all its runs made at once (a dispatch, a stop's end) land in order, and the last
+        one posted is the newest run's latest; a state the row says was posted already is not posted again. A post
+        the forge refuses is kept on the row and counted, and nothing here fails the run (spec section 6). With
+        ``owed`` (the reconcile's re-post, :meth:`_post_owed`), the try is counted first, from the row read under
+        the lock, and only when the run still owes one. Whether a post was made."""
+        context = request.settings.status_context
+        if self.statuses is None or not context:
+            return False
+        made = False
+        try:
+            head = (normalize_repo_slug(request.repo, self.renames).lower(), request.head_sha, context)
+            async with self._status_lock(head):
+                row = await self.repo.get(run_id)
+                if row is None:
+                    return False
+                newest = await self.repo.latest_for_head(
+                    repo_slug_variants(request.repo, self.renames), str(row["head_sha"]), context=context
+                )
+                if newest is not None and str(newest["id"]) != run_id:
+                    return False  # a newer run of the head says what the head shows under this context
+                state = state_of(str(row["status"]))
+                if row.get("status_posted") == state:
+                    return False
+                tries: int | None = None
+                if owed:
+                    tries = await self._owed_try(run_id, row, state)
+                    if tries is None:
+                        return False
+                posted = await self.statuses.post(
+                    repo=request.repo,
+                    forge=request.forge,
+                    sha=str(row.get("head_sha") or request.head_sha),
+                    state=state,
+                    context=context,
+                    description=_status_words(row, state),
+                    target_url=str(row.get("external_url") or "") or self.job_page(request.job_id),
+                )
+                made = True
+                if posted.ok:
+                    await self.repo.status_posted(run_id, state)
+                if tries is None:
+                    report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+                    previous = (report or {}).get("status_post")
+                    tries = (
+                        int(previous.get("tries") or 1) + 1
+                        if isinstance(previous, Mapping) and previous.get("state") == state
+                        else 1
+                    )
+                record = {**posted.as_record(context=context, at=self.now()), "tries": tries}
+                await self.repo.note(run_id, {"status_post": record})
+            if self.metrics is not None:
+                self.metrics.verification_status_posted(
+                    forge=request.forge, result="posted" if posted.ok else ("refused" if posted.refused else "failed")
+                )
+        except StoredValueTooDeep:
+            raise  # a row embry0 cannot read is never posted on a guess (#527)
+        except Exception:  # noqa: BLE001 - a status that could not be posted or recorded never fails the run
+            logger.warning("verification_status_post_unrecorded", run_id=run_id, exc_info=True)
+        return made
+
+    @asynccontextmanager
+    async def _status_lock(self, head: tuple[str, str, str]) -> AsyncIterator[None]:
+        """The head's status lock (repository, head and context), held while one post reads its run's row and
+        posts; dropped once nobody holds or waits for it."""
+        entry = self._status_locks.setdefault(head, (asyncio.Lock(), [0]))
+        lock, users = entry
+        users[0] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            users[0] -= 1
+            if not users[0]:
+                self._status_locks.pop(head, None)
 
     def _count(self, backend: str, status: str, reason: str | None, row: Mapping[str, Any]) -> None:
         if self.metrics is None:
@@ -1020,6 +1184,36 @@ def _was(row: Mapping[str, Any]) -> str:
     report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
     kept = (report or {}).get("stopping")
     return str(kept.get("was") or "") if isinstance(kept, Mapping) else ""
+
+
+def _status_words(row: Mapping[str, Any], state: StatusState) -> str:
+    """A commit status's description: what the run is doing, or how it ended, in a few words."""
+    status = str(row.get("status") or "")
+    if state == "pending":
+        return "embry0 is running the verification run on this commit"
+    if status == "passed":
+        return "the verification run passed"
+    if status == "failed":
+        tests = row.get("failing_tests") if isinstance(row.get("failing_tests"), list) else []
+        named = f": {', '.join(str(t) for t in tests[:3])}" if tests else ""
+        return f"the verification run failed with exit code {row.get('exit_code')}{named}"
+    if status == "timed_out":
+        return "the verification run timed out"
+    report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+    if status == "superseded":
+        sha = str((report or {}).get("superseded_on") or "")[:12]
+        return f"superseded by {sha}" if sha else "superseded by a newer run of the branch"
+    if status == "cancelled":
+        return "the verification run was cancelled"
+    return f"the verification run gave no verdict ({row.get('reason') or 'error'})"
+
+
+def _parsed(value: Any) -> datetime | None:
+    """A recorded ISO time, or None when it is missing or unreadable."""
+    try:
+        return datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
 
 
 def _with_id(request: RunRequest, run_id: str) -> RunRequest:

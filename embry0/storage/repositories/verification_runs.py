@@ -59,6 +59,17 @@ _SUMMARY_COLUMNS = (
 )
 
 
+def _context(alias: str = "") -> str:
+    """The status context a run's kept section names, empty for none, as SQL over the table ``alias`` (``"v."``)."""
+    return f"coalesce({alias}report -> 'request' -> 'settings' ->> 'status_context', '')"
+
+
+def _unwritten(alias: str = "") -> str:
+    """A run just inserted, whose request (and so its context) is not written yet, as SQL over ``alias``. Only while
+    it is queued: a run that ended without one (its request's write failed) never says what a head shows."""
+    return f"({alias}report -> 'request' IS NULL AND {alias}status = 'queued')"
+
+
 @dataclass(frozen=True)
 class NewRun:
     """A run as the engine writes it first: ``queued``, before its backend is asked."""
@@ -293,12 +304,19 @@ class VerificationRunsRepository:
 
     async def active_of_ended_jobs(self, ended: Collection[str], limit: int = 100) -> list[dict[str, Any]]:
         """Active runs whose job has ended (its status one of ``ended``): runs nobody waits on any more, which a
-        job's cancel or end should have stopped and a restart interrupted."""
+        job's cancel or end should have stopped and a restart interrupted. A run of a head with an open merge ask of
+        its job is the ask's (spec 9.5: the merge approvals' sweep starts one for a head with no run, attributed to
+        the ask's job, which has ended by then) and waited on by the merge approvals: it is left to them while the
+        ask is open, and taken up once the ask is gone."""
         rows = await self._db.fetch(
             f"""
             SELECT {", ".join(f"v.{c.strip()}" for c in _COLUMNS.split(","))}
             FROM verification_runs v JOIN jobs j ON j.job_id = v.job_id
             WHERE v.status = ANY($1::text[]) AND j.status = ANY($2::text[])
+              AND NOT EXISTS (
+                SELECT 1 FROM merge_approvals m
+                WHERE m.status = 'pending' AND m.job_id = v.job_id AND m.head_sha = v.head_sha
+              )
             ORDER BY v.queued_at, v.id LIMIT $3
             """,
             list(ACTIVE),
@@ -347,6 +365,76 @@ class VerificationRunsRepository:
             started_at,
         )
         return result.endswith(" 1")
+
+    async def status_posted(self, run_id: str, state: str) -> None:
+        """The commit status state embry0 last posted on the run's head (``status_posted``), whatever its status."""
+        await self._db.execute("UPDATE verification_runs SET status_posted = $2 WHERE id = $1", run_id, state)
+
+    async def latest_for_head(
+        self, repos: Collection[str], head_sha: str, *, context: str | None = None
+    ) -> dict[str, Any] | None:
+        """The newest run of ``head_sha`` under any of ``repos`` (a repository's slugs), with its ``report`` but not
+        its output: what merge approvals read for an ask's head (spec 9.5). With ``context``, the newest of the runs
+        whose section names that status context, or that are queued with no request written yet (a run just
+        inserted, whose context is not known): the one that says what the head shows under it (section 11). Newest by
+        id, which sorts by when the run was made (``new_run_id``)."""
+        row = await self._db.fetchrow(
+            f"SELECT {_SUMMARY_COLUMNS}, report FROM verification_runs "
+            "WHERE repo = ANY($1::text[]) AND head_sha = $2 "
+            f"AND ($3::text IS NULL OR {_unwritten()} OR {_context()} = $3) ORDER BY id DESC LIMIT 1",
+            sorted({r.lower() for r in repos}),
+            head_sha,
+            context,
+        )
+        return dict(row) if row else None
+
+    async def owed_status_posts(
+        self, ended: Collection[str], *, since: datetime, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Runs whose end the forge has not taken yet (``status_posted`` still ``pending``, or none) under a status
+        context, that ended at ``since`` or later and are their head's newest run under that context: the posts a
+        failed try left owed (section 11). An older run of a head owes nothing under a context a newer run posts
+        under, its head showing that run's state there, nor while a newer run is queued with its request not written
+        yet."""
+        rows = await self._db.fetch(
+            f"""
+            SELECT {_COLUMNS} FROM verification_runs v
+            WHERE v.status = ANY($1::text[]) AND v.finished_at >= $2
+              AND (v.status_posted IS NULL OR v.status_posted = 'pending')
+              AND {_context("v.")} <> ''
+              AND NOT EXISTS (
+                SELECT 1 FROM verification_runs n WHERE n.repo = v.repo AND n.head_sha = v.head_sha AND n.id > v.id
+                  AND ({_unwritten("n.")} OR {_context("n.")} = {_context("v.")})
+              )
+            ORDER BY v.finished_at, v.id LIMIT $3
+            """,
+            sorted({str(s) for s in ended}),
+            since,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def latest_status_post(self, repos: Collection[str]) -> dict[str, Any] | None:
+        """The newest record of a commit status post on any run of ``repos`` (``report.status_post``) that the forge
+        took or refused, or None when it took or refused none: what the readiness check says of the forge
+        credential's right to post (section 11). A post that failed otherwise (a 5xx, a rate limit, no answer) says
+        nothing about that right, so an older answer is read past it."""
+        value = await self._db.fetchval(
+            "SELECT report -> 'status_post' FROM verification_runs "
+            "WHERE repo = ANY($1::text[]) AND report ? 'status_post' "
+            "AND ((report -> 'status_post' ->> 'ok')::boolean IS TRUE "
+            "OR (report -> 'status_post' ->> 'refused')::boolean IS TRUE "
+            # A record from before posts kept ``refused``: its HTTP status says it.
+            "OR (NOT (report -> 'status_post' ? 'refused') "
+            "AND report -> 'status_post' ->> 'http_status' IN ('401', '403', '404'))) "
+            "ORDER BY (report -> 'status_post' ->> 'at') DESC NULLS LAST, queued_at DESC LIMIT 1",
+            sorted({r.lower() for r in repos}),
+        )
+        if isinstance(value, str):
+            from embry0.storage.database import read_jsonb_text
+
+            value = read_jsonb_text(value)
+        return dict(value) if isinstance(value, Mapping) else None
 
     async def note(self, run_id: str, report: Mapping[str, Any]) -> None:
         """Merge ``report`` into the row's ``report``, whatever its status (``superseded_by`` before a cancel)."""

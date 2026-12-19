@@ -128,3 +128,41 @@ async def test_half_a_relay_body_is_422(api_client) -> None:
     assert resp.status_code == 422, resp.text
     assert "together" in resp.json()["detail"]
     assert (await api_client.app.state.merge_approvals.get(row["id"]))["status"] == "pending"
+
+
+async def test_running_an_ask_s_verification_again_with_the_runs_off_is_409(api_client) -> None:
+    _, _, row = await _wire(api_client)
+    resp = await api_client.post(f"/api/v1/merge-approvals/{row['id']}/verification-run")
+    assert resp.status_code == 409 and "off" in resp.json()["detail"], resp.text
+
+
+async def test_running_an_ask_s_verification_again_starts_a_run_and_audits_it(api_client) -> None:
+    """Spec 9.5's way out of an ask a run blocks: the route starts a run of the ask's head and says which."""
+    from embry0.storage.repositories.verification_runs import VerificationRunsRepository
+    from embry0.workflows.verification_runs.engine import VerificationRunEngine
+    from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
+    from embry0.workflows.verification_runs.merges import MergeRuns
+    from tests.unit.services.test_merge_approvals_verification_runs import SECTION, _Store
+
+    db = api_client.app.state.db
+    await db.execute(
+        "INSERT INTO jobs (job_id, repo, task) VALUES ('job-api', 'acme/widgets', 'fix') ON CONFLICT DO NOTHING"
+    )
+    service, _, row = await _wire(api_client)
+    backend = FakeBackend()
+    runs = MergeRuns(VerificationRunEngine(VerificationRunsRepository(db), fake_backends(backend)), _Store(SECTION))
+    service._verification_runs = runs
+    resp = await api_client.post(f"/api/v1/merge-approvals/{row['id']}/verification-run")
+    await runs.aclose()
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["run_id"].startswith("vr_") and body["head_sha"] == row["head_sha"], body
+    audit = await db.fetchrow(
+        "SELECT details FROM audit_log WHERE action = 'merge.verification_run_again' ORDER BY id DESC LIMIT 1"
+    )
+    assert audit is not None, "the run again left no audit row"
+    details = audit["details"] if isinstance(audit["details"], dict) else json.loads(audit["details"])
+    assert details["run_id"] == body["run_id"], details
+    # The gate's record (spec 9.5): the section the run reads against the job's copy, and what ran before it.
+    kept = {k: details.get(k) for k in ("section_changed", "previous_run_id", "previous_status")}
+    assert kept == {"section_changed": False, "previous_run_id": "", "previous_status": ""}, details

@@ -46,6 +46,8 @@ router = APIRouter(route_class=ServedRoute)
 
 #: Route template a merge-scope key may POST to (see deps.MERGE_SCOPE_MUTATIONS).
 DECIDE_PATH = "/merge-approvals/{approval_id}/decide"
+#: A person's run again of the ask's head's verification run (spec 2026-12-10, 9.5); not the merge key's.
+RUN_AGAIN_PATH = "/merge-approvals/{approval_id}/verification-run"
 
 
 class DecideBody(BaseModel):
@@ -203,6 +205,51 @@ async def decide_merge_approval(approval_id: str, body: DecideBody, request: Req
             "merge" if body.decision == "approve" else "reject",
             decided_by,
         )
+    return result
+
+
+@router.post(RUN_AGAIN_PATH)
+async def run_merge_approval_verification_again(approval_id: str, request: Request) -> dict[str, Any]:
+    """Run the ask's head's verification run again (spec 2026-12-10, 9.5): the way out of an ask a run blocks. For
+    whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to). The run goes back
+    through the gate: an approve needs it passed. 409 when the ask is decided, its pull request is not open or its
+    head moved, or its head cannot be run now; 503 while GitHub cannot say the pull request's head; another
+    repository's ask answers 404 to a key that does not cover it."""
+    service = _service(request)
+    try:
+        await ensure_admin(request)
+    except HTTPException:
+        if not await _holds_handoff(request, service, approval_id):
+            raise
+
+    async def hidden(row: Mapping[str, Any]) -> bool:
+        if key_covers(request, row.get("repo")):
+            return False
+        await record_refusal(request, str(row.get("repo") or "(no repository)"), "run a merge's verification again")
+        return True
+
+    try:
+        result = await service.run_verification_again(
+            approval_id, hidden=hidden if covered_slugs(request) is not None else None
+        )
+    except DecisionRefused as refused:
+        raise HTTPException(status_code=refused.status_code, detail=refused.detail) from None
+    config = request.app.state.config
+    await emit_audit(
+        getattr(request.app.state, "db", None),
+        "merge.verification_run_again",
+        actor=request_actor(request),
+        details={
+            "approval_id": approval_id,
+            "run_id": result["run_id"],
+            "head_sha": result["head_sha"],
+            # The gate's record (spec 9.5): a run under a section other than the job's copy, after what ended.
+            "section_changed": result.get("section_changed"),
+            "previous_run_id": result.get("previous_run_id"),
+            "previous_status": result.get("previous_status"),
+        },
+        audit_log_path=getattr(config, "audit_log_path", None),
+    )
     return result
 
 

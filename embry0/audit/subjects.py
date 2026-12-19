@@ -180,6 +180,7 @@ AUDIT_ACTION_SUBJECTS: Final[dict[AuditAction, Subject]] = {
     "case_auto_accepted": _REPO_JOB,
     "case_closed": _REPO,
     "merge.decided": Subject(repos=("approval",)),
+    "merge.verification_run_again": Subject(repos=("approval",)),
     "proposal.answered": _REPO_JOB,
     "job.review.evaluated": _JOB,
     "job.review.sent_back": _JOB,

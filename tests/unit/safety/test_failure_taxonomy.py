@@ -71,6 +71,11 @@ _PIPELINE_PACKAGES = (
 # ObjectGone (#720) is raised by run_cmd only for a command passed
 # gone_ok=True, a removal whose objects are already gone, and each such
 # caller takes it as done; the check below keeps the callers to those.
+# RunRefused is raised only by MergeRuns.run_head_again, a person's call to
+# run a merge ask's head again, which only the merge approvals service makes
+# and turns into a refused decision (HTTP 409). No job runs it; the check
+# below keeps it so.
+
 _NEVER_ESCAPES = {
     "_TerminalRefreshFailure",
     "EnrollRejected",
@@ -85,6 +90,7 @@ _NEVER_ESCAPES = {
     "UnknownSkillError",
     "ObjectGone",
     "ProxyNameHeld",
+    "RunRefused",
 }
 
 #: The modules that run a removal with ``gone_ok=True``, each catching ObjectGone as "nothing to remove".
@@ -107,6 +113,26 @@ def test_only_removals_that_take_a_gone_object_as_done_run_with_gone_ok():
         f"a new caller runs a removal with gone_ok; catch ObjectGone there: {callers}"
     )
     assert all("ObjectGone" in (_REPO_ROOT / caller).read_text() for caller in callers)
+
+
+#: The module that raises RunRefused and the one that calls what raises it and catches it.
+_RUN_REFUSED_HOMES = {
+    "embry0/workflows/verification_runs/merges.py",
+    "embry0/services/merge_approvals.py",
+}
+
+
+def test_a_refused_run_again_stays_in_the_merge_approvals():
+    """RunRefused is exempt only while the merge approvals service alone runs an ask's head again and catches it."""
+    names = sorted(
+        str(path.relative_to(_REPO_ROOT))
+        for path in (_REPO_ROOT / "embry0").rglob("*.py")
+        if any(name in path.read_text() for name in ("RunRefused", "run_head_again"))
+    )
+    assert set(names) == _RUN_REFUSED_HOMES, (
+        f"a refused run again now leaves the merge approvals; give it a code: {names}"
+    )
+    assert "except RunRefused" in (_REPO_ROOT / "embry0/services/merge_approvals.py").read_text()
 
 
 def test_a_held_proxy_name_stays_in_the_proxy_manager():

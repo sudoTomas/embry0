@@ -123,3 +123,15 @@ def test_a_command_with_no_place_to_run_puts_no_backend_in_use() -> None:
 
     state = asyncio.run(verification_runs_state(Runs(), {}, Store(), Repos())())
     assert state["in_use"] == ["local_runner"], state
+
+
+def test_status_posts_are_counted_from_the_start_under_closed_labels() -> None:
+    metrics = LoopMetrics()
+    r = metrics.registry
+    for forge in ("github", "gitlab"):
+        for result in ("posted", "refused", "failed"):
+            assert sample(r, "embry0_verification_status_posts_total", {"forge": forge, "result": result}) == 0
+    metrics.verification_status_posted(forge="github", result="refused")
+    metrics.verification_status_posted(forge="bitbucket", result="odd")
+    assert sample(r, "embry0_verification_status_posts_total", {"forge": "github", "result": "refused"}) == 1
+    assert sample(r, "embry0_verification_status_posts_total", {"forge": "github", "result": "failed"}) == 1
