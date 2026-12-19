@@ -173,7 +173,7 @@ def quoted_lines(text: str) -> list[str]:
 
 # ---- the window's vocabulary --------------------------------------------
 
-_MASKS = re.compile(r"<(?:n|hex|uuid|ip|id|email|thread)>|\*\*\*REDACTED\*\*\*")
+_MASKS = re.compile(r"<(?:n|hex|uuid|ip|id|email|thread|pod)>|\*\*\*REDACTED\*\*\*")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 
 

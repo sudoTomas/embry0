@@ -254,6 +254,37 @@ def _correlation_id(match: re.Match[str]) -> str:
     return f"{match.group(1)}-<id>"
 
 
+#: The characters Kubernetes makes a pod's suffix of, and its pod-template hash: no vowels, so it never spells a word
+#: (``rand.String``, ``SafeEncodeString`` in k8s.io/apimachinery).
+KUBERNETES_ALPHABET = "bcdfghjklmnpqrstvwxz2456789"
+#: A Deployment's pod name, standing alone: the workload's name, its pod-template hash and a five-character suffix,
+#: ``checkout-7d9f8c6b5-x2k4p``. The hash is the alphabet's encoding of a decimal number, up to ten characters; when
+#: it is eight or more it is all hex, and the hex rule has already folded it (``checkout-<hex>-x2k4p``). Older
+#: controllers, OpenShift and CronJobs put a decimal number there. The name is a DNS label's characters, up to 63, and
+#: the match is tried only where a token starts, so it takes time linear in the line.
+_POD_NAME = re.compile(
+    r"(?<![\w-])([a-z][a-z0-9-]{0,62}?)"
+    rf"-(?:[{KUBERNETES_ALPHABET}]{{1,10}}|<hex>|\d{{1,12}})-[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
+)
+
+
+def _mask_pod_names(text: str) -> str:
+    """``text`` with each Deployment pod name read as ``<workload>-<pod>`` (#833).
+
+    JSON loggers write the host name into every line (pino's ``hostname``),
+    and on Kubernetes that is the pod's name. A deploy replaces every pod, so
+    a line that carried its pod's name became a new signature at each deploy:
+    filed again as new, and the fix's own deploy silenced the id of a case
+    whose error went on in the new pods. The suffix is five characters, below
+    the correlation-id rule's six, and the hash is often folded to ``<hex>``,
+    so no other rule masks the name. The workload's name is kept: it says
+    which service logged the line. A DaemonSet's or a Job's pod
+    (``<name>-<suffix>``) is not read so: five letters without a vowel after
+    a name are also ``proxy-https`` and ``db-pgsql``.
+    """
+    return _POD_NAME.sub(r"\1-<pod>", text)
+
+
 def _mask_correlation_ids(text: str) -> str:
     """``text`` with each correlation id read as ``<name>-<id>`` (:func:`_correlation_id`)."""
     return _CORRELATION_ID.sub(_correlation_id, text)
@@ -344,6 +375,11 @@ _RULES: tuple[Callable[[str], str], ...] = (
     _sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>"),
     # Long bare hex (object ids, sha, trace ids) — before the number rule.
     _sub(r"\b[0-9a-fA-F]{8,}\b", "<hex>"),
+    # Kubernetes Deployment pod names (#833), "checkout-<hex>-x2k4p" by now:
+    # after the hex rule, which folds a long pod-template hash, and before
+    # the duration and number rules, which would read a suffix such as
+    # "2456m" or "-24567" as a number.
+    _mask_pod_names,
     # Opaque tokens the hex rule cannot see: base64url / Graph ids / JWT-ish
     # blobs, e.g. an MS Graph notification id
     # "AAMkADAwMDBhYWFhLTExMTEt…Ex4m-AAPl3Qa7AAA=". Mixed case + digits with no
@@ -633,6 +669,40 @@ def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bo
         return True
     earlier = EarlierTemplate.read(stored, masks)
     return earlier is not None and earlier.holds(template)
+
+
+@dataclass(frozen=True)
+class LineToday:
+    """What today's rules make of a case's own line, read from the raw sample lines its signature rows keep (#835).
+
+    ``templates`` holds each sample's template today, each once. ``moved``
+    says whether one of them is neither the case's stored template nor one
+    the stored template holds (:meth:`EarlierTemplate.holds`): today's rules
+    give the case's line another template, so its signature id may no longer
+    be its line's. Re-normalizing the stored template cannot see that when a
+    rule masks less than it did (a stack's mask removed, renamed or narrowed;
+    a part later learned to be a name), since every rule leaves a placeholder
+    as it is. The raw line shows it.
+    """
+
+    templates: tuple[str, ...]
+    moved: bool
+
+
+def line_today(stored: str, samples: Iterable[str], masks: SignatureMasks = ()) -> LineToday | None:
+    """``stored``'s line under today's rules, from its raw ``samples``; None when there is no sample to read."""
+    templates = tuple(
+        dict.fromkeys(
+            template
+            for sample in samples
+            if isinstance(sample, str) and sample.strip()
+            if (template := normalize_line(sample.strip(), masks))
+        )
+    )
+    if not templates:
+        return None
+    earlier = EarlierTemplate.of(stored, masks)
+    return LineToday(templates, any(each != stored and not earlier.holds(each) for each in templates))
 
 
 @dataclass(frozen=True)

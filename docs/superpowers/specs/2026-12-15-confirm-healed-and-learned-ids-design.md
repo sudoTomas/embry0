@@ -214,7 +214,7 @@ Checked on #835's line: re-normalizing the stored template changes nothing wheth
 
 | Option | What it does | Trade-off |
 |---|---|---|
-| **A. Re-read the case's raw samples** (recommended) | Normalize the raw sample lines of the case's own signature rows with today's rules. They are the case's line, and their templates today are what it holds. | No migration. Sees every kind of rule change: added, removed, renamed or narrowed masks, built-in rule edits, learned decisions. Follows a rename to the live line. It needs the case's row and its samples, and rows are never deleted. |
+| **A. Re-read the case's raw samples** (recommended) | Normalize the raw sample lines of the case's own signature rows with today's rules. They are the case's line, and their templates today are what it holds. | No migration. Sees added, removed and renamed masks, built-in rule edits and learned decisions, and a narrowed mask that its own samples fall outside (not one they still fit). Follows a rename to the live line. It needs the case's row and its samples, and rows are never deleted. |
 | B. Store the masks a case was opened under | A column with the stack's masks (or a digest) at opening and at each move. A case whose stack masks differ now is unsettled. | A migration. Covers stack masks only, not built-in rules or learned decisions. Detects a change but cannot follow a rename, so the case reads `inconclusive` where A finds `not_healed`. A digest makes every open case unsettled whenever any mask changes. |
 | C. Keep retired masks on the stack | Placeholders of removed or renamed masks stay known for a while, so a template carrying one reads as changed. | Needs a history of the stack row. Detects but cannot follow. Does nothing for learned decisions. |
 
@@ -227,26 +227,30 @@ Checked on #835's line: re-normalizing the stored template changes nothing wheth
   - **A renamed placeholder:** the live line is among those it holds, so the case reads `not_healed` when the error goes on.
   - **A removed mask:** the samples give one raw-id template each. They will not recur, so the case reads `inconclusive`, never `healed`.
 - **No row, or no samples.** A watcher case whose signature id has no row was never recorded, so its silence means nothing: it is unsettled. Today it has no rate and reads `healed` after 7 days.
-- **The move.** The watcher's move candidates gain the open cases whose samples' templates today differ from their stored one. A case moves when the samples' templates today are one line's (for a long line, as #793's head match decides) and that line is in the window, under the same conditions as #793: one line among those of the last 30 days, and not its own. Samples that disagree leave the case where it is, and confirm-healed reads all their templates.
+- **The move.** The watcher's move candidates gain the open cases whose samples' templates today differ from their stored one. A case moves when the samples' templates today are one line's and that line is in the window, and its own is not. Samples that disagree leave the case where it is, and confirm-healed reads all their templates.
+- **A case moved on its line today is never settled again** (the first review of #835's concern 1). The move is recorded with `by: line_today`, and confirm-healed reads such a case as unsettled (`moved_on_line_today`). When the mask was removed, narrowed past the samples, or no longer compiles, the samples' line carries their record's raw id: it is one record's line, and the samples are one record whenever the row's first window held one (a retried record, two lines of one request). Settled on it, the case's rate and silence would speak for that record alone: the review's probe read it `healed` four hours after the fix, where `main` waits four days, while the error went on for other records. A rename is not told apart from that: a mask renamed and narrowed gives a placeholder line that only some records fit. So a renamed placeholder whose fix works reads `inconclusive` (`main` reads it `healed` four days after the fix).
 - **The dedupe.** A proposal anchored on a line that is an open case's line today, but whose case could not be moved (its samples disagree), is a recurrence of that case, not a new draft.
 
 ### Why it cannot add a path to `healed`
 
 It only adds lines a case holds, which can only add `not_healed` sightings, and only turns settled cases unsettled, which can only turn `healed` into `inconclusive`.
 
-The one new write is a move. Its target is the template the case's own raw line has today, which is stronger evidence than #793's prefix match on templates. It is held to #793's conditions.
+The one new write is a move. Its target is the template the case's own raw line has today, and a case moved that way is never settled again, so the move adds lines it holds and nothing else.
 
-**Property test.** Over generated lines and rule changes (masks added, removed, renamed, narrowed; built-in rules dropped), a case whose line goes on firing after the deploy is never `healed`.
+**Property test.** Over generated lines and rule changes (masks added, removed, renamed, narrowed, renamed and narrowed; built-in rules dropped), with samples of ids the narrower mask still fits and of ids it does not, a case whose line goes on firing after the deploy is never `healed`. Each case first passes through the watcher's own move (`_follow_lines_today`) in a tick that shows its samples' record, and the sweep's own reading of it (`_StackLines.line_today`, `_unsettled_by`). The one shape left out is the limit below.
 
 ### Cost
 
-- **Reads.** The samples of every id of the waiting cases, once per stack per sweep, and of the open watcher cases once per tick. Rows' samples never change after they are written, so the watcher keeps them in memory by id.
+- **Reads.** The samples of every id of the waiting cases, once per stack per sweep, and each case's line today once per sweep. Rows' samples never change after they are written, so the watcher reads an open case's samples once and keeps them, with its line today, until the case's template, its samples or the stack's masks change; a closed case's are dropped. A tick then costs a lookup per open case, where reading every case's line again took up to 3.2 s a tick for 500 cases with 16 KiB samples.
 - **Payload.** Each sample is read cut to 16,384 characters in SQL, the most `normalize_line` reads of a line anyway. At most 50 waiting cases × 3 samples × 16 KiB, about 2.4 MB in the worst case; usually a few kilobytes.
 - **Privacy.** The samples are raw lines, as the signature memory already holds them. They are read in process only. The verdict evidence still carries ids and counts only.
 
 ### Limits
 
-A rule change that narrows a mask so that the row's samples no longer give the case's template, while other lines still do, makes the case unsettled. It reads `inconclusive` where `healed` may have been right: the safe direction, and only after such a change.
+- A rule change that narrows a mask so that the row's samples no longer give the case's template, while other lines still do, makes the case unsettled. It reads `inconclusive` where `healed` may have been right: the safe direction, and only after such a change.
+- **A mask narrowed so that the case's own samples still fit it** while its other ids no longer do is not seen: the samples give the stored template, so the case is settled, and the records that read raw now are not its lines. It reads `healed` once its window passes, as on `main`. Seeing it would need lines of the case other than its own samples. Section 4's similar lines see it where those ids hold a digit (the case's placeholder and their id outline alike), so silence there is `inconclusive`; ids with no digit remain this limit.
+- **A row that kept no samples** is judged on its stored template alone, as on `main`. Every production write keeps a sample, so only rows written by hand have none.
+- **A case moved on its line today reads `inconclusive` on silence for good**, a renamed placeholder's working fix included (above).
 
 ## 4. #833: pod names
 

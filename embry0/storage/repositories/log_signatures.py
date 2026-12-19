@@ -27,6 +27,7 @@ from embry0.services.log_signatures import (
     CUT_HEAD_MIN_CHARS,
     CUT_MARK,
     CUT_TOKEN_CHARS,
+    RULES_LINE_MAX_CHARS,
     WHITESPACE_CHARS,
     LogCluster,
     storable,
@@ -392,6 +393,87 @@ class LogSignaturesRepository:
             )
             for r in rows
         ]
+
+    async def similar_lines(
+        self, *, templates: Sequence[str], since: datetime, repo: str | None = None
+    ) -> dict[str, list[SignatureLine]]:
+        """For each of ``templates``, the lines this repo logged at or after ``since`` whose outline is its outline
+        (#833): lines that differ from it only in id-like tokens.
+
+        A template's outline writes every token that holds a digit or a
+        placeholder, and every hyphenated token ending in five characters of
+        Kubernetes' alphabet, as ``<*>`` (``embry0_signature_outline``,
+        migration 173). The database computes it for the stored lines (a
+        generated column, indexed) and for ``templates``, with the one
+        function. A template's own line is among its similar lines; the
+        caller leaves out what it already reads. Cut templates compare their
+        outlines whole, so a cut that falls elsewhere because a token before it
+        changed length is not similar. The signatures quiet windows fetched and
+        did not write (``watcher_quiet_sightings``, #841) are read too, each a
+        line seen once at its time.
+        """
+        if not templates:
+            return {}
+        rows = await self._db.fetch(
+            """
+            WITH wanted AS (
+                SELECT t AS wanted, embry0_signature_outline(t) AS outline FROM unnest($3::text[]) AS t
+            )
+            SELECT w.wanted, s.signature_id, s.template, s.first_seen_at, s.last_seen_at,
+                   s.occurrence_count, s.last_window_count
+              FROM wanted w
+              JOIN log_signatures s ON s.repo = $1 AND s.outline = w.outline AND s.last_seen_at >= $2
+            UNION ALL
+            SELECT w.wanted, q.signature_id, q.template, q.seen_at, q.seen_at, 1, 1
+              FROM wanted w
+              JOIN watcher_quiet_sightings q
+                ON q.repo = $1 AND q.seen_at >= $2 AND embry0_signature_outline(q.template) = w.outline
+             ORDER BY 1, 5 DESC, 2
+            """,
+            repo or "",
+            since,
+            list(dict.fromkeys(templates)),
+        )
+        found: dict[str, list[SignatureLine]] = {}
+        for r in rows:
+            found.setdefault(r["wanted"], []).append(
+                SignatureLine(
+                    signature_id=r["signature_id"],
+                    template=r["template"],
+                    first_seen_at=r["first_seen_at"],
+                    last_seen_at=r["last_seen_at"],
+                    occurrence_count=int(r["occurrence_count"]),
+                    last_window_count=int(r["last_window_count"]),
+                )
+            )
+        return found
+
+    async def samples_of(self, signature_ids: Sequence[str], *, repo: str | None = None) -> dict[str, list[str]]:
+        """The raw sample lines these signatures keep, each cut to :data:`RULES_LINE_MAX_CHARS`, by id (#835).
+
+        What a case's line is under today's rules is read from them
+        (:func:`~embry0.services.log_signatures.line_today`). A row's samples
+        are written once, with its first lines, and never change. Each is cut
+        to what :func:`~embry0.services.log_signatures.normalize_line` reads of
+        a line, so the cut changes no template, and a line of Loki's 256 KiB
+        costs no more than one of 16. An id with a row but no samples maps to
+        an empty list; an id with no row is absent.
+        """
+        if not signature_ids:
+            return {}
+        rows = await self._db.fetch(
+            """
+            SELECT signature_id,
+                   ARRAY(SELECT left(sample, $3) FROM jsonb_array_elements_text(sample_lines) WITH ORDINALITY AS s(sample, n)
+                          ORDER BY n) AS samples
+              FROM log_signatures
+             WHERE repo = $1 AND signature_id = ANY($2::text[])
+            """,
+            repo or "",
+            list(dict.fromkeys(signature_ids)),
+            RULES_LINE_MAX_CHARS,
+        )
+        return {r["signature_id"]: [str(each) for each in r["samples"] or []] for r in rows}
 
     async def known_ids(self, signature_ids: Sequence[str], *, repo: str | None = None) -> set[str]:
         """Which of these signatures has this repo seen before?
