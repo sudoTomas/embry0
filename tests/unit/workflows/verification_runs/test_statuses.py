@@ -20,7 +20,7 @@ import pytest
 
 from embry0.storage.database import DatabasePool
 from embry0.workflows.verification_runs.backend import Exited, NoVerdict, Running
-from embry0.workflows.verification_runs.engine import _kept_request
+from embry0.workflows.verification_runs.engine import Ending, _kept_request
 from embry0.workflows.verification_runs.fake import FakeBackend
 from embry0.workflows.verification_runs.statuses import ForgeStatusPoster, StatusPost, state_of
 from tests.unit.workflows.verification_runs.test_engine import (
@@ -29,6 +29,7 @@ from tests.unit.workflows.verification_runs.test_engine import (
     START,
     _engine,
     _job,
+    _left_stopping,
     _live,
     _recorded_never,
     _request,
@@ -774,6 +775,30 @@ async def test_an_end_owed_beside_a_newer_run_that_never_wrote_its_request_is_po
     for post in poster.posts:
         by_context.setdefault(post["context"], []).append(post["state"])
     assert by_context.get("ci/a") == ["pending", "failure", "failure"], by_context
+
+
+@pg
+async def test_a_readable_stopping_row_past_its_deadline_is_still_stopped_and_posted(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A stopping row whose request this release reads is still stopped at its backend (one more cancel) and its end
+    posted, past its deadline too: only a row whose request cannot be read is ended without its stop."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    request = _request(status_context="ci/gate")
+    cancelled = Ending("cancelled", None, "its job was cancelled")
+    await _left_stopping(engine, backend, request, cancelled, deadline=timedelta(hours=1))
+    clock.at = START + timedelta(hours=1, seconds=1)
+    await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    states = [p["state"] for p in poster.posts]
+    assert (row.get("status"), request.run_id in backend.cancelled, states) == ("cancelled", True, ["error"]), (
+        f"a readable stopping row past its deadline: {row.get('status')}, cancelled at its backend"
+        f" {request.run_id in backend.cancelled}, posts {states}"
+    )
 
 
 @pytest.mark.parametrize(
