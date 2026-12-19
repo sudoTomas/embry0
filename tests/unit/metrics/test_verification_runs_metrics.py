@@ -135,3 +135,126 @@ def test_status_posts_are_counted_from_the_start_under_closed_labels() -> None:
     metrics.verification_status_posted(forge="bitbucket", result="odd")
     assert sample(r, "embry0_verification_status_posts_total", {"forge": "github", "result": "refused"}) == 1
     assert sample(r, "embry0_verification_status_posts_total", {"forge": "github", "result": "failed"}) == 1
+
+
+def test_a_backend_in_use_is_up_only_while_its_probe_passes() -> None:
+    """Spec 2026-12-10, section 12: ``embry0_verification_backend_up`` is 1 when this process runs the backend and, for
+    one with a probe that a repository uses (github_workflow: GitHub's API answers), its last answer was up (none yet
+    is up); an answer that cannot be read is down. A backend with no probe, or that nobody uses, is up while it runs,
+    and is not probed."""
+    import asyncio
+    from typing import Any
+
+    from embry0.metrics.wiring import verification_runs_state
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    section = VERIFICATION_RUNS.validate({"command": "make gate", "workflow_repository": "o/verify"})
+
+    class Snapshot:
+        def get(self, _section: Any, *, repo: str) -> Any:
+            return section
+
+    class Store:
+        async def snapshot(self) -> Snapshot:
+            return Snapshot()
+
+    class Repos:
+        def __init__(self, rows: list[dict[str, str]]) -> None:
+            self.rows = rows
+
+        async def list_all(self) -> list[dict[str, str]]:
+            return self.rows
+
+    class Runs:
+        async def active_counts(self) -> dict[Any, int]:
+            return {}
+
+        async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
+            return {}
+
+    class Probed:
+        def __init__(self, answer: Any) -> None:
+            self.answer, self.asked = answer, 0
+
+        def probe_answer(self) -> bool | None:
+            self.asked += 1
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer  # type: ignore[no-any-return]
+
+    used = Repos([{"repo": "o/app", "forge": "github"}])
+
+    def up(backends: dict[str, Any], repos: Repos = used) -> list[str]:
+        return list(asyncio.run(verification_runs_state(Runs(), backends, Store(), repos)())["up"])
+
+    assert up({"github_workflow": Probed(True), "local_runner": object()}) == ["github_workflow", "local_runner"]
+    assert up({"github_workflow": Probed(None)}) == ["github_workflow"], "a backend not yet probed reads down"
+    assert up({"github_workflow": Probed(False)}) == [], "a backend in use whose probe failed reads up"
+    assert up({"github_workflow": Probed(RuntimeError("no answer"))}) == [], "a probe that raised reads up"
+    unused = Probed(False)
+    assert up({"github_workflow": unused}, Repos([])) == ["github_workflow"] and unused.asked == 0, (
+        "a backend nobody uses was probed"
+    )
+
+
+def test_a_github_that_answers_slowly_or_hangs_never_holds_the_snapshot() -> None:
+    """N1: the snapshot's sources share one short deadline, so the probe is never awaited there. A GitHub slower than
+    that deadline leaves every verification gauge written (the overdue dead-man's among them); one that hangs reads
+    down once the probe's own timeout has passed, refresh after refresh."""
+    import asyncio
+    from typing import Any
+
+    import httpx
+
+    from embry0.metrics.loop import sample
+    from embry0.metrics.snapshot import LoopSnapshot, SnapshotSource
+    from embry0.metrics.wiring import verification_runs_state
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+    from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+    section = VERIFICATION_RUNS.validate({"command": "make gate", "workflow_repository": "o/verify"})
+
+    class Snapshot:
+        def get(self, _section: Any, *, repo: str) -> Any:
+            return section
+
+    class Store:
+        async def snapshot(self) -> Snapshot:
+            return Snapshot()
+
+    class Repos:
+        async def list_all(self) -> list[dict[str, str]]:
+            return [{"repo": "o/app", "forge": "github"}]
+
+    class Runs:
+        async def active_counts(self) -> dict[Any, int]:
+            return {("github_workflow", "running"): 3}
+
+        async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
+            return {"github_workflow": 1}
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(3600)
+        return httpx.Response(200, json={})
+
+    async def refreshes() -> tuple[float, float, float]:
+        backend = GitHubWorkflowBackend(http=httpx.AsyncClient(transport=httpx.MockTransport(hang)), probe_timeout=0.3)
+        metrics = LoopMetrics()
+        fetch = verification_runs_state(Runs(), {"github_workflow": backend}, Store(), Repos())
+        snapshot = LoopSnapshot(
+            metrics,
+            {"verification_runs": SnapshotSource(fetch, lambda data: metrics.verification_state(**data))},
+            ttl_seconds=0,
+        )
+        await snapshot.refresh()  # starts the probe, which hangs: the gauges are written all the same
+        r = metrics.registry
+        first = sample(r, "embry0_verification_runs_overdue", {"backend": "github_workflow"})
+        await asyncio.sleep(0.5)  # past the probe's own timeout
+        await snapshot.refresh()
+        up = sample(r, "embry0_verification_backend_up", {"backend": "github_workflow"})
+        errors = sample(r, "embry0_loop_snapshot_errors_total", {"source": "verification_runs"}) or 0.0
+        return first, up, errors
+
+    overdue, up, errors = asyncio.run(refreshes())
+    assert overdue == 1, f"a run overdue reads {overdue}: the source waited on GitHub"
+    assert (up, errors) == (0, 0), f"a GitHub that hangs reads up {up}, with {errors} source errors"

@@ -150,6 +150,41 @@ class VerificationRunsRepository:
             dict(report or {}),
         )
 
+    async def keep_verify_repository(self, repo: str, github_id: int) -> int:
+        """The GitHub id kept for the verify repository ``repo`` (spec 2026-12-10, section 17): the one first given,
+        which this records when none is kept. One per slug, whichever verify credential read it: a slug can come to
+        name another repository; the id cannot. Concurrent first writers agree: the first commit wins."""
+        row = await self._db.fetchrow(
+            """
+            INSERT INTO verification_verify_repositories (repo, github_id) VALUES ($1, $2)
+            ON CONFLICT (repo) DO UPDATE SET repo = EXCLUDED.repo
+            RETURNING github_id
+            """,
+            repo.lower(),
+            github_id,
+        )
+        if row is None:  # an upsert always returns its row
+            raise RuntimeError(f"no verify repository kept for {repo}")
+        return int(row["github_id"])
+
+    async def is_verify_repository_id(self, github_id: Any) -> bool:
+        """Whether ``github_id`` is the GitHub id kept for some verify repository: its deliveries are a verify
+        repository's whatever its name now (spec 2026-12-10, section 17)."""
+        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
+            return False
+        return bool(
+            await self._db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM verification_verify_repositories WHERE github_id = $1)", github_id
+            )
+        )
+
+    async def kept_verify_repository(self, repo: str) -> int | None:
+        """The GitHub id kept for the verify repository ``repo``, if any (:meth:`keep_verify_repository`)."""
+        row = await self._db.fetchrow(
+            "SELECT github_id FROM verification_verify_repositories WHERE repo = $1", repo.lower()
+        )
+        return int(row["github_id"]) if row is not None else None
+
     async def get(self, run_id: str) -> dict[str, Any] | None:
         row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM verification_runs WHERE id = $1", run_id)
         return dict(row) if row else None

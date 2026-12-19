@@ -5692,6 +5692,24 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_log_signatures_repo_outline ON log_signatures (repo, outline, last_seen_at);
         """,
     ),
+    (
+        175,
+        "verification_verify_repositories: the GitHub id each verify repository's slug was first checked with "
+        "(spec 2026-12-10, section 17)",
+        # Verification runs, 14.3 (github_workflow): the repository a slug names can change (a rename or a transfer
+        # frees it). The first check of a verify repository that passes before a dispatch keeps the GitHub id it read
+        # under the slug, for every verify credential; every later read and dispatch goes to that id. Lowercase, as
+        # GitHub compares slugs. Never pruned: one row per verify repository a deployment uses.
+        """
+        CREATE TABLE IF NOT EXISTS verification_verify_repositories (
+            repo TEXT PRIMARY KEY CHECK (repo = lower(repo) AND repo ~ '^[^/]+/[^/]+$'),
+            github_id BIGINT NOT NULL CHECK (github_id > 0),
+            kept_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        COMMENT ON TABLE verification_verify_repositories IS
+            'verification runs (github_workflow): the GitHub id a verify repository''s slug was first checked with; reads and dispatches go to it';
+        """,
+    ),
 ]
 
 

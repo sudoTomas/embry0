@@ -934,11 +934,18 @@ async def _init_app_state(
         from embry0.settings.store import SettingsStore
 
         app.state.settings = SettingsStore(db)
-    # Spec 2026-12-10: the verification-run backends this process runs, by name. None yet: the github_workflow
-    # and local_runner backends each add theirs, and a repository whose section names one this process does
-    # not run reads as not ready (embry0.workflows.verification_runs.readiness).
+    # Spec 2026-12-10: the verification-run backends this process runs, by name: github_workflow (section 7);
+    # local_runner adds its own. A repository whose section names one this process does not run reads as not ready
+    # (embry0.workflows.verification_runs.readiness).
     if not hasattr(app.state, "verification_backends"):
-        app.state.verification_backends = {}
+        from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+        app.state.verification_backends = {
+            "github_workflow": GitHubWorkflowBackend(
+                credentials=getattr(app.state, "credential_resolver", None),
+                github_token=github_token or "",
+            )
+        }
     # Spec 2026-12-10, 14.2: the engine the graph's verification_run node and a job's cancel reach a run through,
     # over the same backends (a later backend added to the mapping is the engine's too).
     if not hasattr(app.state, "verification_runs"):
@@ -1013,6 +1020,15 @@ async def _init_app_state(
     # sync, the PR webhook or the healing ledger normalise a URL through them.
     configure_repo_renames(app_config.repo_renames)
     app.state.repos_repo = ReposRepository(db, default_forge=app_config.default_forge)
+    # The github_workflow backend quarantines a verify credential GitHub refuses, refuses a verify repository embry0
+    # runs jobs on, and keeps the GitHub id each verify repository's slug was first checked with (spec 2026-12-10,
+    # sections 6 and 17): what it needs exists only from here.
+    github_workflow = app.state.verification_backends.get("github_workflow")
+    if github_workflow is not None and hasattr(github_workflow, "repos"):
+        github_workflow.credentials = getattr(app.state, "credential_resolver", None) or github_workflow.credentials
+        github_workflow.health = getattr(app.state, "credential_health", None)
+        github_workflow.repos = app.state.repos_repo
+        github_workflow.pins = getattr(getattr(app.state, "verification_runs", None), "repo", None)
     # Progression (spec 2026-10-24): levels recomputed from the recorded work
     # under the active content pack (#176), read by GET /progression. The
     # pack is the stored one an operator activated, else the shipped default;

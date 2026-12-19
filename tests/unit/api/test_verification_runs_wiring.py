@@ -4,7 +4,7 @@ The readiness route reads ``app.state.verification_backends``: a repository
 whose section names a backend that is not there reads as not ready
 (``backend_down``). So this builds the app state the way production does and
 checks the mapping is there and holds only backends, each under its own
-name; the backends of this release are none.
+name.
 """
 
 from __future__ import annotations
@@ -146,3 +146,30 @@ def test_production_posts_the_runs_commit_statuses_with_the_forge_credential(das
     assert isinstance(engine.statuses, ForgeStatusPoster), "the engine must be handed the status poster"
     assert engine.statuses.access.credential_resolver is app.state.credential_resolver, "the forge credential"
     assert engine.job_page("job-1") == page, f"a dashboard at {dashboard!r} links {engine.job_page('job-1')!r}"
+
+
+def test_production_runs_the_github_workflow_backend_with_what_it_cannot_work_without() -> None:
+    """The #369 class: the backend constructs without the credential resolver, the credential health and the repos
+    registry, and then every run is ``no_verify_credential``, a 401 quarantines nothing (section 6), readiness
+    never refuses a verify repository embry0 runs jobs on, and no verify repository's GitHub id is kept (section
+    17). The engine runs the same backend."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+    app = create_app()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    backend = app.state.verification_backends.get("github_workflow")
+    assert isinstance(backend, GitHubWorkflowBackend), app.state.verification_backends
+    assert backend.credentials is app.state.credential_resolver, "the backend must resolve verify credentials"
+    assert backend.health is app.state.credential_health, "a 401 must reach the credential health"
+    assert backend.repos is app.state.repos_repo, "readiness must read the repos registry"
+    assert backend.pins is app.state.verification_runs.repo, "the verify repository's GitHub id must be kept"
+    assert backend.github_token == "test-token-32-characters-or-longer-x", "the target is read with the forge token"
+    assert app.state.verification_runs.backends["github_workflow"] is backend, "the engine runs another backend"

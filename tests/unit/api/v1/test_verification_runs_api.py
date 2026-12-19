@@ -2,9 +2,9 @@
 
 A repository nobody registered has no readiness. A registered one is off
 until its section has a command, and is checked all the same: the
-configuration, its verify credential, then the backend, which this release
-runs none of, so nothing reads ready until a backend is wired. A verify
-credential is shown on the repository's credentials beside the forge one,
+configuration, its verify credential, then the backend's own checks (here
+github_workflow's, against a mocked GitHub: no test reaches the network). A
+verify credential is shown on the repository's credentials beside the forge one,
 and the dry run resolves it; a forge binding never stands in for one.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
+import httpx
 import pytest
 from httpx import AsyncClient
 
@@ -94,13 +95,33 @@ async def test_readiness_follows_the_section_the_credential_and_the_backend(clie
 
     verify = await _token(client, "verify-bot")
     await _bind(client, [{"credential_id": forge, "role": "forge"}, {"credential_id": verify, "role": "verify"}])
+    production = client.app.state.verification_backends  # type: ignore[attr-defined]
+    client.app.state.verification_backends = {}  # type: ignore[attr-defined]
     body = (await client.get(READINESS)).json()
     assert _checks(body) == [
         ("configuration", True, None),
         ("credential", True, None),
         ("backend", False, "backend_down"),
-    ], f"this release runs no backend, so nothing reads ready: {body}"
+    ], f"a process that runs no backend of the section's name reads not ready: {body}"
     assert body["credential"]["label"] == "verify-bot", body
+
+    # The production backend, its GitHub mocked: a public verify repository is refused (section 11).
+    asked: list[httpx.Request] = []
+
+    def github(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        if request.url.path == "/repos/acme/verify":
+            return httpx.Response(200, json={"id": 2, "private": False, "owner": {"login": "acme", "id": 10}})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    backend = production["github_workflow"]
+    backend.http = httpx.AsyncClient(transport=httpx.MockTransport(github))
+    client.app.state.verification_backends = production  # type: ignore[attr-defined]
+    body = (await client.get(READINESS)).json()
+    assert _checks(body)[-1] == ("verify_repository", False, "verify_repository_refused"), body
+    assert asked and asked[0].headers["Authorization"].endswith("_verify-bot_0123456789abcdef"), (
+        "readiness reads the verify repository with the verify credential"
+    )
 
     client.app.state.verification_backends = fake_backends(  # type: ignore[attr-defined]
         FakeBackend(checks=(Check("workflow", True, "verify.yml takes the inputs"),))
