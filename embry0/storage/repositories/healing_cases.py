@@ -160,6 +160,14 @@ _REKEYED_SIGNATURES = (
     " AND e.detail ->> 'from_signature' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
 )
 
+# Whether a case was ever moved to the line its raw samples give under today's rules (#835, ``by: line_today``):
+# for a mask removed, narrowed or no longer compiling, that line carries one record's raw id, so the case follows one
+# record of its error and confirm-healed never reads it as settled.
+_MOVED_ON_LINE_TODAY = (
+    "EXISTS (SELECT 1 FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
+    " AND e.detail ->> 'by' = 'line_today')"
+)
+
 # A watcher finding a human has not answered yet: _CAP_PREDICATE without its
 # age window and repo, with the stages inlined so it composes with list_page's
 # own numbered filters, plus one kind of case the cap does not count. The
@@ -1035,7 +1043,7 @@ class HealingCasesRepository:
                    c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at,
                    c.deploy_sha, c.deploy_marker_at, c.healed_verdict, c.occurrence_count,
                    {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from,
-                   {_REKEYED_SIGNATURES} AS rekeyed_signatures
+                   {_REKEYED_SIGNATURES} AS rekeyed_signatures, {_MOVED_ON_LINE_TODAY} AS moved_on_line_today
               FROM healing_cases c
              WHERE c.healed_verdict = 'pending'
                AND {_FIX_DEPLOYED}

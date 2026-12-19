@@ -145,9 +145,14 @@ by default, or the stack's own (the deployment's to set).
 
 A finding is keyed on its log signature: the line with its variable parts
 masked (`embry0/services/log_signatures.py`). The built-in masks cover
-timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
-tokens, upper-case record numbers such as `ORD00000000001`, numbers, thread
-names, and, last, per-request correlation ids such as
+timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, Kubernetes
+Deployment pod names such as `checkout-7d9f8c6b5-x2k4p`, read as
+`checkout-<pod>` (#833: a JSON logger writes the pod's name as the host,
+and a deploy renames every pod; the pod-template hash and the five-character
+suffix are Kubernetes' own alphabet, which has no vowels; a DaemonSet's or a
+Job's `<name>-<suffix>` is not read so, as `proxy-https` has that shape),
+long opaque tokens, upper-case record numbers such as `ORD00000000001`,
+numbers, thread names, and, last, per-request correlation ids such as
 `checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
 parts that are not a name's. Beside a run of hex or a leading number
 (`trace-<hex>-…`, `upload-<n>-…`) the other part is a name only as a word
@@ -309,12 +314,56 @@ failed for record <record>: upstream timeout`.
   lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.
-  What it cannot see: a line that changed in a way none of the case's
-  templates fits, so that case's silence can still read as healed once its
-  window has passed. Two known ways: an id the rules leave unmasked, such as
-  a pod name a deploy renames (#833), and a stack mask removed or renamed
-  after the case opened, whose placeholder the case's template keeps while
-  no line has it any more (#835).
+- **A case's line today** (#835). Every rule leaves a placeholder as it is,
+  so a case's stored template, normalized again, shows a mask added since
+  it opened but not one removed, renamed or narrowed: the template still
+  carries `<record>` while the line no longer has it. So the sweep and the
+  watcher also read the case's own line: the raw sample lines its signature
+  rows kept from its first windows (`log_signatures.sample_lines`, each cut
+  to the 16,384 characters a template reads), normalized with today's rules
+  and the stack's masks now. When one of them gives a template the stored
+  one is not, nor holds, the case is not settled, and the sweep reads the
+  lines those templates are too: a renamed placeholder's line seen since the
+  deploy is `not_healed`; after a mask removed, each record's line is its
+  own, and silence is `inconclusive`. A watcher case none of whose ids was
+  ever recorded is not settled either. The watcher moves a case to the line
+  its samples give when they give one, the window shows it and does not show
+  the case's own (`watcher_case_signature_rekeyed`, `by=line_today`); samples
+  that give two lines leave the case where it is, and a proposal about one of
+  them is counted on the case rather than filed. A case moved that way is
+  never read as settled again: after a mask removed, narrowed or no longer
+  compiling, the line its samples give carries their record's raw id, so its
+  silence says nothing of the error's other records. A renamed placeholder
+  cannot be told from that (a rename can narrow the mask too), so its
+  working fix reads `inconclusive`, not `healed`. The verdict says why a case
+  is not settled (`unsettled_by`: `rules`, `line_today`,
+  `moved_on_line_today`, `no_row`). Each stack's samples are read once per
+  sweep; the watcher keeps each open case's samples and line today until its
+  template, its samples or the stack's masks change, and drops a closed
+  case's, so a tick costs a lookup per open case. Raw lines stay in the
+  process: the evidence holds ids and counts only.
+- **Similar lines** (#833). A line can change under a case in a token no
+  rule masks: a DaemonSet's pod, a host name of another shape, an id the
+  rules let through. Its new template is then another signature, which the
+  case's templates do not fit. So the sweep also reads, for each case, the
+  lines whose outline is its own: the template with every token that holds a
+  digit or a placeholder, and every hyphenated token ending in five
+  characters of Kubernetes' alphabet, written `<*>`
+  (`log_signatures.outline`, computed by the database with one function for
+  the stored lines and for the case's templates). One seen since the deploy
+  turns a would-be `healed` into `inconclusive`, never into `not_healed`, as
+  two lines that differ only in such a token may be two problems (`HTTP2` and
+  `HTTP3`, two node types). It does not end the wait: the case is judged once
+  its window has passed, so a sighting of its own line can still give
+  `not_healed`. The verdict names them (`similar_signature_ids`, the first
+  50, and `similar_lines`). Cut templates compare their outlines whole, so a
+  cut that falls elsewhere because a token before it changed length is not
+  similar.
+  What it cannot see: a line that changed in a token with no digit, no
+  placeholder and no pod's suffix, which no rule masks; its silence can still
+  read as healed once the window has passed. Among them: a stack mask
+  narrowed so that the case's own samples still fit it, while its other ids,
+  which no longer do, hold no digit (#835).
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the
@@ -322,6 +371,47 @@ rest counted), then the titles filed in the proposal window. The tracker's
 own list of open tickets is its most recently updated, so a draft nobody
 touched for a while is not on it.
 
+
+## Learned ids
+
+The correlation-id mask judges a `<name>-<part>-<part>` token by its
+characters. Some generated ids read as names to it (a random part beside a
+word, `payment-intent-w02707bq`), so each occurrence is a signature of its
+own, and some twin names read as one id (`node-c5xlarge-useast1a` and
+`node-m5xlarge-uswest2b`), so two problems share a signature. A stack can
+learn instead which of those tokens vary between lines that are otherwise
+the same (#832):
+
+- **What it reads.** For each fresh line of a tick (one after the end of
+  the last window the stack's ticks read and recorded, so a window read
+  again is not counted again), its frame: the line under the stack's masks and the built-in
+  rules, with each correlation-id token left out. For each token, its place
+  in the frame and a hash of its value; never the value
+  (`signature_parts`, migration 174).
+- **What it decides.** A place that shows `learned_ids_min_values` (3)
+  distinct values is an id: its token is written `<name>-<id>` whatever its
+  characters. One seen in `learned_ids_min_ticks` (3) ticks with fewer is a
+  name: kept whole. A name that later shows enough values becomes an id; an
+  id stays one. A token with no decision is judged by its characters, as
+  before, so a line seen once is templated exactly as it was.
+- **`learned_ids`**, a key of the watcher section that a stack may set in its
+  own row, like every key of that section: `off` learns nothing; `shadow`,
+  the default, learns and logs each tick how many lines its decisions would
+  give another template (`watcher_learned_ids_shadow`, with `would_change`
+  and `would_mask`), applying none; `on` applies them in every signature the
+  stack's lines make: clustering, the signature memory, the attribution of a
+  finding, the move of a case, and the confirm-healed sweep.
+- **What turning it on does to open cases.** A token learned to be an id
+  folds into the `<name>-<id>` its other values already had, so the line
+  lands on a signature that exists, and an open case on the escaped template
+  moves to it as on any mask added. Twins learned to be names split: the
+  case's own raw line, read under the decisions, moves the case to its twin's
+  line (see *A case's line today* above), and the other twin's line is a
+  similar line, so the case is not read as healed while either fires. Each
+  split line is new to the signature memory, so one analysis is paid for it.
+- **Lines longer than a template** (320 characters) may get a frame their
+  stored template does not have; a decision does not reach those stored
+  templates, and the case's raw line is what follows them.
 
 ## What confirm-healed counts as observed
 

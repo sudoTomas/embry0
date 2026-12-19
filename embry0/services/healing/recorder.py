@@ -170,6 +170,7 @@ class CaseRecorder:
         occurrences: int = 1,
         repo: str | None,
         watcher_run_id: str,
+        case_id: str | None = None,
     ) -> str | None:
         """The analysis proposed a finding the watcher already holds (a
         ``skipped_duplicate`` tick): count it on that finding's case.
@@ -183,12 +184,16 @@ class CaseRecorder:
         ``occurrence_count`` tracks how loud the fault actually is rather than
         how many ticks happened to notice it.
 
+        ``case_id`` names the case outright, for a finding the watcher matched
+        to an open case by that case's line under today's rules rather than by
+        its signature id (#835).
+
         Returns the case id it counted against, or ``None``.
         """
 
         async def write() -> CaseResult | None:
-            case = None
-            if signature_id:
+            case: dict[str, Any] | None = {"id": case_id} if case_id else None
+            if case is None and signature_id:
                 case = await self._cases.find_by_signature(signature_id, repo=repo, origin=Origin.WATCHER)
             if case is None and fingerprint:
                 case = await self._cases.find_by_fingerprint(fingerprint, origin=Origin.WATCHER, repo=repo)
@@ -213,17 +218,25 @@ class CaseRecorder:
         )
         return str(result["id"]) if result is not None else None
 
-    async def signature_rekeyed(self, case_id: str, *, signature_id: str, signature: str) -> bool:
+    async def signature_rekeyed(
+        self, case_id: str, *, signature_id: str, signature: str, by: str | None = None
+    ) -> bool:
         """The case's line has another signature id under today's rules: the case follows it.
 
         Keyed on the new id, so a tick that sees the line again writes nothing.
         True only when the case was moved: False for a write that failed, a
-        redelivery, or a case already on that id.
+        redelivery, or a case already on that id. ``by`` names how the line
+        was found when it was not by the stored template (``line_today``,
+        #835), and is kept on the move.
         """
 
         async def write() -> CaseResult:
             return await self._cases.rekey_signature(
-                case_id, signature_id=signature_id, signature=signature, event_key=f"signature-rekeyed:{signature_id}"
+                case_id,
+                signature_id=signature_id,
+                signature=signature,
+                event_key=f"signature-rekeyed:{signature_id}",
+                by=by,
             )
 
         result = await self._guard("signature_rekeyed", write, case_id=case_id, signature_id=signature_id)

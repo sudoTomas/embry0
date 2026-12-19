@@ -12,6 +12,9 @@ deployment's value is the section's (#738): an operator writes::
       auto_accept_max_per_day: 2        # most drafts a stack accepts in any 24 hours
       skip_unchanged_mode: shadow       # off, shadow or on: whether a window with nothing new is analysed
       skip_known_hours: 24              # 0: a signature found clean is analysed again on its return
+      learned_ids: shadow               # off, shadow or on: whether a stack learns which of its tokens are ids (#832)
+      learned_ids_min_values: 3         # distinct values that make a part of a correlation id an id
+      learned_ids_min_ticks: 3          # ticks with fewer values that make it a name
 
 A stack that sets one of these keys in its own row keeps its value; every
 other stack reads the section. Each watcher reads it on every tick, so a
@@ -51,6 +54,8 @@ Severity = Literal["low", "medium", "high", "critical"]
 SEVERITIES: Final[tuple[Severity, ...]] = get_args(Severity)
 #: Whether the watcher skips a window with nothing new, spiking or regressed (#291).
 SkipMode = Literal["off", "shadow", "on"]
+#: Whether a stack learns which parts of its correlation-id tokens are ids and which are names (#832).
+LearnedIdsMode = Literal["off", "shadow", "on"]
 #: The longest a draft may wait before it is accepted, and a clean signature be held: a year, in hours.
 MAX_HOURS: Final = 8760
 
@@ -106,6 +111,38 @@ class WatcherSettings(SectionModel):
             "an analysis found no issue in is held. A window whose notable signatures are all held so, or have "
             "an open case, is not analysed (skipped_known), unless one is louder than that analysis read by the "
             "stack's spike factor. 0 holds none."
+        ),
+    )
+
+    learned_ids: Annotated[LearnedIdsMode, BeforeValidator(_lower)] = Field(
+        default="shadow",
+        description=(
+            "Whether the stack learns, from its own lines, which parts of its correlation-id tokens "
+            "(name-part-part) are ids and which are names (#832): a part that shows learned_ids_min_values distinct "
+            "values between otherwise identical lines is an id, one seen in learned_ids_min_ticks ticks with fewer is "
+            "a name. off: nothing is learned; every token is judged by its shape. shadow: the stack learns, and each "
+            "tick logs how many lines' templates its decisions would change (watcher_learned_ids_shadow), but none is "
+            "applied. on: the decisions judge the tokens they cover, in every template the stack's lines make, and a "
+            "token with none is judged by its shape. Write on and off in quotes: YAML reads them bare as true and "
+            "false."
+        ),
+    )
+    learned_ids_min_values: int = Field(
+        default=3,
+        ge=2,
+        le=50,
+        description=(
+            "How many distinct values a part of a correlation-id token must show, between lines otherwise the same, "
+            "to be an id. Two names that differ only there stay apart below it; three or more fold into one signature."
+        ),
+    )
+    learned_ids_min_ticks: int = Field(
+        default=3,
+        ge=1,
+        le=1000,
+        description=(
+            "How many ticks must show a part of a correlation-id token, with fewer than learned_ids_min_values "
+            "distinct values, for it to be a name: kept whole, even where its shape reads as an id."
         ),
     )
 

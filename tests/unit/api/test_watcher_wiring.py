@@ -126,6 +126,32 @@ def test_confirm_healed_reads_each_stack_s_masks() -> None:
     )
 
 
+def test_confirm_healed_reads_each_stack_s_learned_ids() -> None:
+    """#832: a stack that applies what it learned makes its lines' templates with those decisions. Built without
+    them, the sweep matches a case's template with the shape rule alone, and a line a decision folds reads as
+    silent."""
+    passed = {kw.arg: ast.unparse(kw.value) for kw in _confirm_sweep_call().keywords if kw.arg}
+    assert passed.get("learned_ids") == "_stack_learned_ids(app)", (
+        f"ConfirmHealedSweep must read each stack's learned ids, not {passed.get('learned_ids')!r}"
+    )
+
+
+def test_each_watcher_learns_its_ids() -> None:
+    """#832: without the store, a watcher learns nothing, whatever its stack's learned_ids says."""
+    source = pathlib.Path(app_module.__file__).read_text()
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "WatcherService"
+    ]
+    assert calls, "no WatcherService(...) construction in embry0/api/app.py"
+    for call in calls:
+        passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords if kw.arg}
+        assert passed.get("parts_repo") == "app.state.signature_parts_repo", (
+            f"a watcher is built without what its stack learned of its ids: {passed.get('parts_repo')!r}"
+        )
+
+
 def test_confirm_healed_counts_only_the_time_the_watcher_recorded() -> None:
     """#841: the sweep reads a case's silence from the signature memory, which runs behind the clock by up to a
     tick and has gaps. Built without the watcher's recorded time, it counts every minute since the deploy as

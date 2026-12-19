@@ -586,7 +586,15 @@ async def _judged(case: dict[str, Any], recorded: Any, lines: list[Any] | None =
     async def _like(**_k: Any) -> list[Any]:
         return list(lines or [])
 
-    sweep._signatures = SimpleNamespace(get=sweep._signatures.get, lines_like=_like)
+    async def _samples(*_a: Any, **_k: Any) -> dict[str, list[str]]:
+        return {"sig1": ["template"]}  # the case's line, as its row keeps it (#835)
+
+    async def _similar(**_k: Any) -> dict[str, list[Any]]:
+        return {}
+
+    sweep._signatures = SimpleNamespace(
+        get=sweep._signatures.get, lines_like=_like, samples_of=_samples, similar_lines=_similar
+    )
     await sweep.run_once()
     return service.verdicts
 

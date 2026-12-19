@@ -5604,6 +5604,60 @@ deliverable under an "Assumptions" heading.$seed$
         ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS longest_silence_before INTERVAL;
         """,
     ),
+    (
+        173,
+        "log_signatures.outline: a template with every id-like token written <*>, for confirm-healed's similar lines (#833)",
+        # #833: a line whose id-like token no rule masks (a DaemonSet pod's
+        # name, an id the rules let through) gets another signature when that
+        # token changes, and a case on the old one read its silence as healed
+        # while the error went on. Confirm-healed now reads the lines that
+        # differ from a case's only in such tokens: a template's outline writes
+        # every token that holds a digit or a placeholder, and every hyphenated
+        # token ending in five characters of Kubernetes' alphabet, as <*>. One
+        # function computes it, for the stored column and for a case's
+        # templates at read time, so the two cannot disagree. A token is a run
+        # of letters, digits, '_', '.', '-' and placeholders' angle brackets.
+        """
+        CREATE OR REPLACE FUNCTION embry0_signature_outline(template TEXT) RETURNS TEXT
+        LANGUAGE sql IMMUTABLE PARALLEL SAFE RETURNS NULL ON NULL INPUT AS $fn$
+            SELECT regexp_replace(
+                       regexp_replace(template, '[A-Za-z0-9_.<>-]*[0-9<][A-Za-z0-9_.<>-]*', '<*>', 'g'),
+                       '[A-Za-z0-9_.-]*-[bcdfghjklmnpqrstvwxz2456789]{5}(?![A-Za-z0-9_.<>*-])', '<*>', 'g')
+        $fn$;
+        ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS outline TEXT
+            GENERATED ALWAYS AS (embry0_signature_outline(template)) STORED;
+        CREATE INDEX IF NOT EXISTS idx_log_signatures_repo_outline ON log_signatures (repo, outline, last_seen_at);
+        """,
+    ),
+    (
+        174,
+        "signature_parts: what each stack learned of whether a correlation-id token is an id or a name (#832)",
+        # #832: the correlation-id rule told an id from a name by its
+        # characters alone, which escaped some generated ids and folded some
+        # twin names. A stack now learns from its own lines: for each frame (a
+        # line with its correlation-id tokens left out) and each token's place
+        # in it, how many lines and ticks showed it and up to K hashes of its
+        # values, never a value itself. K distinct values make it an id; enough
+        # ticks with fewer, a name. A decision only moves forward (none, name,
+        # id). Empty at first, so no template changes when this lands.
+        """
+        CREATE TABLE IF NOT EXISTS signature_parts (
+            repo          TEXT NOT NULL DEFAULT '',
+            frame_id      TEXT NOT NULL,
+            part          INTEGER NOT NULL,
+            lines         BIGINT NOT NULL DEFAULT 0,
+            ticks         INTEGER NOT NULL DEFAULT 0,
+            value_ids     TEXT[] NOT NULL DEFAULT '{}',
+            decision      TEXT CHECK (decision IN ('variable', 'name')),
+            first_seen_at TIMESTAMPTZ NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            decided_at    TIMESTAMPTZ,
+            PRIMARY KEY (repo, frame_id, part)
+        );
+        CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_decided
+            ON signature_parts (repo, decided_at) WHERE decision IS NOT NULL;
+        """,
+    ),
 ]
 
 

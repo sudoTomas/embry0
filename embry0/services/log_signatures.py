@@ -254,6 +254,37 @@ def _correlation_id(match: re.Match[str]) -> str:
     return f"{match.group(1)}-<id>"
 
 
+#: The characters Kubernetes makes a pod's suffix of, and its pod-template hash: no vowels, so it never spells a word
+#: (``rand.String``, ``SafeEncodeString`` in k8s.io/apimachinery).
+KUBERNETES_ALPHABET = "bcdfghjklmnpqrstvwxz2456789"
+#: A Deployment's pod name, standing alone: the workload's name, its pod-template hash and a five-character suffix,
+#: ``checkout-7d9f8c6b5-x2k4p``. The hash is the alphabet's encoding of a decimal number, up to ten characters; when
+#: it is eight or more it is all hex, and the hex rule has already folded it (``checkout-<hex>-x2k4p``). Older
+#: controllers, OpenShift and CronJobs put a decimal number there. The name is a DNS label's characters, up to 63, and
+#: the match is tried only where a token starts, so it takes time linear in the line.
+_POD_NAME = re.compile(
+    r"(?<![\w-])([a-z][a-z0-9-]{0,62}?)"
+    rf"-(?:[{KUBERNETES_ALPHABET}]{{1,10}}|<hex>|\d{{1,12}})-[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
+)
+
+
+def _mask_pod_names(text: str) -> str:
+    """``text`` with each Deployment pod name read as ``<workload>-<pod>`` (#833).
+
+    JSON loggers write the host name into every line (pino's ``hostname``),
+    and on Kubernetes that is the pod's name. A deploy replaces every pod, so
+    a line that carried its pod's name became a new signature at each deploy:
+    filed again as new, and the fix's own deploy silenced the id of a case
+    whose error went on in the new pods. The suffix is five characters, below
+    the correlation-id rule's six, and the hash is often folded to ``<hex>``,
+    so no other rule masks the name. The workload's name is kept: it says
+    which service logged the line. A DaemonSet's or a Job's pod
+    (``<name>-<suffix>``) is not read so: five letters without a vowel after
+    a name are also ``proxy-https`` and ``db-pgsql``.
+    """
+    return _POD_NAME.sub(r"\1-<pod>", text)
+
+
 def _mask_correlation_ids(text: str) -> str:
     """``text`` with each correlation id read as ``<name>-<id>`` (:func:`_correlation_id`)."""
     return _CORRELATION_ID.sub(_correlation_id, text)
@@ -344,6 +375,11 @@ _RULES: tuple[Callable[[str], str], ...] = (
     _sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>"),
     # Long bare hex (object ids, sha, trace ids) — before the number rule.
     _sub(r"\b[0-9a-fA-F]{8,}\b", "<hex>"),
+    # Kubernetes Deployment pod names (#833), "checkout-<hex>-x2k4p" by now:
+    # after the hex rule, which folds a long pod-template hash, and before
+    # the duration and number rules, which would read a suffix such as
+    # "2456m" or "-24567" as a number.
+    _mask_pod_names,
     # Opaque tokens the hex rule cannot see: base64url / Graph ids / JWT-ish
     # blobs, e.g. an MS Graph notification id
     # "AAMkADAwMDBhYWFhLTExMTEt…Ex4m-AAPl3Qa7AAA=". Mixed case + digits with no
@@ -435,6 +471,16 @@ def storable(text: str) -> str:
     return _UNSTORABLE.sub("\ufffd", text)
 
 
+def _masked(line: str, masks: SignatureMasks) -> str:
+    """``line`` under the stack's own masks, cut to what the built-in rules read."""
+    out = storable(line) if isinstance(line, str) else ""
+    if masks:
+        out = out[:MASKED_TEXT_MAX_CHARS]
+    for mask, placeholder in masks:
+        out = mask.sub(placeholder, out)[:MASKED_TEXT_MAX_CHARS]
+    return out[:RULES_LINE_MAX_CHARS]
+
+
 def normalize_line(line: str, masks: SignatureMasks = ()) -> str:
     """One raw log line -> its template, with variable parts masked.
 
@@ -447,20 +493,124 @@ def normalize_line(line: str, masks: SignatureMasks = ()) -> str:
     replacement is literal: a placeholder, never a template with group
     references. The built-in rules then read the first
     :data:`RULES_LINE_MAX_CHARS` characters of what the masks leave (of the
-    line, for a stack without masks).
+    line, for a stack without masks). When ``masks`` carry what the stack
+    learned of its ids (:func:`with_learned`, #832), those decisions judge the
+    correlation-id tokens they cover; every other token is judged by its
+    shape, as without them.
     """
-    out = storable(line) if isinstance(line, str) else ""
-    if masks:
-        out = out[:MASKED_TEXT_MAX_CHARS]
-    for mask, placeholder in masks:
-        out = mask.sub(placeholder, out)[:MASKED_TEXT_MAX_CHARS]
-    out = out[:RULES_LINE_MAX_CHARS]
+    out = _masked(line, masks)
+    learned = learned_of(masks)
     for rule in _RULES:
-        out = rule(out)
+        out = _mask_learned_ids(out, learned) if learned is not None and rule is _mask_correlation_ids else rule(out)
     out = out.strip()
     if len(out) > TEMPLATE_MAX_CHARS:
         out = out[:TEMPLATE_MAX_CHARS] + "…"
     return out
+
+
+# ---- ids learned from how parts vary (#832) ------------------------------------------------------------------------
+
+#: A ``<name>-<id>`` token: a correlation id the shape rule or a decision already wrote, or a stack's mask left.
+_WRITTEN_ID = r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-<id>(?![\w-])"
+#: The tokens a frame leaves out: every correlation-id candidate, raw or already written. A raw one's groups are its
+#: name and its two parts; a written one has none.
+_FRAME_TOKEN = re.compile(f"{_CORRELATION_ID.pattern}|{_WRITTEN_ID}")
+#: What stands for a left-out token in a frame.
+FRAME_PLACE = "<?>"
+_WHITESPACE = re.compile(r"\s+")
+#: What a part of a frame may be decided to be: an id (its token is written ``<name>-<id>``) or a name (kept whole).
+VARIABLE, NAME = "variable", "name"
+
+
+@dataclass(frozen=True)
+class LearnedIds:
+    """What a stack has learned of its correlation-id tokens (#832): for each frame, by the place of a token in it,
+    whether that token is an id (``variable``) or a name (``name``). A token with no decision is judged by its shape.
+    """
+
+    decisions: Mapping[str, Mapping[int, str]]
+
+
+class _LearnedMasks(tuple):  # type: ignore[type-arg]
+    """A stack's masks carrying what it learned of its ids. Every call that turns one of the stack's lines into a
+    signature already takes its masks, so they all apply the same decisions."""
+
+    learned: LearnedIds
+
+
+def with_learned(masks: SignatureMasks, learned: LearnedIds | None) -> SignatureMasks:
+    """``masks`` carrying ``learned`` (:func:`normalize_line`); ``masks`` themselves when there is nothing learned."""
+    if learned is None:
+        return tuple(masks)
+    carried = _LearnedMasks(masks)
+    carried.learned = learned
+    return carried
+
+
+def learned_of(masks: SignatureMasks) -> LearnedIds | None:
+    """What ``masks`` carry of the stack's learned ids, if anything."""
+    return getattr(masks, "learned", None)
+
+
+def _pre_correlation(line: str, masks: SignatureMasks) -> str:
+    """``line`` under the stack's masks and every built-in rule before the correlation-id rule."""
+    out = _masked(line, masks)
+    for rule in _RULES:
+        if rule is _mask_correlation_ids:
+            break
+        out = rule(out)
+    return out
+
+
+def _frame(text: str) -> str:
+    """The frame of ``text`` as it reaches the correlation-id rule: each candidate token, raw or written, as
+    :data:`FRAME_PLACE`, spaces collapsed and cut as a template is. Two lines with one frame differ only in those
+    tokens; a raw line and a template made from it, not cut, have the same frame."""
+    out = _WHITESPACE.sub(" ", _FRAME_TOKEN.sub(FRAME_PLACE, text)).strip()
+    return out[:TEMPLATE_MAX_CHARS] + CUT_MARK if len(out) > TEMPLATE_MAX_CHARS else out
+
+
+def frame_id(line: str, masks: SignatureMasks = ()) -> str:
+    """The id of ``line``'s frame under ``masks`` (:func:`_frame`)."""
+    return signature_id(_frame(_pre_correlation(line, masks)))
+
+
+def _value_id(first: str, second: str) -> str:
+    return hashlib.sha256(f"{first}-{second}".encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def observe(line: str, masks: SignatureMasks = ()) -> list[tuple[str, int, str]]:
+    """What ``line`` shows of its correlation-id tokens (#832): for each raw one, its frame id, its place among the
+    frame's tokens and a 12-hex hash of its two parts. Never the value itself."""
+    text = _pre_correlation(line, masks)
+    frame = signature_id(_frame(text))
+    return [
+        (frame, place, _value_id(found.group(2), found.group(3)))
+        for place, found in enumerate(_FRAME_TOKEN.finditer(text))
+        if found.group(2) is not None
+    ]
+
+
+def _mask_learned_ids(text: str, learned: LearnedIds) -> str:
+    """:func:`_mask_correlation_ids`, but each token a decision covers is written as decided: an id as
+    ``<name>-<id>``, as the shape rule writes it, so a decision never reshapes a masked token; a name whole. A token
+    already written stays as it is."""
+    decided = learned.decisions.get(signature_id(_frame(text)), {})
+    place = -1
+
+    def write(found: re.Match[str]) -> str:
+        nonlocal place
+        place += 1
+        if found.group(2) is None:
+            return found.group(0)
+        decision = decided.get(place)
+        if decision == VARIABLE:
+            return f"{found.group(1)}-<id>"
+        if decision == NAME:
+            return found.group(0)
+        return _correlation_id(found)
+
+    return _FRAME_TOKEN.sub(write, text)
 
 
 def signature_id(template: str) -> str:
@@ -633,6 +783,40 @@ def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bo
         return True
     earlier = EarlierTemplate.read(stored, masks)
     return earlier is not None and earlier.holds(template)
+
+
+@dataclass(frozen=True)
+class LineToday:
+    """What today's rules make of a case's own line, read from the raw sample lines its signature rows keep (#835).
+
+    ``templates`` holds each sample's template today, each once. ``moved``
+    says whether one of them is neither the case's stored template nor one
+    the stored template holds (:meth:`EarlierTemplate.holds`): today's rules
+    give the case's line another template, so its signature id may no longer
+    be its line's. Re-normalizing the stored template cannot see that when a
+    rule masks less than it did (a stack's mask removed, renamed or narrowed;
+    a part later learned to be a name), since every rule leaves a placeholder
+    as it is. The raw line shows it.
+    """
+
+    templates: tuple[str, ...]
+    moved: bool
+
+
+def line_today(stored: str, samples: Iterable[str], masks: SignatureMasks = ()) -> LineToday | None:
+    """``stored``'s line under today's rules, from its raw ``samples``; None when there is no sample to read."""
+    templates = tuple(
+        dict.fromkeys(
+            template
+            for sample in samples
+            if isinstance(sample, str) and sample.strip()
+            if (template := normalize_line(sample.strip(), masks))
+        )
+    )
+    if not templates:
+        return None
+    earlier = EarlierTemplate.of(stored, masks)
+    return LineToday(templates, any(each != stored and not earlier.holds(each) for each in templates))
 
 
 @dataclass(frozen=True)

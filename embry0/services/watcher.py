@@ -62,6 +62,8 @@ from embry0.services.log_levels import is_noise_line
 from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, services_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
+    LearnedIds,
+    LineToday,
     LogCluster,
     LogEntry,
     SignatureMasks,
@@ -69,9 +71,13 @@ from embry0.services.log_signatures import (
     cluster_stats,
     compile_masks,
     format_cluster_table,
+    learned_of,
+    line_today,
     normalize_line,
+    observe,
     signature_id,
     storable,
+    with_learned,
 )
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -466,6 +472,11 @@ def _fresh_entries(entries: Sequence[LogEntry], prior: dict[str, Any], masks: Si
     return fresh
 
 
+def _templates_made(entries: Sequence[LogEntry], masks: SignatureMasks) -> list[str]:
+    """The template each entry's line gets under ``masks``, in order: what a stack in shadow compares (#832)."""
+    return [normalize_line(entry.line, masks) for entry in entries]
+
+
 def _compiled_masks(stored: Any, *, stack: str) -> SignatureMasks:
     """A stack's stored signature masks, compiled; none, with a warning, when they cannot be.
 
@@ -591,6 +602,9 @@ class WatcherService:
         # in which case clustering still runs for the shadow comparison but
         # nothing is persisted and no signature can be called "new".
         signatures_repo: Any = None,
+        # #832: what the stack learned of its correlation-id tokens (``SignaturePartsRepository``). None: nothing is
+        # learned, and every token is judged by its shape, whatever the stack's ``learned_ids`` says.
+        parts_repo: Any = None,
         # Spec 2026-09-29 §3.1: the forge reads resolve through the registry;
         # None keeps the pre-registry env lookup.
         credential_resolver: Any = None,
@@ -646,6 +660,18 @@ class WatcherService:
         # #841: where the last fetch's lines start when Loki cut it at the line cap (its oldest line), None when it
         # did not. A cut window's older lines are never fetched, so only the time after the cut is recorded.
         self._fetch_cut_at: datetime | None = None
+        # #835: the raw samples of each signature id an open case is on, by id. A row's samples are written once,
+        # with its first lines, and never change, so each is read once. An id with no row yet is read again. Only
+        # open cases' ids are kept: one whose case closed or moved is dropped the next tick.
+        self._samples: dict[str, list[str]] = {}
+        # #835: each open case's line today, by its id (which its stored template is the line of), with how many
+        # samples it was read from, all read under the rules in _read_under: read again only when the samples or the
+        # rules change, so a tick costs a lookup per open case.
+        self._read_today: dict[str, tuple[int, LineToday | None]] = {}
+        self._read_under: Any = None
+        # #835: this tick's open cases that today's rules no longer key on their line, by each template their raw
+        # line has today: what a proposal's line is matched to when no case is on its id.
+        self._lines_today: dict[str, dict[str, Any]] = {}
         self._local_first_model = local_first_model
         self._auto_acceptor = auto_acceptor
         self._credential_resolver = credential_resolver
@@ -659,6 +685,11 @@ class WatcherService:
         self._webhook_notifier = webhook_notifier
         self._patterns = patterns_repo
         self._signatures = signatures_repo
+        self._parts = parts_repo
+        # #832: the stack's learned decisions as last read, and when the latest of them was made: each tick reads
+        # only the ones made since, as a decision only moves forward.
+        self._learned: dict[str, dict[int, str]] = {}
+        self._learned_since: datetime | None = None
         self._cases = cases_repo
         self._recorder = case_recorder
         self._deploy_sync = deploy_sync
@@ -1062,15 +1093,18 @@ class WatcherService:
         such line of those days, however many others the stack logged.
         Best effort: a ledger that cannot be read or written costs no tick.
         """
+        self._lines_today = {}
         if not clusters or not self._ledger_on():
             return
         try:
             window = {cluster.signature_id: cluster.template for cluster in clusters}
+            open_cases = await self._cases.open_cases_of(repo=self._repo)
+            followed = await self._follow_lines_today(open_cases, window, masks)
             candidates = [
                 (case, earlier)
-                for case, earlier in _earlier_templates(await self._cases.open_cases_of(repo=self._repo), masks)
+                for case, earlier in _earlier_templates(open_cases, masks)
                 # A case none of whose lines this window shows cannot move this tick: nothing is read for it.
-                if any(earlier.holds(template) for template in window.values())
+                if case["id"] not in followed and any(earlier.holds(template) for template in window.values())
             ]
             if not candidates:
                 return
@@ -1110,6 +1144,94 @@ class WatcherService:
                 )
         except Exception:
             logger.warning("watcher_case_rekey_failed", stack=self._repo, exc_info=True)
+
+    async def _follow_lines_today(
+        self, cases: Sequence[dict[str, Any]], window: dict[str, str], masks: SignatureMasks
+    ) -> set[str]:
+        """Move each open finding to the line its raw samples give under today's rules, where that is another line
+        and this window shows it (#835). Returns the cases it looked at this way.
+
+        Re-normalizing a stored template sees a rule that masks more than it
+        did, never one that masks less (a stack's mask removed, renamed or
+        narrowed), as every rule leaves a placeholder as it is. The case's own
+        raw line, kept as its signature row's samples, reads as today's rules
+        make it either way. A case whose samples give one template today, not
+        its stored one, moves to that line when this window shows it and does
+        not show its own; samples that give several stay where they are, as a
+        template that fits two lines does. Either way the case is listed under
+        each of those templates for this tick's dedupe (:attr:`_lines_today`).
+        A case none of whose rows keeps a sample is left to the stored
+        template's own check (:func:`_earlier_templates`).
+
+        The move is recorded as one on the line today (``by``): for a mask
+        removed or narrowed, or one that no longer compiles, the samples'
+        line carries their record's raw id, so the case now follows one
+        record of its error. Confirm-healed never reads such a case as
+        settled.
+
+        Each case's samples and line today are read once and kept while it is
+        open, so a tick's cost is a lookup per open case.
+        """
+        watched = [case for case in cases if case.get("origin") == "watcher" and case.get("signature")]
+        if self._signatures is None or not watched:
+            self._samples, self._read_today = {}, {}
+            return set()
+        wanted = [str(case["signature_id"]) for case in watched if case.get("signature_id")]
+        self._samples = {each: self._samples[each] for each in wanted if each in self._samples}
+        self._read_today = {each: self._read_today[each] for each in wanted if each in self._read_today}
+        missing = [each for each in wanted if each not in self._samples]
+        if missing:
+            self._samples.update(await self._signatures.samples_of(missing, repo=self._repo or None))
+        # #832: on a stack that applies what it learned, the masks carry its decisions, which read a line too.
+        learned = learned_of(masks)
+        rules = (
+            tuple((pattern.pattern, replacement) for pattern, replacement in masks),
+            None
+            if learned is None
+            else tuple(sorted((frame, tuple(sorted(places.items()))) for frame, places in learned.decisions.items())),
+        )
+        if rules != self._read_under:
+            self._read_today, self._read_under = {}, rules
+        looked: set[str] = set()
+        for case in watched:
+            sid = str(case.get("signature_id") or "")
+            samples = self._samples.get(sid, [])
+            kept = self._read_today.get(sid)
+            if kept is not None and kept[0] == len(samples):
+                today = kept[1]
+            else:
+                today = line_today(str(case["signature"]), samples, masks)
+                self._read_today[sid] = (len(samples), today)
+            if today is None or not today.moved:
+                continue
+            looked.add(str(case["id"]))
+            for template in today.templates:
+                self._lines_today.setdefault(template, case)
+            if case.get("signature_id") in window:
+                continue  # its own line still fires
+            if len(today.templates) > 1:
+                logger.info(
+                    "watcher_case_rekey_ambiguous",
+                    case_id=case["id"],
+                    signature_ids=sorted(signature_id(each) for each in today.templates),
+                )
+                continue
+            [template] = today.templates
+            target = signature_id(template)
+            if target not in window:
+                continue
+            moved = await self._recorder.signature_rekeyed(
+                str(case["id"]), signature_id=target, signature=template, by="line_today"
+            )
+            logger.info(
+                "watcher_case_signature_rekeyed",
+                case_id=case["id"],
+                from_signature_id=case.get("signature_id"),
+                signature_id=target,
+                written=moved,
+                by="line_today",
+            )
+        return looked
 
     async def _closed_case_holding(self, template: str | None, masks: SignatureMasks) -> dict[str, Any] | None:
         """The closed case whose stored template is ``template``'s line under today's rules, if any.
@@ -1196,6 +1318,62 @@ class WatcherService:
         if accepted:
             logger.info("watcher_auto_accepted", stack=self._repo, accepted=accepted)
 
+    async def _learn_ids(
+        self, entries: Sequence[LogEntry], masks: SignatureMasks, settings: WatcherSettings
+    ) -> SignatureMasks:
+        """Fold this window's fresh lines into what the stack learned of its correlation-id tokens (#832), and return
+        the masks its signatures are made with this tick.
+
+        Fresh lines are those after the end of the last window the stack's
+        ticks read and recorded (#841), so a window read again (a skipped tick
+        does not move it on) is not counted twice and cannot make a part look
+        seen in more ticks than it was. ``off`` learns nothing and changes nothing.
+        ``shadow`` learns and logs how many of the window's lines its
+        decisions would give another template, applying none. ``on`` returns
+        the masks carrying the decisions, read after this window's lines were
+        folded in, so a part this window decides is decided for it too.
+        Learning is best effort: a store that cannot be read or written costs
+        no tick, and keeps the decisions last read.
+        """
+        mode = settings.learned_ids
+        if mode == "off" or self._parts is None or not entries:
+            return masks
+        try:
+            since = await self._runs.read_through(repo=self._repo)
+            seen: dict[tuple[str, int], tuple[int, set[str]]] = {}
+            for entry in entries:
+                if since is not None and entry.timestamp is not None and entry.timestamp <= since:
+                    continue
+                for frame, place, value in observe(entry.line, masks):
+                    lines, values = seen.get((frame, place), (0, set()))
+                    values.add(value)
+                    seen[(frame, place)] = (lines + 1, values)
+            await self._parts.observe(
+                seen,
+                repo=self._repo or None,
+                at=self._now(),
+                min_values=settings.learned_ids_min_values,
+                min_ticks=settings.learned_ids_min_ticks,
+            )
+            await self._read_decisions()
+        except Exception:
+            logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
+        learned = with_learned(masks, self._learned_ids())
+        if mode == "on":
+            return learned
+        now_made = _templates_made(entries, masks)
+        would_make = _templates_made(entries, learned)
+        changed = [after for before, after in zip(now_made, would_make, strict=True) if before != after]
+        logger.info(
+            "watcher_learned_ids_shadow",
+            stack=self._repo,
+            lines=len(entries),
+            would_change=len(changed),
+            would_mask=sum(1 for after in changed if "<id>" in after),
+            decided_frames=len(self._learned),
+        )
+        return masks
+
     async def _read_signature_masks(self) -> SignatureMasks:
         """The stack's own signature masks for this tick (#172), read from its row.
 
@@ -1215,15 +1393,40 @@ class WatcherService:
             self._masks = _compiled_masks(stored, stack=self._repo)
         return self._masks
 
-    async def _quiet_sightings(self, entries: Sequence[LogEntry], window_end: datetime) -> list[QuietSighting]:
+    async def _learned_masks(self, masks: SignatureMasks, settings: WatcherSettings) -> SignatureMasks:
+        """The stack's masks carrying what it learned of its correlation-id tokens (#832), on a stack that applies it
+        (``on``); as they are otherwise. Reads the decisions made since the last read, learning nothing: a quiet
+        window is read again, so its lines are not fresh. Best effort, as learning is."""
+        if settings.learned_ids != "on" or self._parts is None:
+            return masks
+        try:
+            await self._read_decisions()
+        except Exception:
+            logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
+        return with_learned(masks, self._learned_ids())
+
+    async def _read_decisions(self) -> None:
+        """Fold in the decisions the stack's store made since the last read (#832)."""
+        assert self._parts is not None
+        found, self._learned_since = await self._parts.decisions(repo=self._repo or None, since=self._learned_since)
+        for frame, places in found.items():
+            self._learned.setdefault(frame, {}).update(places)
+
+    def _learned_ids(self) -> LearnedIds:
+        return LearnedIds({frame: dict(places) for frame, places in self._learned.items()})
+
+    async def _quiet_sightings(
+        self, entries: Sequence[LogEntry], window_end: datetime, settings: WatcherSettings
+    ) -> list[QuietSighting]:
         """A quiet window's signatures, each at its last line (#841): what it fetched and will not write.
 
-        Made with the stack's masks, as the memory would have them. A line
-        whose time cannot be read is taken as seen at the window's end, the
-        latest it can be. Clustering that fails keeps nothing, as it records
-        nothing for a window that fills.
+        Made with the stack's masks, and on a stack that applies them the ids
+        it learned (#832), as the memory would have them. A line whose time
+        cannot be read is taken as seen at the window's end, the latest it can
+        be. Clustering that fails keeps nothing, as it records nothing for a
+        window that fills.
         """
-        masks = await self._read_signature_masks()
+        masks = await self._learned_masks(await self._read_signature_masks(), settings)
         try:
             clusters = cluster_entries(entries, masks=masks)
         except Exception:
@@ -2291,7 +2494,7 @@ class WatcherService:
                         # look-back unwritten. Its signatures are kept apart from the memory, so confirm-healed
                         # sees a case's line that fired in it, while the time around it is claimed as live. Lines
                         # it could not turn into signatures are lines it cannot keep: the run says so.
-                        sightings = await self._quiet_sightings(entries, window_end)
+                        sightings = await self._quiet_sightings(entries, window_end, settings)
                         tick_fields["quiet_sightings"] = sightings
                         tick_fields["lines_unrecorded"] = not sightings
                     return await record("skipped_quiet", log_lines=len(lines))
@@ -2314,6 +2517,9 @@ class WatcherService:
                 # #172: the stack's own masks, read once for the tick; the
                 # attribution below must use the same ones.
                 masks = await self._read_signature_masks()
+                # #832: learn from this window's fresh lines; on a stack that applies what it learned, every signature
+                # this tick makes carries the decisions with its masks.
+                masks = await self._learn_ids(entries, masks, settings)
                 clusters, delta, recorded = await self._record_log_signatures(
                     entries, window_start=window_start, masks=masks, recorded_from=recorded_from, window_end=window_end
                 )
@@ -2492,6 +2698,10 @@ class WatcherService:
                 prior_case = None
                 if signature_id and self._ledger_on():
                     prior_case = await self._cases.find_by_signature(signature_id, repo=self._repo or None)
+                    if prior_case is None and signature_template in self._lines_today:
+                        # #835: an open case whose own line is this one under today's rules, which could not be
+                        # moved to it (its samples give two lines, or its own line still fires).
+                        prior_case = self._lines_today[signature_template]
                     if prior_case is None:
                         # No case under this id, open or closed. An open one whose
                         # line it is was re-keyed to it this tick; a closed one is
@@ -2514,6 +2724,7 @@ class WatcherService:
                         occurrences=anchor.count if anchor else 1,
                         repo=self._repo,
                         watcher_run_id=result["run_id"],
+                        case_id=str(prior_case["id"]),
                     )
                     return result
 
