@@ -543,14 +543,21 @@ async def test_an_owed_post_whose_try_cannot_be_counted_is_not_made(db_with_migr
 async def test_a_slow_forge_never_holds_the_reconcile_s_stops(db_with_migrations: DatabasePool) -> None:
     """The owed posts go on in the background, one pass at a time: a forge that takes minutes to answer (its
     client's retries) never holds the reconcile, whose next pass stops an ended job's run meanwhile. It starts no
-    second pass of posts, which would post the owed ends the first has not reached yet, and the first would post
-    them again."""
+    second pass of posts while the first is going, so an outage never piles up passes, one per reconcile, each
+    waiting on the same heads."""
     poster = _Failing(times=None)
     engine, clock, _request_ = await _passed_with_its_end_owed(db_with_migrations, poster)
     second = _request(status_context="ci/gate", head="c" * 40)  # a second owed end, on a head of its own
     engine.backends["github_workflow"].script(Running(), Exited(0), run_id=second.run_id)  # type: ignore[attr-defined]
     await asyncio.wait_for(engine.run(second, round=0, attempt=1), 10)
-    released, calls = asyncio.Event(), [0]
+    released, calls, passes = asyncio.Event(), [0], [0]
+    post_owed = engine._post_owed
+
+    async def counted_pass() -> int:
+        passes[0] += 1
+        return await post_owed()
+
+    engine._post_owed = counted_pass  # type: ignore[method-assign]
 
     class Slow(Poster):
         async def post(self, **kwargs: Any) -> StatusPost:
@@ -567,7 +574,7 @@ async def test_a_slow_forge_never_holds_the_reconcile_s_stops(db_with_migrations
         await engine._insert(ended_job_s, round=0, attempt=1, queued_at=START, deadline=START + timedelta(hours=2))
         taken = await asyncio.wait_for(engine.reconcile(), 2)
         await asyncio.sleep(0.2)  # time for a second pass to reach the forge, if one started
-        held = calls[0]
+        held = (calls[0], passes[0])
     except TimeoutError:
         pytest.fail("the reconcile waited for the forge")
     finally:
@@ -575,7 +582,8 @@ async def test_a_slow_forge_never_holds_the_reconcile_s_stops(db_with_migrations
     await engine.settle()
     stopped = ((await engine.repo.get(ended_job_s.run_id)) or {}).get("status")
     assert (taken, stopped) == (1, "cancelled"), (taken, stopped)
-    assert (held, calls[0]) == (1, 2), f"{held} posts while the forge held the first, {calls[0]} for two owed ends"
+    assert held == (1, 1), f"{held[0]} posts, {held[1]} passes started while the forge held the first post"
+    assert calls[0] == 2, f"{calls[0]} posts for two owed ends"
 
 
 @pg
