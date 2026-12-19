@@ -28,7 +28,7 @@ from embry0.workflows.verification_runs.backend import (
     Running,
     TimedOut,
 )
-from embry0.workflows.verification_runs.engine import VerificationRunEngine, new_request
+from embry0.workflows.verification_runs.engine import Ending, VerificationRunEngine, new_request
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
 
 pytestmark = [pytest.mark.requires_postgres]
@@ -578,6 +578,88 @@ async def test_a_backend_that_never_answers_a_poll_is_down_not_queued(db_with_mi
     engine, _clock, _counted = _engine(db_with_migrations, backend)
     verdict = await engine.run(_request(queue_timeout_minutes=5), round=0, attempt=1)
     assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+
+
+#: A kept request this release refuses, as one an earlier release wrote before a section field changed.
+_UNREADABLE = {"repo": "acme/backend", "forge": "github", "settings": {"command": "x", "timeout_minutes": 9999}}
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        Ending("superseded", None, "superseded by run vr_newer"),
+        Ending("cancelled", None, "its job was cancelled"),
+        Ending("timed_out"),
+        Ending("error", "queue_timeout", "not started after 30 minutes"),
+    ],
+    ids=lambda e: e.status,
+)
+async def test_a_stopping_run_whose_request_cannot_be_read_ends_past_its_deadline(
+    db_with_migrations: DatabasePool, ending: Ending
+) -> None:
+    """A run asked to stop, then a restart into a release whose section refuses the run's kept one: its stop needs the
+    request to go on, so it never can. Past the run's deadline the reconcile ends it as its stop would have recorded
+    it, so it no longer reads as stopping for good, and counts it under that end (an error's reason included)."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, counted = _engine(db_with_migrations, backend)
+    request = _request()
+    await _left_stopping(engine, backend, request, ending, deadline=timedelta(hours=1))
+    await engine.repo.note(request.run_id, {"request": _UNREADABLE})
+    clock.at = START + timedelta(hours=1, seconds=1)
+    taken = await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    assert (taken, row.get("status"), row.get("reason")) == (1, ending.status, ending.reason), (
+        f"the reconcile took {taken}; the run is {row.get('status')} ({row.get('reason')}) past its deadline"
+    )
+    errors = [("github_workflow", ending.reason)] if ending.status == "error" else []
+    assert (counted.ended, counted.errors) == ([("github_workflow", ending.status)], errors), (
+        f"the {ending.status} end counted as {counted.ended}, its errors as {counted.errors}"
+    )
+
+
+async def test_an_end_another_writer_recorded_first_stands(db_with_migrations: DatabasePool) -> None:
+    """Another writer (a second process, or a release that can read the request) ends the row between the reconcile's
+    read and its write: that end stands, and the reconcile neither takes nor counts the row."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, counted = _engine(db_with_migrations, backend)
+    request = _request()
+    await _left_stopping(engine, backend, request, Ending("superseded"), deadline=timedelta(hours=1))
+    await engine.repo.note(request.run_id, {"request": _UNREADABLE})
+    clock.at = START + timedelta(hours=1, seconds=1)
+    finish = engine.repo.finish
+
+    async def another_writer_first(run_id: str, **kw: Any) -> bool:
+        await finish(run_id, status="cancelled", finished_at=clock.at, from_statuses=("stopping",))
+        return await finish(run_id, **kw)
+
+    engine.repo.finish = another_writer_first  # type: ignore[method-assign]
+    taken = await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    assert (row.get("status"), taken, counted.ended) == ("cancelled", 0, []), (
+        f"an end written first was overwritten or counted: {row.get('status')}, taken {taken}, counted {counted.ended}"
+    )
+
+
+async def test_a_stopping_run_whose_request_cannot_be_read_is_left_alone_before_its_deadline(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Five minutes before its deadline the run is left stopping: a release that can read its request may still go on
+    with its stop, and its time at its backend is not up."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    request = _request()
+    await _left_stopping(engine, backend, request, Ending("superseded"), deadline=timedelta(hours=1))
+    await engine.repo.note(request.run_id, {"request": _UNREADABLE})
+    clock.at = START + timedelta(minutes=55)
+    taken = await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    assert (taken, row.get("status")) == (0, "stopping"), f"a run five minutes before its deadline: {row.get('status')}"
 
 
 async def test_the_reconcile_never_stops_a_run_twice_and_bounds_its_stops(db_with_migrations: DatabasePool) -> None:

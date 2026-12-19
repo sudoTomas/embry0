@@ -1252,3 +1252,39 @@ async def test_two_heads_of_one_repository_start_their_own_runs(db_with_migratio
     await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
     assert swept is not None and swept.run_id != first.entry.run_id, f"the other head's sweep answered {swept}"
     assert sorted(r.head_sha for r in backend.started) == sorted([HEAD, other, third]), backend.started
+
+
+@pg
+async def test_an_open_ask_s_stopping_run_that_cannot_be_read_lets_the_ask_go_on(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """An open ask's run was being stopped when a release came up whose section refuses the run's kept one (#876): the
+    stop cannot go on, since it needs the request. A day past its deadline the reconcile has ended it as its stop
+    would have, so the ask's entry no longer reads pending, and a person's run again starts."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    ask = await svc.ask(job_id="job-1", pr_url=PR_URL)
+    assert ask is not None
+    run_id = await _active_run(engine, backend, "job-1", deadline=datetime.now(UTC) - timedelta(days=1))
+    assert await engine.repo.stopping(run_id, {"status": "superseded", "reason": None})
+    refused = {**SECTION, "timeout_minutes": 9999}  # past what this release's section allows
+    await VerificationRunsRepository(db).note(
+        run_id, {"request": {"repo": REPO, "forge": "github", "settings": refused}}
+    )
+    await svc.sweep_once()
+    await engine.reconcile()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 10)
+    await engine.settle()
+    status = (await engine.repo.get(run_id) or {}).get("status")
+    entry = await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1")
+    assert status == "superseded" and entry is not None and entry.state != "pending", (
+        f"an open ask's unreadable stopping run is {status} a day past its deadline; its entry {entry}"
+    )
+    again = await _run_again(svc, ask["id"])
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 10)
+    assert again["run_id"] != run_id and len(backend.started) == 2, (again, backend.started)
