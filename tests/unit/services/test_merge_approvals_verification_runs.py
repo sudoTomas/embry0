@@ -1109,3 +1109,45 @@ async def test_the_job_s_newest_run_s_copy_of_the_section_is_the_one_read(db_wit
     runs = MergeRuns(VerificationRunEngine(repo, fake_backends(FakeBackend())), _Store(SECTION))
     check = await runs.check(repo=REPO, head_sha=HEAD, job_id="job-1")
     assert check is not None and check.name == "ci/new", f"not the newest run's copy: {check}"
+
+
+# --- review round 3: a run nobody can wait on, the start lock under errors --------------------------------------------
+
+
+@pg
+@pytest.mark.parametrize("kind", ["no_request", "request_unreadable", "before_its_deadline"])
+async def test_an_open_ask_s_run_that_cannot_be_read_ends_past_its_deadline(
+    db_with_migrations: DatabasePool, kind: str
+) -> None:
+    """An open ask's run whose kept request cannot be read cannot be waited on, and the reconcile leaves it to the ask:
+    ``no_request`` is a restart between its insert and its request's write, ``request_unreadable`` a row an earlier
+    release wrote whose section this one refuses. Once its deadline has passed the sweep ends it ``error``
+    (``engine_error``), and its retry takes over in the same pass. ``before_its_deadline``: a run whose start may still
+    be writing its request is left alone."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    svc = _service(db, FakeGitHub(), runs)
+    assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
+    past = timedelta(hours=1 if kind == "before_its_deadline" else -1)
+    run_id = await _row(db, "queued", deadline=datetime.now(UTC) + past)
+    if kind == "request_unreadable":
+        refused = {**SECTION, "timeout_minutes": 9999}  # past what this release's section allows
+        await VerificationRunsRepository(db).note(
+            run_id, {"request": {"repo": REPO, "forge": "github", "settings": refused}}
+        )
+    await svc.sweep_once()
+    await engine.reconcile()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 10)
+    await engine.settle()
+    row = await engine.repo.get(run_id) or {}
+    if kind == "before_its_deadline":
+        assert (row.get("status"), backend.started) == ("queued", []), (row.get("status"), backend.started)
+        return
+    assert (row.get("status"), row.get("reason")) == ("error", "engine_error"), (
+        f"an open ask's run nobody can wait on is {row.get('status')} an hour past its deadline"
+    )
+    assert len(backend.started) == 1 and backend.started[0].job_id == "job-1", "the sweep's retry did not take over"

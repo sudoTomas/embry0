@@ -297,7 +297,11 @@ class MergeRuns:
     async def attach(self, *, repo: str, head_sha: str, job_id: str | None) -> str | None:
         """Wait in this process on the ask's head's active run of the ask's job when nothing here does: one a restart
         left with no waiter (the reconcile leaves it to the ask while the ask is open), which would otherwise never
-        record its end. The run's id when a waiter was started, else None. A run of another job is that job's."""
+        record its end. The run's id when a waiter was started, else None. A run of another job is that job's.
+
+        A run whose kept request cannot be read (a restart between its insert and its request's write, or a row an
+        earlier release wrote that this one's section refuses) cannot be waited on: once its deadline has passed it
+        is ended ``error`` (``engine_error``), so the sweep's retry or a person's run again takes over."""
         if not job_id:
             return None
         row = await self.engine.repo.latest_for_head(repo_slug_variants(repo), head_sha)
@@ -308,10 +312,27 @@ class MergeRuns:
             return None
         kept = request_of(row)
         if kept is None:
+            await self._end_unreadable(row)
             return None
         self._spawn(kept, round=int(row.get("round") or 0), attempt=int(row.get("attempt") or 1))
         logger.info("verification_run_attached_for_merge", run_id=run_id, repo=repo, head_sha=head_sha)
         return run_id
+
+    async def _end_unreadable(self, row: Mapping[str, Any]) -> None:
+        """End an active run nobody can wait on, once its deadline has passed: its verdict can never come."""
+        now = self.engine.now()
+        deadline = row.get("deadline_at")
+        if deadline is None or deadline > now:
+            return  # its start may still be writing its request, or its waiter may still be on its way
+        ended = await self.engine.repo.finish(
+            str(row["id"]),
+            status="error",
+            reason="engine_error",
+            finished_at=now,
+            report={"detail": "its request could not be read, so nothing could wait on it past its deadline"},
+        )
+        if ended:
+            logger.warning("verification_run_unreadable_ended", run_id=str(row["id"]), job_id=row.get("job_id"))
 
     def _spawn(self, request: Any, *, round: int, attempt: int) -> asyncio.Task[None]:  # noqa: A002 - a column
         task = asyncio.create_task(self._run(request, round, attempt))
