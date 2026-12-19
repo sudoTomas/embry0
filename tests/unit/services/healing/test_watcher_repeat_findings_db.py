@@ -382,16 +382,26 @@ async def test_a_rare_line_re_keyed_on_a_burst_is_not_confirmed_healed(db_with_m
     )
     await service.record_deploy(case_id, sha="d1", marker_at=now - timedelta(hours=6))
 
-    tally = await ConfirmHealedSweep(
-        cases_repo=HealingCasesRepository(db_with_migrations),
-        cases_service=service,
-        signatures_repo=signatures,
-        config=SimpleNamespace(watcher_repo=REPO),
-        commenter=AsyncMock(),
-    ).run_once()
+    def sweep(at: datetime | None = None) -> ConfirmHealedSweep:
+        return ConfirmHealedSweep(
+            cases_repo=HealingCasesRepository(db_with_migrations),
+            cases_service=service,
+            signatures_repo=signatures,
+            config=SimpleNamespace(watcher_repo=REPO),
+            commenter=AsyncMock(),
+            clock=(lambda: at) if at is not None else None,
+        )
+
+    tally = await sweep().run_once()
     case = await service.get(case_id)
     assert case is not None
     assert tally["healed"] == 0, f"a line that fires every week was confirmed healed six hours after the fix: {tally}"
+    assert case["healed_verdict"] == "pending", (
+        f"too rare to judge, it should watch for a week: {case['healed_verdict']!r}"
+    )
+    await sweep(now + timedelta(days=7)).run_once()
+    case = await service.get(case_id)
+    assert case is not None
     assert case["healed_verdict"] == "inconclusive", f"expected too rare to judge, got {case['healed_verdict']!r}"
     assert case["verdict_evidence"]["earlier_signature_ids"] == [old_id], case["verdict_evidence"]
 
@@ -603,21 +613,26 @@ async def _deployed(db: DatabasePool, case_id: str, now: datetime) -> None:
 
 
 async def _old_history(
-    db: DatabasePool, stored: str, now: datetime, *, count: int, first_hours: int, last_hours: int
+    db: DatabasePool, stored: str, now: datetime, *, count: int, first_hours: int, last_hours: int, ticks: int = 1
 ) -> None:
-    await LogSignaturesRepository(db).record_window(
-        [
-            LogCluster(
-                signature_id=signature_id(stored),
-                template=stored,
-                count=count,
-                first_seen=now - timedelta(hours=first_hours),
-                last_seen=now - timedelta(hours=last_hours),
-            )
-        ],
-        repo=REPO,
-        observed_at=now - timedelta(hours=last_hours),
-    )
+    """``count`` sightings between ``first_hours`` and ``last_hours`` ago, written as ``ticks`` windows evenly spread
+    over that time, as the watcher's ticks would record them (#838 counts the ticks, not the lines)."""
+    first, last = now - timedelta(hours=first_hours), now - timedelta(hours=last_hours)
+    for tick in range(ticks):
+        start = first + (last - first) * tick / max(ticks - 1, 1) if ticks > 1 else first
+        end = start if ticks > 1 else last
+        share = count // ticks + (1 if tick < count % ticks else 0)
+        if not share:
+            continue
+        await LogSignaturesRepository(db).record_window(
+            [
+                LogCluster(
+                    signature_id=signature_id(stored), template=stored, count=share, first_seen=start, last_seen=end
+                )
+            ],
+            repo=REPO,
+            observed_at=end,
+        )
 
 
 async def test_a_case_ambiguous_once_is_not_moved_by_a_window_that_shows_one_of_its_lines(
@@ -683,13 +698,14 @@ async def test_an_ambiguous_case_whose_lines_fire_after_the_deploy_is_not_healed
 async def test_a_case_on_an_id_its_line_no_longer_has_is_not_judged_healed_on_silence(
     db_with_migrations: DatabasePool,
 ) -> None:
-    """Opened before the rule, never moved: its id went quiet at the rule change, whatever the fix did."""
+    """Opened before the rule, never moved: its id went quiet at the rule change, whatever the fix did. Its line was
+    seen in each hourly tick of two days (#838 counts the ticks)."""
     stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
     now = datetime.now(UTC)
     case_id = await _open_draft(
         db_with_migrations, title="Stock lookups fail", key="ENG-41", days_ago=3, signature=stored
     )
-    await _old_history(db_with_migrations, stored, now, count=48, first_hours=56, last_hours=8)
+    await _old_history(db_with_migrations, stored, now, count=48, first_hours=56, last_hours=8, ticks=48)
     await _deployed(db_with_migrations, case_id, now)
 
     tally = await _sweep(db_with_migrations)
@@ -888,7 +904,9 @@ async def test_a_moved_case_s_hour_of_sightings_does_not_size_its_window_alone(
     db_with_migrations: DatabasePool,
 ) -> None:
     """Seen once under the old id nine days ago; under its line's id three times across 61 minutes two days ago;
-    the fix two hours ago. The hour says three an hour; with the old sighting it is four in a week: too early."""
+    the fix two hours ago. The hour says three an hour; with the old sighting it is three episodes in nine days
+    (#838): rarer than a week's window can judge, so it watches for a sighting for a week, then is inconclusive,
+    never healed."""
     db = db_with_migrations
     now = datetime.now(UTC)
     stored = _template_before_the_correlation_rule(_WARNING.format(n=0, id="lp1a2b3c-d4e5f6g7"))
@@ -907,6 +925,9 @@ async def test_a_moved_case_s_hour_of_sightings_does_not_size_its_window_alone(
     assert tally["healed"] == 0 and verdict == "pending", (
         f"a line seen once a week before its hour of sightings was judged {verdict!r} two hours after the fix: {tally}"
     )
+    await _sweep(db, at=now + timedelta(days=7))
+    verdict = await _verdict(db, case_id)
+    assert verdict == "inconclusive", f"a week of watching a line too rare to judge ended {verdict!r}"
 
 
 async def test_a_moved_case_with_no_earlier_history_gets_the_longest_window(db_with_migrations: DatabasePool) -> None:
@@ -1035,13 +1056,14 @@ async def test_a_case_on_an_id_a_stack_mask_took_from_its_line_is_not_healed_on_
     db_with_migrations: DatabasePool,
 ) -> None:
     """Opened before the stack masked its record ids, never moved: its id went quiet when the mask was added,
-    whatever the fix did. Read with the stack's masks, the case is not settled: inconclusive."""
+    whatever the fix did. Read with the stack's masks, the case is not settled: inconclusive. Its line was seen in
+    each hourly tick of two days (#838 counts the ticks)."""
     db = db_with_migrations
     now = datetime.now(UTC)
     stored = normalize_line(_record_line("rec_k3v8q2m7x4n9p1z6w5t2r8y3"))
     assert "rec_k3v8" in stored, f"the fixture: a built-in rule masks the record id: {stored}"
     case_id = await _open_draft(db, title="Settlement refused", key="ENG-41", days_ago=3, signature=stored)
-    await _old_history(db, stored, now, count=48, first_hours=56, last_hours=8)
+    await _old_history(db, stored, now, count=48, first_hours=56, last_hours=8, ticks=48)
     await _deployed(db, case_id, now)
 
     tally = await _sweep(db, masks=AsyncMock(return_value=[_RECORD_MASK]))
@@ -1130,7 +1152,8 @@ async def test_a_moved_case_known_from_two_sightings_minutes_apart_is_not_healed
 ) -> None:
     """Seen once under the old id three days ago; five minutes later, after the rule change, once under its line's
     id, and the case moved; then three days of silence and the fix. Two sightings in three days do not say
-    twenty-four an hour: twenty minutes after the fix it is too early."""
+    twenty-four an hour. Five minutes apart, they are one episode (#838), three days before the fix: too rare to
+    judge, so it watches for a sighting for a week, then is inconclusive, never healed."""
     db = db_with_migrations
     now = datetime.now(UTC)
     start = now - timedelta(days=3)
@@ -1147,6 +1170,9 @@ async def test_a_moved_case_known_from_two_sightings_minutes_apart_is_not_healed
         f"a line seen twice, minutes apart, three days before the fix was judged {verdict!r} twenty minutes after "
         f"it: {tally}"
     )
+    await _sweep(db, at=now + timedelta(days=7))
+    verdict = await _verdict(db, case_id)
+    assert verdict == "inconclusive", f"a week of watching a line too rare to judge ended {verdict!r}"
 
 
 async def test_a_case_whose_template_fits_a_thousand_lines_still_gets_its_verdict(

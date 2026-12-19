@@ -273,15 +273,40 @@ failed for record <record>: upstream timeout`.
   watcher's 30 days, is not healed while the other fires. A case whose
   stored template today's rules would change (a built-in rule or a stack
   mask added since it was opened), and that no line it fits shows since the
-  deploy, is `inconclusive`. A case's rate is its sightings before the fix
-  over the time from the first of them to the deploy, so the silence before
-  the fix counts: two sightings minutes apart, days before it, are not a
-  rate of minutes. A line seen at one moment only (once, or counted many
-  times at one timestamp) has no rate, and its window is the longest. A
-  re-keyed case counts every id it had, a per-request id seen once
-  included, so a line that fires weekly stays as rare as it is; with no row
-  for any id it had before the move, it has no rate and the window is the
-  longest. A stack whose masks or lines cannot be read waits
+  deploy, is `inconclusive`. A case's rate counts episodes of its line, not
+  lines (#838): at most one per tick that recorded it and one per hour of
+  its history, since a burst, a retry loop or a stack trace's lines say once
+  that the fault happened, not how often. It is those episodes over the time
+  from the first of them to the deploy, so the silence before the fix
+  counts, and never faster than once per the silence that came just before
+  the fix, nor once per the longest the line went unseen between two ticks
+  that recorded it (`log_signatures.longest_silence`): the window is at
+  least three times each. So a line that fires in business hours, in a
+  nightly loop, or in bursts that ticks shorter than an hour read as several
+  episodes, waits out the silence it shows every day, and a line that had
+  already stopped days before the fix is too rare to judge. A silence is
+  the time the stack's ticks read between two sightings (the spans they
+  wrote and the windows quiet ticks read), summed, so the watcher or Loki
+  down past the look-back, the part of a window Loki cut at the line cap or
+  lines a tick could not keep are not the line's silence, and read time on
+  either side of them still is; and it counts for 15 to 30 days after the sighting
+  that ended it (kept per 15-day period, the current one and the one
+  before), so the days an earlier fix held do not keep a regression's next
+  fix from being confirmed for good. A weekday-only line whose last 15 to
+  30 days hold a weekend is too rare to judge. A history of
+  one episode (a burst, or a line seen once) has at most the longest
+  window's rate, so it waits seven days, or is too rare to judge when it
+  came long before the fix. A case too rare to judge stays pending for the
+  longest window, watching for a sighting: `not_healed` if its line is seen,
+  `inconclusive` once seven days pass silent. A loud, steady line counts
+  one episode an hour, so its window is about three hours. A re-keyed case counts every id it
+  had, a per-request id seen once included; with no row for any id it had
+  before the move, its history starts at the move and it is read as one
+  episode. The verdict's evidence says how: `episodes`, `rate_basis`
+  (`episodes`, `silence_before_fix`, `longest_silence` or `one_episode`),
+  `longest_silence_s` and `line_rate_per_hour`, the rate from lines
+  alone. A stack whose masks or
+  lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.
   What it cannot see: a line that changed in a way none of the case's

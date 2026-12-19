@@ -103,13 +103,19 @@ The issue's rows are one instance. The same cause reaches multi-burst histories,
 | 50 lines in one tick, a second apart, 2 h before | healed after 15 min | 7-day window |
 | 2 lines in one tick, 2 h before | healed after 3 h | 7-day window |
 | 50 lines at one timestamp, 2 h before | 7-day window | 7-day window |
-| one 500-line burst, 30 days before | healed after 4 h 19 min | inconclusive (too rare) |
-| two 500-line bursts, 10 and 9 days before | healed after 43 min | inconclusive |
-| three daily bursts of 50, the last 1 h before | healed after 59 min | 2-day window |
+| one 500-line burst, 30 days before | healed after 4 h 19 min | too rare: watches 7 days, then inconclusive |
+| two 500-line bursts, 10 and 9 days before | healed after 43 min | too rare: watches 7 days, then inconclusive |
+| three daily bursts of 50, the last 1 h before | healed after 59 min | 3-day window (a day's silence between bursts) |
 | 48 hourly ticks of 10 lines, the last 8 h before | healed after 21 min | 1-day window |
-| 48 hourly ticks, then quiet for 8 days before the fix | healed after 15 h | inconclusive |
+| 48 hourly ticks, then quiet for 8 days before the fix | healed after 15 h | too rare: watches 7 days, then inconclusive |
 | 500 an hour for 48 h, the last a minute before | healed after 15 min | 3-hour window |
-| one line, 30 days before | 7-day window, then healed | inconclusive |
+| one line, 30 days before | 7-day window, then healed | too rare: watches 7 days, then inconclusive |
+| every 10 min in business hours, the fix at 17:05 (hourly ticks) | healed after 1 h 30 min | 45-hour window (15 h unseen each night) |
+| a 4-hour loop each night, the fix an hour after it | healed after 1 h | 60-hour window |
+| a 20-minute burst every 8 h, read by 5-minute ticks | healed after 1 h | 23-hour window |
+| hourly for 3 days, the watcher down 60 h while the line went on, hourly for 10 days | healed after about 4 h | 3-hour window: the outage is not the line's silence |
+| hourly for 3 days, unseen 4 days while an earlier fix held, hourly for 10 days | healed after about 4 h | too rare: watches 7 days, then inconclusive (the 4 days count for 15 to 30 days) |
+| every 10 min in business hours on a stack Loki cuts by day (the morning window holds more lines than the cap), the fix at 17:05 | healed after 3 h 30 | 45-hour window (the night is read; the cut part of the morning is not) |
 
 "Healed after X" means a silent case is first judged healed once X has passed since the deploy. The sweep runs every 30 minutes, so the verdict lands up to 30 minutes later.
 
@@ -138,19 +144,27 @@ E = min(sum of ticks_seen, whole hours from the first sighting to the last + 1) 
 D = max(deploy, last sighting) − first sighting                                   # span to the deploy
 Q = deploy − last sighting                                                        # silence before the fix
 rate = E / D
+L = the longest the line went unseen between two of its recordings, as the time the stack's ticks read
+    between them, summed, in the last 15 to 30 days of its sightings; and between a moved case's ids
 if Q > 0:                                    rate = min(rate, 1 / Q)
+if L > 0:                                    rate = min(rate, 1 / L)
 if E ≤ 1, or a moved case with no earlier row: rate = min(rate, MIN_JUDGEABLE_RATE_PER_HOUR)
 ```
 
 - **The silence before the fix.** `rate ≤ 1/Q` makes the window at least three times the silence that preceded the fix. A fix gets no credit for a silence the line had already shown without it. When three times that silence exceeds 7 days, the case is too rare to judge, which gives `inconclusive`. For a line firing at random this bound seldom bites: a steady line's last sighting before the fix is usually recent. It always bites for a line that had stopped, or bursts, before the fix.
+- **The longest silence** (the first review's R1 to R3). The hour cap on episodes is over the whole history, not each burst: ticks shorter than an hour (`watcher_interval_seconds` under 3600, or ticks run by hand) count a twenty-minute burst as several episodes, and a line that fires in business hours or in a nightly loop counts many episodes while it goes many hours unseen each day. `Q` sees only the last of those silences. The store keeps each signature's longest silence between two recordings (one migration), and `rate ≤ 1/L` makes the window at least three times it: 45 hours for the business-hours line, 60 for the nightly loop, 23 for the bursts read by short ticks, about 3 hours still for a steady hourly line. A row older than the columns keeps none until its next recording, and falls back to the bounds without it.
+- **Only time the ticks read** (the second review's O1, the third's C1). Time no tick read is not the line's silence: the watcher or Loki down past the look-back, the part of a window Loki cut at the line cap (before its oldest returned line), a window whose lines a tick could not keep. The watcher passes the time its ticks read since 30 days before the window (`WatcherRunsRepository.read_spans`), with the window's own part from its cut, and the upsert counts a line's silence as the read time between its last sighting and this recording's first, summed: `|read time ∩ (last sighting, first sighting)|`, as #841 counts observed time after a deploy. Read time on either side of a hole still counts: a stack busy by day has its morning window cut, and a business-hours line keeps the night before the cut (15 h 10), where counting only the stretch after the hole kept ten minutes and read the case healed at +6 h 30. Read time is the spans whose lines ticks wrote (#841's `recorded_from`/`recorded_to`) and the windows of quiet ticks that kept what they saw. Not `unanalysed_seconds` alone: an analysed tick after a quiet night is clamped to the look-back every morning, but the quiet ticks read the night, and a business-hours line's fifteen hours unseen are its own. Each span reaches three minutes past its claim, so the two-minute margin each tick leaves is not a hole. Where the runs cannot be read, the silence is all the time between the sightings, as before.
+- **A silence ages out** (O1's last row). A silence that was not the line's way of firing, such as the days an earlier fix held before a regression, would otherwise keep every later fix of the line from reading healed. The upsert keeps the longest silence per 15-day period of the line's sightings (`log_signatures.longest_silence` for the period of its last sighting, `longest_silence_before` for the one before; a sighting in a later period moves the current one back, or drops both after a whole period without one), and the reader takes the longer. So a silence counts for at least 15 days after the sighting that ended it and at most 30. Two periods, not one value with a date: one value dropped when old would forget every shorter silence of the same days with it, and a business-hours line would read healed for a day until it showed its night again.
 - **One episode.** `MIN_JUDGEABLE_RATE_PER_HOUR` is exactly the rate whose window is 7 days, so a single episode waits the longest window. When one episode over its span to the deploy is already rarer than that, it is too rare to judge, which gives `inconclusive`. Today such a history has "no rate", which waits the same 7 days but then reads `healed` however old the episode was.
 - **A moved case with no earlier row.** Its history starts at the move, so its span is not the line's. It gets the same cap. Today it has no rate.
 - **What a sighting since the deploy means does not change:** it is `not_healed` before the rate is read.
+- **Too rare to judge waits** (the first review's L1). Decided `inconclusive` at the first sweep after the deploy, a case is never read again (the sweep reads pending cases), so a recurrence a day later never makes it `not_healed`. A case too rare for its silence to say anything now stays pending, watching for a sighting, for the longest window (7 days, inside the 8-day bound on waiting): `not_healed` if its line is seen, `inconclusive` once the week passes silent.
+- **Undated lines** (from a source other than Loki, which stamps every line) are written again by each tick that reads their window without moving it on, so they can add to `ticks_seen`. The hour cap on episodes bounds what that can do to the rate, and the longest silence only lowers it. An undated line is stamped at the start of its window, so a silence that ends in it is kept short by up to the look-back.
 
 ### Why it cannot read healed sooner than `main`
 
 - On every row `ticks_seen ≤ occurrence_count`, since each tick adds at least one line, so `E ≤ lines` and `E/D` is at most today's rate.
-- The two caps only lower it.
+- The caps only lower it. Counting a silence over read time only and letting it age out make `L` smaller than round 1's lifetime value, never smaller than nothing: with no `L` the rate is the rule without it, which already holds this bound.
 - Where today has no rate, the window is 7 days, which is exactly the rate `MIN_JUDGEABLE_RATE_PER_HOUR`. The new rate there is at most that.
 - A lower rate gives a longer window, or "too rare", which gives `inconclusive`. It never gives `healed` sooner, and never `healed` where `main` gave `inconclusive`.
 
@@ -158,8 +172,22 @@ if E ≤ 1, or a moved case with no earlier row: rate = min(rate, MIN_JUDGEABLE_
 
 ### Cost
 
-- **Pure arithmetic** on the rows the sweep already reads. No query, migration or setting.
-- **The verdict evidence gains three fields:** `episodes`, `rate_basis` (`episodes`, `silence_before_fix` or `one_episode`), and `line_rate_per_hour`, today's rate from lines, for reference. `before_rate_per_hour` is the rate the window was sized from.
+- **Arithmetic** on the rows the sweep already reads, two columns the store's upsert keeps (`log_signatures.longest_silence`, `longest_silence_before`, one migration), and one query per tick that writes lines: the stack's read time over its runs of the last 30 days, bounded on an index (the runs are never pruned). No setting.
+- **Cases too rare to judge** are held pending for a week, watching for a sighting, where they were `inconclusive` at the first sweep.
+- **Bursty lines wait three times their longest silence:** 45 hours for a business-hours line, 60 for a nightly loop, 23 for bursts eight hours apart.
+- **A weekday-only line is too rare to judge** once a weekend is in its last 15 to 30 days: its 63 hours unseen give a window longer than a week, so a fix of it reads `inconclusive` after the week, never `healed`.
+- **A regression after a fix that held** keeps the days the fix held as the line's silence for 15 to 30 days. A fix of it in that time waits three times those days: past 56 hours, that is too rare to judge, and reads `inconclusive` after the week, where `main` judges it like any loud line. So once a fix held more than 56 hours, a re-fix of its line in the 15 to 30 days after the regression reads `inconclusive`, not `healed`. That is the safe side, never `healed` sooner than `main`, and a known cost. Ending the line's silence at the deploy of a fix that held is left to a change of its own (section 6).
+- **A line whose own long silence comes back less often than every 15 days**, and which fires steadily in between, can read healed between two of them once the last has aged out. For a 48-hour silence once per cycle, fixed in the hour before one, the case reads healed at about +3 h and the line is back at +49 h, in this share of the period's alignments: 0 of 60 for a 14-day cycle, 15 for 21 days, 43 for 28 days, 51 for 30 days, all 60 for 35 days. Round 2 kept the silence for good, in all of them. A monthly maintenance or batch window shorter than a week of steady firing is the shape. `main` heals these sooner. It is the price of letting the days an earlier fix held age out.
+- **A moved case's earlier id never ages.** Its row is not written again after the move, so a silence it kept, the days an earlier fix held among them, counts for good: a case moved months ago may stay too rare to judge (the safe side).
+- **Time a tick read and found nothing counts as the line's silence**, though a service or its log shipper may have stopped: a shipper outage longer than the look-back lengthens the window (#841 counts such time as observed only where a service was seen logging; here it is the safe side).
+- **The verdict evidence gains four fields:** `episodes`, `rate_basis` (`episodes`, `silence_before_fix`, `longest_silence` or `one_episode`), `longest_silence_s`, and `line_rate_per_hour`, today's rate from lines, for reference. `before_rate_per_hour` is the rate the window was sized from.
+
+### Limits
+
+- **A history shorter than the line's cycle** (#870, older than this change: `main` heals sooner). The longest silence knows only silences the line has shown. A weekday line fixed on a Friday reads healed at +45 h, Sunday afternoon, and its next line comes at +62 h 55 on Monday; a line first seen and fixed the same day reads healed at +3 h, and its next line comes at +15 h 55 the next morning. One option is a window floor for a history shorter than a day or a week.
+- **Rows recorded after the migration** know only the silences since it, so round 1's shapes (R1 to R3) can read healed until the line shows its long silence again: up to a day for a daily line, a week for a weekly one. The first recording after the migration keeps the read time since the row's last sighting, so a line that was in its silence when the migration ran knows it, but only the part of it after #841 started writing spans (migration 170): analysed ticks before then claimed none, so their time reads as a hole.
+- **The rare-case wait is in wall-clock time,** not recorded time: a line in the last tick before day 7 that the watcher writes after that sweep is not seen. The case reads `inconclusive`, never `healed`.
+- **The sweep reads 50 pending cases, oldest deploy first** (`HealingCasesRepository.awaiting_verdict`). A case waits pending at most 8 days after its deploy, so one stack with more than 50 cases deployed within 8 days that are still pending leaves its newest unread until older ones are decided: a liveness delay of up to a week, never a wrong verdict (a sighting since the deploy is read whenever the case is). Cases too rare to judge now hold their place for the full week, which makes it likelier.
 
 ### Tests that change
 
@@ -360,6 +388,7 @@ Settings in the watcher section of the settings document, each one a stack may s
 
 ## 6. Not in this series
 
+- **Ending a line's silence at a fix that held** (#838's re-fix cost, above). A regression's re-fix would then be judged on the line's own rhythm, not on the days an earlier fix held. It gets its own design and review after #838: a fix's false `healed` on a history shorter than the line's cycle (#870) can look like a fix that held, and a cut taken on it lets the next fix read `healed` where this change does not.
 - **Resetting a stack's learned decisions.** Deleting its rows works; an API for it is not designed here.
 - **Seeding decisions from stored templates at deploy.** Escapes already stored could seed "variable" decisions. It would change templates at deploy, which the empty start avoids.
 
@@ -415,6 +444,7 @@ Migration numbers are taken at merge time, the next free one on `main`. Nothing 
    - The straddling burst.
    - A moved case whose earlier per-request ids were seen in one tick.
    - A deploy at the last sighting.
+   - The longest silence: the reviews' bursty lines (R1 to R3); an earlier id's silence beside a live one's, and two ids each written once; a silence across time no tick read (the watcher down, through real ticks; a window Loki cut, the morning of a stack busy by day), against the same time quiet ticks read; ageing out after one to two periods without forgetting a daily silence, the period and the slack pinned; the runs' read time (holes, quiet windows, errors, lost lines, the margin, another stack); a row older than the columns reporting no silence; a rare case with no recorded time decided on the clock.
 3. **#835.**
    - #835's reproduction with the mask removed (`inconclusive`), renamed (`not_healed` while the line fires; the case moves), and narrowed.
    - A case with no signature row.

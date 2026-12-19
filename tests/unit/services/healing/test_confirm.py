@@ -234,7 +234,7 @@ def test_an_evidence_or_unrecorded_source_is_judged_as_before(source: str | None
 def test_a_sighting_since_the_deploy_is_not_healed_however_rare_the_signature_was() -> None:
     """A rate decides how long silence must last, never whether a sighting counts: a line seen again after the fix
     is not healed, even when it was too rare before to size a window for."""
-    plan = plan_verification(deployed_at=NOW - timedelta(hours=6), now=NOW, prior_rate_per_hour=0.002)
+    plan = plan_verification(deployed_at=NOW - timedelta(days=7, hours=6), now=NOW, prior_rate_per_hour=0.002)
     assert plan.readiness is Readiness.UNJUDGEABLE, "the fixture: a signature too rare to judge"
     j = judge(
         signature_id="sig1",

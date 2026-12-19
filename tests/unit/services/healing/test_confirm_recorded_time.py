@@ -138,8 +138,13 @@ def test_recorded_spans_count_once_however_they_overlap_and_only_inside_the_boun
 # ---- the sweep -------------------------------------------------------------
 
 
+#: Four hours ago: past the window of the line below on the clock (about three hours, one episode an hour), so
+#: whether the case is judged turns on how much of that time the watcher recorded.
+DEPLOYED = NOW - timedelta(hours=4)
+
+
 def _case(**over: Any) -> dict[str, Any]:
-    deployed = NOW - timedelta(minutes=20)
+    deployed = DEPLOYED
     base = {
         "id": "hc-1",
         "repo": "owner/repo",
@@ -161,8 +166,9 @@ def _case(**over: Any) -> dict[str, Any]:
 
 
 def _row() -> SignatureRow:
-    """24 lines an hour over ten hours, the last five minutes before the deploy: a 15-minute window."""
-    last = NOW - timedelta(minutes=25)
+    """24 lines an hour in each of ten hourly ticks, the last five minutes before the deploy: ten episodes in ten
+    hours, a window of about three hours."""
+    last = DEPLOYED - timedelta(minutes=5)
     return SignatureRow(
         signature_id="sig1",
         repo="owner/repo",
@@ -222,9 +228,9 @@ def _sweep(cases: list[dict[str, Any]], spans: Any) -> tuple[ConfirmHealedSweep,
 
 @pytest.mark.asyncio
 async def test_a_case_whose_window_the_watcher_has_not_recorded_is_not_judged_healed() -> None:
-    """#841's reproduction: the last recorded window ended five minutes before the deploy, the sweep runs twenty
-    minutes after it. On main the case is healed."""
-    deployed = NOW - timedelta(minutes=20)
+    """#841's reproduction: the last recorded window ended five minutes before the deploy, and the sweep runs past
+    the case's window on the clock. On main the case is healed."""
+    deployed = DEPLOYED
     sweep, service, asked = _sweep(
         [_case()], [(deployed - timedelta(hours=1, minutes=5), deployed - timedelta(minutes=5))]
     )
@@ -237,12 +243,12 @@ async def test_a_case_whose_window_the_watcher_has_not_recorded_is_not_judged_he
 
 @pytest.mark.asyncio
 async def test_a_case_whose_window_the_watcher_recorded_is_judged_and_says_how_much_was_recorded() -> None:
-    deployed = NOW - timedelta(minutes=20)
+    deployed = DEPLOYED
     sweep, service, _ = _sweep([_case()], [(deployed - timedelta(hours=1), NOW - timedelta(minutes=2))])
     tally = await sweep.run_once()
-    assert tally["healed"] == 1, f"18 recorded minutes of a 15-minute window, silent, was not judged: {tally}"
-    assert service.evidence[0]["observed_s"] == 18 * 60, service.evidence[0]
-    assert service.evidence[0]["elapsed_s"] == 20 * 60
+    assert tally["healed"] == 1, f"3 h 58 min recorded of a window of about 3 h, silent, was not judged: {tally}"
+    assert service.evidence[0]["observed_s"] == (4 * 60 - 2) * 60, service.evidence[0]
+    assert service.evidence[0]["elapsed_s"] == 4 * 3600
 
 
 @pytest.mark.asyncio
@@ -254,12 +260,12 @@ async def test_a_stack_whose_recorded_time_cannot_be_read_waits() -> None:
 
 @pytest.mark.asyncio
 async def test_recorded_time_is_read_once_per_stack_from_its_earliest_deploy() -> None:
-    first = _case(id="hc-1", deployed_at=NOW - timedelta(hours=3), deploy_marker_at=NOW - timedelta(hours=3))
+    first = _case(id="hc-1", deployed_at=NOW - timedelta(hours=5), deploy_marker_at=NOW - timedelta(hours=5))
     second = _case(id="hc-2")
     no_signature = _case(id="hc-3", signature_id=None, repo="other/repo")
     sweep, _, asked = _sweep([first, second, no_signature], [(NOW - timedelta(hours=4), NOW)])
     await sweep.run_once()
-    assert asked == [{"repo": "owner/repo", "since": NOW - timedelta(hours=3), "until": NOW}], (
+    assert asked == [{"repo": "owner/repo", "since": NOW - timedelta(hours=5), "until": NOW}], (
         f"recorded time read per case, from a later deploy, or for a case with no signature: {asked}"
     )
 
@@ -516,12 +522,12 @@ def test_a_case_s_services_are_unknown_when_a_list_may_have_dropped_some() -> No
 @pytest.mark.asyncio
 async def test_the_sweep_counts_live_time_for_the_services_the_case_s_lines_came_from() -> None:
     """The case's line came from ``backend``. Postgres logging all along says nothing about it; backend logging does."""
-    case = _case()  # deployed twenty minutes ago; the line's window is fifteen
-    sibling = _recorded_time([], {"postgres": [(NOW - HOUR, NOW)]})
+    case = _case()  # deployed four hours ago; the line's window is about three
+    sibling = _recorded_time([], {"postgres": [(DEPLOYED, NOW)]})
     sweep, service, _ = _sweep([case], sibling)
     await sweep.run_once()
     assert service.verdicts == [], f"another service's logging vouched for the case's: {service.verdicts}"
-    own = _recorded_time([], {"backend": [(NOW - HOUR, NOW)]})
+    own = _recorded_time([], {"backend": [(DEPLOYED, NOW)]})
     sweep, service, _ = _sweep([case], own)
     await sweep.run_once()
     assert service.verdicts == [Verdict.HEALED], service.verdicts
@@ -533,8 +539,8 @@ async def test_a_moved_case_needs_the_services_of_its_earlier_signature_seen_log
     case = _case(rekeyed_from=["sig0"])
     rows = {"sig1": _row(), "sig0": replace(_row(), signature_id="sig0", services=["worker"])}
     for live, want in (
-        ({"backend": [(NOW - HOUR, NOW)]}, []),
-        ({"backend": [(NOW - HOUR, NOW)], "worker": [(NOW - HOUR, NOW)]}, [Verdict.HEALED]),
+        ({"backend": [(DEPLOYED, NOW)]}, []),
+        ({"backend": [(DEPLOYED, NOW)], "worker": [(DEPLOYED, NOW)]}, [Verdict.HEALED]),
     ):
         sweep, service, _ = _sweep([case], _recorded_time([], live))
 
