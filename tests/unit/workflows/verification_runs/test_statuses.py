@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -598,6 +598,61 @@ async def test_an_end_owed_under_an_older_context_is_posted_again(db_with_migrat
     for post in poster.posts:
         by_context.setdefault(post["context"], []).append(post["state"])
     assert by_context == {"ci/a": ["pending", "failure", "failure"], "ci/b": ["pending", "success"]}, by_context
+
+
+@pg
+async def test_an_owed_try_never_overwrites_a_post_the_forge_took(db_with_migrations: DatabasePool) -> None:
+    """The owed pass reads its rows once, then takes them one at a time, for as long as the forge takes. Another post
+    of the same end lands meanwhile (a replay of the attempt) and the forge takes it: the pass reads the row again
+    under the head's lock when its turn comes, finds the end posted, and neither counts a try nor posts."""
+    poster = _Failing(times=1)
+    engine, clock, request = await _passed_with_its_end_owed(db_with_migrations, poster)
+    read = engine.repo.owed_status_posts
+
+    async def then_a_replay_posts(*a: Any, **kw: Any) -> Any:
+        rows = await read(*a, **kw)
+        await engine._post_status(request, request.run_id)  # the replay's post, taken
+        return rows
+
+    engine.repo.owed_status_posts = then_a_replay_posts  # type: ignore[method-assign]
+    clock.at += timedelta(minutes=11)
+    await _reconcile(engine)
+    (row,) = await _rows(db_with_migrations)
+    report = row["report"] if isinstance(row["report"], dict) else json.loads(row["report"])
+    record = report["status_post"]
+    ends = [p["state"] for p in poster.posts if p["state"] != "pending"]
+    assert (row["status_posted"], record.get("ok"), ends) == ("success", True, ["success", "success"]), (
+        f"the forge took the end, and the row says {record}; posts {ends}"
+    )
+
+
+@pg
+async def test_each_owed_try_is_stamped_with_its_own_time(db_with_migrations: DatabasePool) -> None:
+    """A pass of two owed ends whose first post takes half an hour (the client's retries) and raises: the second
+    run's try is counted at the time it is made, not the pass's start, so its backoff runs from its own try."""
+    await _job(db_with_migrations)
+    poster = _Failing(times=None)
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    requests = [_request(status_context="ci/gate", head=head) for head in (HEAD, OTHER_HEAD)]
+    for request in requests:
+        backend.script(Running(), Exited(0), run_id=request.run_id)
+        await asyncio.wait_for(engine.run(request, round=0, attempt=1), 10)
+
+    class SlowThenRaises(Poster):
+        async def post(self, **kwargs: Any) -> StatusPost:
+            self.posts.append(kwargs)
+            clock.at += timedelta(minutes=30)
+            raise RuntimeError("the forge could not be reached")
+
+    engine.statuses = SlowThenRaises()
+    clock.at += timedelta(minutes=11)
+    started = clock.at
+    await _reconcile(engine)
+    second = (await engine.repo.get(requests[1].run_id)) or {}
+    report = second["report"] if isinstance(second["report"], dict) else json.loads(second["report"])
+    at = datetime.fromisoformat(report["status_post"]["at"])
+    assert at == started + timedelta(minutes=30), f"the second try is stamped {at}, the pass began {started}"
 
 
 @pg

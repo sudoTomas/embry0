@@ -965,40 +965,41 @@ class VerificationRunEngine:
         """Post again the ends a failed try left owed (section 11): each status context's newest run of a head that
         ended within :data:`OWED_POST_WINDOW` and whose end the forge has not taken. Each run waits
         :data:`OWED_POST_BACKOFF`, doubled per try, since its last try, and gives up after :data:`OWED_POST_TRIES`; a
-        post the forge refused is not made again (the readiness check says why). A try is counted on the row before
-        it is made, and a try that cannot be counted is not made, so the bound holds when the record cannot be
-        written. The count of posts made."""
+        post the forge refused is not made again (the readiness check says why). Whether a run still owes a try is
+        read again under its head's lock when its turn comes (:meth:`_post_status`), and the try is counted there
+        before it is made. The count of posts made."""
         if self.statuses is None:
             return 0
-        now = self.now()
         made = 0
-        for row in await self.repo.owed_status_posts(ENDED_STATUSES, since=now - OWED_POST_WINDOW):
+        for row in await self.repo.owed_status_posts(ENDED_STATUSES, since=self.now() - OWED_POST_WINDOW):
             kept = request_of(row)
-            report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
-            last = (report or {}).get("status_post")
-            if kept is None:
-                continue
-            state = state_of(str(row["status"]))
-            tries = 0
-            if isinstance(last, Mapping) and last.get("state") == state:
-                tries = int(last.get("tries") or 1)
-                if last.get("refused") or tries >= OWED_POST_TRIES:
-                    continue
-                at = _parsed(last.get("at"))
-                if at is not None and now - at < OWED_POST_BACKOFF * 2 ** (tries - 1):
-                    continue
-            base: Mapping[str, Any] = last if tries and isinstance(last, Mapping) else {"state": state, "ok": False}
-            counted = {**base, "tries": tries + 1, "at": now.isoformat()}
-            try:
-                await self.repo.note(str(row["id"]), {"status_post": counted})
-            except StoredValueTooDeep:
-                raise
-            except Exception:  # noqa: BLE001 - not counted, not made: the next pass tries again
-                logger.warning("verification_status_post_uncounted", run_id=str(row["id"]), exc_info=True)
-                continue
-            await self._post_status(kept, str(row["id"]), tries=tries + 1)
-            made += 1
+            if kept is not None and await self._post_status(kept, str(row["id"]), owed=True):
+                made += 1
         return made
+
+    async def _owed_try(self, run_id: str, row: Mapping[str, Any], state: str) -> int | None:
+        """Count a re-post's try on the row as it reads now, before the post: the try's number, or None when the run
+        owes none now (refused, its tries spent, its backoff not passed) or the count cannot be written. A try that
+        cannot be counted is not made, so the bound holds whatever the database does with the post's own record."""
+        report = row.get("report") if isinstance(row.get("report"), Mapping) else {}
+        last = (report or {}).get("status_post")
+        tries = 0
+        if isinstance(last, Mapping) and last.get("state") == state:
+            tries = int(last.get("tries") or 1)
+            if last.get("refused") or tries >= OWED_POST_TRIES:
+                return None
+            at = _parsed(last.get("at"))
+            if at is not None and self.now() - at < OWED_POST_BACKOFF * 2 ** (tries - 1):
+                return None
+        base: Mapping[str, Any] = last if tries and isinstance(last, Mapping) else {"state": state, "ok": False}
+        try:
+            await self.repo.note(run_id, {"status_post": {**base, "tries": tries + 1, "at": self.now().isoformat()}})
+        except StoredValueTooDeep:
+            raise
+        except Exception:  # noqa: BLE001 - not counted, not made: the next pass tries again
+            logger.warning("verification_status_post_uncounted", run_id=run_id, exc_info=True)
+            return None
+        return tries + 1
 
     async def settle(self) -> None:
         """Wait for every background stop to end, for a test. A shutdown does not wait for them (a stop may last
@@ -1052,32 +1053,39 @@ class VerificationRunEngine:
         )
         return self._verdict_of(current or row)
 
-    async def _post_status(self, request: RunRequest, run_id: str, *, tries: int | None = None) -> None:
+    async def _post_status(self, request: RunRequest, run_id: str, *, owed: bool = False) -> bool:
         """Post on the run's head, under the section's ``status_context``, the state its row records now: ``pending``
         while it is active or stopping, its end's once it has ended (spec D4, section 11). Only the newest run of the
         head under that context posts: an older run's end (a stop that gave up late, a retry's first try) is kept on
         its row, never shown over a newer run's state. The row is read under a lock of the head's (repository, head
         and context), so the posts of all its runs made at once (a dispatch, a stop's end) land in order, and the last
         one posted is the newest run's latest; a state the row says was posted already is not posted again. A post
-        the forge refuses is kept on the row and counted, and nothing here fails the run (spec section 6). ``tries``
-        is the try a re-post counted before it was made (:meth:`_post_owed`)."""
+        the forge refuses is kept on the row and counted, and nothing here fails the run (spec section 6). With
+        ``owed`` (the reconcile's re-post, :meth:`_post_owed`), the try is counted first, from the row read under
+        the lock, and only when the run still owes one. Whether a post was made."""
         context = request.settings.status_context
         if self.statuses is None or not context:
-            return
+            return False
+        made = False
         try:
             head = (normalize_repo_slug(request.repo, self.renames).lower(), request.head_sha, context)
             async with self._status_lock(head):
                 row = await self.repo.get(run_id)
                 if row is None:
-                    return
+                    return False
                 newest = await self.repo.latest_for_head(
                     repo_slug_variants(request.repo, self.renames), str(row["head_sha"]), context=context
                 )
                 if newest is not None and str(newest["id"]) != run_id:
-                    return  # a newer run of the head says what the head shows under this context
+                    return False  # a newer run of the head says what the head shows under this context
                 state = state_of(str(row["status"]))
                 if row.get("status_posted") == state:
-                    return
+                    return False
+                tries: int | None = None
+                if owed:
+                    tries = await self._owed_try(run_id, row, state)
+                    if tries is None:
+                        return False
                 posted = await self.statuses.post(
                     repo=request.repo,
                     forge=request.forge,
@@ -1087,6 +1095,7 @@ class VerificationRunEngine:
                     description=_status_words(row, state),
                     target_url=str(row.get("external_url") or "") or self.job_page(request.job_id),
                 )
+                made = True
                 if posted.ok:
                     await self.repo.status_posted(run_id, state)
                 if tries is None:
@@ -1107,6 +1116,7 @@ class VerificationRunEngine:
             raise  # a row embry0 cannot read is never posted on a guess (#527)
         except Exception:  # noqa: BLE001 - a status that could not be posted or recorded never fails the run
             logger.warning("verification_status_post_unrecorded", run_id=run_id, exc_info=True)
+        return made
 
     @asynccontextmanager
     async def _status_lock(self, head: tuple[str, str, str]) -> AsyncIterator[None]:
