@@ -243,6 +243,7 @@ The one new write is a move. Its target is the template the case's own raw line 
 
 - **Reads.** The samples of every id of the waiting cases, once per stack per sweep, and each case's line today once per sweep. Rows' samples never change after they are written, so the watcher reads an open case's samples once and keeps them, with its line today, until the case's template, its samples or the stack's masks change; a closed case's are dropped. A tick then costs a lookup per open case, where reading every case's line again took up to 3.2 s a tick for 500 cases with 16 KiB samples.
 - **Payload.** Each sample is read cut to 16,384 characters in SQL, the most `normalize_line` reads of a line anyway. At most 50 waiting cases × 3 samples × 16 KiB, about 2.4 MB in the worst case; usually a few kilobytes.
+- **A case moved on its line today never reads `healed` again.** Any rule change that gives the case's line another placeholder after the move (a rename, a wider mask or one under another placeholder, the mask restored, a built-in placeholder renamed in a release, a part learned to be a name, #832) costs a working fix its `healed`, on every later attempt too (a fix retried after a reopen). Such a case reads `inconclusive` on silence, where `main` may read it `healed`; never sooner than `main`. Settling it again once it is back on its opening template is not safe: the episodes its line today's id gathered fill the gap its opening id had, which shortens the window against `main`.
 - **Privacy.** The samples are raw lines, as the signature memory already holds them. They are read in process only. The verdict evidence still carries ids and counts only.
 
 ### Limits
@@ -250,7 +251,7 @@ The one new write is a move. Its target is the template the case's own raw line 
 - A rule change that narrows a mask so that the row's samples no longer give the case's template, while other lines still do, makes the case unsettled. It reads `inconclusive` where `healed` may have been right: the safe direction, and only after such a change.
 - **A mask narrowed so that the case's own samples still fit it** while its other ids no longer do is not seen: the samples give the stored template, so the case is settled, and the records that read raw now are not its lines. It reads `healed` once its window passes, as on `main`. Seeing it would need lines of the case other than its own samples.
 - **A row that kept no samples** is judged on its stored template alone, as on `main`. Every production write keeps a sample, so only rows written by hand have none.
-- **A case moved on its line today reads `inconclusive` on silence for good**, a renamed placeholder's working fix included (above).
+- **A case moved on its line today reads `inconclusive` on silence for good**, a renamed placeholder's working fix included (above). Any rule change that gives the case's line another placeholder after the move (a rename, a wider mask or one under another placeholder, the mask restored, a built-in placeholder renamed in a release, a part learned to be a name, #832) costs a working fix its `healed`, on every later attempt too (a fix retried after a reopen).
 
 ## 4. #833: pod names
 

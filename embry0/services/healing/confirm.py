@@ -241,12 +241,14 @@ def judge(
     :data:`UNOBSERVED_AFTER` of the deploy, is ``inconclusive`` without a
     sighting. The evidence names the recorded time (``observed_s``).
 
-    ``settled`` is False when the case's id may not be its line's any more:
-    today's rules would change its stored template (a rule or mask added since
-    it was opened, and the watcher has not moved it), or its raw line reads
-    otherwise today (a mask removed, renamed or narrowed, #835), or none of
-    its ids was ever recorded. Its silence then says nothing, and the verdict
-    without a sighting is ``inconclusive``.
+    ``settled`` is False when what the case's id counts may not be its whole
+    line any more: today's rules would change its stored template (a rule or
+    mask added since it was opened, and the watcher has not moved it), or its
+    raw line reads otherwise today (a mask removed, renamed or narrowed,
+    #835), or the watcher moved it to the line its own samples give, which
+    may be one record's (#835), or none of its ids was ever recorded. Its
+    silence then says nothing, and the verdict without a sighting is
+    ``inconclusive``.
 
     ``signature_source`` is how the watcher chose the signature (#657). A
     ``fallback`` signature is the window's loudest line, not one the case's
@@ -301,10 +303,13 @@ def judge(
         )
     if not settled:
         evidence["reason"] = (
-            "the case's signature id is one today's rules no longer give its line, and no line it holds was seen "
-            "since the deploy"
+            "what the case's signature id counts may not be its whole line any more (unsettled_by says why: today's "
+            "rules read its line otherwise, the watcher moved it to the line its own samples give, which may be one "
+            "record's, or none of its ids was ever recorded), and no line it holds was seen since the deploy"
         )
-        return Judgement(Verdict.INCONCLUSIVE, evidence, "the case's signature id is not its line's any more")
+        return Judgement(
+            Verdict.INCONCLUSIVE, evidence, "what the case's signature id counts may not be its whole line any more"
+        )
     if plan.readiness is Readiness.UNJUDGEABLE:
         evidence["reason"] = plan.reason
         return Judgement(Verdict.INCONCLUSIVE, evidence, f"too rare to verify: {plan.reason}")

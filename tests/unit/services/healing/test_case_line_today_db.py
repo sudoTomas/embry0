@@ -415,6 +415,89 @@ async def test_a_case_moved_to_one_record_s_line_is_never_healed_while_others_go
     assert "moved_on_line_today" in (await _unsettled_by(db, case_id) or []), await _unsettled_by(db, case_id)
 
 
+PARTY = {"pattern": r"\bmerchant\b", "replacement": "<party>"}
+
+
+async def test_a_later_move_by_the_stored_template_keeps_the_line_today_mark(db_with_migrations: DatabasePool) -> None:
+    """The second review's Q3: the mask removed, the case moved to its one record's line (marked). Eighteen hours
+    before the fix a mask is added, so #793 moves the case on to that record's line with the new placeholder, a move
+    that is not marked. The case is still one record's: the mark is read from every move it made, not its latest."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    case_id, raw = await _moved_on_one_record(db, now, [], [LINE.format(rid=FIRST)] * 2, after=[])
+    party = normalize_line(LINE.format(rid=FIRST), compile_masks([PARTY]))
+    for hour in range(12):
+        await _record(
+            db, party, at=now - 18 * HOUR + hour * HOUR, samples=[LINE.format(rid=FIRST)] if hour == 0 else None
+        )
+    await _fire_lines(
+        db, now, [PARTY], [LINE.format(rid=FIRST), "ERROR unrelated a", "ERROR unrelated b"], base=now - 7 * HOUR
+    )
+    case = await _service(db).get(case_id)
+    assert case is not None and case["signature_id"] == signature_id(party), (
+        f"the fixture: #793 did not move the case on from {raw!r}: it is on {case and case['signature']!r}"
+    )
+    for record in (SECOND, THIRD):
+        await _record(db, normalize_line(LINE.format(rid=record), compile_masks([PARTY])), at=now - 3 * HOUR, lines=4)
+    await _sweep(db, [PARTY]).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts == ["inconclusive"], (
+        f"a case moved to one record's line and then on by #793 read {verdicts} while other records went on"
+    )
+    assert "moved_on_line_today" in (await _unsettled_by(db, case_id) or []), await _unsettled_by(db, case_id)
+
+
+@pytest.mark.parametrize(
+    ("fixed", "expected"), [(True, "healed"), (False, "not_healed")], ids=["fix-works", "fix-fails"]
+)
+async def test_a_move_by_the_stored_template_after_a_mask_added_is_not_marked(
+    db_with_migrations: DatabasePool, fixed: bool, expected: str
+) -> None:
+    """The second review's Q8, the mark's other side: a mask added 30 hours before the fix. The case's stored
+    template, read again, is the window's line, so #793 moves it, not its line today, and the move is not marked. A
+    fix that works reads healed, as on `main`; one that does nothing reads not healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    masks = [MASK, PARTY]
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Settlement refused",
+        signature=STORED,
+        signature_id=signature_id(STORED),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-41", "https://linear.test/ENG-41"),
+        at=now - 3 * 24 * HOUR,
+    )
+    case_id = str(case["id"])
+    for hour in range(24):
+        await _record(
+            db, STORED, at=now - 54 * HOUR + hour * HOUR, samples=[LINE.format(rid=FIRST)] * 2 if hour == 0 else None
+        )
+    await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - 7 * HOUR)
+    await service.record_deploy(case_id, sha="d-1", marker_at=now - 6 * HOUR)
+    added = normalize_line(LINE.format(rid=FIRST), compile_masks(masks))
+    for hour in range(23):
+        await _record(
+            db, added, at=now - 30 * HOUR + hour * HOUR, samples=[LINE.format(rid=FIRST)] if hour == 0 else None
+        )
+    await _fire_lines(
+        db, now, masks, [LINE.format(rid=FIRST), "ERROR unrelated a", "ERROR unrelated b"], base=now - 8 * HOUR
+    )
+    moved = await service.get(case_id)
+    assert moved is not None and moved["signature_id"] == signature_id(added), (
+        f"the fixture: #793 did not move the case to its line with the added mask: {moved and moved['signature']!r}"
+    )
+    if not fixed:
+        await _record(db, normalize_line(LINE.format(rid=SECOND), compile_masks(masks)), at=now - 3 * HOUR, lines=4)
+    await _sweep(db, masks).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts == [expected], (
+        f"a case #793 moved after a mask added, its fix {'working' if fixed else 'failing'}, read {verdicts}"
+    )
+
+
 async def test_a_renamed_placeholder_s_working_fix_reads_inconclusive(db_with_migrations: DatabasePool) -> None:
     """The cost of the guard above: the placeholder renamed, the watcher moves the case to the renamed line, and the
     fix works. The case cannot be told from one moved onto one record's line (a rename can narrow the mask too), so
