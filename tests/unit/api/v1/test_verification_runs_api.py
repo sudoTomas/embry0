@@ -193,3 +193,36 @@ async def test_readiness_reads_the_latest_status_post_from_the_runs(client: Asyn
     )
     body = (await client.get(READINESS)).json()
     assert _checks(body)[-1] == ("status", False, None) and body["ready"] is False, body
+
+
+async def test_the_verify_repository_itself_takes_no_binding(client: AsyncClient) -> None:
+    """Section 17: a repository binding registers its repository, and a verify repository is never a job's. Once a
+    layer names it as ``workflow_repository``, binding on it is refused under any spelling, and it stays unregistered;
+    the verify credential binds at the repository it verifies, or that repository's owner."""
+    verify = await _token(client, "verify-bot")
+    bindings = {"bindings": [{"credential_id": verify, "role": "verify"}]}
+    await _configure(client)
+    for spelled in ("acme/verify", "Acme/Verify"):
+        refused = await client.put(f"/api/v1/repos/{spelled}/-/credentials", json=bindings)
+        assert refused.status_code == 422 and "verify repository" in refused.text, (spelled, refused.text)
+    assert await client.app.state.repos_repo.registered_as("acme/verify") is None, "the verify repository registered"  # type: ignore[attr-defined]
+    await _bind(client, bindings["bindings"])  # the repository it verifies takes it
+
+
+async def test_a_verify_repository_s_old_bindings_can_be_cleared(client: AsyncClient) -> None:
+    """A binding made on the repository before a layer named it as the verify repository is cleared with an empty
+    list, which registers nothing; any other list is refused, and says so."""
+    verify = await _token(client, "verify-bot")
+    bindings = {"bindings": [{"credential_id": verify, "role": "verify"}]}
+    old = await client.put("/api/v1/repos/acme/verify/-/credentials", json=bindings)  # before any layer names it
+    assert old.status_code == 200, old.text
+    repos = client.app.state.repos_repo  # type: ignore[attr-defined]
+    await repos.delete("acme/verify")  # the operator removed it from embry0; its binding stays
+    await _configure(client)
+    refused = await client.put("/api/v1/repos/acme/verify/-/credentials", json=bindings)
+    assert refused.status_code == 422 and "an empty list clears" in refused.text, refused.text
+    cleared = await client.put("/api/v1/repos/acme/verify/-/credentials", json={"bindings": []})
+    assert cleared.status_code == 200 and cleared.json()["bindings"] == [], cleared.text
+    left = await client.app.state.credentials_repo.bindings_for_scope("repo", "acme/verify")  # type: ignore[attr-defined]
+    assert left == [], f"the verify repository still holds {left}"
+    assert await repos.registered_as("acme/verify") is None, "clearing its bindings registered the verify repository"
