@@ -636,6 +636,40 @@ def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bo
 
 
 @dataclass(frozen=True)
+class LineToday:
+    """What today's rules make of a case's own line, read from the raw sample lines its signature rows keep (#835).
+
+    ``templates`` holds each sample's template today, each once. ``moved``
+    says whether one of them is neither the case's stored template nor one
+    the stored template holds (:meth:`EarlierTemplate.holds`): today's rules
+    give the case's line another template, so its signature id may no longer
+    be its line's. Re-normalizing the stored template cannot see that when a
+    rule masks less than it did (a stack's mask removed, renamed or narrowed;
+    a part later learned to be a name), since every rule leaves a placeholder
+    as it is. The raw line shows it.
+    """
+
+    templates: tuple[str, ...]
+    moved: bool
+
+
+def line_today(stored: str, samples: Iterable[str], masks: SignatureMasks = ()) -> LineToday | None:
+    """``stored``'s line under today's rules, from its raw ``samples``; None when there is no sample to read."""
+    templates = tuple(
+        dict.fromkeys(
+            template
+            for sample in samples
+            if isinstance(sample, str) and sample.strip()
+            if (template := normalize_line(sample.strip(), masks))
+        )
+    )
+    if not templates:
+        return None
+    earlier = EarlierTemplate.of(stored, masks)
+    return LineToday(templates, any(each != stored and not earlier.holds(each) for each in templates))
+
+
+@dataclass(frozen=True)
 class LogEntry:
     """One log line with whatever context the caller has.
 

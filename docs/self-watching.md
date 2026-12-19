@@ -309,12 +309,45 @@ failed for record <record>: upstream timeout`.
   lines cannot be read waits
   for the next sweep. The sweep reads each stack's lines once, without
   their samples, and the database returns only the lines a template fits.
+- **A case's line today** (#835). Every rule leaves a placeholder as it is,
+  so a case's stored template, normalized again, shows a mask added since
+  it opened but not one removed, renamed or narrowed: the template still
+  carries `<record>` while the line no longer has it. So the sweep and the
+  watcher also read the case's own line: the raw sample lines its signature
+  rows kept from its first windows (`log_signatures.sample_lines`, each cut
+  to the 16,384 characters a template reads), normalized with today's rules
+  and the stack's masks now. When one of them gives a template the stored
+  one is not, nor holds, the case is not settled, and the sweep reads the
+  lines those templates are too: a renamed placeholder's line seen since the
+  deploy is `not_healed`; after a mask removed, each record's line is its
+  own, and silence is `inconclusive`. A watcher case none of whose ids was
+  ever recorded is not settled either. The watcher moves a case to the line
+  its samples give when they give one, the window shows it and does not show
+  the case's own (`watcher_case_signature_rekeyed`, `by=line_today`); samples
+  that give two lines leave the case where it is, and a proposal about one of
+  them is counted on the case rather than filed. A case moved that way is
+  never read as settled again: after a mask removed, narrowed past its
+  samples or no longer compiling, the line its samples give carries their
+  record's raw id, so its silence says nothing of the error's other
+  records. A renamed placeholder cannot be told from that (a rename can
+  narrow the mask too). So any rule change that gives the case's line
+  another placeholder after the move (a rename, a wider mask or one under
+  another placeholder, the mask restored, a built-in placeholder renamed in
+  a release, a part learned to be a name) costs a working fix its `healed`,
+  on every later attempt too (a fix retried after a reopen): it reads
+  `inconclusive`. The verdict says why a case
+  is not settled (`unsettled_by`: `rules`, `line_today`,
+  `moved_on_line_today`, `no_row`). Each stack's samples are read once per
+  sweep; the watcher keeps each open case's samples and line today until its
+  template, its samples or the stack's masks change, and drops a closed
+  case's, so a tick costs a lookup per open case. Raw lines stay in the
+  process: the evidence holds ids and counts only.
   What it cannot see: a line that changed in a way none of the case's
   templates fits, so that case's silence can still read as healed once its
-  window has passed. Two known ways: an id the rules leave unmasked, such as
-  a pod name a deploy renames (#833), and a stack mask removed or renamed
-  after the case opened, whose placeholder the case's template keeps while
-  no line has it any more (#835).
+  window has passed. Known ways: an id the rules leave unmasked, such as a pod
+  name a deploy renames (#833); a stack mask narrowed so that the case's own
+  samples still fit it while its other ids no longer do (#835: its line today
+  is its stored template); and a case whose row kept no samples.
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the
