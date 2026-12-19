@@ -75,6 +75,8 @@ TOTAL_WITHOUT_A_KEY: dict[str, str] = {
     "UNION of them, ordered by it",
     "WITH latest_per_repo AS": "the QA dashboard's repositories: one row per repository (its latest run, rn = 1), "
     "the repository last",
+    "ORDER BY install_attempted_at, person_id": "the people not reachable in Teams: one row per person (their one "
+    "personal conversation of the channel, or their declines grouped when they have none waiting), the person last",
 }
 
 

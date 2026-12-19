@@ -13,7 +13,9 @@ go to one conversation at once:
   kind, subject and counts, and nothing is sent;
 - a card whose person has no conversation with the bot yet, whose channel is
   not set up here, or whose named approvers none of whom can be reached yet,
-  waits, and is looked at again 10 minutes later;
+  waits, and is looked at again 10 minutes later; when its channel is set up
+  and has an installer, the person is first made reachable if they can be
+  (the Teams app is installed for them, at most once a day), outside a dry run;
 - a card whose person removed the app, or whose chat removed the bot, is
   ``undeliverable``, and so is one whose person or chat is gone;
 - otherwise it is sent through its channel: ``sent``, with the platform's
@@ -110,6 +112,15 @@ class _Conversations(Protocol):
     async def mark_gone(self, conversation_ref: str, *, state: str, now: datetime) -> None: ...
 
 
+class _Outcome(Protocol):
+    status: str
+    reason: str
+
+
+class _Installer(Protocol):
+    async def ensure(self, person_id: str) -> _Outcome: ...
+
+
 @dataclass(frozen=True)
 class _Where:
     """Where a card goes, or why it cannot go yet (``final``: it never will)."""
@@ -132,6 +143,9 @@ class CardSender:
     conversations: _Conversations
     #: The interactive channels set up here, by name. A card whose channel is not among them waits.
     channels: Mapping[str, InteractiveChannel] = field(default_factory=dict)
+    #: By channel: what sees that a person can be reached there (installing the app for them in Teams), asked for a
+    #: card's person who has no active conversation yet.
+    installers: Mapping[str, _Installer] = field(default_factory=dict)
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     #: A number in [0, 1) for each retry's jitter.
     jitter: Callable[[], float] = field(default=random.random)
@@ -237,7 +251,8 @@ class CardSender:
             await self.cards.end_unsent(card_id, state="failed", error="the stored card does not read", now=now)
             logger.warning("question_card_unreadable", card_id=card_id)
             return "failed"
-        where = await self._where(row)
+        # A dry run sends nothing, and installs nothing either.
+        where = await self._where(row, install=not section.dry_run)
         if section.dry_run:
             await self.cards.dry_run(
                 card_id, conversation_ref=where.address.conversation_ref if where.address else None, now=now
@@ -385,15 +400,32 @@ class CardSender:
         ceiling: timedelta = min(RETRY_BASE * (2 ** min(attempts, 16)), RETRY_MAX)
         return ceiling * (0.5 + float(self.jitter()) / 2)
 
-    async def _where(self, row: Mapping[str, Any]) -> _Where:
-        """The address a card goes to, or why it cannot go there yet."""
+    async def _install(self, channel: str, person_id: str, found: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+        """Ask the channel's installer to make ``person_id`` reachable; their conversation as it now stands. A failure
+        of the installer leaves the card waiting, as it was."""
+        try:
+            outcome = await self.installers[channel].ensure(person_id)
+        except Exception as exc:  # noqa: BLE001 - an installer's failure must not stop the tick
+            logger.warning("question_card_install_failed", channel=channel, error=type(exc).__name__)
+            return found
+        logger.info("question_card_install", channel=channel, status=outcome.status, reason=outcome.reason)
+        return await self.conversations.personal(person_id, channel=channel)
+
+    async def _where(self, row: Mapping[str, Any], *, install: bool = False) -> _Where:
+        """The address a card goes to, or why it cannot go there yet. With ``install``, a card's person not reachable
+        yet is made reachable when the card's channel is set up here and has an installer."""
         channel = str(row["channel"])
+        found: Mapping[str, Any] | None
         if row.get("conversation_ref"):
             found = await self.conversations.get(str(row["conversation_ref"]))
             if found is None:
                 return _Where(None, "its chat is gone", final=True)
         elif row.get("recipient_person_id"):
-            found = await self.conversations.personal(str(row["recipient_person_id"]), channel=channel)
+            person_id = str(row["recipient_person_id"])
+            found = await self.conversations.personal(person_id, channel=channel)
+            reachable = found is not None and found["state"] != "installing"
+            if install and not reachable and channel in self.installers and channel in self.channels:
+                found = await self._install(channel, person_id, found)
             if found is None:
                 return _Where(None, f"the person has no {channel} conversation with the bot yet")
         else:

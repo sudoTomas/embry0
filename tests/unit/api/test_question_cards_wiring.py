@@ -51,6 +51,15 @@ async def test_the_running_app_dry_runs_a_queued_card_once_the_document_says_so(
         assert sender is not None, "the app builds the card sender"
         assert sender.cards is app.state.question_cards_repo, "it sends from the question_cards table"
         assert sender.conversations is app.state.chat_conversations_repo, "it reads chat_conversations"
+        installer = getattr(sender, "installers", {}).get("teams")
+        assert installer is not None and installer is app.state.teams.installer, (
+            "the sender asks the Teams installer for a card's person with no conversation (step 3a)"
+        )
+        assert installer._conversations is app.state.chat_conversations_repo  # noqa: SLF001 - the wiring is the test
+        assert installer._people is app.state.people_repo  # noqa: SLF001
+        assert app.state.teams.identity._people is app.state.people_repo, (  # noqa: SLF001
+            "identity mapping reads and links the app's people"
+        )
         assert (await sender.settings()).deployment().enabled is False, "nothing stored: the switch is off"
 
         from embry0.interactive.builders import build

@@ -16,34 +16,56 @@ alone, and so is one with no conversation id.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
 import structlog
 
-from embry0.interactive.channel import ChannelEvent
+from embry0.interactive.channel import Address, ChannelEvent, PlatformIdentity
+from embry0.interactive.identity import Identified
 
 logger = structlog.get_logger(__name__)
 
 
 async def record_event(
-    conversations: Any, event: ChannelEvent, *, channel: str, now: datetime
+    conversations: Any,
+    event: ChannelEvent,
+    *,
+    channel: str,
+    now: datetime,
+    identify: Callable[[PlatformIdentity | None, Address], Awaitable[Identified]] | None = None,
 ) -> dict[str, Any] | None:
-    """Store what ``event`` says of its conversation; the row it wrote, or None when it wrote none."""
+    """Store what ``event`` says of its conversation; the row it wrote, or None when it wrote none.
+
+    A person's install is first checked and mapped to a person with ``identify`` (:class:`~embry0.interactive.
+    identity.IdentityMapper`): the account and its ids are then the platform's record of them, and the conversation
+    is the person's, filling in the waiting row an install embry0 asked for left, never a second row beside it.
+    Mapped to nobody, it keeps the email, name and role the platform gave, for an admin to link it. An install that
+    could not be checked (no ``identify``, or the platform's record is not the account the event names) stores no
+    account at all: a conversation not stored yet is kept as a placeholder that no one is linked to."""
     address = event.address
     if not address.conversation_id:
         return None
     if event.kind in ("installed", "added_to_chat"):
         if address.kind == "personal":
             actor = event.actor
+            who = await identify(actor, address) if identify is not None else Identified(None)
+            if not who.checked:
+                who = Identified(None)
+                logger.warning("chat_install_not_checked", channel=channel)
             row: dict[str, Any] | None = await conversations.record_personal(
                 address.conversation_id,
                 channel=channel,
                 service_url=address.service_url,
                 tenant_id=address.tenant_id,
-                platform_user_id=actor.user_id if actor is not None else "",
-                entra_object_id=actor.value if actor is not None else "",
+                platform_user_id=who.user_id,
+                entra_object_id=who.object_id,
                 now=now,
+                person_id=who.person_id,
+                account_email=who.email,
+                account_name=who.name,
+                account_role=who.role,
             )
         else:
             row = await conversations.record_group(

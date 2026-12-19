@@ -188,3 +188,88 @@ async def test_two_people_given_one_login_at_once_are_one_holder(db_with_migrati
     )
     refused = [o for o in outcomes if isinstance(o, Exception)]
     assert len(refused) == 1 and isinstance(refused[0], PersonConflict) and refused[0].field == "identity", outcomes
+
+
+OID = "00000000-aaaa-bbbb-cccc-000000000001"
+OTHER_OID = "00000000-aaaa-bbbb-cccc-000000000002"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["disabled", "email-changed", "email-not-ascii", "another-teams-identity", "account-taken-from-them"],
+)
+async def test_an_identity_found_by_email_is_given_only_under_the_email_rules(
+    db_with_migrations: DatabasePool, case: str
+) -> None:
+    """Each rule is read again under the person's lock, with the write: what an admin changed meanwhile holds."""
+    from tests.fixtures.chat_declines import decline
+
+    people = PeopleRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
+    if case == "disabled":
+        await people.update(pat.id, {"disabled": True}, actor="admin")
+    elif case == "email-changed":
+        await people.update(pat.id, {"email": "pat.new@example.com"}, actor="admin")
+    elif case == "email-not-ascii":
+        # the Kelvin sign: case folding makes it k, so only the ASCII rule tells the two addresses apart
+        await people.update(pat.id, {"email": "\u212aate@example.com"}, actor="admin")
+    elif case == "another-teams-identity":
+        await people.add_identity(pat.id, "teams", OTHER_OID, actor="admin")
+    else:
+        await decline(db_with_migrations, pat.id, OID)
+    email = "kate@example.com" if case == "email-not-ascii" else "pat@example.com"
+    given = await people.add_identity_by_email(pat.id, "teams", OID, email=email, actor="system", via="teams-install")
+    assert given is None, f"{case}: the identity was given by email"
+    held = [(i.kind, i.value) for i in (await people.get(pat.id)).identities if i.value == OID]
+    assert held == [], f"{case}: the person holds it"
+
+
+async def test_an_identity_found_by_email_is_given_audited_with_how(db_with_migrations: DatabasePool) -> None:
+    people = PeopleRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
+    given = await people.add_identity_by_email(
+        pat.id, "teams", OID, email="Pat@Example.com", actor="system", via="teams-install"
+    )
+    assert given is not None and [(i.kind, i.value) for i in given.identities] == [("teams", OID)]
+    assert (await _audits(db_with_migrations))[-1] == (
+        "person.identity.added",
+        "system",
+        {"person_id": pat.id, "kind": "teams", "value": OID, "via": "teams-install"},
+    )
+    again = await people.add_identity_by_email(
+        pat.id, "teams", OID.upper(), email="pat@example.com", actor="system", via="teams-install"
+    )
+    assert again is not None, "already theirs: it is theirs"
+    assert len(await _audits(db_with_migrations)) == 2, "and nothing is written again"
+    quinn = await people.create({"name": "Quinn", "email": "quinn@example.com"}, actor="admin")
+    with pytest.raises(PersonConflict):
+        await people.add_identity_by_email(
+            quinn.id, "teams", OID, email="quinn@example.com", actor="system", via="teams-install"
+        )
+
+
+async def test_another_person_s_identity_refuses_only_its_own_write(db_with_migrations: DatabasePool) -> None:
+    """On the caller's transaction, an identity another person holds aborts only its own insert: the caller goes on."""
+    people = PeopleRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
+    await people.create({"name": "Quinn"}, identities=[("teams", OID)], actor="admin")
+    async with db_with_migrations.transaction() as conn:
+        written: list[Any] = []
+        got = await people_module.give_identity_by_email(
+            conn, pat.id, "teams", OID, email="pat@example.com", actor="system", via="teams-install", into=written
+        )
+        assert (got, written) == ("taken", [])
+        assert await conn.fetchval("SELECT 1") == 1, "the transaction goes on"
+
+
+async def test_an_identity_given_to_the_person_holding_it_is_theirs_and_writes_nothing(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Giving someone an identity they hold (an install linked it a moment before, say) is not another person's."""
+    people = PeopleRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat"}, identities=[("teams", OID)], actor="admin")
+    before = await _audits(db_with_migrations)
+    again = await people.add_identity(pat.id, "teams", OID.upper(), actor="admin")
+    assert again is not None and [(i.kind, i.value) for i in again.identities] == [("teams", OID)]
+    assert again.updated_at == pat.updated_at, "the person is unchanged"
+    assert await _audits(db_with_migrations) == before, "nothing is written or audited"

@@ -51,12 +51,14 @@ class _Connector:
         self.updated.append(args)
 
 
-def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: Any = ROW) -> Any:
+def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: Any = ROW, chats: Any = ()) -> Any:
     async def get(ref: str) -> dict[str, Any] | None:
         return dict(row) if row is not None and ref == row["id"] else None
 
-    async def fetch(query: str) -> list[dict[str, Any]]:
+    async def fetch(query: str, *args: Any) -> list[dict[str, Any]]:
         assert "FROM chat_conversations" in query
+        if args:  # check: the stored personal chats of the account named
+            return [dict(chat) for chat in chats]
         return [dict(ROW, state="active", name=None, platform_user_id="29:1Pat", updated_at=None)]
 
     async def installation_id(user: str) -> str | None:
@@ -73,7 +75,11 @@ def _opened(connector: _Connector, *, installation: str | None = "inst-1", row: 
     async def aclose() -> None:
         closed.append(True)
 
+    async def integration_get() -> dict[str, Any]:
+        return {"teams_app_id": "0f0e0d0c-0000-1111-2222-333344445555"}
+
     return SimpleNamespace(
+        integration=SimpleNamespace(get=integration_get),
         teams=SimpleNamespace(
             channel=teams("channel").TeamsChannel(connector),
             graph=SimpleNamespace(installation_id=installation_id),
@@ -119,6 +125,36 @@ async def test_status_signin_and_check_print_what_they_found(capsys: pytest.Capt
     assert capsys.readouterr().out.strip() == "installed inst-1"
     await script["main"]("check", "pat@example.com", opened=_opened(_Connector(), installation=None))
     assert capsys.readouterr().out.strip() == "not installed"
+
+
+async def test_check_says_whether_each_stored_chat_is_a_personal_one_by_its_id(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The first real install confirms that a personal chat's id is in the form Microsoft documents."""
+    oid = "00000000-aaaa-bbbb-cccc-000000000001"
+    app = "0f0e0d0c-0000-1111-2222-333344445555"
+    chats = [
+        {"id": "chat-0123456789ab", "conversation_id": "a:1PersonalChat", "entra_object_id": oid, "person_id": "per-1"},
+        {
+            "id": "chat-0123456789cd",
+            "conversation_id": f"19:{oid}_{app}@unq.gbl.spaces",
+            "entra_object_id": oid,
+            "person_id": None,
+        },
+        {
+            "id": "chat-0123456789ef",
+            "conversation_id": f"19:{oid}_{oid[:-1]}2@unq.gbl.spaces",
+            "entra_object_id": None,
+            "person_id": None,
+        },
+    ]
+    await _script()["main"]("check", "pat@example.com", opened=_opened(_Connector(), chats=chats))
+    assert capsys.readouterr().out.splitlines() == [
+        "installed inst-1",
+        "chat chat-0123456789ab: personal, linked to per-1",
+        "chat chat-0123456789cd: personal, linked to no one",
+        "chat chat-0123456789ef: NOT a personal chat by its id, linked to no one",
+    ]
 
 
 async def test_the_script_installs_nothing() -> None:

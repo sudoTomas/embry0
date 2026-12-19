@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 
@@ -95,6 +95,86 @@ async def _audit(conn: Any, action: AuditAction, *, actor: str, details: dict[st
         "INSERT INTO audit_log (action, actor, details) VALUES ($1, $2, $3)", action, actor or "system", details
     )
     into.append((action, actor or "system", details))
+
+
+async def _declined(conn: Any, person_id: str, kind: str, value: str, *, actor: str, into: Written) -> None:
+    """A ``teams`` identity taken from a person is an admin's decision that its chat account is not theirs. Both
+    follow in the same transaction as the removal: the account's chat is unlinked from them
+    (:func:`~embry0.storage.repositories.chat_conversations.unlink_on`, so a wrong link is undone with it and never
+    outlives it) and the decision is kept (:func:`~embry0.storage.repositories.chat_conversations.decline_on`, so no
+    install can link the account back to them by email)."""
+    if kind != "teams":
+        return
+    from datetime import UTC, datetime
+
+    from embry0.storage.repositories.chat_conversations import decline_on, unlink_on
+
+    now = datetime.now(UTC)
+    await unlink_on(
+        conn,
+        channel="teams",
+        person_id=person_id,
+        entra_object_id=value,
+        now=now,
+        actor=actor,
+        reason="identity_removed",
+        into=into,
+    )
+    await decline_on(conn, channel="teams", entra_object_id=value, person_id=person_id, actor=actor, now=now, into=into)
+
+
+#: What :func:`give_identity_by_email` did: gave the identity, found it the person's already, refused it (the rules
+#: below), or found it another person's.
+ByEmail = Literal["added", "theirs", "refused", "taken"]
+
+
+async def give_identity_by_email(
+    conn: Any, person_id: str, kind: str, value: str, *, email: str, actor: str, via: str, into: Written
+) -> ByEmail:
+    """Give ``person_id`` the identity ``value`` because the account's member email, ``email``, is theirs: on the
+    caller's transaction, under the person's lock (``FOR UPDATE``, which every write to a person takes first), so
+    nothing an admin does to them can land between these checks and the write. Only while they are enabled, their
+    email is still ``email`` and ASCII on both sides (no case folding can make another address of it), they hold no
+    identity of ``kind`` and no admin took this account from them (``chat_account_declines``). Another person's
+    identity aborts only its own insert (a savepoint), so the caller's transaction goes on. Audited as
+    ``person.identity.added`` with ``via``."""
+    person = await conn.fetchrow("SELECT email, disabled FROM people WHERE id = $1 FOR UPDATE", person_id)
+    if person is None or person["disabled"]:
+        return "refused"
+    mine = str(person["email"] or "")
+    if not (mine and mine.isascii() and email.isascii() and mine.lower() == email.lower()):
+        return "refused"
+    held = [
+        str(r["value"]).lower()
+        for r in await conn.fetch(
+            "SELECT value FROM person_identities WHERE person_id = $1 AND kind = $2", person_id, kind
+        )
+    ]
+    if value.lower() in held:
+        return "theirs"
+    if held:
+        return "refused"
+    if kind == "teams":
+        from embry0.storage.repositories.chat_conversations import declined_on
+
+        if await declined_on(conn, "teams", person_id, value):
+            return "refused"
+    try:
+        async with conn.transaction():
+            await conn.execute(
+                "INSERT INTO person_identities (person_id, kind, value) VALUES ($1, $2, $3)", person_id, kind, value
+            )
+    except asyncpg.UniqueViolationError:
+        return "taken"
+    await conn.execute("UPDATE people SET updated_at = now() WHERE id = $1", person_id)
+    await _audit(
+        conn,
+        "person.identity.added",
+        actor=actor,
+        details={"person_id": person_id, "kind": kind, "value": value, "via": via},
+        into=into,
+    )
+    return "added"
 
 
 def append_audit_file(written: Written, audit_log_path: str | Path | None) -> None:
@@ -312,6 +392,7 @@ class PeopleRepository:
                 details={"person_id": person_id, "kind": key[0], "value": held[key]},
                 into=into,
             )
+            await _declined(conn, person_id, key[0], held[key], actor=actor, into=into)
         for key in [key for key in want if key not in held]:
             kind, value = key[0], want[key]
             await conn.execute(
@@ -351,8 +432,9 @@ class PeopleRepository:
         return True
 
     async def add_identity(self, person_id: str, kind: str, value: str, *, actor: str) -> Person | None:
-        """Give the person an identity, audited as ``person.identity.added``; None when there is no such person.
-        :class:`PersonConflict` when another person holds it."""
+        """Give the person an identity, audited as ``person.identity.added`` (its ``via`` null: its actor gave it);
+        None when there is no such person. One they hold already (in any case) is theirs: the person, unchanged, and
+        nothing written. :class:`PersonConflict` when another person holds it."""
         kind, value = check_identity(kind, value)
         written: Written = []
         try:
@@ -360,6 +442,14 @@ class PeopleRepository:
                 holder = await conn.fetchrow("SELECT user_id FROM people WHERE id = $1 FOR UPDATE", person_id)
                 if holder is None:
                     return None
+                theirs = await conn.fetchval(
+                    "SELECT 1 FROM person_identities WHERE person_id = $1 AND kind = $2 AND LOWER(value) = LOWER($3)",
+                    person_id,
+                    kind,
+                    value,
+                )
+                if theirs is not None:
+                    return await _one(conn, person_id)
                 await conn.execute(
                     "INSERT INTO person_identities (person_id, kind, value) VALUES ($1, $2, $3)", person_id, kind, value
                 )
@@ -368,13 +458,31 @@ class PeopleRepository:
                     conn,
                     "person.identity.added",
                     actor=actor,
-                    details={"person_id": person_id, "kind": kind, "value": value},
+                    details={"person_id": person_id, "kind": kind, "value": value, "via": None},
                     into=written,
                 )
                 person = await _one(conn, person_id)
         except asyncpg.UniqueViolationError as exc:
             raise _conflict(exc) from None
         append_audit_file(written, self._audit_log_path)
+        return person
+
+    async def add_identity_by_email(
+        self, person_id: str, kind: str, value: str, *, email: str, actor: str, via: str
+    ) -> Person | None:
+        """Give the person the identity ``value`` of an account because its member email, ``email``, is theirs
+        (:func:`give_identity_by_email`: checked under their lock, with the write), audited with ``via``. The person
+        when it is theirs now; None when the rules refuse it. :class:`PersonConflict` when another person holds it."""
+        kind, value = check_identity(kind, value)
+        written: Written = []
+        async with self._db.transaction() as conn:
+            given = await give_identity_by_email(
+                conn, person_id, kind, value, email=email, actor=actor, via=via, into=written
+            )
+            person = await _one(conn, person_id) if given in ("added", "theirs") else None
+        append_audit_file(written, self._audit_log_path)
+        if given == "taken":
+            raise PersonConflict(_CONFLICTS["uq_person_identities_kind_value"])
         return person
 
     async def remove_identity(self, person_id: str, kind: str, value: str, *, actor: str) -> Person | None:
@@ -387,6 +495,9 @@ class PeopleRepository:
         written: Written = []
         try:
             async with self._db.transaction() as conn:
+                # The person's row first, as every write to a person takes it: an install linking them locks it
+                # before their identity, and the two never wait on each other in opposite orders.
+                await conn.execute("SELECT 1 FROM people WHERE id = $1 FOR UPDATE", person_id)
                 removed = await conn.fetchval(
                     "DELETE FROM person_identities WHERE person_id = $1 AND kind = $2 AND LOWER(value) = LOWER($3) "
                     "RETURNING value",
@@ -404,6 +515,7 @@ class PeopleRepository:
                     details={"person_id": person_id, "kind": kind, "value": removed},
                     into=written,
                 )
+                await _declined(conn, person_id, kind, removed, actor=actor, into=written)
                 person = await _one(conn, person_id)
         except asyncpg.UniqueViolationError as exc:
             raise _conflict(exc) from None

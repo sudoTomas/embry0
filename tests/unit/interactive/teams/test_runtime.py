@@ -74,6 +74,8 @@ def _runtime(secret: str) -> tuple[Any, _Microsoft]:
         integration=_Integration(),
         credentials=_Credentials(secret),
         secrets=_Secrets(),
+        people=None,
+        conversations=None,
         http=http,
     )
     return runtime, microsoft
@@ -104,7 +106,7 @@ async def test_graph_installs_the_configured_catalog_app() -> None:
     assert post.method == "POST" and json.loads(post.content) == {
         "teamsApp@odata.bind": f"https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/{CATALOG}"
     }
-    assert runtime.channel.name == "teams" and not hasattr(runtime, "installer")
+    assert runtime.channel.name == "teams"
     await runtime.aclose()
     assert runtime.http.is_closed
 
@@ -172,6 +174,8 @@ async def test_many_requests_read_the_configuration_once() -> None:
         integration=Integration(),
         credentials=_Credentials(keys.client_secret()),
         secrets=_Secrets(),
+        people=None,
+        conversations=None,
         http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
     )
     for _ in range(100):
@@ -476,3 +480,142 @@ async def test_a_read_given_up_on_leaves_no_error_unretrieved(monkeypatch: pytes
     assert not [m for m in logged if "never retrieved" in m], (
         f"an abandoned read's error was left unretrieved: {logged}"
     )
+
+
+async def test_the_identity_mapper_looks_the_account_up_with_the_connector_and_links_its_person() -> None:
+    """Production builds the mapper with the Connector's member lookup and the people it is given: a press or install
+    naming an unknown account is looked up, and linked to the one person with its email."""
+    from types import SimpleNamespace
+
+    from embry0.interactive.channel import Address, PlatformIdentity
+
+    linked: list[tuple[str, str, str, str | None]] = []
+    person = SimpleNamespace(id="per-0123456789ab", disabled=False, identities=(), email="pat@example.com")
+
+    class People:
+        async def by_identity(self, kind: str, value: str) -> Any:
+            return None
+
+        async def by_email(self, email: str) -> Any:
+            return person if email == "pat@example.com" else None
+
+        async def add_identity_by_email(
+            self, person_id: str, kind: str, value: str, *, email: str, actor: str, via: str
+        ) -> Any:
+            linked.append((person_id, kind, value, via))
+            return person
+
+    class Microsoft(_Microsoft):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if "/members/" in str(request.url):
+                self.requests.append(request)
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "29:1Pat",
+                        "aadObjectId": "00000000-aaaa-bbbb-cccc-000000000001",
+                        "tenantId": botframework.TENANT,
+                        "email": "pat@example.com",
+                        "name": "Pat",
+                        "userRole": "user",
+                    },
+                )
+            return super().__call__(request)
+
+    import inspect
+
+    assert "people" in inspect.signature(teams("runtime").build_teams).parameters, (
+        "the Teams runtime is built with the people, for identity mapping (question cards step 3a)"
+    )
+    microsoft = Microsoft()
+    runtime = teams("runtime").build_teams(
+        integration=_Integration(),
+        credentials=_Credentials(keys.client_secret()),
+        secrets=_Secrets(),
+        people=People(),
+        conversations=None,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(microsoft)),
+    )
+    address = Address(
+        conversation_ref="",
+        channel="teams",
+        kind="personal",
+        conversation_id="a:1PersonalChat",
+        service_url="https://smba.trafficmanager.net/emea/",
+        tenant_id=botframework.TENANT,
+    )
+    actor = PlatformIdentity(kind="teams", value="00000000-aaaa-bbbb-cccc-000000000001", user_id="29:1Pat")
+    who = await runtime.identity.identify(actor, address)
+    assert (who.person_id, who.email, who.name) == ("per-0123456789ab", "pat@example.com", "Pat")
+    assert linked == [("per-0123456789ab", "teams", actor.value, "teams-install")]
+    lookup = [r for r in microsoft.requests if "/members/" in str(r.url)]
+    assert len(lookup) == 1 and str(lookup[0].url).endswith("/v3/conversations/a:1PersonalChat/members/29:1Pat")
+    assert runtime.installer is not None
+    await runtime.aclose()
+
+
+@pytest.mark.requires_postgres
+async def test_the_identity_mapper_checks_the_app_s_own_chats_and_the_declines_as_built(
+    db_with_migrations: Any,
+) -> None:
+    """Built over the real repositories, the mapper reads the configured app id (a chat named by the account's and
+    the app's ids is the account's personal chat), and links by email through the people repository, which reads
+    the admins' decisions as it writes (an account taken from a person is not linked to them by email again)."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.channel import Address, PlatformIdentity
+    from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
+    from embry0.storage.repositories.people import PeopleRepository
+    from tests.fixtures.chat_declines import decline
+
+    taken, own = "00000000-aaaa-bbbb-cccc-000000000002", "00000000-aaaa-bbbb-cccc-000000000001"
+
+    class Microsoft(_Microsoft):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "/members/" in url:
+                user = url.rsplit("/", 1)[-1]
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": user,
+                        "aadObjectId": taken if user == "29:1Taken" else own,
+                        "tenantId": botframework.TENANT,
+                        "email": "pat@example.com",
+                        "name": "Pat",
+                        "userRole": "user",
+                    },
+                )
+            return super().__call__(request)
+
+    people, conversations = PeopleRepository(db_with_migrations), ChatConversationsRepository(db_with_migrations)
+    pat = await people.create({"name": "Pat", "email": "pat@example.com"}, actor="admin")
+    await decline(db_with_migrations, pat.id, taken, now=datetime.now(UTC))
+    runtime = teams("runtime").build_teams(
+        integration=_Integration(),
+        credentials=_Credentials(keys.client_secret()),
+        secrets=_Secrets(),
+        people=people,
+        conversations=conversations,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(Microsoft())),
+    )
+
+    def address(conversation_id: str) -> Address:
+        return Address(
+            conversation_ref="",
+            channel="teams",
+            kind="personal",
+            conversation_id=conversation_id,
+            service_url="https://smba.trafficmanager.net/emea/",
+            tenant_id=botframework.TENANT,
+        )
+
+    declined = await runtime.identity.identify(
+        PlatformIdentity(kind="teams", value=taken, user_id="29:1Taken"), address("a:1Taken")
+    )
+    assert declined.person_id is None, "an account an admin took from Pat was linked to them by email again"
+    by_ids = f"19:{own}_{botframework.APP_ID}@unq.gbl.spaces"
+    who = await runtime.identity.identify(PlatformIdentity(kind="teams", value=own, user_id="29:1Own"), address(by_ids))
+    assert (who.person_id, who.personal) == (pat.id, True), "the account's chat with the configured app is personal"
+    assert [(i.kind, i.value) for i in (await people.get(pat.id)).identities] == [("teams", own)]
+    await runtime.aclose()

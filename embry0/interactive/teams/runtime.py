@@ -23,10 +23,12 @@ from typing import Any
 import httpx
 import structlog
 
+from embry0.interactive.channel import Address, PlatformIdentity
+from embry0.interactive.identity import IdentityMapper
 from embry0.interactive.teams.channel import TeamsChannel
 from embry0.interactive.teams.connector import ConnectorClient, TokenProvider
 from embry0.interactive.teams.credential import BotCredential, resolve_bot_credential
-from embry0.interactive.teams.installer import GraphInstaller
+from embry0.interactive.teams.installer import GraphInstaller, PersonInstaller
 from embry0.interactive.teams.verifier import BotFrameworkVerifier, http_fetch
 
 logger = structlog.get_logger(__name__)
@@ -153,16 +155,26 @@ class TeamsRuntime:
     connector: ConnectorClient
     channel: TeamsChannel
     graph: GraphInstaller
+    #: Who a Teams account is (identity mapping, spec section 9).
+    identity: IdentityMapper
+    #: Sees that a person can be messaged: links an installed account, else installs the app for them.
+    installer: PersonInstaller
 
     async def aclose(self) -> None:
         await self.http.aclose()
 
 
 def build_teams(
-    *, integration: Any, credentials: Any, secrets: Any, http: httpx.AsyncClient | None = None
+    *,
+    integration: Any,
+    credentials: Any,
+    secrets: Any,
+    people: Any,
+    conversations: Any,
+    http: httpx.AsyncClient | None = None,
 ) -> TeamsRuntime:
     """The Teams pieces over ``http`` (a new client when None), reading the integration configuration, the
-    credential registry and its secrets provider."""
+    credential registry and its secrets provider, the people and the chat conversations."""
     http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS, follow_redirects=False)
 
     settings = CachedSettings(integration)
@@ -184,13 +196,25 @@ def build_teams(
 
     tokens = TokenProvider(http, credential)
     connector = ConnectorClient(http, tokens)
+
+    async def member(address: Address, actor: PlatformIdentity) -> Mapping[str, Any]:
+        return await connector.member(address.service_url, address.conversation_id, actor.user_id)
+
+    graph = GraphInstaller(http, tokens, catalog_app_id=catalog_app_id)
     return TeamsRuntime(
         http=http,
         verifier=BotFrameworkVerifier(fetch=http_fetch(http), app_id=app_id, tenant_id=tenant_id),
         tokens=tokens,
         connector=connector,
         channel=TeamsChannel(connector),
-        graph=GraphInstaller(http, tokens, catalog_app_id=catalog_app_id),
+        graph=graph,
+        identity=IdentityMapper(
+            people=people,
+            lookup=member,
+            tenant=tenant_id,
+            app_id=app_id,
+        ),
+        installer=PersonInstaller(graph, conversations, people),
     )
 
 
@@ -216,6 +240,7 @@ async def open_from_environment() -> OpenedTeams:
     from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
     from embry0.storage.repositories.credentials import CredentialsRepository
     from embry0.storage.repositories.integration_config import IntegrationConfigRepository
+    from embry0.storage.repositories.people import PeopleRepository
 
     config = Embry0Config()
     db = DatabasePool(config.database_url, min_size=1, max_size=2)
@@ -225,5 +250,11 @@ async def open_from_environment() -> OpenedTeams:
     secrets = FernetSecretsProvider(
         secret_key=config.environment_secret_key, old_secret_keys=config.environment_secret_keys_old_list
     )
-    teams = build_teams(integration=integration, credentials=CredentialsRepository(db), secrets=secrets)
+    teams = build_teams(
+        integration=integration,
+        credentials=CredentialsRepository(db),
+        secrets=secrets,
+        people=PeopleRepository(db),
+        conversations=conversations,
+    )
     return OpenedTeams(teams=teams, db=db, conversations=conversations, integration=integration)

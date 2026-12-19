@@ -114,10 +114,86 @@ async def people_suggestions(request: Request) -> dict[str, Any]:
     from embry0.services.owner_people import directory_of, unheld_owners
 
     if deployment_hidden(request):
-        return {"users": [], "owners": []}
+        return {"users": [], "owners": [], "teams": {"unlinked": [], "unreachable": [], "install_link": None}}
     found = await _repo(request).suggestions()
     directory = await directory_of(request.app.state, (row["repo"] for row in found["owners"]))
-    return {"users": found["users"], "owners": unheld_owners(found["owners"], directory)}
+    return {
+        "users": found["users"],
+        "owners": unheld_owners(found["owners"], directory),
+        "teams": await _teams_suggestions(request),
+    }
+
+
+async def _teams_suggestions(request: Request) -> dict[str, Any]:
+    """The Teams accounts linked to no person (spec 2026-12-10, section 9), for an admin to link by giving a person
+    the account's email or its ``teams`` identity; and the people not reachable in Teams (section 7.4): an install
+    was asked for and refused, or asked for an hour ago or more and its event never came. Each with ``problem``, the
+    reason when one is known, and the app's own install link."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.teams.installer import UNREACHABLE_AFTER, install_link
+
+    conversations = request.app.state.chat_conversations_repo
+    unlinked = await conversations.unlinked(channel="teams")
+    unreachable = await conversations.unreachable(channel="teams", now=datetime.now(UTC), after=UNREACHABLE_AFTER)
+    catalog = str((await request.app.state.integration_repo.get()).get("teams_catalog_app_id") or "")
+    return {
+        "unlinked": [
+            {
+                "conversation_ref": row["id"],
+                "entra_object_id": row["entra_object_id"],
+                "email": row["account_email"],
+                "name": row["account_name"],
+                "role": row["account_role"],
+                # False when the account installed the app in a chat that is not its personal chat with the bot by
+                # its id: no object id is kept for it, so nothing links it; it is listed for an admin to see.
+                "personal_chat": row["entra_object_id"] is not None,
+                "installed_at": row["installed_at"],
+            }
+            for row in unlinked
+        ],
+        "unreachable": [
+            {
+                "person_id": row["person_id"],
+                "name": row["name"],
+                "email": row["email"],
+                "asked_at": row["install_attempted_at"],
+                "problem": row["install_problem"],
+            }
+            for row in unreachable
+        ],
+        "install_link": install_link(catalog),
+    }
+
+
+async def _attach_teams(request: Request, person: Person) -> Person:
+    """Link the unlinked Teams account that a person's ``teams`` identity, or while they have none their email,
+    names to them, so an admin's link takes effect at once rather than at their next card. By email, an account an
+    admin took from them is never theirs again. The person as they now are: linking gives them the account's
+    ``teams`` identity, so the version a client is answered with is read again."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.identity import VIA_ADMIN
+    from embry0.interactive.teams.installer import account_of, link_account
+
+    conversations = request.app.state.chat_conversations_repo
+    if person.disabled:
+        return person
+    object_ids, email = account_of(person)
+    found = await conversations.unlinked_matching(
+        channel="teams", entra_object_ids=object_ids, email=email, person_id=person.id
+    )
+    if found is None or not await link_account(
+        conversations,
+        _repo(request),
+        person,
+        found,
+        now=datetime.now(UTC),
+        actor=request_actor(request),
+        via=VIA_ADMIN,
+    ):
+        return person
+    return await _repo(request).get(person.id) or person
 
 
 @router.get("/people/{person_id}", dependencies=[require_operator])
@@ -144,6 +220,7 @@ async def add_person(request: Request, response: Response, payload: Any = Body(.
         raise _unprocessable([((exc.field,), exc.problem)]) from None
     except PersonConflict as exc:
         raise _conflict(exc) from None
+    person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
 
@@ -179,6 +256,7 @@ async def change_person(
         ) from None
     if person is None:
         raise _not_found()
+    person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
 
@@ -202,6 +280,7 @@ async def add_identity(person_id: str, request: Request, payload: Any = Body(...
         raise _conflict(exc) from None
     if person is None:
         raise _not_found()
+    person = await _attach_teams(request, person)
     return person_view(person)
 
 

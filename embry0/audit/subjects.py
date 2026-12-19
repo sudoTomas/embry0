@@ -200,6 +200,11 @@ AUDIT_ACTION_SUBJECTS: Final[dict[AuditAction, Subject]] = {
     "person.deleted": DEPLOYMENT,
     "person.identity.added": DEPLOYMENT,
     "person.identity.removed": DEPLOYMENT,
+    # A person's chat with the bot is the deployment's, as the person is.
+    "chat_conversation.linked": DEPLOYMENT,
+    "chat_conversation.unlinked": DEPLOYMENT,
+    "chat_conversation.dropped": DEPLOYMENT,
+    "chat_account.declined": DEPLOYMENT,
     "user.github_login_retired": DEPLOYMENT,
 }
 

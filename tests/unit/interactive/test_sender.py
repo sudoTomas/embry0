@@ -23,6 +23,7 @@ import inspect
 import typing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -232,6 +233,7 @@ def _rig(
     channel: Any = None,
     jitter: float = 0.0,
     send_timeout: timedelta | None = None,
+    installers: dict[str, Any] | None = None,
     **settings: Any,
 ) -> _Rig:
     cards = _Cards({r["id"]: r for r in rows})
@@ -246,7 +248,13 @@ def _rig(
     async def pause(seconds: float) -> None:
         pauses.append(seconds)
 
-    extra = {"send_timeout": send_timeout} if send_timeout is not None else {}
+    extra: dict[str, Any] = {"send_timeout": send_timeout} if send_timeout is not None else {}
+    if installers is not None:
+        from dataclasses import fields as _fields
+
+        taken = {f.name for f in _fields(core("sender").CardSender)}
+        assert "installers" in taken, "CardSender takes the channels' installers (question cards step 3a)"
+        extra["installers"] = installers
     if channel is not None and hasattr(channel, "cards"):
         channel.cards = cards
     sender = core("sender").CardSender(
@@ -681,3 +689,92 @@ def test_the_interface_holds_what_steps_two_and_three_need() -> None:
     assert [type(r).__name__ for r in replies] == ["ViewReply", "Refusal"]
     assert set(typing.get_args(actions.PressReply)) == {actions.ViewReply, actions.Refusal}
     assert {"handle", "view_for"} <= set(dir(actions.CardActions))
+
+
+# ---- installing the app for a card's person (step 3a) ----
+
+
+class _Broken(Exception):
+    """A failure of no particular kind: whatever an installer raises."""
+
+
+@dataclass
+class _Installer:
+    """A channel's installer: who it was asked about, and what it does then (``makes``: the conversation it leaves)."""
+
+    conversations: _Conversations | None = None
+    makes: dict[str, Any] | None = None
+    fails: bool = False
+    asked: list[str] = field(default_factory=list)
+
+    async def ensure(self, person_id: str) -> Any:
+        self.asked.append(person_id)
+        if self.fails:
+            raise _Broken("the installer broke")
+        if self.makes is not None and self.conversations is not None:
+            self.conversations.rows[self.makes["id"]] = dict(self.makes)
+        return SimpleNamespace(status="active" if self.makes else "requested", reason="")
+
+
+async def test_a_card_s_person_with_no_conversation_is_installed_for_and_the_card_goes_once_they_are_reachable() -> (
+    None
+):
+    channel = _Channel()
+    installer = _Installer(makes=_personal())
+    rig = _rig(_row(), conversations=[], channel=channel, enabled=True, installers={"teams": installer})
+    installer.conversations = rig.conversations
+    assert await rig.sender.tick() == {"sent": 1}, "an account the installer linked takes the card at once"
+    assert installer.asked == ["per-ada"]
+
+
+@pytest.mark.parametrize("state", ["none", "installing"])
+async def test_while_the_install_is_awaited_the_card_waits_and_the_installer_is_asked_each_time(state: str) -> None:
+    installer = _Installer()
+    conversations = [] if state == "none" else [_personal(state="installing")]
+    rig = _rig(_row(), conversations=conversations, channel=_Channel(), enabled=True, installers={"teams": installer})
+    assert await rig.sender.tick() == {"waiting": 1}
+    assert installer.asked == ["per-ada"], "the installer decides whether to ask the platform again"
+
+
+async def test_an_installer_that_fails_leaves_the_card_waiting() -> None:
+    installer = _Installer(fails=True)
+    rig = _rig(_row(), conversations=[], channel=_Channel(), enabled=True, installers={"teams": installer})
+    assert await rig.sender.tick() == {"waiting": 1}
+    row = rig.cards.rows["qcard-000000000001"]
+    assert (row["state"], row["last_error"]) == ("queued", "the person has no teams conversation with the bot yet")
+
+
+async def test_a_dry_run_installs_nothing() -> None:
+    installer = _Installer()
+    rig = _rig(
+        _row(), conversations=[], channel=_Channel(), enabled=True, dry_run=True, installers={"teams": installer}
+    )
+    assert await rig.sender.tick() == {"dry_run": 1}
+    assert installer.asked == [], "a dry run sends nothing, and installs nothing either"
+
+
+async def test_nothing_is_installed_for_a_channel_not_set_up_here() -> None:
+    installer = _Installer()
+    rig = _rig(_row(), conversations=[], channel=None, enabled=True, installers={"teams": installer})
+    assert await rig.sender.tick() == {"waiting": 1}
+    assert installer.asked == [], "a card that could not be sent installs nothing"
+
+
+@pytest.mark.parametrize(
+    ("row_kw", "conversations"),
+    [
+        ({}, [_personal()]),
+        ({}, [_personal(state="uninstalled_by_user")]),
+        ({"recipient_person_id": None, "conversation_ref": "chat-00000000000g"}, [_group()]),
+    ],
+    ids=["active", "app-removed", "a-chat-s-card"],
+)
+async def test_the_installer_is_asked_only_for_a_person_not_yet_reachable(
+    row_kw: dict[str, Any], conversations: list
+) -> None:
+    installer = _Installer()
+    rig = _rig(
+        _row(**row_kw), conversations=conversations, channel=_Channel(), enabled=True, installers={"teams": installer}
+    )
+    await rig.sender.tick()
+    assert installer.asked == []
