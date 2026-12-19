@@ -28,7 +28,7 @@ from embry0.workflows.verification_runs.backend import (
     Running,
     TimedOut,
 )
-from embry0.workflows.verification_runs.engine import VerificationRunEngine, new_request
+from embry0.workflows.verification_runs.engine import Ending, VerificationRunEngine, new_request
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
 
 pytestmark = [pytest.mark.requires_postgres]
@@ -578,6 +578,59 @@ async def test_a_backend_that_never_answers_a_poll_is_down_not_queued(db_with_mi
     engine, _clock, _counted = _engine(db_with_migrations, backend)
     verdict = await engine.run(_request(queue_timeout_minutes=5), round=0, attempt=1)
     assert (verdict.status, verdict.reason) == ("error", "backend_down"), verdict
+
+
+#: A kept request this release refuses, as one an earlier release wrote before a section field changed.
+_UNREADABLE = {"repo": "acme/backend", "forge": "github", "settings": {"command": "x", "timeout_minutes": 9999}}
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        Ending("superseded", None, "superseded by run vr_newer"),
+        Ending("cancelled", None, "its job was cancelled"),
+        Ending("error", "backend_down", "the backend could not be asked to stop it"),
+    ],
+    ids=lambda e: e.status,
+)
+async def test_a_stopping_run_whose_request_cannot_be_read_ends_past_its_deadline(
+    db_with_migrations: DatabasePool, ending: Ending
+) -> None:
+    """A run asked to stop, then a restart into a release whose section refuses the run's kept one: its stop needs the
+    request to go on, so it never can. Past the run's deadline the reconcile ends it as its stop would have recorded
+    it, so it no longer reads as stopping for good."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, counted = _engine(db_with_migrations, backend)
+    request = _request()
+    await _left_stopping(engine, backend, request, ending, deadline=timedelta(hours=1))
+    await engine.repo.note(request.run_id, {"request": _UNREADABLE})
+    clock.at = START + timedelta(hours=1, seconds=1)
+    taken = await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    assert (taken, row.get("status"), row.get("reason")) == (1, ending.status, ending.reason), (
+        f"the reconcile took {taken}; the run is {row.get('status')} ({row.get('reason')}) past its deadline"
+    )
+    assert len(counted.ended) == 1, counted.ended
+
+
+async def test_a_stopping_run_whose_request_cannot_be_read_is_left_alone_before_its_deadline(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Five minutes before its deadline the run is left stopping: a release that can read its request may still go on
+    with its stop, and its time at its backend is not up."""
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, _counted = _engine(db_with_migrations, backend)
+    request = _request()
+    await _left_stopping(engine, backend, request, Ending("superseded"), deadline=timedelta(hours=1))
+    await engine.repo.note(request.run_id, {"request": _UNREADABLE})
+    clock.at = START + timedelta(minutes=55)
+    taken = await engine.reconcile()
+    await engine.settle()
+    row = await engine.repo.get(request.run_id) or {}
+    assert (taken, row.get("status")) == (0, "stopping"), f"a run five minutes before its deadline: {row.get('status')}"
 
 
 async def test_the_reconcile_never_stops_a_run_twice_and_bounds_its_stops(db_with_migrations: DatabasePool) -> None:

@@ -21,7 +21,9 @@ graph's ``verification_run`` node asks for one run of a job's head:
   whatever ``cancel`` answers (section 17), and records the end only then.
   A stopping row is no longer the branch's active run, so a newer run starts
   without waiting; it has not ended, so the reconcile resumes its stop after
-  a restart, and the overdue gauge counts it.
+  a restart, and the overdue gauge counts it. A stopping row whose kept
+  request this release cannot read is ended past its deadline with the end
+  its stop kept, since its stop needs the request.
 - **Waiting** polls with backoff from ``poll_seconds_min`` to
   ``poll_seconds_max``. A run not started after ``queue_timeout_minutes`` is
   stopped and recorded ``error`` (``queue_timeout``); one past its deadline
@@ -925,8 +927,9 @@ class VerificationRunEngine:
     async def reconcile(self) -> int:
         """Stop the runs nobody waits on any more: the active runs of jobs that ended (recorded ``cancelled``), and the
         runs asked to stop whose stop a restart ended. The stops go on in the background, at most
-        ``reconcile_concurrency`` at once, and a run this process is stopping already is left to that stop. The
-        count of runs taken up."""
+        ``reconcile_concurrency`` at once, and a run this process is stopping already is left to that stop. A run
+        asked to stop whose kept request this release cannot read is ended past its deadline
+        (:meth:`_end_unreadable_stop`). The count of runs taken up."""
         taken = 0
         for row in await self.repo.active_of_ended_jobs(ENDED_JOB_STATUSES):
             await self._ask_to_stop(row, Ending("cancelled", None, "its job ended"), bounded=True)
@@ -941,6 +944,8 @@ class VerificationRunEngine:
             kept = request_of(row)
             if kept is not None:
                 self._spawn_stop(kept, row, bounded=True)
+                taken += 1
+            elif await self._end_unreadable_stop(row):
                 taken += 1
         if taken:
             logger.info("verification_runs_reconciled", runs=taken)
@@ -960,6 +965,34 @@ class VerificationRunEngine:
             return
         if reposted:
             logger.info("verification_status_posts_retried", runs=reposted)
+
+    async def _end_unreadable_stop(self, row: Mapping[str, Any]) -> bool:
+        """End a run asked to stop whose kept request this release cannot read (a row an earlier release wrote, whose
+        section this one refuses), once its deadline has passed: its stop needs the request to go on, so nothing else
+        would ever end it. It ends as its stop would have recorded it (``report.stopping``). Before its deadline it is
+        left alone, since a release that can read it may still go on with its stop; past it the run's time at its
+        backend is up too. The write is conditional, so an end another writer recorded first stands, and nothing is
+        posted: no status context can be read either. Whether it was ended."""
+        deadline = row.get("deadline_at")
+        now = self.now()
+        if deadline is None or deadline > now:
+            return False
+        ending = Ending.of(row)
+        ended = await self.repo.finish(
+            str(row["id"]),
+            status=ending.status,
+            reason=ending.reason if ending.status == "error" else None,
+            finished_at=now,
+            report={
+                "stopped": {"unread": True},
+                "detail": ending.detail or "its request could not be read, so its stop could not go on",
+            },
+            from_statuses=(STOPPING,),
+        )
+        if ended:
+            self._count(str(row["backend"]), ending.status, ending.reason, row)
+            logger.warning("verification_run_unreadable_stop_ended", run_id=str(row["id"]), status=ending.status)
+        return ended
 
     async def _post_owed(self) -> int:
         """Post again the ends a failed try left owed (section 11): each status context's newest run of a head that
