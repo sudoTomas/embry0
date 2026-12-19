@@ -763,6 +763,7 @@ class HealingCaseService:
         signature: str,
         at: datetime | None = None,
         event_key: str | None = None,
+        by: str | None = None,
     ) -> CaseResult:
         """The case's line now has another signature id: follow it.
 
@@ -776,7 +777,9 @@ class HealingCaseService:
         stage does not move; the history row keeps the id and the template it
         had (``from_signature_id``, ``from_signature``), which confirm-healed
         reads the case's earlier lines by. A closed case is frozen and keeps
-        its id.
+        its id. ``by`` (``line_today``, #835) says the line was found from the
+        case's raw samples rather than its stored template; confirm-healed
+        never reads a case moved that way as settled.
         """
         if len(signature) > MAX_SIGNATURE:
             raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
@@ -791,7 +794,11 @@ class HealingCaseService:
                 CaseEvent.SIGNATURE_REKEYED,
                 {"signature_id": signature_id, "signature": signature},
                 at,
-                detail={"from_signature_id": case.row["signature_id"], "from_signature": case.row["signature"]},
+                detail={
+                    "from_signature_id": case.row["signature_id"],
+                    "from_signature": case.row["signature"],
+                    **({"by": by} if by else {}),
+                },
                 delivery=delivery,
             )
 

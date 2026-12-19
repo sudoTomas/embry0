@@ -34,7 +34,7 @@ case stays ``verified`` for a person to decide.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -324,6 +324,23 @@ def _settled(case: dict[str, Any], masks: SignatureMasks) -> bool:
     return EarlierTemplate.read(str(stored), masks) is None
 
 
+def _unsettled_by(case: dict[str, Any], masks: SignatureMasks, today: LineToday | None, has_row: bool) -> list[str]:
+    """Why a case's signature id may no longer be its line's, so that its silence says nothing (#835): today's rules
+    change its stored template (``rules``), its raw line reads otherwise today (``line_today``), the watcher moved it
+    to the line its raw samples give (``moved_on_line_today``: for a mask removed or narrowed, one record's line), or
+    none of its ids was ever recorded (``no_row``). Empty when it is settled."""
+    return [
+        reason
+        for reason, applies in (
+            ("rules", not _settled(case, masks)),
+            ("line_today", today is not None and today.moved),
+            ("moved_on_line_today", bool(case.get("moved_on_line_today"))),
+            ("no_row", not has_row),
+        )
+        if applies
+    ]
+
+
 @dataclass(frozen=True)
 class _StackLines:
     """One repository's share of a sweep, read once for all its cases: the stack's own masks, the raw samples of
@@ -333,6 +350,8 @@ class _StackLines:
     masks: SignatureMasks
     lines: list[Any]
     samples: dict[str, list[str]]
+    #: Each case's :meth:`line_today`, by its id: read once a sweep.
+    read: dict[str, tuple[LineToday | None, bool]] = field(default_factory=dict, compare=False, repr=False)
 
     def line_today(self, case: dict[str, Any]) -> tuple[LineToday | None, bool]:
         """The case's line under today's rules, read from its raw samples, and whether any of its ids has a row.
@@ -341,9 +360,12 @@ class _StackLines:
         stored template alone, as before. No row at all means its line was
         never recorded, so its silence says nothing.
         """
-        kept = [self.samples[each] for each in _ids_of(case) if each in self.samples]
-        today = line_today(str(case.get("signature") or ""), [line for each in kept for line in each], self.masks)
-        return today, bool(kept)
+        key = str(case.get("id"))
+        if key not in self.read:
+            kept = [self.samples[each] for each in _ids_of(case) if each in self.samples]
+            today = line_today(str(case.get("signature") or ""), [line for each in kept for line in each], self.masks)
+            self.read[key] = (today, bool(kept))
+        return self.read[key]
 
     def held(self, templates: Sequence[str], since: datetime, *, known: set[str]) -> list[Any]:
         """The lines logged at or after ``since`` that one of ``templates`` fits under today's rules, other than
@@ -527,7 +549,7 @@ class ConfirmHealedSweep:
                 logger.warning("confirm_healed_lines_unreadable", repo=repo or None, exc_info=True)
                 stacks[repo] = None
                 continue
-            stacks[repo] = _StackLines(masks, list(lines), samples)
+            stacks[repo] = _StackLines(masks, list(lines), samples, partial.read)
         return stacks
 
     async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
@@ -654,15 +676,7 @@ class ConfirmHealedSweep:
         last_seen = max((each.last_seen_at for each in everything), default=None)
         prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
         prior_rate = prior.per_hour
-        unsettled_by = [
-            reason
-            for reason, applies in (
-                ("rules", not _settled(case, stack.masks if stack is not None else ())),
-                ("line_today", today is not None and today.moved),
-                ("no_row", not has_row),
-            )
-            if applies
-        ]
+        unsettled_by = _unsettled_by(case, stack.masks if stack is not None else (), today, has_row)
         settled = not unsettled_by
         plan = plan_verification(
             deployed_at=deployed_at,
@@ -695,8 +709,7 @@ class ConfirmHealedSweep:
         event_key = f"confirm:{case_id}:{deployed_at.isoformat()}:{judgement.verdict.value}"
         evidence = dict(judgement.evidence)
         if unsettled_by:
-            # Why its id may no longer be its line's (#835): today's rules change its stored template (rules), its raw
-            # line reads otherwise today (line_today), or none of its ids was ever recorded (no_row).
+            # Why its id may no longer be its line's (#835, _unsettled_by).
             evidence["unsettled_by"] = unsettled_by
         # How the rate was reached (#838): the episodes it counted, the bound that set it, and the rate from lines
         # alone for reference.

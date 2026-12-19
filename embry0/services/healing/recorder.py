@@ -218,17 +218,25 @@ class CaseRecorder:
         )
         return str(result["id"]) if result is not None else None
 
-    async def signature_rekeyed(self, case_id: str, *, signature_id: str, signature: str) -> bool:
+    async def signature_rekeyed(
+        self, case_id: str, *, signature_id: str, signature: str, by: str | None = None
+    ) -> bool:
         """The case's line has another signature id under today's rules: the case follows it.
 
         Keyed on the new id, so a tick that sees the line again writes nothing.
         True only when the case was moved: False for a write that failed, a
-        redelivery, or a case already on that id.
+        redelivery, or a case already on that id. ``by`` names how the line
+        was found when it was not by the stored template (``line_today``,
+        #835), and is kept on the move.
         """
 
         async def write() -> CaseResult:
             return await self._cases.rekey_signature(
-                case_id, signature_id=signature_id, signature=signature, event_key=f"signature-rekeyed:{signature_id}"
+                case_id,
+                signature_id=signature_id,
+                signature=signature,
+                event_key=f"signature-rekeyed:{signature_id}",
+                by=by,
             )
 
         result = await self._guard("signature_rekeyed", write, case_id=case_id, signature_id=signature_id)

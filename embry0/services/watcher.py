@@ -62,6 +62,7 @@ from embry0.services.log_levels import is_noise_line
 from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, services_logged, stream_selector
 from embry0.services.log_signatures import (
     EarlierTemplate,
+    LineToday,
     LogCluster,
     LogEntry,
     SignatureMasks,
@@ -648,8 +649,14 @@ class WatcherService:
         # did not. A cut window's older lines are never fetched, so only the time after the cut is recorded.
         self._fetch_cut_at: datetime | None = None
         # #835: the raw samples of each signature id an open case is on, by id. A row's samples are written once,
-        # with its first lines, and never change, so each is read once. An id with no row yet is read again.
+        # with its first lines, and never change, so each is read once. An id with no row yet is read again. Only
+        # open cases' ids are kept: one whose case closed or moved is dropped the next tick.
         self._samples: dict[str, list[str]] = {}
+        # #835: each open case's line today, by its id (which its stored template is the line of), with how many
+        # samples it was read from, all read under the rules in _read_under: read again only when the samples or the
+        # rules change, so a tick costs a lookup per open case.
+        self._read_today: dict[str, tuple[int, LineToday | None]] = {}
+        self._read_under: Any = None
         # #835: this tick's open cases that today's rules no longer key on their line, by each template their raw
         # line has today: what a proposal's line is matched to when no case is on its id.
         self._lines_today: dict[str, dict[str, Any]] = {}
@@ -1138,18 +1145,39 @@ class WatcherService:
         each of those templates for this tick's dedupe (:attr:`_lines_today`).
         A case none of whose rows keeps a sample is left to the stored
         template's own check (:func:`_earlier_templates`).
+
+        The move is recorded as one on the line today (``by``): for a mask
+        removed or narrowed, or one that no longer compiles, the samples'
+        line carries their record's raw id, so the case now follows one
+        record of its error. Confirm-healed never reads such a case as
+        settled.
+
+        Each case's samples and line today are read once and kept while it is
+        open, so a tick's cost is a lookup per open case.
         """
         watched = [case for case in cases if case.get("origin") == "watcher" and case.get("signature")]
         if self._signatures is None or not watched:
+            self._samples, self._read_today = {}, {}
             return set()
         wanted = [str(case["signature_id"]) for case in watched if case.get("signature_id")]
+        self._samples = {each: self._samples[each] for each in wanted if each in self._samples}
+        self._read_today = {each: self._read_today[each] for each in wanted if each in self._read_today}
         missing = [each for each in wanted if each not in self._samples]
         if missing:
             self._samples.update(await self._signatures.samples_of(missing, repo=self._repo or None))
+        rules = tuple((pattern.pattern, replacement) for pattern, replacement in masks)
+        if rules != self._read_under:
+            self._read_today, self._read_under = {}, rules
         looked: set[str] = set()
         for case in watched:
-            samples = self._samples.get(str(case.get("signature_id") or ""), [])
-            today = line_today(str(case["signature"]), samples, masks)
+            sid = str(case.get("signature_id") or "")
+            samples = self._samples.get(sid, [])
+            kept = self._read_today.get(sid)
+            if kept is not None and kept[0] == len(samples):
+                today = kept[1]
+            else:
+                today = line_today(str(case["signature"]), samples, masks)
+                self._read_today[sid] = (len(samples), today)
             if today is None or not today.moved:
                 continue
             looked.add(str(case["id"]))
@@ -1168,7 +1196,9 @@ class WatcherService:
             target = signature_id(template)
             if target not in window:
                 continue
-            moved = await self._recorder.signature_rekeyed(str(case["id"]), signature_id=target, signature=template)
+            moved = await self._recorder.signature_rekeyed(
+                str(case["id"]), signature_id=target, signature=template, by="line_today"
+            )
             logger.info(
                 "watcher_case_signature_rekeyed",
                 case_id=case["id"],
