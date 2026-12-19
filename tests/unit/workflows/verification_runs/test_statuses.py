@@ -600,6 +600,41 @@ async def test_an_end_owed_under_an_older_context_is_posted_again(db_with_migrat
     assert by_context == {"ci/a": ["pending", "failure", "failure"], "ci/b": ["pending", "success"]}, by_context
 
 
+@pg
+async def test_an_end_owed_beside_a_newer_run_that_never_wrote_its_request_is_posted(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Run 1's end post under ``ci/a`` failed. Run 2 of the head reads a section naming ``ci/b``, and its request's
+    write fails: it ends ``engine_error`` with no request. A run with no request counts as the newest under every
+    context only while it is queued, so ``ci/a`` still gets its end."""
+    await _job(db_with_migrations)
+    poster = _Failing(times=1)
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    backend.script(Running(), Exited(1))
+    await asyncio.wait_for(engine.run(_request(status_context="ci/a"), round=0, attempt=1), 10)
+    newer, note = _request(status_context="ci/b"), engine.repo.note
+
+    async def request_unwritable(run_id: str, values: Any) -> Any:
+        if run_id == newer.run_id and "request" in dict(values):
+            raise RuntimeError("the database blinked")
+        return await note(run_id, values)
+
+    engine.repo.note = request_unwritable  # type: ignore[method-assign]
+    try:
+        await asyncio.wait_for(engine.run(newer, round=0, attempt=2), 10)
+    except RuntimeError:
+        pass
+    engine.repo.note = note  # type: ignore[method-assign]
+    await engine.settle()
+    clock.at += timedelta(minutes=11)
+    await _reconcile(engine)
+    by_context: dict[str, list[str]] = {}
+    for post in poster.posts:
+        by_context.setdefault(post["context"], []).append(post["state"])
+    assert by_context.get("ci/a") == ["pending", "failure", "failure"], by_context
+
+
 @pytest.mark.parametrize(
     ("status", "state"),
     [
