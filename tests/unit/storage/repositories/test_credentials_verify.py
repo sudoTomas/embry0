@@ -190,3 +190,17 @@ async def test_a_verify_only_binding_never_serves_a_forge_or_model_resolution(
     assert "verify-only" not in " ".join(no_model.value.trace), no_model.value.trace
     assert await repo.uses_for_job("job-1") == [], "nothing was resolved, so nothing was used"
     assert (await resolver.resolve_verify("acme/backend", "github")).label == "verify-only", "the positive control"
+
+
+async def test_verify_only_ids_are_the_tokens_every_binding_of_which_is_verify(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Section 17: discovery leaves these out. A token bound with verify at one scope and forge at another is a forge
+    account too, and a token bound nowhere is not verify-only."""
+    repo = CredentialsRepository(db_with_migrations)
+    only, both, free = [await _token(repo, label) for label in ("verify-only", "verify-and-forge", "unbound")]
+    await repo.replace_bindings("repo", "acme/backend", [{"credential_id": only, "role": "verify"}], created_by="t")
+    await repo.replace_bindings("owner", "github:acme", [{"credential_id": only, "role": "verify"}], created_by="t")
+    await repo.replace_bindings("repo", "acme/web", [{"credential_id": both, "role": "verify"}], created_by="t")
+    await repo.replace_bindings("repo", "acme/api", [{"credential_id": both, "role": "forge"}], created_by="t")
+    assert await repo.verify_only_ids() == {only}, f"verify-only {only}, verify and forge {both}, unbound {free}"

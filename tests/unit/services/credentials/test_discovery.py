@@ -89,3 +89,24 @@ async def test_none_repo_returns_env_entries_without_a_registry_error(monkeypatc
         entries = await forge_credential_entries(None, None, cfg, "github")
     assert [(e.key, e.source) for e in entries] == [("GITHUB_TOKEN", "env"), ("GITHUB_TOKEN__ACME", "env")]
     assert not any(event.get("event") == "discovery_registry_error" for event in captured)
+
+
+async def test_a_token_bound_only_to_verify_is_never_a_discovery_account():
+    """Spec 2026-12-10, section 17: repository discovery fans out across every forge token, so a token bound only with
+    role verify would offer its verify repository to be registered as a job's. One also bound with another role, or
+    bound nowhere, is an account as before."""
+
+    class Bound(FakeRepo):
+        async def verify_only_ids(self):
+            return {"cred-verify"}
+
+    repo = Bound(
+        [
+            _row("cred-verify", "verify-bot", secret="tok-verify"),
+            _row("cred-both", "both", secret="tok-both"),
+            _row("cred-free", "free", secret="tok-free"),
+        ]
+    )
+    cfg = SimpleNamespace(github_token="", gitlab_token="", gitlab_url="https://gitlab.example.com")
+    entries = await forge_credential_entries(repo, FakeSecrets(), cfg, "github")
+    assert [e.credential_id for e in entries] == ["cred-both", "cred-free"], entries

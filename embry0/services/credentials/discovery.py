@@ -64,8 +64,15 @@ async def forge_credential_entries(
     # Falling through to list_all would be caught below and logged on every request.
     if repo is not None:
         try:
+            # A token bound only with role verify reads a verify repository: it would offer that repository as a job's
+            # (spec 2026-12-10, section 17).
+            verify_only = await repo.verify_only_ids() if hasattr(repo, "verify_only_ids") else set()
             rows = sorted(
-                (r for r in await repo.list_all() if r["provider"] == forge and r["status"] != "disabled"),
+                (
+                    r
+                    for r in await repo.list_all()
+                    if r["provider"] == forge and r["status"] != "disabled" and str(r["id"]) not in verify_only
+                ),
                 key=lambda r: str(r["label"]),
             )
             for row in rows:
