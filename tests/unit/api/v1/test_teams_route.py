@@ -9,9 +9,11 @@ Framework's keys.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import time
+from collections.abc import Coroutine
 from types import SimpleNamespace
 from typing import Any
 
@@ -581,13 +583,39 @@ async def test_a_database_outage_answers_503_without_a_read_per_request(monkeypa
     assert reads <= 2, f"the failing store was read {reads} times for 55 requests, not once per few seconds"
 
 
+#: Turns of the event loop a request is given before it counts as held up. When nothing in its path waits on real time,
+#: a thread or a socket, a request needs a fixed number of turns, set by the code and not by the host's load (about 50
+#: here); this is many times that.
+TURNS = 1000
+
+
+async def _answered(requests: list[Coroutine[Any, Any, str]], left: list[asyncio.Task[str]]) -> list[str]:
+    """Each request's answer, all run at once, or ``"held up"`` for one still waiting after :data:`TURNS` turns of the
+    event loop. Those are cancelled and put in ``left``, for the caller to await once it has released what they wait
+    on.
+
+    The bound is a count of turns, not seconds: on a loaded host each turn takes longer, and the outcome is the same."""
+    tasks = [asyncio.ensure_future(request) for request in requests]
+    for _ in range(TURNS):
+        if all(task.done() for task in tasks):
+            break
+        await asyncio.sleep(0)  # one turn: every callback ready to run, runs
+    held = [task for task in tasks if not task.done()]
+    for task in held:
+        task.cancel()  # it is done only once it next runs, so it still reads as held up below
+    left.extend(held)
+    return ["held up" if task in held else task.result() for task in tasks]
+
+
 async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: pytest.MonkeyPatch) -> None:
     """A store that hangs instead of failing, and whose cancellation waits for the server as asyncpg's does: requests
     arriving meanwhile are answered from the held read, forged ones refused and verified ones taken, the request that
     started the read is answered when it times out, and once the held read is past five minutes every request is
-    answered 503 at once."""
-    import asyncio
+    answered 503: another read starts then, as the one given up on is five minutes old, and it hangs and is given up
+    on too without holding up a request.
 
+    The read is given no time before it times out, so nothing here waits on real time: a request is answered within
+    some turns of the event loop or waits on the hanging read, which is released only once each has had its turns."""
     import httpx
 
     from embry0.api.app import create_app
@@ -596,14 +624,16 @@ async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: 
     runtime = teams("runtime")
     clock = [5000.0]
     monkeypatch.setattr(runtime, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0])}))
-    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.5, raising=False)
+    monkeypatch.setattr(runtime, "SETTINGS_READ_SECONDS", 0.0)
     release = asyncio.Event()
 
     class Integration:
         hang = False
+        hung = 0
 
         async def get(self) -> dict[str, Any]:
             if Integration.hang:
+                Integration.hung += 1
                 try:
                     await release.wait()
                 finally:
@@ -629,31 +659,32 @@ async def test_a_configuration_read_that_hangs_holds_up_no_request(monkeypatch: 
     app.state.chat_conversations_repo = _Conversations()
     typing = _activity(type="typing")
     async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as c:
-        assert (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code == 200
+        before = (await c.post("/api/v1/teams/messages", json=typing, headers=_bearer())).status_code
+        assert before == 200, (
+            f"the request before the hang was answered {before}, not 200: was the read, given no time here, cancelled "
+            "before it ran?"
+        )
         Integration.hang = True
         clock[0] += 10
 
-        async def answered(body: Any, headers: dict[str, str]) -> str:
-            try:
-                return str(
-                    (
-                        await asyncio.wait_for(c.post("/api/v1/teams/messages", json=body, headers=headers), 2.0)
-                    ).status_code
-                )
-            except TimeoutError:
-                return "still waiting after 2 s"
+        async def status(body: Any, headers: dict[str, str]) -> str:
+            return str((await c.post("/api/v1/teams/messages", json=body, headers=headers)).status_code)
 
+        left: list[asyncio.Task[str]] = []
         try:
-            codes = await asyncio.gather(
-                *(answered({}, FORGED) for _ in range(50)), *(answered(typing, _bearer()) for _ in range(5))
+            codes = await _answered(
+                [status({}, FORGED) for _ in range(50)] + [status(typing, _bearer()) for _ in range(5)], left
             )
+            hung = Integration.hung
             clock[0] += 300
-            late = await asyncio.gather(
-                *(answered({}, FORGED) for _ in range(20)), *(answered(typing, _bearer()) for _ in range(5))
+            late = await _answered(
+                [status({}, FORGED) for _ in range(20)] + [status(typing, _bearer()) for _ in range(5)], left
             )
         finally:
             release.set()  # a read left hanging would hold up the event loop's teardown
+            await asyncio.gather(*left, return_exceptions=True)
     assert sorted(codes) == sorted(["401"] * 50 + ["200"] * 5), f"while a read hangs: {sorted(set(codes))}"
+    assert hung == 1, f"{hung} reads hung while the first batch was answered, not one"
     assert late == ["503"] * 25, f"past five minutes, while the read still hangs: {sorted(set(late))}"
 
 
