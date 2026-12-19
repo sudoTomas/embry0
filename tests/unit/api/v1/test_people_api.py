@@ -918,3 +918,162 @@ async def test_an_admin_s_link_answers_while_the_installer_claims_the_same_perso
     assert theirs is not None and theirs["conversation_id"] == "a:1P32", f"the account is Pat's chat: {theirs}"
     rows = await app.state.db.fetchval("SELECT count(*) FROM chat_conversations WHERE person_id = $1", pat)
     assert rows == 1, "no waiting row is left beside the linked chat"
+
+
+@pytest.mark.parametrize("taken_by", ["DELETE", "PATCH"])
+async def test_taking_an_identity_never_leaves_its_chat_linked_whatever_fails(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch, taken_by: str
+) -> None:
+    """The request taking Pat's identity fails at each of its points in turn (a lost connection, a stopped process):
+    what it wrote is all of it or none of it, never the identity gone with its chat still Pat's; and taking it again
+    then leaves the account's chat unlinked from Pat, for good."""
+    from datetime import UTC, datetime
+
+    from embry0.interactive.teams.installer import PersonInstaller
+    from tests.fixtures.chat_declines import declined
+    from tests.fixtures.interleave import fail_at, instrument, points
+
+    app, _keys = people_app
+    instrument(monkeypatch, app.state.db)
+    conversations = app.state.chat_conversations_repo
+
+    class Graph:
+        async def install(self, user: str) -> str:
+            return "requested"
+
+    async def take(pat: str, object_id: str) -> Any:
+        if taken_by == "DELETE":
+            return await _call(app, "DELETE", f"{PEOPLE}/{pat}/identities/teams/{object_id}", MASTER)
+        read = await _call(app, "GET", f"{PEOPLE}/{pat}", MASTER)
+        return await _call(app, "PATCH", f"{PEOPLE}/{pat}", MASTER, {"identities": []}, if_match=read.headers["etag"])
+
+    async def round_(n: int, at: int) -> str | None:
+        object_id, email = f"00000000-0000-0000-0045-{n:012d}", f"pat45-{n}@example.com"
+        pat = (await _call(app, "POST", PEOPLE, MASTER, {"name": f"Pat{n}", "email": email})).json()["id"]
+        chat = f"a:1R{n}"
+        assert (await _install_of(app, chat, object_id, email)())["person_id"] == pat
+
+        async def state() -> tuple[list[str], Any, bool]:
+            row = await conversations.by_conversation(chat, channel="teams")
+            return await _teams_ids(app, pat), row["person_id"], await declined(app.state.db, pat, object_id)
+
+        if at < 0:
+            return str(len(await points(lambda: take(pat, object_id))))
+        await fail_at(lambda: take(pat, object_id), at, ConnectionError("the connection was lost"))
+        after = await state()
+        if after not in (([object_id], pat, False), ([], None, True)):
+            return f"at {at}: left half done (Pat holds, chat's person, declined): {after}"
+        await take(pat, object_id)
+        final = await state()
+        outcome = await PersonInstaller(
+            Graph(), conversations, app.state.people_repo, now=lambda: datetime.now(UTC)
+        ).ensure(pat)
+        if final != ([], None, True) or outcome.status == "active":
+            return f"at {at}: after taking it again (Pat holds, chat's person, declined): {final}, ensure {outcome}"
+        return None
+
+    count = int(await round_(0, -1) or 0)
+    assert count > 3, "the removal runs several statements"
+    wrong = [w for at in range(count) if (w := await round_(at + 1, at))]
+    assert wrong == [], f"a removal that failed partway left the account's chat linked to Pat: {wrong}"
+
+
+async def test_an_email_link_answers_while_the_installer_claims_the_same_person(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The twin of the identity case below, by email: an admin gives Pat the email of an installed account, and the
+    installer claims Pat's waiting row between the link's read of Pat's conversation and its write."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from embry0.storage.repositories import chat_conversations as module
+
+    app, _keys = people_app
+    conversations = app.state.chat_conversations_repo
+    object_id, email = "00000000-0000-0000-0048-000000000001", "pat48@example.com"
+    await _install_of(app, "a:1P48", object_id, email)()  # nobody has the email yet: unlinked
+    made = await _call(app, "POST", PEOPLE, MASTER, {"name": "Pat"})
+    pat = made.json()["id"]
+    real = module._personal_for_update  # noqa: SLF001
+    claimed: list[Any] = []
+
+    async def personal_for_update(conn: Any, channel: str, person_id: str) -> Any:
+        theirs = await real(conn, channel, person_id)
+        if not claimed:
+            claim = asyncio.ensure_future(
+                conversations.claim_install(
+                    person_id,
+                    channel=channel,
+                    now=datetime.now(UTC),
+                    every=timedelta(days=1),
+                    retry_every=timedelta(minutes=15),
+                )
+            )
+            claimed.append(claim)
+            await asyncio.wait({claim}, timeout=1.0)
+        return theirs
+
+    monkeypatch.setattr(module, "_personal_for_update", personal_for_update)
+    given = await _call(app, "PATCH", f"{PEOPLE}/{pat}", MASTER, {"email": email}, if_match=made.headers["etag"])
+    monkeypatch.setattr(module, "_personal_for_update", real)
+    assert claimed, "the installer's claim ran during the link"
+    await asyncio.wait_for(claimed[0], 30)
+    assert given.status_code == 200, f"the admin's write answered {given.status_code}: {given.text}"
+    assert await _teams_ids(app, pat) == [object_id], "linked by email, with its identity"
+    theirs = await conversations.personal(pat, channel="teams")
+    assert theirs is not None and theirs["conversation_id"] == "a:1P48", f"the account is Pat's chat: {theirs}"
+    rows = await app.state.db.fetchval("SELECT count(*) FROM chat_conversations WHERE person_id = $1", pat)
+    assert rows == 1, "no waiting row is left beside the linked chat"
+
+
+async def test_an_install_fills_the_waiting_row_while_the_installer_claims_it_again(
+    people_app: tuple[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pat has a waiting row from an earlier asking; their install event arrives as the installer claims that row
+    again, between the install's read of Pat's conversation and its write. Both finish, and the install is Pat's."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from embry0.storage.repositories import chat_conversations as module
+
+    app, _keys = people_app
+    conversations = app.state.chat_conversations_repo
+    object_id, email = "00000000-0000-0000-0048-000000000002", "pat48b@example.com"
+    body = {"name": "Pat", "email": email, "identities": [{"kind": "teams", "value": object_id}]}
+    pat = (await _call(app, "POST", PEOPLE, MASTER, body)).json()["id"]
+    long_ago = datetime.now(UTC) - timedelta(days=2)
+    assert await conversations.claim_install(
+        pat, channel="teams", now=long_ago, every=timedelta(days=1), retry_every=timedelta(minutes=15)
+    )
+    real = module._personal_for_update  # noqa: SLF001
+    claimed: list[Any] = []
+
+    async def personal_for_update(conn: Any, channel: str, person_id: str) -> Any:
+        theirs = await real(conn, channel, person_id)
+        if not claimed:
+            claim = asyncio.ensure_future(
+                conversations.claim_install(
+                    person_id,
+                    channel=channel,
+                    now=datetime.now(UTC),
+                    every=timedelta(days=1),
+                    retry_every=timedelta(minutes=15),
+                )
+            )
+            claimed.append(claim)
+            await asyncio.wait({claim}, timeout=1.0)
+        return theirs
+
+    monkeypatch.setattr(module, "_personal_for_update", personal_for_update)
+    try:
+        row: Any = await _install_of(app, "a:1P48b", object_id, email)()
+    except Exception as exc:  # noqa: BLE001 - the outcome is what the test compares
+        row = exc
+    monkeypatch.setattr(module, "_personal_for_update", real)
+    assert claimed, "the installer's claim ran during the install"
+    try:
+        claim: Any = await asyncio.wait_for(claimed[0], 30)
+    except Exception as exc:  # noqa: BLE001
+        claim = exc
+    assert not isinstance(row, Exception) and not isinstance(claim, Exception), f"install {row!r}, claim {claim!r}"
+    assert row["person_id"] == pat, "the install is Pat's"

@@ -188,6 +188,36 @@ async def decline_on(
     )
 
 
+async def unlink_on(
+    conn: Any,
+    *,
+    channel: str,
+    person_id: str,
+    entra_object_id: str,
+    now: datetime,
+    actor: str,
+    reason: str,
+    into: Written,
+) -> int:
+    """Unlink, on ``conn``'s transaction, ``person_id``'s conversations with the account ``entra_object_id``, each
+    audited with ``reason``: written with the removal of its identity, so the chat is never left theirs once the
+    account is not. The conversation stays, linked to no one, so an admin can link it again. How many were
+    unlinked."""
+    rows = await conn.fetch(
+        """
+        SELECT * FROM chat_conversations
+         WHERE channel = $1 AND kind = 'personal' AND person_id = $2 AND LOWER(entra_object_id) = LOWER($3)
+         FOR UPDATE
+        """,
+        channel,
+        person_id,
+        entra_object_id,
+    )
+    for row in rows:
+        await _unlink(conn, row, now, reason=reason, actor=actor, into=into)
+    return len(rows)
+
+
 async def _drop_waiting(conn: Any, row: Any, *, reason: str, actor: str, into: Written) -> None:
     """A person's waiting row, which held nothing but the asking, dropped for a conversation of their own."""
     await conn.execute("DELETE FROM chat_conversations WHERE id = $1", row["id"])
@@ -558,28 +588,27 @@ class ChatConversationsRepository:
         self._appended(written)
         return dict(linked) if linked else None
 
-    async def unlink_account(
-        self, person_id: str, entra_object_id: str, *, channel: str, now: datetime, actor: str, reason: str
-    ) -> int:
-        """Unlink ``person_id``'s conversations with the account ``entra_object_id``, audited with ``reason``: its
-        identity was taken from them, or linking it failed. The conversation stays, linked to no one, so an admin can
-        link it again. How many were unlinked."""
+    async def release_unheld(self, person_id: str, *, channel: str, now: datetime, actor: str) -> bool:
+        """Unlink ``person_id``'s active personal conversation when they no longer hold its account's identity,
+        audited with the reason ``not_held``: a link is kept only while it is the person's account. Read under the
+        person's lock (:func:`_lock_person`). Whether one was unlinked."""
         written: Written = []
         async with self._db.transaction() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT * FROM chat_conversations
-                 WHERE channel = $1 AND kind = 'personal' AND person_id = $2 AND LOWER(entra_object_id) = LOWER($3)
-                 FOR UPDATE
-                """,
-                channel,
+            await _lock_person(conn, person_id)
+            theirs = await _personal_for_update(conn, channel, person_id)
+            if theirs is None or theirs["state"] != "active" or theirs["conversation_id"] is None:
+                return False
+            held = await conn.fetchval(
+                "SELECT 1 FROM person_identities WHERE person_id = $1 AND kind = $2 AND LOWER(value) = LOWER($3)",
                 person_id,
-                entra_object_id,
+                channel,  # a person's identity of a channel's kind: kind 'teams' for channel 'teams'
+                str(theirs["entra_object_id"] or ""),
             )
-            for row in rows:
-                await _unlink(conn, row, now, reason=reason, actor=actor, into=written)
+            if held is not None:
+                return False
+            await _unlink(conn, theirs, now, reason="not_held", actor=actor, into=written)
         self._appended(written)
-        return len(rows)
+        return True
 
     async def unlinked(self, *, channel: str, limit: int = 200) -> list[dict[str, Any]]:
         """The active personal conversations of checked accounts linked to no person, newest first: the accounts an

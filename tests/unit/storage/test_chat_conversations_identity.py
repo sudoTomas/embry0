@@ -12,7 +12,7 @@ import pytest
 
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.chat_conversations import ChatConversationsRepository
-from tests.fixtures.chat_declines import decline, declined
+from tests.fixtures.chat_declines import decline, declined, unlink
 
 pytestmark = [pytest.mark.requires_postgres]
 
@@ -333,9 +333,7 @@ async def test_every_link_unlinking_and_dropped_row_is_audited(db_with_migration
     newer = await _install(repo, "a:1Newer", person_id="per-pat", now=NOW + DAY)  # replaces a:1Own
     lees = await _install(repo, "a:1Lee", entra_object_id=OID_2, account_email="lee@example.com")
     await repo.attach(lees["id"], "per-lee", now=NOW + DAY, actor="admin@example.com", via="teams-link", held=False)
-    await repo.unlink_account(
-        "per-lee", OID_2, channel="teams", now=NOW + DAY, actor="admin@example.com", reason="identity_removed"
-    )
+    await unlink(db_with_migrations, "per-lee", OID_2, now=NOW + DAY, actor="admin@example.com")
     assert await _audits(db_with_migrations) == [
         (
             "chat_conversation.dropped",
@@ -417,10 +415,7 @@ async def test_unlinking_an_account_leaves_the_person_s_other_conversations(db_w
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat")
     await _install(repo, person_id="per-pat")
-    assert (
-        await repo.unlink_account("per-pat", OID_2, channel="teams", now=NOW, actor="admin", reason="identity_removed")
-        == 0
-    )
+    assert await unlink(db_with_migrations, "per-pat", OID_2, now=NOW) == 0
     assert (await repo.personal("per-pat", channel="teams")) is not None
 
 
@@ -543,12 +538,7 @@ async def test_a_person_never_unlinks_someone_else_s_chat(db_with_migrations: Da
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat", "lee")
     lees = await _install(repo, "a:1Lee", person_id="per-lee")
-    assert (
-        await repo.unlink_account(
-            "per-pat", PAT_OID, channel="teams", now=NOW, actor="admin", reason="identity_removed"
-        )
-        == 0
-    )
+    assert await unlink(db_with_migrations, "per-pat", PAT_OID, now=NOW) == 0
     kept = await repo.personal("per-lee", channel="teams")
     assert kept is not None and kept["id"] == lees["id"], "Lee's chat, of the same account, stays theirs"
 
@@ -872,3 +862,27 @@ async def test_an_install_is_not_claimed_for_someone_deleted_or_disabled(db_with
     await db_with_migrations.execute("UPDATE people SET disabled = true WHERE id = 'per-pat'")
     assert await repo.claim_install("per-pat", channel="teams", now=NOW, every=DAY, retry_every=QUARTER) is None
     assert await _personal_rows(db_with_migrations) == []
+
+
+async def test_a_chat_is_released_only_while_its_person_does_not_hold_its_account(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The installer's backstop reads the person's identities again under their lock: given back meanwhile (in any
+    case), the chat stays theirs; not held, it is unlinked, audited as not held."""
+    repo = _repo(db_with_migrations)
+    await _people(db_with_migrations, "pat")
+    await db_with_migrations.execute(
+        "INSERT INTO person_identities (person_id, kind, value) VALUES ('per-pat', 'teams', $1)", PAT_OID.upper()
+    )
+    row = await _install(repo, person_id="per-pat", holds=False)
+    assert row["person_id"] == "per-pat"
+    assert await repo.release_unheld("per-pat", channel="teams", now=NOW, actor="system") is False
+    assert (await repo.get(row["id"]))["person_id"] == "per-pat", "held, the chat stays theirs"
+    await db_with_migrations.execute("DELETE FROM person_identities WHERE person_id = 'per-pat'")
+    assert await repo.release_unheld("per-pat", channel="teams", now=NOW, actor="system") is True
+    assert (await repo.get(row["id"]))["person_id"] is None
+    assert (await _audits(db_with_migrations))[-1] == (
+        "chat_conversation.unlinked",
+        "system",
+        {"conversation_ref": row["id"], "person_id": "per-pat", "reason": "not_held"},
+    )

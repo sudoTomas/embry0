@@ -98,18 +98,29 @@ async def _audit(conn: Any, action: AuditAction, *, actor: str, details: dict[st
 
 
 async def _declined(conn: Any, person_id: str, kind: str, value: str, *, actor: str, into: Written) -> None:
-    """A ``teams`` identity taken from a person is an admin's decision that its chat account is not theirs: kept in
-    the same transaction (:func:`~embry0.storage.repositories.chat_conversations.decline_on`), so no install can link
-    the account back to them by email before it is."""
+    """A ``teams`` identity taken from a person is an admin's decision that its chat account is not theirs. Both
+    follow in the same transaction as the removal: the account's chat is unlinked from them
+    (:func:`~embry0.storage.repositories.chat_conversations.unlink_on`, so a wrong link is undone with it and never
+    outlives it) and the decision is kept (:func:`~embry0.storage.repositories.chat_conversations.decline_on`, so no
+    install can link the account back to them by email)."""
     if kind != "teams":
         return
     from datetime import UTC, datetime
 
-    from embry0.storage.repositories.chat_conversations import decline_on
+    from embry0.storage.repositories.chat_conversations import decline_on, unlink_on
 
-    await decline_on(
-        conn, channel="teams", entra_object_id=value, person_id=person_id, actor=actor, now=datetime.now(UTC), into=into
+    now = datetime.now(UTC)
+    await unlink_on(
+        conn,
+        channel="teams",
+        person_id=person_id,
+        entra_object_id=value,
+        now=now,
+        actor=actor,
+        reason="identity_removed",
+        into=into,
     )
+    await decline_on(conn, channel="teams", entra_object_id=value, person_id=person_id, actor=actor, now=now, into=into)
 
 
 #: What :func:`give_identity_by_email` did: gave the identity, found it the person's already, refused it (the rules

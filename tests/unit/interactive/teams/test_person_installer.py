@@ -394,3 +394,65 @@ async def test_the_not_reachable_list_says_account_declined_exactly_when_the_ins
             f"{person.name}: the installer says {outcome}, the list says {reasons}"
         )
         assert len(reasons) <= 1, f"{person.name} is listed more than once: {reasons}"
+
+
+async def test_a_chat_whose_account_its_person_no_longer_holds_is_unlinked_by_the_installer(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A backstop: Pat's chat is linked to an account Pat no longer holds (an earlier release could commit the
+    identity's removal and the admin's decision, then fail to unlink the chat). The installer does not take it for
+    Pat's: it unlinks it, audited, and goes on as for anyone with no chat."""
+    world = _World(db_with_migrations, _Graph())
+    pat = await world.people.create(
+        {"name": "Pat", "email": "pat@example.com"}, identities=[("teams", OID)], actor="admin"
+    )
+    row = await world.install_event()
+    assert row["person_id"] == pat.id
+    await world.db.execute("DELETE FROM person_identities WHERE person_id = $1", pat.id)
+    await decline(world.db, pat.id, OID, now=START)
+    outcome = await world.installer.ensure(pat.id)
+    assert outcome.status != "active", "a chat of an account Pat does not hold reaches Pat"
+    assert (await world.conversations.get(row["id"]))["person_id"] is None, "the chat is unlinked"
+    reason = await world.db.fetchval(
+        "SELECT details->>'reason' FROM audit_log WHERE action = 'chat_conversation.unlinked' ORDER BY id DESC LIMIT 1"
+    )
+    assert reason == "not_held"
+    assert (outcome.status, outcome.reason, world.graph.asked) == ("refused", "account_declined", []), (
+        "then treated as anyone with no chat: here, an account was taken from them"
+    )
+
+
+async def test_an_account_given_to_the_person_meanwhile_is_linked_by_email(db_with_migrations: DatabasePool) -> None:
+    """The installer read no holder; an admin gave Pat the account's identity before the link was written. It is
+    Pat's either way, so the link is made."""
+    world = _World(db_with_migrations, _Graph())
+    await world.install_event()
+    pat = await world.people.get(await _pat(world))
+
+    class Stale:
+        async def by_identity(self, kind: str, value: str) -> Any:
+            return None
+
+    found = await world.conversations.unlinked_matching(channel="teams", entra_object_ids=[], email="pat@example.com")
+    assert found is not None
+    await world.people.add_identity(pat.id, "teams", OID, actor="admin")
+    linked = await teams("installer").link_account(
+        world.conversations, Stale(), pat, found, now=START, actor="system", via="teams-install"
+    )
+    assert linked is True, "an identity given to them meanwhile is theirs"
+    assert (await world.conversations.personal(pat.id, channel="teams"))["id"] == found["id"]
+
+
+async def test_a_chat_of_an_account_its_person_holds_in_another_case_stays_theirs(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The backstop reads an object id in any case: the account is the person's, so their chat reaches them."""
+    world = _World(db_with_migrations, _Graph())
+    pat = await world.people.create(
+        {"name": "Pat", "email": "pat@example.com"}, identities=[("teams", OID.upper())], actor="admin"
+    )
+    row = await world.install_event()
+    assert row["person_id"] == pat.id
+    assert (await world.installer.ensure(pat.id)).status == "active"
+    unlinked = await world.db.fetchval("SELECT count(*) FROM audit_log WHERE action = 'chat_conversation.unlinked'")
+    assert unlinked == 0, "a link of the person's own account is kept"

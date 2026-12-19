@@ -25,7 +25,6 @@ repository.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
@@ -197,21 +196,6 @@ async def _attach_teams(request: Request, person: Person) -> Person:
     return await _repo(request).get(person.id) or person
 
 
-async def _release_teams(request: Request, person_id: str, removed: Iterable[str]) -> None:
-    """The ``teams`` identities an admin took from a person: each account's conversation is unlinked from them,
-    audited, so a wrong link is undone. The admin's decision that the account is not theirs was kept with the removal
-    itself (the people repository writes it in the same transaction), so no email path links it to them again;
-    giving them the identity again still does."""
-    from datetime import UTC, datetime
-
-    conversations = request.app.state.chat_conversations_repo
-    actor = request_actor(request)
-    for object_id in dict.fromkeys(value.lower() for value in removed if value):
-        await conversations.unlink_account(
-            person_id, object_id, channel="teams", now=datetime.now(UTC), actor=actor, reason="identity_removed"
-        )
-
-
 @router.get("/people/{person_id}", dependencies=[require_operator])
 async def get_person(person_id: str, request: Request, response: Response) -> dict[str, Any]:
     if deployment_hidden(request):
@@ -256,7 +240,6 @@ async def change_person(
     fields, identities = _split(payload)
     try:
         values, checked = check_write(fields, identities)
-        before = await _repo(request).get(person_id)
         person = await _repo(request).update(
             person_id, values, actor=request_actor(request), identities=checked, expect_updated_at=expected
         )
@@ -273,9 +256,6 @@ async def change_person(
         ) from None
     if person is None:
         raise _not_found()
-    now_held = {i.value.lower() for i in person.identities if i.kind == "teams"}
-    removed = [i.value for i in (before.identities if before else ()) if i.kind == "teams"]
-    await _release_teams(request, person.id, [value for value in removed if value.lower() not in now_held])
     person = await _attach_teams(request, person)
     response.headers.update(_etag(person))
     return person_view(person)
@@ -314,7 +294,6 @@ async def remove_identity(person_id: str, kind: str, value: str, request: Reques
     person = await _repo(request).remove_identity(person_id, kind, value, actor=request_actor(request))
     if person is None:
         raise _not_found()
-    await _release_teams(request, person.id, [value] if kind == "teams" else [])
     return person_view(person)
 
 

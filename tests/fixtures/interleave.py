@@ -4,6 +4,7 @@ A point is each statement the operation runs through a :class:`DatabasePool` (on
 connection) and each commit. :func:`run_at` runs ``main`` and, when it reaches point ``at``, starts ``other`` and gives
 it ``wait`` seconds to finish before ``main`` goes on: ``other`` may be blocked on a lock ``main`` holds, and then
 finishes after ``main``. :func:`points` lists the points ``main`` passes through, so a test can try each in turn.
+:func:`fail_at` makes one point fail instead, as a lost connection or a stopped process would.
 """
 
 from __future__ import annotations
@@ -129,3 +130,24 @@ async def points(main: Callable[[], Awaitable[Any]]) -> list[str]:
     finally:
         _HOOK.reset(token)
     return hook.points
+
+
+class _Fail:
+    def __init__(self, at: int, error: Exception) -> None:
+        self.at, self.error, self.seen = at, error, 0
+
+    async def __call__(self, query: str) -> None:
+        here = self.seen
+        self.seen += 1
+        if here == self.at:
+            raise self.error
+
+
+async def fail_at(main: Callable[[], Awaitable[Any]], at: int, error: Exception) -> Any:
+    """``main``'s outcome when its point ``at`` raises ``error``: before that statement runs, or just after that
+    commit, so what was committed before stays and nothing after it happens."""
+    token = _HOOK.set(_Fail(at, error))
+    try:
+        return await _outcome(main(), 60)
+    finally:
+        _HOOK.reset(token)

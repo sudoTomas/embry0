@@ -49,6 +49,7 @@ Step 3 is: card actions and the shared service functions (D6), identity mapping,
   - **Asks and digest rows:** an asks answer service built from `answer_ask`, `_do` and `_may_decide`. Today these call route functions that need a `Request`.
 - Each writes an audit row with `via` and the card id where there is one. Today inputs and pauses write none.
 - **One rule per subject** (decision 2), for the dashboard and cards alike, with the `CHANGELOG.md` entry and upgrade note.
+- **Lock note from 3a.** Every write to a person or to their personal conversation locks the person's row `FOR UPDATE` first. A card queued on a caller's transaction (`queue(conn=...)`) holds a foreign-key share on its person until that transaction commits, so that person's installs, links and edits wait for it meanwhile. A review saw them wait and finish, with no deadlock. Keep such transactions short: queue the card last, or after the answer's own write commits.
 
 ## 3c. Card actions, editing in place, the sweep
 

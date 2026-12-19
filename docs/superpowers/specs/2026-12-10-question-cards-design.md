@@ -682,8 +682,9 @@ it; a `Refusal` is words, and the card keeps its buttons.
      account is a member's, links the account to them, unless it is another person's identity or they already
      have an active personal conversation. Such a link is audited as the admin's, with `via="teams-link"`. Taking
      a `teams` identity from a person unlinks that account's conversation from them, and the decision is kept
-     (`chat_account_declines`, written in the transaction that removes the identity and audited as
-     `chat_account.declined`): no email path links that account to them again. Every link re-checks, in the
+     (`chat_account_declines`, audited as `chat_account.declined`), both in the transaction that removes the
+     identity: no email path links that account to them again. The installer also unlinks an active conversation
+     of a person who no longer holds its account (reason `not_held`), as a backstop. Every link re-checks, in the
      transaction that writes it, what it was found by and that the person is enabled, locking the person's row
      first (`FOR UPDATE`), the order every write to a person or to their personal conversation takes: found by
      the identity, they must still hold it; found by email, the identity is given in the same transaction as the

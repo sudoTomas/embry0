@@ -218,9 +218,19 @@ class PersonInstaller:
         if person is None or person.disabled:
             return InstallOutcome("refused", "no_such_person")
         current = await self._conversations.personal(person_id, channel=self._channel)
-        if current is not None and current["state"] == "active":
-            return InstallOutcome("active")
         object_ids, email = account_of(person)
+        if current is not None and current["state"] == "active":
+            account = str(current.get("entra_object_id") or "").lower()
+            if account and account in {i.lower() for i in object_ids}:
+                return InstallOutcome("active")
+            # A chat of theirs whose account they no longer hold is not theirs: it is unlinked (checked again under
+            # their lock), and they are reached as anyone with no chat is.
+            await self._conversations.release_unheld(
+                person_id, channel=self._channel, now=self._now(), actor=SYSTEM_ACTOR
+            )
+            current = await self._conversations.personal(person_id, channel=self._channel)
+            if current is not None and current["state"] == "active":
+                return InstallOutcome("active")
         found = await self._conversations.unlinked_matching(
             channel=self._channel, entra_object_ids=object_ids, email=email, person_id=person.id
         )
