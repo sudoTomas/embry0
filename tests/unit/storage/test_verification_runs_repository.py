@@ -463,3 +463,24 @@ async def test_the_newest_run_of_a_head_under_a_context(db_with_migrations: Data
         f"not a run just inserted under every context, nor the newest of all without one: {before}"
     )
     assert after == (under_a, unwritten), f"not the newest under its own context: {after}"
+
+
+@pytest.mark.parametrize("end", ["error", "cancelled", "superseded"])
+async def test_a_run_that_ended_with_no_request_counts_under_no_context(
+    db_with_migrations: DatabasePool, end: str
+) -> None:
+    """A run with no request counts as the newest under every context only while it is queued, whatever it ended in:
+    the reconcile ends an ended job's request-less run ``cancelled``, a supersede ends one ``superseded``, and a
+    start whose request's write failed ends ``error``. None of them hides an older run's owed end."""
+    db = db_with_migrations
+    repo = VerificationRunsRepository(db)
+    under_a = await _run(db, branch="under-a", run_id=_later_id())
+    await repo.note(
+        under_a, {"request": {"repo": "acme/backend", "forge": "github", "settings": {"status_context": "ci/a"}}}
+    )
+    assert await repo.finish(under_a, status="passed", finished_at=NOW)
+    ended = await _run(db, branch="ended", run_id=_later_id())
+    assert await repo.finish(ended, status=end, reason="engine_error" if end == "error" else None, finished_at=NOW)
+    newest = await repo.latest_for_head(["acme/backend"], HEAD, context="ci/a")
+    owed = [r["id"] for r in await repo.owed_status_posts(["passed"], since=NOW - timedelta(days=1))]
+    assert ((newest or {}).get("id"), owed) == (under_a, [under_a]), f"a request-less {end} run hides run {under_a}"

@@ -620,6 +620,14 @@ class _UnreadableGitHub(FakeGitHub):
         return None
 
 
+class _CredentialUnreadableGitHub(FakeGitHub):
+    """The forge credential cannot be read (the resolver raises, not the HTTP client): no answer at all."""
+
+    async def get_pull(self, repo: str, number: int) -> dict[str, Any] | None:
+        self.get_pull_calls += 1
+        raise RuntimeError("the repository's forge credential cannot be decrypted")
+
+
 class _UnreachableGitHub(FakeGitHub):
     """GitHub cannot be reached: the forge client raises its last transport error after its retries."""
 
@@ -650,6 +658,7 @@ _SECTIONS = {
         "no_job",
         "unreadable",
         "unreachable",
+        "credential",
         "closed",
         "merged",
         "head_moved",
@@ -661,8 +670,8 @@ _SECTIONS = {
 async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: DatabasePool, why: str) -> None:
     """A run again is refused while the head's run is active or being stopped (wait for it), for an ask that is
     decided, unknown or of a repository the caller may not see (404), for one with no job, while GitHub cannot say
-    the pull request's head, its answer an error or none at all (503), for a pull request that is not open or whose
-    head moved, and with the runs off: no command, or no verify repository."""
+    the pull request's head, its answer an error or none at all, its credential unreadable included (503), for a pull
+    request that is not open or whose head moved, and with the runs off: no command, or no verify repository."""
     from embry0.services.merge_approvals import DecisionRefused
 
     db = db_with_migrations
@@ -685,6 +694,8 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
         svc._github = _UnreadableGitHub()
     elif why == "unreachable":
         svc._github = _UnreachableGitHub()
+    elif why == "credential":
+        svc._github = _CredentialUnreadableGitHub()
     elif why == "closed":
         github.pr = {**github.pr, "state": "closed"}
     elif why == "merged":
@@ -708,7 +719,7 @@ async def test_a_run_again_is_refused_when_it_cannot_help(db_with_migrations: Da
         pytest.fail(f"a run again ({why}) raised {type(raised).__name__}, not a refusal: {raised}")
     else:
         pytest.fail(f"a run again started ({why}): nothing refused it")
-    want = {"unknown": 404, "hidden": 404, "unreadable": 503, "unreachable": 503}.get(why, 409)
+    want = {"unknown": 404, "hidden": 404, "unreadable": 503, "unreachable": 503, "credential": 503}.get(why, 409)
     assert code == want, (why, code, detail)
     assert backend.started == [] and runs._tasks == set(), why
 
@@ -1137,8 +1148,9 @@ async def test_an_open_ask_s_run_that_cannot_be_read_ends_past_its_deadline(
     """An open ask's run whose kept request cannot be read cannot be waited on, and the reconcile leaves it to the ask:
     ``no_request`` is a restart between its insert and its request's write, ``request_unreadable`` a row an earlier
     release wrote whose section this one refuses. Once its deadline has passed the sweep ends it ``error``
-    (``engine_error``), and its retry takes over in the same pass. ``before_its_deadline``: a run whose start may still
-    be writing its request is left alone."""
+    (``engine_error``), and its retry takes over in the same pass. ``before_its_deadline``: a run five minutes before
+    its deadline, whose start may still be writing its request, is left alone: the end waits for the deadline
+    itself."""
     db = db_with_migrations
     await _job(db)
     backend = FakeBackend()
@@ -1147,8 +1159,8 @@ async def test_an_open_ask_s_run_that_cannot_be_read_ends_past_its_deadline(
     runs = MergeRuns(engine, _Store(SECTION))
     svc = _service(db, FakeGitHub(), runs)
     assert await svc.ask(job_id="job-1", pr_url=PR_URL) is not None
-    past = timedelta(hours=1 if kind == "before_its_deadline" else -1)
-    run_id = await _row(db, "queued", deadline=datetime.now(UTC) + past)
+    past = timedelta(minutes=5) if kind == "before_its_deadline" else timedelta(hours=-1)
+    run_id = await _row(db, "queued", deadline=engine.now() + past)
     if kind == "request_unreadable":
         refused = {**SECTION, "timeout_minutes": 9999}  # past what this release's section allows
         await VerificationRunsRepository(db).note(
