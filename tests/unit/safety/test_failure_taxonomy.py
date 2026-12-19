@@ -91,6 +91,7 @@ _NEVER_ESCAPES = {
     "ObjectGone",
     "ProxyNameHeld",
     "RunRefused",
+    "_RunAnswered",
 }
 
 #: The modules that run a removal with ``gone_ok=True``, each catching ObjectGone as "nothing to remove".
@@ -133,6 +134,25 @@ def test_a_refused_run_again_stays_in_the_merge_approvals():
         f"a refused run again now leaves the merge approvals; give it a code: {names}"
     )
     assert "except RunRefused" in (_REPO_ROOT / "embry0/services/merge_approvals.py").read_text()
+
+
+def test_a_github_workflow_answer_stays_in_its_backend():
+    """_RunAnswered is exempt only while the github_workflow backend alone names it and each of its public methods
+    catches it: it carries the backend's answer (a NoVerdict) out of a helper, and never reaches a job."""
+    import inspect
+
+    from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+    home = "embry0/workflows/verification_runs/github_workflow.py"
+    names = sorted(
+        str(path.relative_to(_REPO_ROOT))
+        for path in (_REPO_ROOT / "embry0").rglob("*.py")
+        if "_RunAnswered" in path.read_text()
+    )
+    assert names == [home], f"_RunAnswered now leaves the github_workflow backend; give it a code: {names}"
+    for method in ("start", "find", "poll", "cancel", "readiness"):
+        source = inspect.getsource(getattr(GitHubWorkflowBackend, method))
+        assert "except _RunAnswered" in source, f"GitHubWorkflowBackend.{method} lets _RunAnswered out"
 
 
 def test_a_held_proxy_name_stays_in_the_proxy_manager():

@@ -137,6 +137,10 @@ SAFE_TO_REPEAT = {
     ("embry0/workflows/verification_runs/statuses.py", "/projects/{encode_project(repo)}/statuses/{sha}"): (
         "GitLab keeps one status per name and commit: the same state posted again changes nothing shown"
     ),
+    # Spec 2026-12-10, 7.6: stopping a verify workflow run. A dispatch is never repeated (a second run).
+    ("embry0/workflows/verification_runs/github_workflow.py", "/actions/runs/{external_id}/{action}"): (
+        "a cancel or force-cancel asked again stops the same run; GitHub answers 409 once it has ended"
+    ),
 }
 
 

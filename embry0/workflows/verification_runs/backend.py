@@ -68,6 +68,7 @@ import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Final, Literal, Protocol, runtime_checkable
 
 from embry0.settings.sections.verification_runs import BACKENDS, Backend, VerificationRunsSettings
@@ -144,7 +145,9 @@ ErrorReason = Literal[
     "head_moved",  # the branch tip is not the commit the coding run pushed
     "queue_timeout",  # still waiting to start after queue_timeout_minutes
     "error_exit_code",  # the command exited with one of error_exit_codes
-    "result_mismatch",  # the result names another run or another commit
+    "result_mismatch",  # the result names another run, another commit or another command
+    "result_missing",  # the run left no result to read (github_workflow: no verification-result artifact)
+    "result_unreadable",  # the result could not be read within its limits (too large, a path leaving it, not JSON)
     "result_disagrees",  # the result's exit code and the run's own conclusion disagree
     "sweep_failed",  # the local runner's daemon kept something a run left
     "runner_lost",  # the run's container or workflow run is gone with no exit recorded
@@ -175,6 +178,17 @@ def new_run_id(*, now_ms: int | None = None) -> str:
     return "vr_" + "".join(reversed(chars))
 
 
+def run_id_time(run_id: str) -> datetime:
+    """When ``run_id`` was made, to the millisecond: the 48 bits of time :func:`new_run_id` put first. A run is
+    dispatched after its id is made, so this bounds from below when the forge can have created it."""
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError(f"not a run id: {run_id!r}")
+    value = 0
+    for char in run_id[3:]:
+        value = value << 5 | _ALPHABET.index(char)
+    return datetime.fromtimestamp((value >> 80) / 1000, tz=UTC)
+
+
 def trim_tail(text: str, max_bytes: int) -> str:
     """The end of ``text``, at most ``max_bytes`` bytes of UTF-8, cut on a character boundary.
 
@@ -193,6 +207,10 @@ def trim_tail(text: str, max_bytes: int) -> str:
 def _check_tail(tail: str) -> None:
     if len(tail.encode("utf-8")) > OUTPUT_TAIL_MAX_BYTES:
         raise ValueError(f"an output tail is at most {OUTPUT_TAIL_MAX_BYTES} bytes of UTF-8: trim it with trim_tail")
+
+
+#: What :attr:`RunRequest.command` strips from either end of the section's command.
+COMMAND_SURROUNDINGS: Final = " \t\n"
 
 
 def command_digest(command: str) -> str:
@@ -234,11 +252,16 @@ class RunRequest:
 
     @property
     def command(self) -> str:
-        return self.settings.command
+        """The command a backend runs: the section's, without its surrounding spaces, tabs and line breaks. A
+        ``command: |`` block ends in a line break, and none of these means anything to ``bash -c`` (the section
+        refuses a last line ending in a line continuation, the one case where it would); a forge that trims what it
+        is sent would otherwise make every result's digest another command's (github_workflow, 7.4)."""
+        return self.settings.command.strip(COMMAND_SURROUNDINGS)
 
     @property
     def command_digest(self) -> str:
-        return command_digest(self.settings.command)
+        """The digest of :attr:`command`, the command run, which a result must carry (section 17)."""
+        return command_digest(self.command)
 
 
 @dataclass(frozen=True)

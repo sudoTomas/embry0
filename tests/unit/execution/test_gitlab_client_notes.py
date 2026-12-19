@@ -302,6 +302,9 @@ RAW_SENDS = {
     ("embry0/api/v1/telegram.py", "telegram_callback"): "Telegram's bot API",
     ("embry0/api/v1/auth_session.py", "callback"): "the sign-in provider's token endpoint",
     ("embry0/api/v1/qa_artifacts.py", "get_result"): "a GET of a presigned object-storage address",
+    ("embry0/workflows/verification_runs/github_workflow.py", "_download"): (
+        "a GET of the short-lived address GitHub redirects a verification run's artifact to, sent with no token"
+    ),
     ("embry0/workspace_init/http.py", "initialize"): "a GET of the address a workspace is fetched from",
     ("embry0/mcp_server/client.py", "_request"): "embry0's own API",
     ("embry0/cli/__main__.py", "cmd_credentials"): _EMBRY0,
