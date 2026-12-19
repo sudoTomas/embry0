@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from embry0.settings.sections.verification_runs import VerificationRunsSettings
 from embry0.storage.repo_renames import normalize_repo_slug
@@ -71,3 +72,46 @@ def configuration_refusal(
             "the verify repository is another owner's; it must be a repository of this repository's own owner",
         )
     return None
+
+
+def verify_repositories(snapshot: Any) -> frozenset[str]:
+    """Every repository a settings document names as its ``workflow_repository``, lowercased (section 17): the
+    deployment's, and each organization's and repository's layer that names one of its own owner (the organization,
+    or the repository's owner, ``REPO_RENAMES`` applied, as :func:`configuration_refusal` compares them). A layer's
+    other value is never run, so it names no verify repository. Such a repository runs embry0's verify workflow: it
+    is never a job's repository, and its workflow runs are never a ``ci`` case."""
+    from embry0.settings.scope import Scope, ScopeError
+
+    names: set[str] = set()
+
+    def take(document: Any, owner: str | None) -> None:
+        section = document.get("verification_runs") if isinstance(document, Mapping) else None
+        name = section.get("workflow_repository") if isinstance(section, Mapping) else None
+        if not isinstance(name, str) or "/" not in name:
+            return
+        name = name.strip().lower()
+        if owner is None or _owner(normalize_repo_slug(name).lower()) == owner:
+            names.add(name)
+
+    take(getattr(snapshot, "data", None) or {}, None)
+    for key, layer in (getattr(snapshot, "layers", None) or {}).items():
+        try:
+            scope = Scope.parse(str(key))
+        except ScopeError:
+            continue
+        if scope.layer == "organization":
+            take(layer, scope.name)
+        elif scope.layer == "repository":
+            take(layer, _owner(normalize_repo_slug(scope.name).lower()))
+    return frozenset(names)
+
+
+async def is_verify_repository(settings_store: Any, repo: str) -> bool:
+    """Whether some settings layer names ``repo`` (under any of its slugs) as a ``workflow_repository``. False when
+    there is no settings store to read."""
+    if settings_store is None or not repo:
+        return False
+    from embry0.storage.repo_renames import repo_slug_variants
+
+    names = verify_repositories(await settings_store.snapshot())
+    return any(variant.lower() in names for variant in repo_slug_variants(repo))

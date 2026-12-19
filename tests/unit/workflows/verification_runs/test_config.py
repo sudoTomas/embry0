@@ -70,3 +70,74 @@ def test_a_section_with_no_verify_repository_is_not_configured_on_any_forge() ->
     assert refusal is not None and refusal.reason == "not_configured", (
         f"a GitLab repository with no verify repository named must read as off, not as {refusal}"
     )
+
+
+async def test_a_verify_repository_is_one_any_layer_names_under_any_spelling() -> None:
+    """Section 17: the deployment's document, an organization's layer and a repository's each name one; a slug the
+    renames map to it is the same repository, and an unreadable store names none."""
+    from types import SimpleNamespace
+
+    from embry0.workflows.verification_runs.config import is_verify_repository, verify_repositories
+
+    snapshot = SimpleNamespace(
+        data={"verification_runs": {"workflow_repository": "acme/verify"}},
+        layers={
+            "organization:globex": {"verification_runs": {"workflow_repository": "Globex/Checks"}},
+            "repository:acme/web": {"verification_runs": {"command": "make test"}},
+            "repository:acme/api": {"other": {"workflow_repository": "acme/not-a-verify-repository"}},
+            "repository:acme/cli": {"verification_runs": {"workflow_repository": "acme/cli-checks"}},
+        },
+    )
+    assert verify_repositories(snapshot) == {"acme/verify", "globex/checks", "acme/cli-checks"}
+
+    class Store:
+        async def snapshot(self) -> object:
+            return snapshot
+
+    assert await is_verify_repository(Store(), "ACME/Verify") and await is_verify_repository(Store(), "globex/checks")
+    assert not await is_verify_repository(Store(), "acme/web")
+    assert not await is_verify_repository(None, "acme/verify"), "no store names nothing"
+
+
+def test_a_layer_names_a_verify_repository_of_its_own_owner_only() -> None:
+    """Section 17: a layer's workflow_repository is run only when it is of the layer's own owner (configuration_refusal
+    refuses any other), so only such a value names a verify repository; the deployment's document names any. A key
+    that may write one repository's layer therefore names no other owner's repository as one."""
+    from types import SimpleNamespace
+
+    from embry0.workflows.verification_runs.config import verify_repositories
+
+    snapshot = SimpleNamespace(
+        data={"verification_runs": {"workflow_repository": "initech/verify"}},
+        layers={
+            "organization:globex": {"verification_runs": {"workflow_repository": "acme/not-globex-s"}},
+            "repository:acme/web": {"verification_runs": {"workflow_repository": "globex/gizmos"}},
+            "repository:acme/api": {"verification_runs": {"workflow_repository": "Acme/Verify"}},
+            "organization:acme": {"verification_runs": {"workflow_repository": "acme/org-verify"}},
+            "not a scope": {"verification_runs": {"workflow_repository": "acme/unparsed"}},
+        },
+    )
+    assert verify_repositories(snapshot) == {"initech/verify", "acme/verify", "acme/org-verify"}
+
+
+def test_a_repository_layer_stored_under_an_old_name_reads_its_owner_as_renamed() -> None:
+    """REPO_RENAMES applies on both sides, as configuration_refusal compares them: a layer stored under a slug since
+    moved to another owner names that owner's verify repository."""
+    from types import SimpleNamespace
+
+    from embry0.storage import repo_renames
+    from embry0.workflows.verification_runs.config import verify_repositories
+
+    repo_renames.configure_repo_renames('{"oldco/web": "acme/web", "oldco/verify": "acme/verify"}')
+    try:
+        snapshot = SimpleNamespace(
+            data={},
+            layers={
+                "repository:oldco/web": {"verification_runs": {"workflow_repository": "acme/checks"}},
+                "repository:oldco/api": {"verification_runs": {"workflow_repository": "acme/other"}},
+                "repository:acme/cli": {"verification_runs": {"workflow_repository": "oldco/verify"}},
+            },
+        )
+        assert verify_repositories(snapshot) == {"acme/checks", "oldco/verify"}
+    finally:
+        repo_renames.configure_repo_renames("")

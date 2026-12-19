@@ -338,14 +338,16 @@ def github_workflow_run(
     conclusion: str = "failure",
     status: str = "completed",
     run_id: int = 5150,
+    display_title: str | None = None,
 ) -> dict:
-    """A GitHub `workflow_run` delivery (#296)."""
+    """A GitHub `workflow_run` delivery (#296); ``display_title`` is the run's name, its workflow's by default."""
     return {
         "action": status,
         "repository": {"full_name": repo, "default_branch": default_branch},
         "workflow_run": {
             "id": run_id,
             "name": name,
+            "display_title": name if display_title is None else display_title,
             "head_branch": branch,
             "status": status,
             "conclusion": conclusion,
