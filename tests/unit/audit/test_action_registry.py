@@ -31,7 +31,15 @@ _SRC = pathlib.Path(embry0.__file__).parent
 #: The dashboard's icons per action; its words come from GET /audit/actions.
 _AUDIT_LABELS_TS = _SRC.parent / "frontend" / "src" / "lib" / "auditLabels.ts"
 # Every function that writes an audit row, and the position of its action argument.
-_WRITERS = {"emit_audit": 1, "emit_audit_event": 0, "emit_audit_event_db": 1, "_emit_audit": 1, "_audit": 1, "audit": 1}
+_WRITERS = {
+    "emit_audit": 1,
+    "emit_audit_event": 0,
+    "emit_audit_event_db": 1,
+    "_emit_audit": 1,
+    "_audit": 1,
+    "audit": 1,
+    "audit_answer": 1,
+}
 
 
 def _module_name(path: pathlib.Path) -> str:

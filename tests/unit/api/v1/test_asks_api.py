@@ -651,18 +651,31 @@ def steered(app: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     app.state.issue_executor = SimpleNamespace()
     app.state.calls = []
 
-    async def job_answer(job_id: str, input_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("job", job_id, input_id, req.answer, actor))
+    async def job_answer(
+        job_id: str, input_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any
+    ) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("job", job_id, input_id, req.answer, answerer.actor))
         return {"id": input_id, "status": "answered"}
 
     async def issue_answer(
-        issue_id: str, input_id: str, req: Any, request: Any, issues: Any, inputs: Any, executor: Any, actor: str
+        issue_id: str,
+        input_id: str,
+        req: Any,
+        request: Any,
+        issues: Any,
+        inputs: Any,
+        executor: Any,
+        answerer: Any,
+        **how: Any,
     ) -> Any:
-        app.state.calls.append(("issue", issue_id, input_id, req.answer, actor))
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("issue", issue_id, input_id, req.answer, answerer.actor))
         return SimpleNamespace(model_dump=lambda mode: {"id": input_id, "status": "answered"})
 
-    async def resume(job_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("resume", job_id, req.choice, req.guidance, actor))
+    async def resume(job_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("resume", job_id, req.choice, req.guidance, answerer.actor))
         return {"job_id": job_id, "status": "resuming", "choice": req.choice}
 
     monkeypatch.setattr(jobs_api, "answer_job_input_as", job_answer)

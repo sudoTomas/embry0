@@ -687,6 +687,11 @@ question_cards:
   # request's owner.
   # approval_group: ''
 
+  # The people who decide this repository's merge approvals, each by person id
+  # (per-…) or email. Empty: an owner of the repository decides. An admin, and
+  # the person a merge's decision is handed to, decide either way.
+  # merge_approvers: []
+
   # Send a blocking card (an agent's question, a pause, a merge approval) at
   # once, whatever the hour. False: it waits for its recipient's working
   # hours.

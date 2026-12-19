@@ -42,6 +42,7 @@ from embry0.api.v1.run_with import checked_run_with
 from embry0.audit.helpers import emit_audit
 from embry0.safety.error_codes import ErrorCode
 from embry0.services.answer_recorder import answers_context, ended_job_takes_no_answer, record_answer
+from embry0.services.answer_rule import Answerer
 from embry0.services.issue_executor import ENDED_ISSUE_STATUSES, IssueExecutor
 from embry0.services.run_with import RunWith
 from embry0.storage.repositories.issue_inputs import IssueInputsRepository
@@ -690,7 +691,19 @@ async def answer_issue_input(
     inputs: IssueInputsRepository = Depends(get_inputs_repo),
     executor: IssueExecutor = Depends(get_issue_executor),
 ) -> InputResponse:
-    return await answer_issue_input_as(issue_id, input_id, req, request, issues, inputs, executor, _actor(request))
+    from embry0.api.answers import request_answerer, request_via
+
+    return await answer_issue_input_as(
+        issue_id,
+        input_id,
+        req,
+        request,
+        issues,
+        inputs,
+        executor,
+        await request_answerer(request),
+        via=request_via(request),
+    )
 
 
 async def answer_issue_input_as(
@@ -701,9 +714,18 @@ async def answer_issue_input_as(
     issues: IssuesRepository,
     inputs: IssueInputsRepository,
     executor: IssueExecutor,
-    actor: str,
+    answerer: Answerer,
+    *,
+    via: str,
+    card_id: str | None = None,
 ) -> InputResponse:
-    """The answer as ``actor``: whoever authenticated, or the person a chat assistant verified."""
+    """The one path an agent's question on an issue is answered by (spec D6), as ``answerer``: whoever
+    authenticated, the person a chat assistant verified, or a card's presser. They must be the question's job's to
+    answer (:func:`~embry0.services.answer_rule.job_refusal`; a question with no job, its issue's repository's); the
+    answer is audited with ``via`` and ``card_id``."""
+    from embry0.api.answers import audit_answer, refuse_unless_theirs
+
+    actor = answerer.actor
     existing = await issues.get(issue_id)
     if not existing:
         raise _issue_not_found()
@@ -727,9 +749,11 @@ async def answer_issue_input_as(
     # RAV-1059: auto_answered rows stay answerable — a human answer overrides
     # the orchestrator's auto-answer post-hoc (the state.py contract; the
     # job-scoped endpoint carries the same rule).
+    jobs_repo = getattr(request.app.state, "jobs_repo", None)
+    asked_by = await jobs_repo.get(inp["job_id"]) if inp.get("job_id") and jobs_repo is not None else None
+    await refuse_unless_theirs(request, answerer, asked_by or {"repo": existing.get("repo")})
     if inp["status"] == "answered":
         raise HTTPException(status_code=409, detail="Input has already been answered")
-    jobs_repo = getattr(request.app.state, "jobs_repo", None)
     if inp.get("job_id") and jobs_repo is not None:
         from embry0.api.trigger_context import trigger_labels_to_name
 
@@ -755,6 +779,16 @@ async def answer_issue_input_as(
     if recorded is False:
         # #499: another answer to this question was taken first, between the read above and this write.
         raise HTTPException(status_code=409, detail="Input has already been answered")
+    await audit_answer(
+        request,
+        "job.question.answered",
+        answerer,
+        via=via,
+        card_id=card_id,
+        job_id=inp.get("job_id"),
+        issue_id=issue_id,
+        input_id=input_id,
+    )
 
     pending_blocking = await inputs.count_pending_blocking(issue_id)
     if pending_blocking == 0:

@@ -28,15 +28,21 @@ async def _wire(api_client, **config):
 
 
 async def test_decide_relays_an_approval(api_client) -> None:
+    """The relay names the person it verified; the merge rule lets them decide (here, an admin)."""
+    from embry0.storage.repositories.users import UsersRepository
+
     _, github, row = await _wire(api_client)
+    await UsersRepository(api_client.app.state.db).upsert_login(
+        auth0_sub="sub|alex", email="alex@example.com", name="Alex", tier="admin"
+    )
     resp = await api_client.post(
         f"/api/v1/merge-approvals/{row['id']}/decide",
-        json={"decision": "approve", "decided_by": "Alex", "chat_id": CHAT},
+        json={"decision": "approve", "decided_by": "alex@example.com", "chat_id": CHAT},
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["outcome"] == "would_merge"
-    assert body["decided_by"] == "Alex"
+    assert body["decided_by"] == "alex@example.com"
     assert github.merge_calls == []
 
     audit = await api_client.app.state.db.fetchrow(

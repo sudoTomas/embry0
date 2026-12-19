@@ -167,6 +167,23 @@ class IssueInputsRepository:
         logger.info("issue_input_answered", input_id=input_id, answered_by=answered_by)
         return True
 
+    async def skip_pending(self, input_id: str, skipped_by: str) -> bool:
+        """Skip the question when it is still pending: marked ``skipped``, with who skipped it and when. False when
+        it was answered, skipped or auto-answered first, which this leaves as it is (the skip service's guard)."""
+        row = await self._db.fetchval(
+            """
+            UPDATE issue_inputs
+            SET status = 'skipped',
+                skipped_by = $1,
+                skipped_at = NOW()
+            WHERE id = $2 AND status = 'pending'
+            RETURNING id
+            """,
+            skipped_by,
+            input_id,
+        )
+        return row is not None
+
     async def skip(
         self,
         input_id: str,

@@ -257,6 +257,19 @@ class AsksRepository:
         )
         return dict(row) if row else None
 
+    async def spare_reminder(self, decision_id: str) -> int:
+        """Count the reminder of each live ask about ``decision_id`` as spent, so none is sent: someone said they
+        saw the decision (Hold on a merge card). An ask already reminded is left as it is. How many were spared."""
+        spared = await self._db.fetch(
+            """
+            UPDATE asks SET reminders = reminders + 1
+             WHERE decision_id = $1 AND state IN ('queued', 'sent') AND reminders = 0
+            RETURNING id
+            """,
+            decision_id,
+        )
+        return len(spared)
+
     async def answered(self, decision_id: str, *, answer: str, by: str, now: datetime) -> list[dict[str, Any]]:
         """Every live ask of the decision, answered: what they were, so the chat updates each message."""
         async with self._db.transaction() as conn:

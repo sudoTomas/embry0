@@ -135,6 +135,14 @@ CROSSED_ANSWERS: dict[str, tuple[str, str, str, Any, Any, str]] = {
         {"answer": "this one"},
         "Input not found",
     ),
+    "a job's question about an issue elsewhere, skipped": (
+        f"/api/v1/jobs/{JOB_HERE}/inputs/{INPUT_HERE}/skip",
+        f"/api/v1/jobs/{JOB_HERE}/inputs/{MISSING_INPUT}/skip",
+        INPUT_HERE,
+        None,
+        None,
+        "Input not found",
+    ),
     "a job's question about an issue elsewhere, answered in a chat": (
         f"/api/v1/asks/jobs/{JOB_HERE}/answer",
         f"/api/v1/asks/jobs/{JOB_HERE}/answer",
@@ -176,7 +184,8 @@ async def test_answering_a_question_about_another_repository_s_work_answers_as_a
     assert refused == [UNCOVERED], f"{case}: the refusal is audited once, naming {UNCOVERED}: {refused}"
     assert after_missing == [], f"{case}: a missing question's answer audits nothing: {after_missing}"
     assert unanswered == "pending" and resumed == 0, f"{case}: the refused answer recorded or resumed nothing"
-    assert reached.status_code == 200 and reached.json()["status"] == "answered", (
+    taken = "skipped" if url.endswith("/skip") else "answered"
+    assert reached.status_code == 200 and reached.json()["status"] == taken, (
         f"{case}: a key without an allowlist answers it: {reached.status_code} {reached.text[:200]}"
     )
     assert own.status_code == 200, f"the limited key answers its own issue's question: {own.text[:200]}"
@@ -363,7 +372,11 @@ JOB_WRITES_ELSEWHERE = {
             "answering a question about another repository's issue answers as a missing question: "
             "test_answering_a_question_about_another_repository_s_work_answers_as_a_missing_question"
         )
-        for path in ("/api/v1/jobs/{job_id}/inputs/{input_id}/answer", "/api/v1/asks/jobs/{job_id}/answer")
+        for path in (
+            "/api/v1/jobs/{job_id}/inputs/{input_id}/answer",
+            "/api/v1/jobs/{job_id}/inputs/{input_id}/skip",
+            "/api/v1/asks/jobs/{job_id}/answer",
+        )
     },
 }
 #: The body each job write is sent with here, where the write inventory's would not reach the key's own job.

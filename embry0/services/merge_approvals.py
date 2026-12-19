@@ -235,6 +235,17 @@ REJECT_WORDS = frozenset({"reject", "rejected", "decline"})
 #: The chat_id stored for a decision made on the dashboard (spec 3.8): the
 #: column says which channel answered, and this one has no chat.
 DASHBOARD_CHANNEL = "dashboard"
+#: The chat_id stored for a decision made on a question card (step 3c): the card is the channel.
+TEAMS_CHANNEL = "teams"
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """A decision as :meth:`MergeApprovalService.record_decision` took it: the outcome when it is final (a reject,
+    or someone decided first), else the approval it claimed for the merge."""
+
+    result: dict[str, Any] = field(default_factory=dict)
+    claimed: dict[str, Any] | None = None
 
 
 class DecisionRefused(Exception):
@@ -738,18 +749,59 @@ class MergeApprovalService:
         decision: str,
         decided_by: str,
         chat_id: str,
-        via: Literal["chat", "dashboard"] = "chat",
+        via: Literal["chat", "dashboard", "teams"] = "chat",
         hidden: Callable[[Mapping[str, Any]], Awaitable[bool]] | None = None,
     ) -> dict[str, Any]:
-        """Take a human's decision. ``via="chat"`` is the relay's: the answer must
-        come from the configured approval chat. ``via="dashboard"`` is an admin
-        on the dashboard (the route has already applied the admin gate and named
-        ``decided_by`` from who authenticated): no chat is involved, and the
-        stored ``chat_id`` is :data:`DASHBOARD_CHANNEL`. Everything after the
-        channel check is the same for both. ``hidden``, awaited with the stored
-        ask where an unknown id answers 404, makes the ask answer as one that
-        does not exist (a key that does not cover its repository), after every
-        check an unknown id answers first."""
+        """Take a human's decision and carry it out: :meth:`record_decision`, then, for an approve it claimed,
+        :meth:`carry_out` (the merge itself). The dashboard and the relay answer with the outcome, as before; a card
+        records first and answers "Merging…" while the merge runs."""
+        recorded = await self.record_decision(
+            approval_id, decision=decision, decided_by=decided_by, chat_id=chat_id, via=via, hidden=hidden
+        )
+        if recorded.claimed is None:
+            return recorded.result
+        return await self.carry_out(recorded.claimed)
+
+    async def carry_out(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        """Merge the approval :meth:`record_decision` claimed for an approve: the slow part, which calls the forge."""
+        return await self._approve(claimed)
+
+    async def acknowledge(
+        self,
+        approval_id: str,
+        *,
+        by: str,
+        hidden: Callable[[Mapping[str, Any]], Awaitable[bool]] | None = None,
+    ) -> dict[str, Any]:
+        """Record that ``by`` saw the pending ask (Hold on a merge card, plan decision 4): who and when. It decides
+        nothing. 404 for an unknown ask (``hidden`` as for :meth:`decide`), 409 for one no longer pending."""
+        if not (by or "").strip():
+            raise DecisionRefused(422, "name the person who acknowledged it")
+        row = await self._repo.get(approval_id)
+        if row is None or (hidden is not None and await hidden(row)):
+            raise DecisionRefused(404, f"no merge approval {approval_id!r}")
+        acknowledged = await self._repo.acknowledge(approval_id, by=by)
+        if acknowledged is None:
+            raise DecisionRefused(409, f"merge approval {approval_id!r} is {row['status']}, not pending")
+        return acknowledged
+
+    async def record_decision(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        decided_by: str,
+        chat_id: str,
+        via: Literal["chat", "dashboard", "teams"] = "chat",
+        hidden: Callable[[Mapping[str, Any]], Awaitable[bool]] | None = None,
+    ) -> Recorded:
+        """Record a human's decision, the fast part: a reject is final; an approve is claimed for :meth:`carry_out`
+        (``claimed``), unless someone decided first (``result``, their decision). ``via="chat"`` is the relay's: the
+        answer must come from the configured approval chat. ``via="dashboard"`` and ``via="teams"`` name no chat:
+        the route or the card has already applied the merge rule and named ``decided_by``, and the stored
+        ``chat_id`` is the channel's name. Everything after the channel check is the same for each. ``hidden``,
+        awaited with the stored ask where an unknown id answers 404, makes the ask answer as one that does not exist
+        (a key that does not cover its repository), after every check an unknown id answers first."""
         word = (decision or "").strip().lower()
         if word not in APPROVE_WORDS | REJECT_WORDS:
             raise DecisionRefused(422, f"decision must be 'approve' or 'reject', not {decision!r}")
@@ -757,6 +809,8 @@ class MergeApprovalService:
             raise DecisionRefused(422, "decided_by is required: name the person who answered")
         if via == "dashboard":
             chat_id = DASHBOARD_CHANNEL
+        elif via == "teams":
+            chat_id = TEAMS_CHANNEL
         else:
             if not self.chat_id:
                 raise DecisionRefused(
@@ -774,16 +828,16 @@ class MergeApprovalService:
         if word in REJECT_WORDS:
             rejected = await self._repo.reject(approval_id, decided_by=decided_by, chat_id=chat_id)
             if rejected is None:
-                return self._already_decided(await self._repo.get(approval_id) or row)
+                return Recorded(result=self._already_decided(await self._repo.get(approval_id) or row))
             self._emit("merge.rejected", rejected)
-            return self._result(rejected, "rejected")
+            return Recorded(result=self._result(rejected, "rejected"))
 
         claimed = await self._repo.claim_approval(
             approval_id, decided_by=decided_by, chat_id=chat_id, dry_run=self.mode != "on"
         )
         if claimed is None:
-            return self._already_decided(await self._repo.get(approval_id) or row)
-        return await self._approve(claimed)
+            return Recorded(result=self._already_decided(await self._repo.get(approval_id) or row))
+        return Recorded(claimed=claimed)
 
     async def _approve(self, row: dict[str, Any]) -> dict[str, Any]:
         approval_id, repo, number = row["id"], row["repo"], int(row["pr_number"])

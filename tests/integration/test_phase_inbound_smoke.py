@@ -35,6 +35,8 @@ import uuid
 import pytest
 from httpx import AsyncClient
 
+from embry0.storage.repositories.people import PeopleRepository
+
 CSRF: dict[str, str] = {"X-Requested-With": "XMLHttpRequest"}
 
 # Must match ``conftest.app`` fixture's ``github_webhook_secret``.
@@ -85,6 +87,9 @@ async def test_github_webhook_answer_directive_applies_to_issue_input(
     input_id = f"inp-inbound-smoke-{suffix}"
     repo_full = "owner/inbound-smoke"
     github_number = 90000 + (int(suffix, 16) % 9000)
+    # The commenter answers as the person holding their login, judged by the answer rule: here they started the job.
+    login = f"tester-{suffix}"
+    person_id: str | None = None
 
     try:
         # Seed: an issue in ``awaiting_input`` with one pending blocking input.
@@ -104,13 +109,18 @@ async def test_github_webhook_answer_directive_applies_to_issue_input(
         )
         await db.execute(
             """
-            INSERT INTO jobs (job_id, repo, task, issue_id, status)
-            VALUES ($1, $2, 'inbound-smoke', $3, 'pending')
+            INSERT INTO jobs (job_id, repo, task, issue_id, status, dispatched_by)
+            VALUES ($1, $2, 'inbound-smoke', $3, 'pending', $4)
             """,
             job_id,
             repo_full,
             issue_id,
+            f"github:{login}",
         )
+        person = await PeopleRepository(db).create(
+            {"name": login}, identities=(("github", login),), actor="inbound-smoke"
+        )
+        person_id = person.id
         # github_comment_id/seq is the render-time mapping the GitHub comment
         # channel writes when it posts the question list (#253). "/answer 1:"
         # resolves against it, so the smoke test seeds it like a real dispatch.
@@ -135,7 +145,7 @@ async def test_github_webhook_answer_directive_applies_to_issue_input(
             "action": "created",
             "comment": {
                 "body": "/answer 1: yes from github webhook",
-                "user": {"login": "tester"},
+                "user": {"login": login},
                 # #253: only OWNER/MEMBER/COLLABORATOR may answer.
                 "author_association": "OWNER",
             },
@@ -183,7 +193,7 @@ async def test_github_webhook_answer_directive_applies_to_issue_input(
         assert row is not None
         assert row["status"] == "answered"
         assert row["answer"] == "yes from github webhook"
-        assert row["answered_by"] == "github:tester"
+        assert row["answered_by"] == f"github:{login}"
     finally:
         # Best-effort cleanup so reruns don't leak rows. Order matters:
         # issue_inputs → jobs (jobs FK) → issues (issues FK on jobs).
@@ -199,3 +209,8 @@ async def test_github_webhook_answer_directive_applies_to_issue_input(
             await db.execute("DELETE FROM issues WHERE id = $1", issue_id)
         except Exception:
             pass
+        if person_id is not None:
+            try:
+                await PeopleRepository(db).delete(person_id, actor="inbound-smoke")
+            except Exception:
+                pass

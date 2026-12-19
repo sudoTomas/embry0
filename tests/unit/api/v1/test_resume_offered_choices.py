@@ -119,6 +119,12 @@ async def test_a_chat_s_continue_the_pause_does_not_offer_gets_the_same_409(
 
     app.state.jobs_repo.latest_interrupt = AsyncMock(return_value=_pause(AT_CEILING))
     monkeypatch.setattr(asks_api, "_their_job", AsyncMock(return_value={"job_id": "job-paused123", "status": "paused"}))
+    # The person the chat verified, whom the answer rule lets steer it: what is tested here is the 409's words.
+    from embry0.services.answer_rule import Answerer
+
+    monkeypatch.setattr(
+        asks_api, "person_answerer", AsyncMock(return_value=Answerer(actor="ada@example.com", admin=True, known=True))
+    )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
             "/api/v1/asks/jobs/job-paused123/resume",

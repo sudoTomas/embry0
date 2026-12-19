@@ -98,15 +98,17 @@ prefix and all (`embry0/api/deps.py:MERGE_SCOPE_MUTATIONS`, read through
 - Who decided (`decided_by`) follows [the audit log's rule](api.md#who-changed-something-outside-the-audit-log).
 - `POST /api/v1/merge-approvals/{id}/decide`, two forms on one route →
   `{outcome: merged|would_merge|rejected|refused|stale|failed|already_decided, status, detail, …}`:
-  - the relay's: `{decision: approve|reject, decided_by, chat_id}`, with `chat_id` checked against `MERGE_APPROVAL_CHAT_ID`; accepted from the `merge`-scope key, the master key or an admin, since `decided_by` names whoever answered (an operate key or an operator session gets 403 pointing at the dashboard's form);
-  - the dashboard's: `{decision}` alone, admin tier (an admin session or an admin-scope key); the actor is who authenticated, the stored `chat_id` is the literal `dashboard`, and no chat needs to be configured.
+  - the relay's: `{decision: approve|reject, decided_by, chat_id}`, with `chat_id` checked against `MERGE_APPROVAL_CHAT_ID`; accepted from the `merge`-scope key, the master key or an admin, since `decided_by` names whoever answered (an operate key or an operator session gets 403 pointing at the dashboard's form). `decided_by` is the address of the person the relay verified, who is judged by the merge rule below;
+  - the dashboard's: `{decision}` alone; the actor is who authenticated, the stored `chat_id` is the literal `dashboard`, and no chat needs to be configured.
+
+  **Who may decide** (question cards step 3b, one rule for every caller, [the answer rule](api.md#who-may-answer)): the repository's named approvers (`question_cards.merge_approvers`, a repository setting naming people by person id or email) when it names any, else an owner of the repository; an admin (an admin-tier user, an admin-scope key or the master key); and the person the merge's decision was handed to, either way. A key with no user is nobody and decides nothing. Anyone else gets 403 saying why. The asks path's merge (`POST /asks/answer` with `merge`) is judged by the same rule, after the ask's own.
   A body with one of `decided_by` and `chat_id` but not the other is 422.
   Each decision writes a `merge.decided` audit row carrying `via` (`chat` or `dashboard`).
+- `POST /api/v1/merge-approvals/{id}/acknowledge` → the approval: says that the caller saw a pending ask (Hold on its card, plan decision 4). It records who and when (`acknowledged_by`, `acknowledged_at`, a later one overwriting both), spares the next reminder of each live ask about its decision, and decides nothing. Under the same rule as a decision; 409 for an ask no longer pending. Each writes a `merge.acknowledged` audit row (`via`, `card_id`, `reminders_spared`).
 - `POST /api/v1/merge-approvals/{id}/verification-run` → `{approval_id, run_id, head_sha, detail, deadline,
   section_changed, previous_run_id, previous_status}`: runs the ask's head's verification run again, whatever its last
   run ended in, under the repository's section as it reads now (spec 2026-12-10, 9.5): the way out of an ask whose run
-  left it blocked. For whoever may decide from the dashboard (an admin, or the person the ask's quest is handed to);
-  not the `merge` key's. 503 while GitHub cannot say the pull request's head; 409 while the head's run is active or
+  left it blocked. For whoever may decide the merge (the rule above); not the `merge` key's, which is no person. 503 while GitHub cannot say the pull request's head; 409 while the head's run is active or
   starting, for a decided ask, for a pull request that is not open or whose head moved, and with the runs off. The run
   goes back through the gate: an approve needs it passed. Each writes a `merge.verification_run_again` audit row,
   which keeps whether the run read a section other than the job's own copy (`section_changed`) and how the head's run

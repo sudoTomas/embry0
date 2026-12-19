@@ -94,8 +94,11 @@ def keyed_app() -> Any:
     keys.touch_last_used = AsyncMock()
     app.state.api_keys_repo = keys
     users = MagicMock()
-    owner = SimpleNamespace(email=OWN, disabled=False)
+    owner = SimpleNamespace(id="usr-own", email=OWN, disabled=False, tier="operator")
     users.get = AsyncMock(side_effect=lambda uid: owner if uid == "usr-own" else None)
+    # The answer rule reads the key's user by its address, and who is disabled.
+    users.get_by_email = AsyncMock(side_effect=lambda email: owner if email.lower() == OWN.lower() else None)
+    users.disabled_ids = AsyncMock(return_value=set())
     app.state.users_repo = users
     return app
 
