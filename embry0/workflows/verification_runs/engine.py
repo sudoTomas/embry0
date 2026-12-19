@@ -977,9 +977,11 @@ class VerificationRunEngine:
         """End a run asked to stop whose kept request this release cannot read (a row an earlier release wrote, whose
         section this one refuses), once its deadline has passed: its stop needs the request to go on, so nothing else
         would ever end it. It ends as its stop would have recorded it (``report.stopping``). Before its deadline it is
-        left alone, since a release that can read it may still go on with its stop; past it the run's time at its
-        backend is up too. The write is conditional, so an end another writer recorded first stands, and nothing is
-        posted: no status context can be read either. Whether it was ended."""
+        left alone, since a release that can read it may still go on with its stop; past it even a readable stop gives
+        up and records this end, so this matches its bound. The write is conditional, so an end another writer
+        recorded first stands. Nothing is posted: a post needs the validated request (its forge, repository and
+        section), and the head keeps the run's last state under its context until a newer run posts there. Whether it
+        was ended."""
         deadline = row.get("deadline_at")
         now = self.now()
         if deadline is None or deadline > now:
