@@ -600,6 +600,33 @@ async def test_an_end_owed_under_an_older_context_is_posted_again(db_with_migrat
     assert by_context == {"ci/a": ["pending", "failure", "failure"], "ci/b": ["pending", "success"]}, by_context
 
 
+class _Raises(Poster):
+    """Takes ``pending``; every end's post raises (a forge client that gave up): nothing is recorded after it."""
+
+    async def post(self, **kwargs: Any) -> StatusPost:
+        self.posts.append(kwargs)
+        if kwargs["state"] != "pending":
+            raise RuntimeError("the forge could not be reached")
+        return StatusPost(kwargs["state"], ok=True, http_status=201, detail="posted")
+
+
+@pg
+async def test_the_count_before_each_try_alone_bounds_the_tries(db_with_migrations: DatabasePool) -> None:
+    """A forge whose every end post raises leaves no record after a post: only the count written before each try
+    says how many there were. Thirty hours of reconciles make the end's own post and six tries, no more."""
+    poster = _Raises()
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    backend.script(Running(), Exited(0))
+    await asyncio.wait_for(engine.run(_request(status_context="ci/gate"), round=0, attempt=1), 10)
+    for _ in range(30 * 6):
+        clock.at += timedelta(minutes=10)
+        await _reconcile(engine)
+    ends = [p for p in poster.posts if p["state"] == "success"]
+    assert len(ends) == 7, f"{len(ends)} posts of one end: its own, then six counted tries"
+
+
 @pg
 async def test_an_owed_try_never_overwrites_a_post_the_forge_took(db_with_migrations: DatabasePool) -> None:
     """The owed pass reads its rows once, then takes them one at a time, for as long as the forge takes. Another post
