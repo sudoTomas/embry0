@@ -153,8 +153,9 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def request_of(row: Mapping[str, Any]) -> RunRequest | None:
-    """The request a row was started for, from what the engine kept on it; None for a row that kept none."""
+def request_of(row: Mapping[str, Any], *, quiet: bool = False) -> RunRequest | None:
+    """The request a row was started for, from what the engine kept on it; None for a row that kept none, or one this
+    release's section refuses, which is logged unless ``quiet``."""
     report = row.get("report")
     kept = report.get("request") if isinstance(report, Mapping) else None
     if not isinstance(kept, Mapping):
@@ -173,7 +174,8 @@ def request_of(row: Mapping[str, Any]) -> RunRequest | None:
             settings=settings,
         )
     except Exception:  # noqa: BLE001 - a row another release wrote: it is stopped by the deadline alone
-        logger.warning("verification_run_request_unreadable", run_id=row.get("id"), exc_info=True)
+        if not quiet:
+            logger.warning("verification_run_request_unreadable", run_id=row.get("id"), exc_info=True)
         return None
 
 
@@ -304,6 +306,11 @@ class VerificationRunEngine:
     #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
     #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
+    #: The owed posts whose kept request this release cannot read: no post can be made for them, so the owed pass
+    #: notes each once and then skips it quietly for as long as it is listed (a day). Never pruned, safely: run ids are
+    #: never reused, an entry is about 100 bytes, rows like these come only from a release that changed the section's
+    #: fields, and a restart empties the set.
+    _unread_owed: set[str] = field(default_factory=set)
     #: Posts the commit status under the section's ``status_context`` (spec D4, section 11); None posts none.
     statuses: StatusPoster | None = None
     #: The job's page on the dashboard, the link of a status whose run has no page of its own; "" for none.
@@ -1005,8 +1012,16 @@ class VerificationRunEngine:
             return 0
         made = 0
         for row in await self.repo.owed_status_posts(ENDED_STATUSES, since=self.now() - OWED_POST_WINDOW):
-            kept = request_of(row)
-            if kept is not None and await self._post_status(kept, str(row["id"]), owed=True):
+            run_id = str(row["id"])
+            if run_id in self._unread_owed:
+                continue
+            kept = request_of(row, quiet=True)
+            if kept is None:
+                # A post needs the validated request (its forge, repository and section): none can be made. Said once.
+                self._unread_owed.add(run_id)
+                logger.info("verification_status_post_unreadable", run_id=run_id)
+                continue
+            if await self._post_status(kept, run_id, owed=True):
                 made += 1
         return made
 

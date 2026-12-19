@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from embry0.storage.database import DatabasePool
 from embry0.workflows.verification_runs.backend import Exited, NoVerdict, Running
@@ -799,6 +800,38 @@ async def test_a_readable_stopping_row_past_its_deadline_is_still_stopped_and_po
         f"a readable stopping row past its deadline: {row.get('status')}, cancelled at its backend"
         f" {request.run_id in backend.cancelled}, posts {states}"
     )
+
+
+@pg
+async def test_an_owed_post_that_cannot_be_made_is_noted_once(db_with_migrations: DatabasePool) -> None:
+    """A run whose kept request this release cannot read ended with its end not posted (here, a stop the reconcile
+    ended past its deadline): the owed pass lists it for a day, and no post can be made without the validated
+    request. It is noted once, at info, and skipped quietly on every later pass, not warned about with a traceback
+    every ten minutes."""
+    await _job(db_with_migrations)
+    poster = Poster()
+    backend = FakeBackend()
+    engine, clock, _counted = _with_poster(db_with_migrations, backend, poster)
+    request = _request(status_context="ci/gate")
+    await _left_stopping(engine, backend, request, Ending("cancelled"), deadline=timedelta(hours=1))
+    await engine.repo.status_posted(request.run_id, "pending")
+    refused = {"command": "x", "timeout_minutes": 9999, "status_context": "ci/gate"}  # its context still on the row
+    await engine.repo.note(
+        request.run_id, {"request": {"repo": "acme/backend", "forge": "github", "settings": refused}}
+    )
+    clock.at = START + timedelta(hours=1, seconds=1)
+    with capture_logs() as logs:
+        for _ in range(7):  # the first ends the row, its end owed; its stop's read warns once
+            await _reconcile(engine)
+            clock.at += timedelta(minutes=10)
+    events = [e["event"] for e in logs if e.get("run_id") == request.run_id]
+    warned = events.count("verification_run_request_unreadable")
+    noted = events.count("verification_status_post_unreadable")
+    abandoned = [e for e in logs if e["event"] == "verification_status_posts_unretried"]
+    assert (warned, noted, poster.posts) == (1, 1, []), (
+        f"seven passes: {warned} warnings (the stop's own read included), {noted} notes, posts {poster.posts}"
+    )
+    assert abandoned == [], f"a pass stopped at the row it cannot post, leaving the rest unposted: {abandoned}"
 
 
 @pytest.mark.parametrize(
