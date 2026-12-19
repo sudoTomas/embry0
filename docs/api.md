@@ -870,6 +870,8 @@ A repository whose `context_audit.days` is set (the [settings document](configur
 - `watch` adds a watcher stack for the repository, disabled, filing to the organization's forge, with a placeholder LogQL selector naming the whole repository (`{repo="acme/widgets"}`) to edit before enabling. A key with a [repository allowlist](#repository-allowlist) is refused it, as the deployment's. It stores through the function `PUT /watcher/stacks/{owner}/{name}` uses and writes its `watcher_stack_updated` audit row. A stack under any case counts as `already`.
 - `deactivate` sets the repository's registry row inactive, the call `PUT /repos/{repo}/-/active` with `{"active": false}` makes: the row stays, hidden from listings, and the same route turns it back on. It answers the `repo_vanished` need, and it reaches an archived repository too: one archived when it was last listed and deleted since is what that need proposes. An inactive row, or no row at all, is `already`.
 
+On a [verify repository](verification-runs.md) (one a settings layer names as a verification run's `workflow_repository`), `register`, `onboard` and `watch` are `failed`, dry run or not: it is never a job's repository. `hook` and `deactivate` run on it. The needs list (above) draws no need for a verify repository but `verify_repository_registered`, which proposes deactivating an active registration of one: neither a refused action nor what only serves a job's repository (a webhook, logs, a deploy marker, environment values, discovery's access to it).
+
 The MCP tool `org_act(owner, action, repos, dry_run, force, confirm)` calls this endpoint; like every gated tool it needs `confirm=true` on every call, dry runs included.
 
 ```bash
@@ -1794,7 +1796,13 @@ started the job: its draft comes from the repository (a committed
 has it off, or over none, is not stored and the job fails saying so; an
 operator turns it on explicitly. An onboarding job such a key starts
 (`POST /jobs {"pipeline": "onboard"}`, the organization's `onboard` action,
-or running one again) also replaces no setup that has it on. It binds, changes, verifies,
+or running one again) also replaces no setup that has it on. A settings
+layer's `verification_runs.workflow_repository` names a
+[verify repository](verification-runs.md), which nobody may then register
+nor give a QA config: such a key sets it only to a repository its list
+covers, by `PUT /config/settings`, `PATCH /config/settings/{section}` (a dry
+run included) or undoing a change, and keeps one the layer already holds.
+It binds, changes, verifies,
 deletes or probes an owner with (`POST /orgs/probe`) only its own
 credential: one only its repositories
 use, or one it created that nothing uses yet, which since it creates none

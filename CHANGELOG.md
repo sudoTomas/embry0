@@ -93,11 +93,22 @@ describes what embry0 does rather than listing changes.
   `status_context`, merge approvals that wait for the run and refuse an
   approve until it passed (with a way for a person to run it again), a
   "Verification run" block in the pull request embry0 opens, and the
-  readiness check of the latest status post. No backend runs one yet:
-  until `github_workflow` lands, a
-  repository given a command and a `workflow_repository` has every run end
-  without a verdict (`backend_down`), so leave the command empty
-  ([the design](docs/superpowers/specs/2026-12-10-verification-runs-design.md)).
+  readiness check of the latest status post. The `github_workflow` backend
+  runs the command in a GitHub Actions workflow of a private verify
+  repository of the target's owner, from the example
+  `docs/examples/verify-workflow.yml` (actionlint-checked in CI): embry0
+  dispatches it with the `verify` credential, finds the run by its id (a run
+  someone else dispatched with a copied name is never adopted), polls with
+  ETags and wakes early on a `workflow_run` delivery, reads the result
+  artifact within size limits and checks it names the run, the commit and the
+  command; the verify repository is checked before every dispatch, and
+  readiness checks it and the workflow; a probe of GitHub's API feeds
+  `embry0_verification_backend_up`. The
+  verify repository's runs open no `ci` case; a delivery or a binding never
+  registers it, and discovery never lists repositories through a token bound
+  only as `verify`
+  ([docs/verification-runs.md](docs/verification-runs.md),
+  [the design](docs/superpowers/specs/2026-12-10-verification-runs-design.md)).
 
 ### Upgrade notes
 
