@@ -25,7 +25,7 @@ from embry0.storage.repositories.verification_runs import NewRun, VerificationRu
 from embry0.workflows.verification_runs.backend import Exited, Running, new_run_id
 from embry0.workflows.verification_runs.engine import VerificationRunEngine
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
-from embry0.workflows.verification_runs.merges import MergeRuns, RunCheck
+from embry0.workflows.verification_runs.merges import MergeRuns, RunCheck, RunRefused
 from tests.unit.services.test_merge_approvals import (
     CHAT,
     GREEN_RUNS,
@@ -1166,3 +1166,77 @@ async def test_an_open_ask_s_run_that_cannot_be_read_ends_past_its_deadline(
         f"an open ask's run nobody can wait on is {row.get('status')} an hour past its deadline"
     )
     assert len(backend.started) == 1 and backend.started[0].job_id == "job-1", "the sweep's retry did not take over"
+
+
+@pg
+async def test_a_start_that_raises_lets_the_start_waiting_on_it_go_on(db_with_migrations: DatabasePool) -> None:
+    """Two run agains of one head at once, and the first one's read raises inside the head's start lock while the
+    second waits for the lock: the error releases it, and the second starts."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    backend.script(Running(), Exited(0))
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    await _row(db, "failed", deadline=datetime.now(UTC), exit_code=1)
+    head = {"repo": REPO, "head_sha": HEAD, "job_id": "job-1", "branch": "embry0/fix-rounding", "base_branch": "main"}
+    read, calls, second_waits = engine.repo.latest_for_head, [0], asyncio.Event()
+
+    async def first_blinks(*a: Any, **kw: Any) -> Any:
+        calls[0] += 1
+        if calls[0] == 1:
+            await second_waits.wait()
+            raise RuntimeError("the database blinked")
+        return await read(*a, **kw)
+
+    engine.repo.latest_for_head = first_blinks  # type: ignore[method-assign]
+    first = asyncio.create_task(runs.run_head_again(**head, pr_number=42))
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(runs.run_head_again(**head, pr_number=42))
+    await asyncio.sleep(0.01)
+    second_waits.set()
+    with pytest.raises(RuntimeError):
+        await first
+    try:
+        again = await asyncio.wait_for(second, 5)
+    except TimeoutError:
+        pytest.fail("the second start waits for good on a lock the first one's error never released")
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 10)
+    assert again.entry.run_id and len(backend.started) == 1, (again, backend.started)
+
+
+@pg
+async def test_two_heads_of_one_repository_start_their_own_runs(db_with_migrations: DatabasePool) -> None:
+    """The start lock and the run in flight are a head's, not a repository's: while one head's run again is in flight,
+    another head of the same repository gets its own run from the sweep, and a run again of it is not refused."""
+    db = db_with_migrations
+    await _job(db)
+    backend = FakeBackend()
+    engine = _engine(db, backend)
+    runs = MergeRuns(engine, _Store(SECTION))
+    insert, written = engine._insert, asyncio.Event()
+
+    async def held(*a: Any, **kw: Any) -> Any:
+        await written.wait()
+        return await insert(*a, **kw)
+
+    engine._insert = held  # type: ignore[method-assign]
+    other = "e" * 40
+    first = await runs.run_head_again(
+        repo=REPO, head_sha=HEAD, job_id="job-1", branch="embry0/fix-rounding", base_branch="main", pr_number=42
+    )
+    swept = await runs.start_for_head(
+        repo=REPO, head_sha=other, job_id="job-1", branch="embry0/other", base_branch="main", pr_number=43
+    )
+    third = "d" * 40
+    try:
+        await runs.run_head_again(
+            repo=REPO, head_sha=third, job_id="job-1", branch="embry0/third", base_branch="main", pr_number=44
+        )
+    except RunRefused as refused:
+        pytest.fail(f"a run again of another head was refused while the first one's run is in flight: {refused}")
+    finally:
+        written.set()
+    await asyncio.wait_for(asyncio.gather(*runs._tasks), 20)
+    assert swept is not None and swept.run_id != first.entry.run_id, f"the other head's sweep answered {swept}"
+    assert sorted(r.head_sha for r in backend.started) == sorted([HEAD, other, third]), backend.started
