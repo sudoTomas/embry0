@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import random
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,6 +20,14 @@ pytestmark = [pytest.mark.requires_postgres]
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
 NOW = datetime.now(UTC)
+_LAST_MS = [0]
+
+
+def _later_id() -> str:
+    """A run id newer than every id made before it: ids sort by their millisecond, and at random within one, so a
+    test whose rows' order is the subject never leaves it to the clock."""
+    _LAST_MS[0] = max(_LAST_MS[0] + 1, int(time.time() * 1000))
+    return new_run_id(now_ms=_LAST_MS[0])
 
 
 async def _run(
@@ -382,7 +391,7 @@ async def test_the_owed_status_posts_are_those_of_each_head_s_newest_run(db_with
     kept = {"repo": "acme/backend", "forge": "github", "settings": {"status_context": "ci/gate"}}
 
     async def ended(branch: str, *, context: bool = True, posted: str | None = None, at: datetime = NOW) -> str:
-        run_id = await _run(db, branch=branch)
+        run_id = await _run(db, branch=branch, run_id=_later_id())
         head = hashlib.sha1(branch.encode()).hexdigest()  # a head of its own
         await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", run_id, head)
         await repo.note(run_id, {"request": kept if context else {**kept, "settings": {}}})
@@ -398,7 +407,7 @@ async def test_the_owed_status_posts_are_those_of_each_head_s_newest_run(db_with
 
     async def newer(of: str, branch: str, settings: dict[str, Any] | None) -> None:
         """A newer run of ``of``'s head, under ``settings`` (None: its request not written yet)."""
-        run_id = await _run(db, branch=branch)
+        run_id = await _run(db, branch=branch, run_id=_later_id())
         await db.execute(
             "UPDATE verification_runs SET head_sha = (SELECT head_sha FROM verification_runs WHERE id = $1) "
             "WHERE id = $2",
@@ -427,7 +436,7 @@ async def test_the_newest_run_of_a_head_under_a_context(db_with_migrations: Data
     repo = VerificationRunsRepository(db)
     runs = []
     for branch in ("under-a", "under-b", "unwritten"):
-        run_id = await _run(db, branch=branch)
+        run_id = await _run(db, branch=branch, run_id=_later_id())
         await db.execute("UPDATE verification_runs SET head_sha = $2 WHERE id = $1", run_id, "c" * 40)
         runs.append(run_id)
     under_a, under_b, unwritten = runs
