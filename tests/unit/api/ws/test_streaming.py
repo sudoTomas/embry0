@@ -429,3 +429,35 @@ def test_ws_filtered_stream_rewrites_prev_seq_without_false_gaps():
     assert received[1]["prev_seq"] == 1, f"filtered-out seq 2 must not cause false gap: {received[1]}"
     assert received[2]["event_seq"] == 5
     assert received[2]["prev_seq"] == 4, f"genuine bus drop must preserve prev_seq=4: {received[2]}"
+
+
+def test_ws_filtered_replay_rewrites_prev_seq_and_sticky_bus_gap_survives_filtered_events():
+    """#889 review fixes:
+    1) Persisted replay rows with prev_seq pointing to filtered rows must rewrite prev_seq.
+    2) A real bus drop followed by a filtered-out live event must still report a gap on the next matching event.
+    """
+    app = _make_ws_app(auth_dev_mode=True)
+    rows = [
+        {"id": 1, "payload": {"type": "progress", "message": "r1"}},
+        {"id": 2, "payload": {"type": "thinking", "text": "skip", "prev_seq": 1}},
+        {"id": 3, "payload": {"type": "progress", "message": "r3", "prev_seq": 2}},
+    ]
+    live = [
+        # Bus dropped seq 4; seq 5 is filtered out, then seq 6 matches and must preserve the gap!
+        {"type": "thinking", "text": "after-drop", "event_seq": 5, "prev_seq": 4},
+        {"type": "progress", "message": "after-drop-progress", "event_seq": 6, "prev_seq": 5},
+        {"type": "job_finished", "status": "completed", "event_seq": 7, "prev_seq": 6},
+    ]
+    app.state.jobs_repo = _LiveRepo(app, "job-filter-sticky", live=live, rows=rows)
+    client = TestClient(app)
+    received = []
+    with client.websocket_connect("/ws/jobs/job-filter-sticky/events?event_types=progress,job_finished") as ws:
+        while True:
+            try:
+                received.append(ws.receive_json())
+            except WebSocketDisconnect:
+                break
+    assert [m["event_seq"] for m in received] == [1, 3, 6, 7]
+    assert received[1]["prev_seq"] == 1, f"filtered replay row 3 must rewrite prev_seq to 1: {received[1]}"
+    assert received[2]["prev_seq"] == 5, f"sticky bus gap after filtered seq 5 must stay > 3: {received[2]}"
+    assert received[3]["prev_seq"] == 6, f"after gap delivered, next clean event rewrites normally: {received[3]}"
