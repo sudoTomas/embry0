@@ -146,6 +146,7 @@ describe("useAgentStates", () => {
       reason: "awaiting_human_merge",
       retry_count: 2,
       latest_review: "nit",
+      options: ["approve"],
     });
   });
 
