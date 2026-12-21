@@ -16,9 +16,11 @@ rule covers, as the Claude CLI does for a search over a parent directory (#542).
 
 from __future__ import annotations
 
+import asyncio
 import glob as _glob
 import os
 import re
+import signal
 import subprocess
 from typing import Any
 
@@ -30,6 +32,12 @@ BUILTIN_TOOL_NAMES: tuple[str, ...] = ("Read", "Write", "Edit", "Bash", "Glob", 
 
 _MAX_TOOL_RESULT_CHARS = 30_000
 _DEFAULT_BASH_TIMEOUT = 120
+# Keep per-command Bash timeouts below the 360s IdleWatchdog threshold (#891).
+_MAX_BASH_TIMEOUT = 240
+# Heavy dependency/build trees pruned during Grep walks (#891).
+_GREP_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "node_modules", ".venv", "venv", "target", "dist", "build", "__pycache__", ".next"}
+)
 
 
 def tool_defs(allowed: list[str]) -> list[dict[str, Any]]:
@@ -210,7 +218,7 @@ def _edit(ti: dict[str, Any], cwd: str) -> tuple[str, bool]:
 
 def _bash(ti: dict[str, Any], cwd: str, default_timeout: int) -> tuple[str, bool]:
     command = str(ti["command"])
-    timeout = min(int(ti.get("timeout", default_timeout) or default_timeout), 600)
+    timeout = min(int(ti.get("timeout", default_timeout) or default_timeout), _MAX_BASH_TIMEOUT)
     try:
         proc = subprocess.run(
             command,
@@ -222,11 +230,68 @@ def _bash(ti: dict[str, Any], cwd: str, default_timeout: int) -> tuple[str, bool
             capture_output=True,
             text=True,
             timeout=timeout,
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         return (f"Bash: command timed out after {timeout}s", True)
     out = (proc.stdout or "") + (proc.stderr or "")
     return (_truncate(f"[exit {proc.returncode}]\n{out}"), False)
+
+
+async def _bash_async(ti: dict[str, Any], cwd: str, default_timeout: int) -> tuple[str, bool]:
+    """Run Bash asynchronously in its own process group so timeouts never freeze the loop or leak children (#891)."""
+    command = str(ti["command"])
+    timeout = min(int(ti.get("timeout", default_timeout) or default_timeout), _MAX_BASH_TIMEOUT)
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-c",
+        command,
+        cwd=cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    def _kill_group() -> None:
+        if proc.pid is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        _kill_group()
+        await proc.wait()
+        return (f"Bash: command timed out after {timeout}s", True)
+    except asyncio.CancelledError:
+        _kill_group()
+        await proc.wait()
+        raise
+    out = (stdout_b or b"").decode("utf-8", errors="replace") + (stderr_b or b"").decode("utf-8", errors="replace")
+    return (_truncate(f"[exit {proc.returncode}]\n{out}"), False)
+
+
+async def execute_tool_async(
+    name: str,
+    tool_input: dict[str, Any],
+    *,
+    cwd: str,
+    policy: SafetyPolicy | None = None,
+    bash_timeout: int = _DEFAULT_BASH_TIMEOUT,
+) -> tuple[str, bool]:
+    """Async counterpart to :func:`execute_tool` that keeps the sandbox event loop responsive (#891)."""
+    if name == "Bash":
+        try:
+            return await _bash_async(tool_input, cwd, bash_timeout)
+        except Exception as exc:  # noqa: BLE001 — return graceful error to model
+            return (f"Bash failed: {exc}", True)
+    return await asyncio.to_thread(execute_tool, name, tool_input, cwd=cwd, policy=policy, bash_timeout=bash_timeout)
 
 
 def _glob_tool(ti: dict[str, Any], cwd: str, policy: SafetyPolicy | None) -> tuple[str, bool]:
@@ -250,8 +315,7 @@ def _grep(ti: dict[str, Any], cwd: str, policy: SafetyPolicy | None) -> tuple[st
     results: list[str] = []
     walk_root = root if os.path.isdir(root) else os.path.dirname(root) or cwd
     for dirpath, dirnames, filenames in os.walk(walk_root):
-        if ".git" in dirnames:
-            dirnames.remove(".git")
+        dirnames[:] = [d for d in dirnames if d not in _GREP_SKIP_DIRS]
         for fn in filenames:
             fp = os.path.join(dirpath, fn)
             if not _readable(policy, fp, cwd):

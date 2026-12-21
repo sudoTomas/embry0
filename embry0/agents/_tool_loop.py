@@ -342,10 +342,16 @@ async def run_tool_loop(
 
     async def execute() -> None:
         nonlocal capped, cut
+        from embry0.agents.xai_tools import execute_tool as _default_execute_tool
+        from embry0.agents.xai_tools import execute_tool_async
+
         turn_number = 0
         while turn_number < invocation.max_turns:
             turn_number += 1
             totals["turns"] = turn_number
+            # #891: emit turn_start before the blocking model HTTP call so long
+            # reasoning/prefill turns signal liveness to IdleWatchdog.
+            writer(events.turn_start(turn_number=turn_number, model=invocation.model, **ids))
             turn = await wire.turn(system=system, tools=tools, messages=messages)
             usage = turn.usage
             if usage is not None:
@@ -354,7 +360,6 @@ async def run_tool_loop(
                 totals["cache_read"] += usage.cache_read_tokens
                 totals["cache_creation"] += usage.cache_creation_tokens
 
-            writer(events.turn_start(turn_number=turn_number, model=invocation.model, **ids))
             if usage is not None:
                 writer(
                     events.turn_usage(
@@ -427,6 +432,7 @@ async def run_tool_loop(
                     # (executor.py _evaluate_hook), so every path reports one shape.
                     denial_key = verdict.reason or name
                     policy_denials[denial_key] = policy_denials.get(denial_key, 0) + 1
+                    denial_count = policy_denials[denial_key]
                     writer(
                         events.error(
                             message=verdict.reason or "",
@@ -435,8 +441,15 @@ async def run_tool_loop(
                             **ids,
                         )
                     )
+                    # Escalate guidance on repeated denials so the model stops burning turns retrying (#891).
+                    model_reason = verdict.reason or "tool call denied by policy"
+                    if denial_count >= 2:
+                        model_reason = (
+                            f"{model_reason} (denied {denial_count} times — do not retry this blocked action; "
+                            "choose an alternative approach or report the blocker)"
+                        )
                     # The result the model sees; the event goes out through events.tool_result.
-                    results.append(ToolResult(tool_id, verdict.reason, True))
+                    results.append(ToolResult(tool_id, model_reason, True))
                     writer(events.tool_result(tool_id=tool_id, content=verdict.reason or "", is_error=True, **ids))
                     continue
 
@@ -445,7 +458,10 @@ async def run_tool_loop(
                     result_content, tool_err = await call_mcp_tool(mcp_clients, name, tool_input)
                     result_text = summarize_content(result_content)
                 else:
-                    result_text, tool_err = execute_builtin(name, tool_input, cwd=cwd, policy=policy)
+                    if execute_builtin is _default_execute_tool:
+                        result_text, tool_err = await execute_tool_async(name, tool_input, cwd=cwd, policy=policy)
+                    else:
+                        result_text, tool_err = execute_builtin(name, tool_input, cwd=cwd, policy=policy)
                     result_content = result_text
                     # ask_user parity: the Bash ask_user helper prints its event to stdout,
                     # which lands in this tool result — recover + re-emit it (EMB-44).
@@ -454,6 +470,13 @@ async def run_tool_loop(
                             writer({**embedded, **ids})
                 results.append(ToolResult(tool_id, result_content, tool_err))
                 writer(events.tool_result(tool_id=tool_id, content=scrub(result_text), is_error=tool_err, **ids))
+
+            # #891: retain compact tool-call evidence in captured messages so max-turns recovery has context.
+            if turn.tool_calls:
+                summaries = "; ".join(
+                    f"{c.name}({_summarize_tool_input(c.name, c.input)})" for c in turn.tool_calls[:8]
+                )
+                captured.append({"role": "assistant", "content": f"[Tools called: {summaries}]"})
 
             messages.extend(wire.tool_result_messages(results))
         # Loop exhausted max_turns without a natural stop.
