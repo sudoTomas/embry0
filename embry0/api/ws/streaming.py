@@ -226,6 +226,10 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
                     if isinstance(event_seq, int) and event_seq > last_sent_seq:
                         last_sent_seq = event_seq
                     bus_gap_pending = False
+                elif _passes_filter(event, wanted_types):
+                    # A matching non-terminal event was skipped during the finished-job
+                    # drain; keep job_finished's real prev_seq so the client gap-fills it.
+                    bus_gap_pending = True
             logger.info("ws_closed_finished_job", job_id=job_id, replayed_terminal=replayed_finished)
             await websocket.close(code=FINISHED_CLOSE_CODE)
             return

@@ -461,3 +461,33 @@ def test_ws_filtered_replay_rewrites_prev_seq_and_sticky_bus_gap_survives_filter
     assert received[1]["prev_seq"] == 1, f"filtered replay row 3 must rewrite prev_seq to 1: {received[1]}"
     assert received[2]["prev_seq"] == 5, f"sticky bus gap after filtered seq 5 must stay > 3: {received[2]}"
     assert received[3]["prev_seq"] == 6, f"after gap delivered, next clean event rewrites normally: {received[3]}"
+
+
+def test_ws_filtered_finished_drain_preserves_gap_for_skipped_matching_event():
+    """#889 round-2 fix: when a job finishes during replay and the drain skips a matching
+    non-terminal event before forwarding job_finished, job_finished must keep its real
+    prev_seq so the client triggers REST gap-fill instead of silently losing the event."""
+    app = _make_ws_app(auth_dev_mode=True)
+    app.state.jobs_repo = _LiveRepo(
+        app,
+        "job-drain-gap",
+        rows=[{"id": 10, "payload": {"type": "progress", "message": "done"}}],
+        live=[
+            {"type": "cost_update", "cost_usd": 0.5, "event_seq": 11, "prev_seq": 10},
+            {"type": "job_finished", "status": "completed", "event_seq": 12, "prev_seq": 11},
+        ],
+        status="completed",
+    )
+    client = TestClient(app)
+    received = []
+    with client.websocket_connect("/ws/jobs/job-drain-gap/events?event_types=progress,cost_update,job_finished") as ws:
+        while True:
+            try:
+                received.append(ws.receive_json())
+            except WebSocketDisconnect:
+                break
+    assert [m["type"] for m in received] == ["progress", "job_finished"]
+    assert received[1]["event_seq"] == 12
+    assert received[1]["prev_seq"] == 11, (
+        f"skipped matching event 11 must preserve prev_seq=11 on job_finished for gap-fill, got {received[1]}"
+    )
