@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from embry0.services.leads import Lead
 from embry0.services.scout_identity import (
     NEAR_LINES,
@@ -235,3 +237,60 @@ def test_a_title_s_claim_sets_its_backslashes_aside() -> None:
         "an escaped underscore is the underscore"
     )
     assert title_claim("The user_id is never set") != title_claim("The userid is never set")
+
+
+@pytest.mark.parametrize(
+    ("stored", "cell", "same"),
+    [
+        ("The user\\_id is never set", "The user\\_id is never set", True),
+        ("The glob \\*.py matches nothing", "The glob \\*.py matches nothing", True),
+        ("The link \\[docs\\] is dead", "The link \\[docs\\] is dead", True),
+        ("The path C:\\\\temp is hardcoded", "The path C:\\\\temp is hardcoded", True),
+        ("The regex \\d+ accepts letters", "The regex `\\d+` accepts letters", True),
+        ("The \\*\\*kwargs are dropped", "The \\*\\*kwargs are dropped", True),
+        ("The regex \\d+ accepts letters", "The regex `d+` accepts letters", False),
+        ("Splitting on \\n drops \\r", "Splitting on `n` drops `r`", False),
+        ("The path C:\\Users is hardcoded", "The path `C:Users` is hardcoded", False),
+        ("The split on \\s+ drops tabs", "The split on `s+` drops tabs", False),
+        ("The user\\_id is never set", "The userid is never set", False),
+    ],
+    ids=[
+        "underscore",
+        "star",
+        "bracket",
+        "backslash",
+        "code-d",
+        "kwargs",
+        "d-vs-plain",
+        "n-vs-plain",
+        "users-path",
+        "s-vs-plain",
+        "userid",
+    ],
+)
+def test_an_old_title_s_escapes_are_read_as_markdown_reads_them(stored: str, cell: str, same: bool) -> None:
+    """Review of #802: a lead stored before ledger cells were unescaped kept its escapes in its title. A backslash
+    before punctuation is Markdown's (``\\_``, ``\\*``, ``\\[``, and ``\\*\\*kwargs``, whose bold the title drops); one
+    before anything else is the claim's own, so ``\\d+`` and ``d+`` are two claims."""
+    from embry0.services.scout import crack_leads, places
+
+    row = {
+        "id": "old-1",
+        "decided": True,
+        "first_seen": T0,
+        "severity": "medium",
+        "area": "",
+        "state": "open",
+        "job_id": "job-0",
+        "grade": "fracture",
+        "title": stored,
+        "evidence": "api/users.ts:12",
+        "kind": "crack",
+    }
+    stored_lead = Known.of(row, places)
+    ledger = f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n| K-01 | {cell} | `api/users.ts:12` | fracture | Fix (small) |\n"
+    (found,) = crack_leads("acme/a", "", "job-1", ledger)
+    assert repeats(found, stored_lead, "") is same, (
+        f"the old title {stored!r} and the crack {cell!r} {'are' if same else 'are not'} one claim: "
+        f"{stored_lead.claim!r} against {found.title!r}"
+    )
