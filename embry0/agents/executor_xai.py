@@ -52,7 +52,14 @@ _MAX_BUDGET_SHRINK_RETRIES = 3
 
 
 def _is_budget_exceeded_402(exc: Exception) -> bool:
-    return getattr(exc, "status_code", None) == 402 and "budget_exceeded" in str(exc).lower()
+    if getattr(exc, "status_code", None) != 402:
+        return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("type") == "budget_exceeded":
+            return True
+    return "budget_exceeded" in str(exc).lower()
 
 
 def _make_client(base_url: str, auth_token: str) -> Any:

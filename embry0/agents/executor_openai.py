@@ -151,7 +151,7 @@ def _tool_call(raw: Any, index: int) -> tuple[ToolCall, dict[str, Any]]:
 
 #: Floor and attempt cap for shrinking max_tokens after HTTP 402 budget_exceeded (#893).
 _MIN_BUDGET_RETRY_OUTPUT_TOKENS = 512
-_MAX_BUDGET_SHRINK_RETRIES = 3
+_MAX_BUDGET_SHRINK_RETRIES = 4
 
 
 def _shrunk_output_tokens(current: int) -> int | None:
@@ -250,6 +250,22 @@ class _ChatCompletionsWire:
             if not self._window or room is not None:
                 room_bound = room is not None
                 body[field_name] = min(tokens, room) if room is not None else tokens
+        # Resolve the effective output-limit field and current ceiling so 402 budget_exceeded
+        # shrink-and-retry works even when the limit came from request_extras, was omitted by
+        # answer_room, or was removed after a 400 context-window retry (#893).
+        if self._output_limit is not None:
+            limit_field = self._output_limit[0]
+        elif "max_completion_tokens" in body:
+            limit_field = "max_completion_tokens"
+        elif "max_tokens" in body:
+            limit_field = "max_tokens"
+        else:
+            limit_field = _OUTPUT_LIMIT_FIELDS.get(self._provider, "max_tokens")
+        current_limit = (
+            int(body[limit_field])
+            if isinstance(body.get(limit_field), int)
+            else (self._output_limit[1] if self._output_limit is not None else DEFAULT_OUTPUT_LIMIT)
+        )
         budget_retries = 0
         while True:
             try:
@@ -260,18 +276,18 @@ class _ChatCompletionsWire:
                     # The request was nearer the window's end than estimated: named no limit, the server answers in the
                     # room the request truly leaves, so naming one never fails a request that naming none would not.
                     room_bound = False
-                    del body[field_name]
+                    body.pop(limit_field, None)
                     continue
                 if (
                     exc.status == 402
                     and exc.error_code is ErrorCode.BUDGET_CALL_REFUSED
-                    and self._output_limit is not None
-                    and field_name in body
                     and budget_retries < _MAX_BUDGET_SHRINK_RETRIES
                 ):
-                    smaller = _shrunk_output_tokens(int(body[field_name]))
+                    smaller = _shrunk_output_tokens(current_limit)
                     if smaller is not None:
-                        body[field_name] = smaller
+                        room_bound = False
+                        current_limit = smaller
+                        body[limit_field] = smaller
                         budget_retries += 1
                         continue
                 raise
