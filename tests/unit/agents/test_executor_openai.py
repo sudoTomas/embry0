@@ -691,3 +691,72 @@ def test_turn_start_emitted_before_wire_call_and_tool_evidence_captured(custom, 
     assert any("Read" in str(m.get("content", "")) for m in (out.messages or [])), (
         f"captured messages should retain tool-call evidence for recovery: {out.messages}"
     )
+
+
+def test_budget_exceeded_402_shrinks_max_tokens_and_retries(server, workspace, monkeypatch) -> None:
+    """#893: when the metering proxy returns HTTP 402 budget_exceeded, shrink max_tokens and retry."""
+    from embry0.agents.invocation import ProviderRecord
+
+    monkeypatch.setenv("EMBRY0_LLM_DEEPSEEK_API_KEY", _KEY)
+    record = ProviderRecord(
+        name="deepseek",
+        runtime="chat_completions",
+        upstream_model="deepseek-flash",
+        rates=(0.3, 1.2),
+        cache_read_factor=0.1,
+        cache_write_factor=1.0,
+        api_root=server.url,
+        key_env="EMBRY0_LLM_DEEPSEEK_API_KEY",
+        max_output_tokens=32_000,
+    )
+    server.answer(
+        {
+            "error": {
+                "type": "budget_exceeded",
+                "message": (
+                    "embry0 budget_exceeded: this call could cost up to $0.90 (its output limit at full price, "
+                    "plus input) and only $0.25 is left of the job's budget, so it was not sent. "
+                    "A call asking for fewer output tokens may fit."
+                ),
+            }
+        },
+        status=402,
+    )
+    server.answer(completion(content="shrunk and succeeded"))
+
+    out = _run(_invocation(provider="deepseek", model="deepseek-flash", provider_record=record))
+
+    assert not out.is_error, f"expected shrink-and-retry to succeed, got: {out.error_message}"
+    assert out.output == "shrunk and succeeded"
+    reqs = server.chat_requests()
+    assert len(reqs) == 2
+    assert reqs[0]["json"]["max_tokens"] == 32_000
+    assert 512 <= reqs[1]["json"]["max_tokens"] < 32_000
+
+
+def test_budget_exceeded_402_shrinks_request_extras_limit(server, workspace, monkeypatch) -> None:
+    """#893: shrink-and-retry also applies when the limit came from request_extras (_output_limit is None)."""
+    from embry0.agents.invocation import ProviderRecord
+
+    monkeypatch.setenv("EMBRY0_LLM_DEEPSEEK_API_KEY", _KEY)
+    record = ProviderRecord(
+        name="deepseek",
+        runtime="chat_completions",
+        upstream_model="deepseek-flash",
+        rates=(0.3, 1.2),
+        cache_read_factor=0.1,
+        cache_write_factor=1.0,
+        api_root=server.url,
+        key_env="EMBRY0_LLM_DEEPSEEK_API_KEY",
+        request_extras={"max_tokens": 16_000},
+    )
+    server.answer({"error": {"type": "budget_exceeded", "message": "embry0 budget_exceeded: fewer tokens"}}, status=402)
+    server.answer(completion(content="extras shrunk ok"))
+
+    out = _run(_invocation(provider="deepseek", model="deepseek-flash", provider_record=record))
+
+    assert not out.is_error, out.error_message
+    assert out.output == "extras shrunk ok"
+    reqs = server.chat_requests()
+    assert reqs[0]["json"]["max_tokens"] == 16_000
+    assert reqs[1]["json"]["max_tokens"] == 4_000

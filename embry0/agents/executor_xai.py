@@ -47,6 +47,19 @@ if TYPE_CHECKING:
     from langchain_core.runnables.config import RunnableConfig
 
 _MAX_TOKENS_PER_TURN = 8192
+_MIN_BUDGET_RETRY_OUTPUT_TOKENS = 512
+_MAX_BUDGET_SHRINK_RETRIES = 3
+
+
+def _is_budget_exceeded_402(exc: Exception) -> bool:
+    if getattr(exc, "status_code", None) != 402:
+        return False
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("type") == "budget_exceeded":
+            return True
+    return "budget_exceeded" in str(exc).lower()
 
 
 def _make_client(base_url: str, auth_token: str) -> Any:
@@ -87,13 +100,28 @@ class _AnthropicMessagesWire:
         return defs
 
     async def turn(self, *, system: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]) -> Turn:
-        resp = await self._client.messages.create(
-            model=self._model,
-            max_tokens=_MAX_TOKENS_PER_TURN,
-            system=system,
-            tools=tools,
-            messages=messages,
-        )
+        max_tokens = _MAX_TOKENS_PER_TURN
+        budget_retries = 0
+        while True:
+            try:
+                resp = await self._client.messages.create(
+                    model=self._model,
+                    max_tokens=max_tokens,
+                    system=system,
+                    tools=tools,
+                    messages=messages,
+                )
+                break
+            except Exception as exc:
+                if (
+                    _is_budget_exceeded_402(exc)
+                    and max_tokens > _MIN_BUDGET_RETRY_OUTPUT_TOKENS
+                    and budget_retries < _MAX_BUDGET_SHRINK_RETRIES
+                ):
+                    max_tokens = max(_MIN_BUDGET_RETRY_OUTPUT_TOKENS, max_tokens // 4)
+                    budget_retries += 1
+                    continue
+                raise
         raw_usage = getattr(resp, "usage", None)
         usage = (
             Usage(
