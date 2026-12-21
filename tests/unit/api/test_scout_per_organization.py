@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
@@ -33,6 +33,7 @@ from embry0.settings.store import Snapshot, build_snapshot
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.scout import ScoutRunsRepository
 from tests.fixtures.provider_catalogue import LOCAL_SERVER, store_providers
+from tests.fixtures.scout_ticker import production_tickers
 from tests.fixtures.settings_reads import snapshots_taken
 from tests.unit.metrics.test_lifespan_wiring import stub_container_runtime  # noqa: F401 - a fixture
 
@@ -59,6 +60,10 @@ LEDGER = """## Ledger
 """
 
 
+async def _no_ticks(_loop: ScoutLoop) -> None:
+    """The ticker the lifespan starts for the production scout, stopped: it returns before its first tick."""
+
+
 @pytest.fixture
 async def app(
     db_with_migrations: DatabasePool,
@@ -67,7 +72,14 @@ async def app(
 ) -> AsyncIterator[Any]:
     """The real app through its real lifespan, with ``acme``, ``globex`` and ``quiet`` registered, and the
     operator's own server offered (the provider catalogue, as stored before the start), so a write may name
-    ``custom/<model>``."""
+    ``custom/<model>``. The scout's ticker never runs, so only the ticks a test runs read anything.
+
+    The ticker ticks at once and then every five minutes, on the same ``scout_runs`` as a test's own loop but on
+    the real job store. A first tick slowed by a loaded runner came after a test had recorded its first finished
+    scouting job: it found no such job, marked the run read with no leads, and the test's tick never saw it, as
+    the ticker of tests/unit/api/test_background_scope_live.py once started jobs of its own beside a test's (#412).
+    """
+    monkeypatch.setattr(ScoutLoop, "start", _no_ticks)
     await store_providers(db_with_migrations, "custom", **LOCAL_SERVER)
     with patch.dict(os.environ, {}, clear=True):
         config = Embry0Config(  # type: ignore[call-arg]
@@ -129,7 +141,9 @@ class FakeJobs:
 
 
 class FakeLeads:
-    async def expire(self, *, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
         return []
 
     def __init__(self) -> None:
@@ -159,7 +173,7 @@ class FakeLeads:
         self.stored += list(leads)
         return len(leads)
 
-    async def seen_again(self, ids: Sequence[str], *, now: datetime) -> None:
+    async def seen_again(self, found: Mapping[str, Sequence[Mapping[str, Any]]], *, now: datetime) -> None:
         return None
 
     def by_repo(self) -> dict[str, list[str]]:
@@ -372,4 +386,15 @@ async def test_a_write_landing_during_a_tick_never_mixes_two_versions_of_the_doc
     assert jobs.pinned(control["started"]) == {"acme/widgets": [("garden", model)]}, (
         f"the documents after the write alone start garden on {model}, so the tick above had two versions to mix "
         f"(#414): {jobs.pinned(control['started'])}"
+    )
+
+
+async def test_the_production_scout_s_ticker_does_not_run_beside_a_test_s_ticks(app: Any) -> None:
+    """What every test here rests on: the ticker the lifespan started runs the stopped ``start``, so it never ticks
+    beside a test's own loop. It is the lifespan's own task that is looked at, so a stop applied only after the
+    lifespan started its ticker is caught, as a fresh call of ``start`` would not catch it."""
+    running = production_tickers()
+    assert not running, (
+        "the lifespan's scout ticker runs the production start(), so its first tick can land beside a test's: "
+        f"{len(running)} running"
     )

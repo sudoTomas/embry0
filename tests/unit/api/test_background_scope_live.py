@@ -16,7 +16,7 @@ import asyncio
 import contextlib
 import dataclasses
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +38,7 @@ from embry0.settings.store import SettingsStore, build_snapshot
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.scout import ScoutRunsRepository
 from tests.fixtures.provider_catalogue import LOCAL_SERVER, store_providers
+from tests.fixtures.scout_ticker import production_tickers
 from tests.fixtures.settings_reads import snapshots_taken
 from tests.unit.metrics.test_lifespan_wiring import stub_container_runtime  # noqa: F401 - a fixture
 
@@ -157,8 +158,14 @@ async def test_a_tick_s_snapshot_count_leaves_out_a_ticker_reading_meanwhile(
 
 
 async def test_the_production_scout_s_ticker_does_not_run_beside_a_test_s_ticks(app: Any) -> None:
-    """What the scout's test here rests on: with acme's repositories enrolled and a model set, the ticker the
-    lifespan starts returns without a tick, and so scouts nothing of its own."""
+    """What the scout's test here rests on: the ticker the lifespan started runs the stopped ``start``, a stop
+    applied only after the lifespan started it included (#863); and with acme's repositories enrolled and a model
+    set, ``start`` returns without a tick, and so scouts nothing of its own."""
+    running = production_tickers()
+    assert not running, (
+        "the lifespan's scout ticker runs the production start(), so its first tick can land beside a test's: "
+        f"{len(running)} running"
+    )
     await _put(
         app, f"scout:\n  templates: [kintsugi-trace]\n  max_in_flight: 10\nbackground_models:\n  scout: {LOCAL}\n"
     )
@@ -198,7 +205,9 @@ class FakeJobs:
 
 
 class FakeLeads:
-    async def expire(self, *, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
         return []
 
     def __init__(self) -> None:
@@ -228,7 +237,7 @@ class FakeLeads:
         self.stored += list(leads)
         return len(leads)
 
-    async def seen_again(self, ids: Sequence[str], *, now: datetime) -> None:
+    async def seen_again(self, found: Mapping[str, Sequence[Mapping[str, Any]]], *, now: datetime) -> None:
         return None
 
 
