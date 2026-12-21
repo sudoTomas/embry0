@@ -520,16 +520,20 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
         )
         writer(events.error(message=f"Triage agent failed: {_err_msg}", node="triage"))
         writer(events.node_completed(node="triage", agent="triage", attempt=attempt, action="failed"))
+        _run_code = _last_triage_output.get("error_code") if isinstance(_last_triage_output, dict) else None
         return Command(
             goto=END,
             update={
                 "current_stage": "failed",
                 "errors": [f"triage_agent_error: {_err_msg}"],
-                "error_code": ErrorCode.TRIAGE_MALFORMED.value,
+                # #886: keep the runner's specific diagnosis (timeout, idle,
+                # upstream HTTP, turn cap, budget, quota) instead of masking it
+                # as malformed triage JSON.
+                "error_code": str(_run_code)
+                if isinstance(_run_code, str) and _run_code
+                else ErrorCode.TRIAGE_MALFORMED.value,
                 # #466: the failed run itself, so the job outcome sees its
-                # code, provider and reset — a spent usage window must reach
-                # the job as ERR_PROVIDER_QUOTA_EXHAUSTED, not as this node's
-                # generic ERR_TRIAGE_MALFORMED.
+                # code, provider and reset.
                 "agent_outputs": list(result.get("agent_outputs") or []),
             },
         )
@@ -762,12 +766,17 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
             )
             writer(events.error(message=f"Triage agent failed on resume: {_err_msg}", node="triage"))
             writer(events.node_completed(node="triage", agent="triage", attempt=attempt, action="failed"))
+            _resume_code = _last_resume_output.get("error_code") if isinstance(_last_resume_output, dict) else None
             return Command(
                 goto=END,
                 update={
                     "current_stage": "failed",
                     "errors": [f"triage_agent_error: {_err_msg}"],
-                    "error_code": ErrorCode.TRIAGE_MALFORMED.value,
+                    "error_code": (
+                        str(_resume_code)
+                        if isinstance(_resume_code, str) and _resume_code
+                        else ErrorCode.TRIAGE_MALFORMED.value
+                    ),
                     # #466: as on the first pass — the job outcome reads the failed run.
                     "agent_outputs": list(result.get("agent_outputs") or []),
                 },

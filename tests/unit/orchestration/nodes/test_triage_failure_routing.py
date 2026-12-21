@@ -249,3 +249,49 @@ async def test_an_errored_repair_run_fails_the_job_with_the_original_error(
     assert result.goto == END
     assert result.update.get("error_code") == "ERR_TRIAGE_MALFORMED"
     assert "confidence" in result.update["errors"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "ERR_AGENT_TIMEOUT",
+        "ERR_AGENT_IDLE",
+        "ERR_AGENT_MAX_TURNS",
+        "ERR_UPSTREAM_HTTP",
+        "ERR_BUDGET_CALL_REFUSED",
+    ],
+)
+async def test_triage_agent_error_preserves_underlying_error_code(
+    base_state: dict[str, Any],
+    mock_config: dict[str, Any],
+    code: str,
+) -> None:
+    """#886: a triage run that failed with a specific runner error code must keep that code."""
+    from embry0.workflows.issue_to_pr.nodes import triage_node
+
+    failed = {
+        "agent_outputs": [
+            {
+                "agent_type": "triage",
+                "is_error": True,
+                "error_message": f"failed with {code}",
+                "error_code": code,
+                "output": "",
+            }
+        ],
+        "total_cost_usd": 0.0,
+        "current_stage": "triage_failed",
+    }
+
+    with (
+        patch("embry0.workflows.issue_to_pr.nodes.run_agent_node", new=AsyncMock(return_value=failed)),
+        patch("embry0.workflows.issue_to_pr.nodes.get_stream_writer", return_value=lambda _: None),
+    ):
+        result = await triage_node(base_state, mock_config)
+
+    assert isinstance(result, Command)
+    assert result.goto == END
+    assert result.update.get("error_code") == code, (
+        f"expected triage to preserve {code}, got {result.update.get('error_code')!r}"
+    )

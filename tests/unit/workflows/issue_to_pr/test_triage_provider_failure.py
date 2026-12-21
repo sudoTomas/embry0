@@ -184,7 +184,8 @@ async def test_malformed_triage_json_is_still_triage_malformed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_non_account_triage_error_keeps_the_node_code() -> None:
+async def test_a_non_account_triage_error_keeps_the_runner_code() -> None:
+    """#886: a triage run that hit a turn cap or timeout keeps its runner code instead of ERR_TRIAGE_MALFORMED."""
     crashed = {
         "agent_outputs": [
             {
@@ -200,8 +201,9 @@ async def test_a_non_account_triage_error_keeps_the_node_code() -> None:
         "current_stage": "triage_failed",
     }
     command = await _triage(crashed)
+    assert command.update.get("error_code") == "ERR_AGENT_MAX_TURNS"
     job, repo = await _job_outcome(command.update)
-    assert job["error_code"] == MALFORMED, "only an account failure outranks the node's code"
+    assert job["error_code"] == "ERR_AGENT_MAX_TURNS"
     assert repo.status_calls == []
 
 
@@ -238,7 +240,7 @@ async def test_a_triage_run_that_never_started_fails_the_job_with_its_own_code(c
         "errors": [f"triage: {message}"],
     }
     command = await _triage(never_started)
-    assert command.update.get("error_code") == MALFORMED, "triage itself still names its node's code"
+    assert command.update.get("error_code") == code, "#886: triage preserves the run's own code directly"
     job, repo = await _job_outcome(command.update)
     assert job["error_code"] == code, f"the job must carry the run's own code, got {job['error_code']}"
     assert repo.status_calls == [], "a run that never started is not the account's fault"
