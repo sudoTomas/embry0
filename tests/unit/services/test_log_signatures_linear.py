@@ -339,13 +339,17 @@ def test_the_rules_bound_tells_a_rule_that_backtracks() -> None:
         "a-<n>-" * 33_000,  # folded numbers, one token
         " a-bcd4567-x2k4" * 13_000,  # hashes of the hash's characters, a suffix one short
         "_a-" * 66_000,  # starts that are not token starts
+        " a-4-https" * 20_000,  # a word no pod ends in, at every token start
+        " a-<hex>-x2k4p" * 14_000,  # a stored pod name at every token start
     ],
 )
-def test_the_pod_name_rule_reads_a_line_of_200000_characters_at_once(line: str) -> None:
-    """#833: tried only where a token starts, with the name, the hash and the suffix bounded: linear. On a tree
-    without the rule there is nothing to measure, and the test holds there."""
-    apply: Callable[[str], str] = getattr(log_signatures, "_mask_pod_names", lambda text: text)
+@pytest.mark.parametrize("rule", ["_mask_pod_names", "_stored_pod_names"])
+def test_the_pod_name_rule_reads_a_line_of_200000_characters_at_once(rule: str, line: str) -> None:
+    """#833: tried only where a token starts, with the name, the hash and the suffix bounded: linear, on a line and
+    on a stored template read again. On a tree without the rule there is nothing to measure, and the test holds
+    there."""
+    apply: Callable[[str], str] = getattr(log_signatures, rule, lambda text: text)
     measured = cost(same(lambda: apply(line)), [line])
     assert measured < RULES_COST, (
-        f"the pod name rule cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+        f"the pod name rule ({rule}) cost {measured:.1f} passes of re over a line of {len(line):,} characters"
     )

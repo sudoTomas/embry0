@@ -332,11 +332,16 @@ def _unsettled_by(case: dict[str, Any], masks: SignatureMasks, today: LineToday 
     """Why a case's signature id may no longer be its line's, so that its silence says nothing (#835): today's rules
     change its stored template (``rules``), its raw line reads otherwise today (``line_today``), the watcher moved it
     to the line its raw samples give (``moved_on_line_today``: for a mask removed or narrowed, one record's line), or
-    none of its ids was ever recorded (``no_row``). Empty when it is settled."""
+    none of its ids was ever recorded (``no_row``). Empty when it is settled.
+
+    A stored template that reads otherwise again is not held against a case whose raw samples still read as it
+    (:meth:`LineToday.reads_as`): its line's id is as it was (#833, a ``<hex>`` or ``<n>`` before a vowel-less word
+    that was no pod)."""
+    kept = today is not None and today.reads_as(str(case.get("signature") or ""))
     return [
         reason
         for reason, applies in (
-            ("rules", not _settled(case, masks)),
+            ("rules", not _settled(case, masks) and not kept),
             ("line_today", today is not None and today.moved),
             ("moved_on_line_today", bool(case.get("moved_on_line_today"))),
             ("no_row", not has_row),

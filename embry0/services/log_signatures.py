@@ -260,17 +260,26 @@ KUBERNETES_ALPHABET = "bcdfghjklmnpqrstvwxz2456789"
 #: The characters of a pod-template hash: ``SafeEncodeString`` maps each digit of a decimal number to the alphabet
 #: above by its byte, so only ten of its characters appear, ``4`` to ``9``, ``b``, ``c``, ``d`` and ``f``.
 KUBERNETES_HASH = "4-9bcdf"
+#: Five-character words of the suffix's alphabet that name a protocol, a format or a file system. A pod's suffix is
+#: random, so it is one of them for about one pod in 900,000; a host or an artifact name that ends in one is common
+#: (``listener-443-https``, ``dump-20261215-pgsql``). A name that ends in one is no pod.
+NOT_A_POD_SUFFIX = tuple(
+    "btrfs dhcp6 html5 http2 httpd https mssql pgsql pkcs7 pkcs8 rtmps smtps tcp46 tmpfs xhtml xmlns".split()
+)
+#: The workload's name: a DNS label's characters, up to 63, tried only where a token starts.
+_POD_WORKLOAD = r"(?<![\w-])([a-z][a-z0-9-]{0,62}?)"
+#: A pod's five-character suffix, ending the token.
+_POD_SUFFIX = rf"-(?!{'|'.join(NOT_A_POD_SUFFIX)})[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
 #: A Deployment's pod name, standing alone: the workload's name, its pod-template hash and a five-character suffix,
 #: ``checkout-7d9f8c6b5-x2k4p``. The hash is up to ten of :data:`KUBERNETES_HASH`'s characters, read before the hex
-#: rule could fold it. Older controllers, OpenShift and CronJobs put a decimal number there. ``<hex>`` and ``<n>`` are
-#: a hash or a number a template stored before this rule had folded (``checkout-<hex>-x2k4p``, OpenShift's
-#: ``api-<n>-x2k4p``): read again today, such a template is its workload's, so a case on it moves by #793's path.
-#: The name is a DNS label's characters, up to 63, and the match is tried only where a token starts, so it takes time
-#: linear in the line.
-_POD_NAME = re.compile(
-    r"(?<![\w-])([a-z][a-z0-9-]{0,62}?)"
-    rf"-(?:[{KUBERNETES_HASH}]{{1,10}}|<hex>|\d{{1,12}}|<n>)-[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
-)
+#: rule could fold it. Older controllers, OpenShift and CronJobs put a decimal number there. Every part is bounded,
+#: so the match takes time linear in the line.
+_POD_NAME = re.compile(rf"{_POD_WORKLOAD}-(?:[{KUBERNETES_HASH}]{{1,10}}|\d{{1,12}}){_POD_SUFFIX}")
+#: A pod name in a template stored before :data:`_POD_NAME` existed, whose hash or number a rule of its day had
+#: already folded: ``checkout-<hex>-x2k4p``, OpenShift's ``api-<n>-x2k4p``. Read only when a stored template is read
+#: again (:func:`_stored_pod_names`), never on a line: there a ``<hex>`` or ``<n>`` is a stack mask's, which says
+#: nothing about a pod.
+_STORED_POD_NAME = re.compile(rf"{_POD_WORKLOAD}-(?:<hex>|<n>){_POD_SUFFIX}")
 
 
 def _mask_pod_names(text: str) -> str:
@@ -285,9 +294,23 @@ def _mask_pod_names(text: str) -> str:
     so no other rule masks the name. The workload's name is kept: it says
     which service logged the line. A DaemonSet's or a Job's pod
     (``<name>-<suffix>``) is not read so: five letters without a vowel after
-    a name are also ``proxy-https`` and ``db-pgsql``.
+    a name are also ``proxy-https`` and ``db-pgsql``. Nor is a name that ends
+    in one of :data:`NOT_A_POD_SUFFIX` (``listener-443-https``).
     """
     return _POD_NAME.sub(r"\1-<pod>", text)
+
+
+def _stored_pod_names(stored: str) -> str:
+    """``stored``, a template written under the rules of its day, with each pod name whose hash a rule of that day
+    had folded read as ``<workload>-<pod>``, as :func:`_mask_pod_names` reads the line today.
+
+    Applied before a stored template is normalized again (:func:`_rules_changed`, :meth:`EarlierTemplate.of`), so a
+    case opened before the pod rule moves to its workload's line by #793's path. A template written since can hold
+    the same shape where no pod was: a hex run of another shape, a decimal or a number of 13 digits or more, folded by
+    the hex or number rule, before a five-character vowel-less word. It reads otherwise again, so its case is settled
+    only by its own raw samples (:meth:`LineToday.reads_as`).
+    """
+    return _STORED_POD_NAME.sub(r"\1-<pod>", stored)
 
 
 def _mask_correlation_ids(text: str) -> str:
@@ -570,10 +593,10 @@ def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
     the watcher leaves it there (``WatcherService._rekey_held_cases``).
     """
     if not stored.endswith(CUT_MARK):
-        return normalize_line(stored, masks) != stored
+        return normalize_line(_stored_pod_names(stored), masks) != stored
     body = stored[: -len(CUT_MARK)]
     head = _without_cut_token(body).rstrip()
-    if normalize_line(head, masks) != head:
+    if normalize_line(_stored_pod_names(head), masks) != head:
         return True
     cut_id = _CUT_INSIDE_AN_ID.search(body)
     return cut_id is not None and not _reads_as_name(cut_id.group(1))
@@ -597,8 +620,8 @@ class EarlierTemplate:
         lines a case holds, so that a sighting of any of them since its deploy reads as not healed."""
         head = None
         if stored.endswith(CUT_MARK):
-            head = normalize_line(_without_cut_token(stored[: -len(CUT_MARK)]), masks)
-        return cls(normalize_line(stored, masks), head)
+            head = normalize_line(_stored_pod_names(_without_cut_token(stored[: -len(CUT_MARK)])), masks)
+        return cls(normalize_line(_stored_pod_names(stored), masks), head)
 
     @classmethod
     def read(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate | None:
@@ -693,6 +716,12 @@ class LineToday:
 
     templates: tuple[str, ...]
     moved: bool
+
+    def reads_as(self, stored: str) -> bool:
+        """Whether every sample reads today as ``stored`` itself: nothing was taken from the case's line, whatever
+        reading ``stored`` again makes of it (#833: a ``<hex>`` or ``<n>`` before a vowel-less word that was no pod
+        reads as one again, :func:`_stored_pod_names`)."""
+        return self.templates == (stored,)
 
 
 def line_today(stored: str, samples: Iterable[str], masks: SignatureMasks = ()) -> LineToday | None:

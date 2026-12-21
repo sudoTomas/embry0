@@ -549,6 +549,22 @@ def _earlier_templates(
     return found
 
 
+def _kept_by_its_samples(case: dict[str, Any], read_today: dict[str, tuple[int, LineToday | None]]) -> bool:
+    """Whether a case's own raw samples read today as its stored template, by its line today as the watcher keeps it
+    (:meth:`WatcherService._follow_lines_today`).
+
+    Then today's rules leave its line's id as it was, whatever reading the
+    stored template again makes of it: a ``<hex>`` or ``<n>`` before a
+    vowel-less word that was no pod reads as a pod's (#833). Such a case is no
+    #793 candidate, or another host's pod line would take it, and the
+    dedupe would follow that line instead of its own. A case none of whose
+    rows keeps a sample is left to its stored template.
+    """
+    kept = read_today.get(str(case.get("signature_id") or ""))
+    today = kept[1] if kept is not None else None
+    return today is not None and today.reads_as(str(case.get("signature") or ""))
+
+
 def _account_wait_detail(wait: Any) -> str:
     """A watcher row's words for an analysis held by a spent account. No time: the row's own times say when."""
     wait = wait if isinstance(wait, dict) else {}
@@ -1087,7 +1103,10 @@ class WatcherService:
                 (case, earlier)
                 for case, earlier in _earlier_templates(open_cases, masks)
                 # A case none of whose lines this window shows cannot move this tick: nothing is read for it.
-                if case["id"] not in followed and any(earlier.holds(template) for template in window.values())
+                if case["id"] not in followed
+                and any(earlier.holds(template) for template in window.values())
+                # #833: its own raw line still reads as its stored template, so nothing was taken from it.
+                and not _kept_by_its_samples(case, self._read_today)
             ]
             if not candidates:
                 return
@@ -1223,9 +1242,24 @@ class WatcherService:
             repo=self._repo or None, limit=_REGRESSION_SCAN_LIMIT
         )
         for case, earlier in _earlier_templates(closed, masks):
-            if earlier.holds(template):
+            if earlier.holds(template) and not await self._closed_kept_by_its_samples(case, masks):
                 return case
         return None
+
+    async def _closed_kept_by_its_samples(self, case: dict[str, Any], masks: SignatureMasks) -> bool:
+        """Whether a closed case's own raw samples read today as its stored template (:func:`_kept_by_its_samples`):
+        then its line's id is as it was, and another line its template holds when read again is not its regression.
+        A store that cannot be read keeps nothing, so the case is found by its template, as before #833."""
+        sid = str(case.get("signature_id") or "")
+        if self._signatures is None or not sid:
+            return False
+        try:
+            samples = (await self._signatures.samples_of([sid], repo=self._repo or None)).get(sid, [])
+        except Exception:
+            logger.warning("watcher_closed_case_samples_unreadable", case_id=case.get("id"), exc_info=True)
+            return False
+        today = line_today(str(case.get("signature") or ""), samples, masks)
+        return today is not None and today.reads_as(str(case.get("signature") or ""))
 
     async def _recently_clean(self, changes: Sequence[SignatureChange], *, hours: int) -> set[str]:
         """The signatures among ``changes`` an analysis found no issue in lately, at no more than spike volume since.

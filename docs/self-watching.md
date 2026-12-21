@@ -152,11 +152,18 @@ and a deploy renames every pod; the five-character suffix is Kubernetes' own
 alphabet, which has no vowels, and the pod-template hash ten of its
 characters, `4` to `9`, `b`, `c`, `d` and `f`, read before the hex rule, so a
 hex run of another shape is no hash; a DaemonSet's or a Job's
-`<name>-<suffix>` is not read so, as `proxy-https` has that shape. Two lines
+`<name>-<suffix>` is not read so, as `proxy-https` has that shape, nor is a
+name that ends in one of 16 words of that alphabet such as `https`, `pgsql`
+or `html5`; a `<hex>` or `<n>` before a suffix is a pod's hash only in a
+template stored before the rule, never a stack mask's on a line. Two lines
 that differ only in a token the rule reads as a pod are one signature, whose
 window is sized from both, so a case on it can read healed sooner than it
-would alone: a number then a five-letter word with no vowel
-(`dump-20261215-pgsql`) still reads as a pod),
+would alone: a number then a five-letter word with no vowel that is not one
+of the 16 (`build-20261215-sshfs`) still reads as a pod. A hex run that is
+no hash, a decimal or a number of 13 digits or more before such a word is
+kept as `<hex>` or `<n>`, so the template reads as a pod's when read again;
+a case on it is judged by its own raw samples, which still give its
+template, and one with no sample is never settled),
 long opaque tokens, upper-case record numbers such as `ORD00000000001`,
 numbers, thread names, and, last, per-request correlation ids such as
 `checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
