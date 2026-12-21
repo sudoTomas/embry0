@@ -152,12 +152,14 @@ def _redact_assignments(line: str) -> str:
         prefix = _PREFIX_RE.match(value) if _PREFIXED_RE.fullmatch(value) else None
         if prefix:
             return f"{digits}{name}{sep}{prefix.group(1)}{prefix.group(2)}{REDACTED}{prefix.group(2)}"
-        if value.startswith('\\"'):
-            quote = '\\"'  # quotes escaped, as in JSON inside a string
+        # Quotes escaped, as in JSON inside a string, after a quoted name. After a bare name the marker takes a plain
+        # quote only, as main's did: an escaped one stood beside the rest of the line as if it were the value's.
+        if structured and value.startswith('\\"'):
+            quote = '\\"'
         elif value[:1] in ("'", '"'):
             quote = value[0]
         else:
-            quote = named  # a number, true or null
+            quote = named  # a number, true or null after a quoted name; nothing after a bare name
         return f"{digits}{name}{sep}{quote}{REDACTED}{quote}"
 
     # A value can hold an assignment that is read first, and the value around it reads differently once that one is

@@ -454,7 +454,7 @@ def test_a_value_of_quotes_alone_is_kept(line: str) -> None:
     [
         ("password=\\ next", f"password={REDACTED} next"),
         ('KEY=\\\\" next', f"KEY={REDACTED} next"),
-        ('password=\\"\\" next', f'password=\\"{REDACTED}\\" next'),  # after a bare name, escaped quotes too
+        ('password=\\"\\" next', f"password={REDACTED} next"),  # after a bare name, escaped quotes too
         (json.dumps({"cmd": "token= '\\\\ cd"}), json.dumps({"cmd": f"token= '{REDACTED}' cd"})),
     ],
 )
@@ -740,4 +740,18 @@ def test_a_single_quoted_value_goes_to_its_closing_quote(line: str, scrubbed: st
 )
 def test_a_string_prefix_stays_only_on_a_whole_literal(line: str, scrubbed: str) -> None:
     """A word that merely starts like a prefixed literal is a word: its first characters are the secret's."""
+    assert scrub_output(line) == scrubbed
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"),
+    [
+        (json.dumps({"cmd": 'DB_PASSWORD=" ab ./run.sh'}), json.dumps({"cmd": f"DB_PASSWORD={REDACTED} ab ./run.sh"})),
+        (json.dumps({"cmd": 'DB_PASSWORD="ab" x ./run.sh'}), json.dumps({"cmd": f"DB_PASSWORD={REDACTED} x ./run.sh"})),
+        ('PASSWORD="ab" next', f'PASSWORD="{REDACTED}" next'),  # a plain quote, as main
+    ],
+)
+def test_a_marker_after_a_bare_name_takes_no_escaped_quotes(line: str, scrubbed: str) -> None:
+    """Main wrote no quote for a value that starts with an escaped one: written around the marker, an escaped quote
+    stood beside the rest of the line as if it were the value's."""
     assert scrub_output(line) == scrubbed
