@@ -5670,6 +5670,10 @@ deliverable under an "Assumptions" heading.$seed$
         # function computes it, for the stored column and for a case's
         # templates at read time, so the two cannot disagree. A token is a run
         # of letters, digits, '_', '.', '-' and placeholders' angle brackets.
+        # The function backs a stored generated column: never replace it in
+        # place (a later CREATE OR REPLACE would leave every stored outline
+        # computed by the old body while read-time outlines use the new one).
+        # Change it only by dropping the column and adding it again.
         """
         CREATE OR REPLACE FUNCTION embry0_signature_outline(template TEXT) RETURNS TEXT
         LANGUAGE sql IMMUTABLE PARALLEL SAFE RETURNS NULL ON NULL INPUT AS $fn$

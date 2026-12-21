@@ -38,7 +38,8 @@ JSON = '{{"level":50,"pid":1,"hostname":"{pod}","msg":"payment provider rejected
 
 
 def _hash(rng: random.Random) -> str:
-    """A pod-template hash as Kubernetes makes it: its alphabet's encoding of a decimal 32-bit number."""
+    """A pod-template hash as Kubernetes makes it: its alphabet's encoding of a decimal 32-bit number, each digit's
+    byte taken modulo 27, so only ten of the alphabet's characters appear (``SafeEncodeString``)."""
     return "".join(ALPHABET[ord(c) % 27] for c in str(rng.getrandbits(32)))
 
 
@@ -64,15 +65,19 @@ def test_every_generated_deployment_pod_name_reads_as_its_workload() -> None:
 @pytest.mark.parametrize(
     ("line", "template"),
     [
-        ("pod checkout-5d8f7bq9mx-x2k4p failed", "pod checkout-<pod> failed"),
+        ("pod checkout-5d8f7b49c6-x2k4p failed", "pod checkout-<pod> failed"),
         ("pod payment-api-v2-7d9f8c6b5-x2k4p failed", "pod payment-api-v2-<pod> failed"),
+        ("pod web-8d4-x2k4p failed", "pod web-<pod> failed"),  # a short hash, as a small decimal number makes
         ("deployer api-3-x2k4p finished", "deployer api-<pod> finished"),  # OpenShift: a version for a hash
         ("job backup-29012345-q8w7b done", "job backup-<pod> done"),  # CronJob: minutes for a hash
         ("web-0 restarted", "web-<n> restarted"),  # StatefulSet: already its ordinal
+        # Templates stored before the rule, read again today: their hash or number was folded already.
+        ("pod checkout-<hex>-x2k4p failed", "pod checkout-<pod> failed"),
+        ("deployer api-<n>-x2k4p finished", "deployer api-<pod> finished"),
     ],
 )
 def test_the_forms_of_a_pod_name_the_rule_reads(line: str, template: str) -> None:
-    assert normalize_line(line) == template, normalize_line(line)
+    assert normalize_line(line) == template, f"{line!r} read as {normalize_line(line)!r}, not {template!r}"
 
 
 @pytest.mark.parametrize(
@@ -87,12 +92,35 @@ def test_the_forms_of_a_pod_name_the_rule_reads(line: str, template: str) -> Non
         "node-c5xlarge-useast1a full",
         "pool-pg15primary-pg15replica timeout",
         "pod checkout-7c6b5d4f9z-q8w7e failed",  # 'e' is no character of a pod's suffix
+        "pod checkout-5d8f7b49c6-q8w7e failed",  # a hash of the right characters, a suffix with a vowel
+        # The first review's false folds: no hash of Kubernetes' ten characters before the suffix.
+        "host orders-prd-mssql down",  # 'prd': three of the suffix alphabet's characters, none of the hash's
+        "host orders-prd-pgsql down",
+        "tls-9f86d081884c7d65-https up",  # a hex run of another alphabet and length, before the hex rule reads it
+        "release api-2bc7d9f-pgsql",  # a short git sha with a character of the alphabet that is no hash's
+        # The rule's edges.
+        "node gke-pool-5d8f7b49c6-x2k4 ready",  # a suffix of four
+        "pod checkout-5d8f7b49c6b-x2k4p failed",  # a hash of eleven
+        "path x_checkout-5d8f7b49c6-x2k4p",  # a word character before the name
+        "path Q-checkout-5d8f7b49c6-x2k4p",  # a hyphen before the name
+        "pod checkout-5d8f7b49c6-x2k4p-pod",  # a hyphen after the suffix
     ],
 )
 def test_names_that_are_not_a_deployment_s_pod_keep_their_template(line: str) -> None:
-    rule = getattr(log_signatures, "_mask_pod_names", None)
-    assert rule is not None, "there is no pod name rule"
-    assert "<pod>" not in normalize_line(line), normalize_line(line)
+    """On a tree without the rule these hold too: they are its edges, and the lines it must not fold."""
+    assert "<pod>" not in normalize_line(line), f"{line!r} was read as a pod: {normalize_line(line)!r}"
+
+
+def test_a_template_with_a_hex_run_that_is_no_hash_reads_as_a_pod_s_once_read_again() -> None:
+    """A known limit of reading the hash before the hex rule: a hex run of another shape before a five-character
+    vowel-less word is folded to <hex> and kept, so its template reads otherwise when read again (the <hex> branch
+    is how a template stored before the rule moves to its workload's line). A case on such a template is never
+    settled (``rules``), so it reads inconclusive, never healed."""
+    once = normalize_line("tls-9f86d081884c7d65-https up")
+    assert once == "tls-<hex>-https up", f"the fixture: {once!r}"
+    assert normalize_line(once) == "tls-<pod> up", (
+        f"the limit changed: say so where it is listed ({normalize_line(once)!r})"
+    )
 
 
 # ---- end to end ----------------------------------------------------------------
@@ -345,16 +373,25 @@ def _template_before_the_pod_rule(line: str) -> str:
 
 @pytest.mark.requires_postgres
 @pytest.mark.parametrize(
-    ("before", "after", "verdict"),
+    ("before", "kept", "after", "verdict"),
     [
         pytest.param(
-            "checkout-5d8f7bq9mx-x2k4p",
-            ["checkout-7c6b5d4f9z-q8w7b", "checkout-7c6b5d4f9z-m4n9v"],
+            "checkout-5d8f7b4-x2k4p",
+            "checkout-5d8f7b4-x2k4p",
+            ["checkout-7c6b5d4f96-q8w7b", "checkout-7c6b5d4f96-m4n9v"],
             "not_healed",
             id="kubernetes-names",
         ),
         pytest.param(
-            "checkout-5d8f7bq9mx-x2k4p",
+            "checkout-5d8f7b49c6-x2k4p",
+            "checkout-<hex>-x2k4p",
+            ["checkout-7c6b5d4f96-q8w7b", "checkout-7c6b5d4f96-m4n9v"],
+            "not_healed",
+            id="a-hash-the-hex-rule-folded",
+        ),
+        pytest.param(
+            "checkout-5d8f7b4-x2k4p",
+            "checkout-5d8f7b4-x2k4p",
             ["checkout-7c6b5d4f9z-q8w7e", "checkout-7c6b5d4f9z-m3n9v"],
             "inconclusive",
             id="issue-names",
@@ -362,7 +399,7 @@ def _template_before_the_pod_rule(line: str) -> str:
     ],
 )
 async def test_a_case_opened_before_the_rule_on_a_pod_s_line_is_not_healed_when_new_pods_fire(
-    db_with_migrations: DatabasePool, before: str, after: list[str], verdict: str
+    db_with_migrations: DatabasePool, before: str, kept: str, after: list[str], verdict: str
 ) -> None:
     """#833 for a case already open when the rule lands: its stored template keeps the old pod's suffix. The rule
     changes that template, so the watcher moves the case to its workload's line when new pods log it, and the sweep
@@ -372,7 +409,7 @@ async def test_a_case_opened_before_the_rule_on_a_pod_s_line_is_not_healed_when_
     db = db_with_migrations
     now = datetime.now(UTC)
     stored = _template_before_the_pod_rule(JSON.format(pod=before))
-    assert before in stored, f"the fixture: the old template keeps the pod: {stored}"
+    assert kept in stored, f"the fixture: the old template keeps the pod as {kept!r}: {stored}"
     service = _service(db)
     case = await service.open_case(
         repo=REPO,
@@ -412,3 +449,259 @@ async def test_a_case_opened_before_the_rule_on_a_pod_s_line_is_not_healed_when_
         await svc.run_once()
     verdicts, evidence = await _judged(db, case_id)
     assert verdicts == [verdict], f"the error going on in new pods was judged {verdicts}: {evidence}"
+
+
+# ---- the first review: false folds, the similar read's bounds -----------------------------------------------------
+
+#: A peer's line, as a JSON logger writes it: a host name the pod rule must not read as a pod.
+PEER = '{{"level":50,"msg":"connection terminated unexpectedly","peer":"{host}"}}'
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize(
+    ("rare", "dense"),
+    [
+        ("orders-prd-mssql", "orders-prd-pgsql"),
+        ("tls-9f86d081884c7d65-https", "tls-9f86d081884c7d65-pgsql"),
+        ("orders-primary-mssql", "orders-primary-pgsql"),
+    ],
+    ids=["hosts", "a-hex-run-then-a-word", "control"],
+)
+async def test_two_hosts_the_pod_rule_must_not_fold_are_judged_apart(
+    db_with_migrations: DatabasePool, rare: str, dense: str
+) -> None:
+    """The first review's F1 and F2, played in time order: hourly ticks with real clustering, a sweep every half hour on
+    recorded time. The case is the first host's error, every ten hours, which its fix does not stop; the second host's
+    fires every hour and stops at the deploy, as a deploy's restart clears it. Folded into one line, the case's window
+    is the dense line's, and it read healed four hours after the fix; apart, the case's own error is back at +7 h."""
+    from embry0.services.log_signatures import LogEntry, cluster_entries
+    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+    from tests.unit.services.healing.watcher_harness import build_watcher
+
+    db = db_with_migrations
+    t0 = datetime(2026, 11, 2, 8, 0, tzinfo=UTC)
+    deploy = t0 + 78 * HOUR
+    rare_line, dense_line = PEER.format(host=rare), PEER.format(host=dense)
+    service, runs = _service(db), WatcherRunsRepository(db)
+    svc, _, _ = build_watcher(db, repo=REPO, deliverables=[], watcher_signature_masks=[])
+    stored = normalize_line(rare_line)
+    case_id = ""
+    verdict = None
+    hour = 1
+    while verdict is None and t0 + hour * HOUR <= deploy + 2 * 24 * HOUR:
+        at = t0 + hour * HOUR
+        start = at - HOUR
+        raw = ([rare_line] * 2 if hour % 10 == 5 else []) + ([dense_line] * 2 if at <= deploy else [])
+        entries = [
+            LogEntry(line=line, timestamp=start + timedelta(minutes=5 + 7 * n), service="svc")
+            for n, line in enumerate(raw)
+        ]
+        clusters = cluster_entries(entries, masks=())
+        if clusters:
+            read_time = await svc._read_time(start, at, start)
+            await LogSignaturesRepository(db).record_window(clusters, repo=REPO, observed_at=start, read_time=read_time)
+        await runs.create(
+            window_start=start,
+            window_end=at,
+            action="no_change",
+            log_lines=max(len(raw), 8),
+            repo=REPO,
+            recorded_from=start,
+            recorded_to=at - 2 * MINUTE,
+        )
+        if hour == 2:
+            case = await service.open_case(
+                repo=REPO,
+                origin="watcher",
+                title="Connection terminated",
+                signature=stored,
+                signature_id=signature_id(stored),
+                signature_source="evidence",
+                tracker=TrackerRef("linear", "ENG-41", "https://linear.test/ENG-41"),
+                at=at,
+            )
+            case_id = str(case["id"])
+        if at == deploy:
+            await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=at - HOUR)
+            await service.record_deploy(case_id, sha="d-1", marker_at=at)
+        for half in (at, at + 30 * MINUTE):
+            if half > deploy and verdict is None:
+                await ConfirmHealedSweep(
+                    cases_repo=HealingCasesRepository(db),
+                    cases_service=service,
+                    signatures_repo=LogSignaturesRepository(db),
+                    config=SimpleNamespace(watcher_repo=REPO),
+                    clock=lambda when=half: when,
+                    signature_masks=AsyncMock(return_value=[]),
+                    recorded_spans=runs.recorded_spans,
+                ).run_once()
+                found = await service.get(case_id)
+                assert found is not None
+                events = [e for e in found["events"] if e["event"] == "verdict_recorded"]
+                if events:
+                    verdict = (events[0]["detail"]["updates"]["healed_verdict"], half - deploy)
+        hour += 1
+    assert verdict is not None and verdict[0] == "not_healed", (
+        f"the rare host's error, back at +7 h, was judged {verdict} beside {dense!r}"
+    )
+
+
+@pytest.mark.requires_postgres
+async def test_a_similar_line_between_two_cases_deploys_counts_for_the_earlier(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The first review's K1: two cases of one stack, deployed three days and six hours ago. A renamed pod's line two
+    days ago is like the earlier case's and after its deploy: read from the later deploy, it would be missed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    earlier_line = JSON.format(pod="agent-x2k4p")
+    template = normalize_line(earlier_line)
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Settlements rejected",
+        signature=template,
+        signature_id=signature_id(template),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-40", "https://linear.test/ENG-40"),
+        at=now - 6 * 24 * HOUR,
+    )
+    for hour in range(48):
+        await _record(db, earlier_line, at=now - 5 * 24 * HOUR + hour * HOUR, lines=24)
+    await service.record_merge(
+        str(case["id"]), merge_sha="m-0", resolution_path=ResolutionPath.EMBRY0, at=now - 3 * 24 * HOUR - HOUR
+    )
+    await service.record_deploy(str(case["id"]), sha="d-0", marker_at=now - 3 * 24 * HOUR)
+    await _record(db, JSON.format(pod="agent-q8w7b"), at=now - 2 * 24 * HOUR)
+    await _case_on(db, "ERROR c.e.export.ExportJob : export failed for batch worker-x2k4p", now)
+    verdicts, _ = await _judged(db, str(case["id"]))
+    assert verdicts == ["inconclusive"], f"a line like the earlier case's, seen after its deploy, made it {verdicts}"
+
+
+@pytest.mark.requires_postgres
+async def test_a_flooded_outline_reads_a_bounded_answer(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first review's K2 and its cost: 300 lines like the case's since its deploy, as a stack that logs an id the
+    rules let through gains one per id. The read returns one row for the case, the first 50 ids and the count of
+    300; the case reads inconclusive."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    case_id = await _case_on(db, JSON.format(pod="agent-x2k4p"), now)
+    letters = "bcdfghjklmnpqrstvwxz"
+    for n in range(300):
+        pod = f"agent-{letters[n % 20]}{letters[(n // 20) % 20]}{'bcd'[n // 400]}4p"
+        await _record(db, JSON.format(pod=pod), at=now - 2 * HOUR)
+    returned: list[int] = []
+    fetch = db.fetch
+
+    async def counting(query: str, *args: Any) -> Any:
+        rows = await fetch(query, *args)
+        if "embry0_signature_outline" in query:
+            returned.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(db, "fetch", counting)
+    verdicts, evidence = await _judged(db, case_id)
+    assert verdicts == ["inconclusive"], f"a case with 300 lines like its own since its deploy read {verdicts}"
+    assert returned == [1], f"the similar read returned {returned} rows for one case"
+    assert (len(evidence["similar_signature_ids"]), evidence["similar_lines"]) == (50, 300), evidence
+
+
+@pytest.mark.requires_postgres
+async def test_a_similar_read_that_fails_holds_the_stack_s_cases(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first review's K3: a read that fails is not "nothing similar"; the stack's cases wait for the next sweep."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    case_id = await _case_on(db, JSON.format(pod="agent-x2k4p"), now)
+    await _record(db, JSON.format(pod="agent-q8w7b"), at=now - HOUR)
+    monkeypatch.setattr(
+        LogSignaturesRepository, "similar_lines", AsyncMock(side_effect=ConnectionError("down")), raising=False
+    )
+    verdicts, _ = await _judged(db, case_id)
+    assert verdicts == [], f"a failed similar read judged the case {verdicts}"
+
+
+@pytest.mark.requires_postgres
+async def test_another_stack_s_similar_line_does_not_count(db_with_migrations: DatabasePool) -> None:
+    """The first review's K4: the same line like the case's, logged by another stack."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    case_id = await _case_on(db, JSON.format(pod="agent-x2k4p"), now)
+    line = JSON.format(pod="agent-q8w7b")
+    template = normalize_line(line)
+    await LogSignaturesRepository(db).record_window(
+        [
+            LogCluster(
+                signature_id=signature_id(template),
+                template=template,
+                count=1,
+                samples=[line],
+                first_seen=now - HOUR,
+                last_seen=now - HOUR + timedelta(minutes=10),
+            )
+        ],
+        repo="other/repo",
+        observed_at=now - HOUR,
+    )
+    verdicts, _ = await _judged(db, case_id)
+    assert verdicts == ["healed"], f"another stack's line like the case's made it {verdicts}"
+
+
+@pytest.mark.requires_postgres
+async def test_a_quiet_sighting_like_the_case_s_before_its_deploy_does_not_count(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A quiet window kept a line like the case's seven hours ago, before the fix's deploy: not since the deploy."""
+    from embry0.storage.repositories.watcher_runs import QuietSighting, WatcherRunsRepository
+
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    case_id = await _case_on(db, JSON.format(pod="agent-x2k4p"), now)
+    template = normalize_line(JSON.format(pod="agent-q8w7b"))
+    await WatcherRunsRepository(db).create(
+        window_start=now - 8 * HOUR,
+        window_end=now - 7 * HOUR,
+        action="skipped_quiet",
+        repo=REPO,
+        quiet_sightings=[QuietSighting(signature_id(template), template, now - 7 * HOUR - 30 * MINUTE)],
+    )
+    verdicts, _ = await _judged(db, case_id)
+    assert verdicts == ["healed"], f"a quiet sighting like the case's from before its deploy made it {verdicts}"
+
+
+@pytest.mark.requires_postgres
+async def test_one_case_s_own_line_is_another_s_similar_line(db_with_migrations: DatabasePool) -> None:
+    """Two cases of one stack on lines that differ only in a pod's suffix, both deployed six hours ago. The first's
+    line fires since the deploy: a sighting for it, and for the second a line like its own. The ids a case reads are
+    left out of its own similar lines, never another case's."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    first = await _case_on(db, JSON.format(pod="agent-x2k4p"), now)
+    second_line = JSON.format(pod="agent-q8w7b")
+    template = normalize_line(second_line)
+    service = _service(db)
+    second = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Settlements rejected on another node",
+        signature=template,
+        signature_id=signature_id(template),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-42", "https://linear.test/ENG-42"),
+        at=now - 3 * 24 * HOUR,
+    )
+    for hour in range(48):
+        await _record(db, second_line, at=now - 54 * HOUR + hour * HOUR, lines=24)
+    await service.record_merge(
+        str(second["id"]), merge_sha="m-2", resolution_path=ResolutionPath.EMBRY0, at=now - 7 * HOUR
+    )
+    await service.record_deploy(str(second["id"]), sha="d-2", marker_at=now - 6 * HOUR)
+    await _record(db, JSON.format(pod="agent-x2k4p"), at=now - 2 * HOUR)
+    verdicts, _ = await _judged(db, str(second["id"]))
+    assert verdicts == ["inconclusive"], f"another case's own line, like this one's, made it {verdicts}"
+    first_verdicts, _ = await _judged(db, first)
+    assert first_verdicts == ["not_healed"], f"the fixture: the first case's own line fired, it read {first_verdicts}"

@@ -148,9 +148,15 @@ masked (`embry0/services/log_signatures.py`). The built-in masks cover
 timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, Kubernetes
 Deployment pod names such as `checkout-7d9f8c6b5-x2k4p`, read as
 `checkout-<pod>` (#833: a JSON logger writes the pod's name as the host,
-and a deploy renames every pod; the pod-template hash and the five-character
-suffix are Kubernetes' own alphabet, which has no vowels; a DaemonSet's or a
-Job's `<name>-<suffix>` is not read so, as `proxy-https` has that shape),
+and a deploy renames every pod; the five-character suffix is Kubernetes' own
+alphabet, which has no vowels, and the pod-template hash ten of its
+characters, `4` to `9`, `b`, `c`, `d` and `f`, read before the hex rule, so a
+hex run of another shape is no hash; a DaemonSet's or a Job's
+`<name>-<suffix>` is not read so, as `proxy-https` has that shape. Two lines
+that differ only in a token the rule reads as a pod are one signature, whose
+window is sized from both, so a case on it can read healed sooner than it
+would alone: a number then a five-letter word with no vowel
+(`dump-20261215-pgsql`) still reads as a pod),
 long opaque tokens, upper-case record numbers such as `ORD00000000001`,
 numbers, thread names, and, last, per-request correlation ids such as
 `checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
@@ -364,11 +370,17 @@ failed for record <record>: upstream timeout`.
   50, and `similar_lines`). Cut templates compare their outlines whole, so a
   cut that falls elsewhere because a token before it changed length is not
   similar.
+  The read answers one row per waiting case, the count and the first 50
+  ids, however many lines share an outline.
   What it cannot see: a line that changed in a token with no digit, no
   placeholder and no pod's suffix, which no rule masks; its silence can still
-  read as healed once the window has passed. Among them: a stack mask
-  narrowed so that the case's own samples still fit it, while its other ids,
-  which no longer do, hold no digit (#835).
+  read as healed once the window has passed. The common ones at a deploy are
+  blue/green host names (`checkout-blue` → `checkout-green`), Argo Rollouts'
+  `active` and `preview`, and a primary/secondary failover; a stack mask
+  (#172) that folds the name, such as `checkout-(blue|green)` → `checkout`,
+  makes them one line. Among them too: a stack mask narrowed so that the
+  case's own samples still fit it, while its other ids, which no longer do,
+  hold no digit (#835).
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

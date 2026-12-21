@@ -23,6 +23,7 @@ Real repositories, a scripted analysis and a fake tracker (``watcher_harness``).
 from __future__ import annotations
 
 import inspect
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -1097,7 +1098,7 @@ def _signature_reads(db: DatabasePool, monkeypatch: pytest.MonkeyPatch) -> list[
     fetch = db.fetch
 
     async def recording(query: str, *args: Any) -> list[Any]:
-        if "log_signatures" in query and "last_seen_at >=" in query:
+        if "log_signatures" in query and "last_seen_at >" in query:
             reads.append(" ".join(query.split()))
         return await fetch(query, *args)
 
@@ -1127,7 +1128,9 @@ async def test_a_sweep_reads_its_cases_lines_once_and_without_their_samples(
     assert (len(held), len(alike), len(reads)) == (1, 1, 2), (
         f"the sweep read the lines {len(reads)} times for three cases of one stack: {reads}"
     )
-    assert all("sample_lines" not in read and "*" not in read for read in reads), f"the sweep read whole rows: {reads}"
+    assert all("sample_lines" not in read and not re.search(r"SELECT \*|\w\.\*", read) for read in reads), (
+        f"the sweep read whole rows: {reads}"
+    )
 
 
 async def test_a_tick_that_shows_none_of_a_held_case_s_lines_reads_no_signature_memory(

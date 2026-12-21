@@ -254,17 +254,22 @@ def _correlation_id(match: re.Match[str]) -> str:
     return f"{match.group(1)}-<id>"
 
 
-#: The characters Kubernetes makes a pod's suffix of, and its pod-template hash: no vowels, so it never spells a word
-#: (``rand.String``, ``SafeEncodeString`` in k8s.io/apimachinery).
+#: The characters Kubernetes makes a pod's suffix of: no vowels, so it never spells a word (``rand.String`` in
+#: k8s.io/apimachinery).
 KUBERNETES_ALPHABET = "bcdfghjklmnpqrstvwxz2456789"
+#: The characters of a pod-template hash: ``SafeEncodeString`` maps each digit of a decimal number to the alphabet
+#: above by its byte, so only ten of its characters appear, ``4`` to ``9``, ``b``, ``c``, ``d`` and ``f``.
+KUBERNETES_HASH = "4-9bcdf"
 #: A Deployment's pod name, standing alone: the workload's name, its pod-template hash and a five-character suffix,
-#: ``checkout-7d9f8c6b5-x2k4p``. The hash is the alphabet's encoding of a decimal number, up to ten characters; when
-#: it is eight or more it is all hex, and the hex rule has already folded it (``checkout-<hex>-x2k4p``). Older
-#: controllers, OpenShift and CronJobs put a decimal number there. The name is a DNS label's characters, up to 63, and
-#: the match is tried only where a token starts, so it takes time linear in the line.
+#: ``checkout-7d9f8c6b5-x2k4p``. The hash is up to ten of :data:`KUBERNETES_HASH`'s characters, read before the hex
+#: rule could fold it. Older controllers, OpenShift and CronJobs put a decimal number there. ``<hex>`` and ``<n>`` are
+#: a hash or a number a template stored before this rule had folded (``checkout-<hex>-x2k4p``, OpenShift's
+#: ``api-<n>-x2k4p``): read again today, such a template is its workload's, so a case on it moves by #793's path.
+#: The name is a DNS label's characters, up to 63, and the match is tried only where a token starts, so it takes time
+#: linear in the line.
 _POD_NAME = re.compile(
     r"(?<![\w-])([a-z][a-z0-9-]{0,62}?)"
-    rf"-(?:[{KUBERNETES_ALPHABET}]{{1,10}}|<hex>|\d{{1,12}})-[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
+    rf"-(?:[{KUBERNETES_HASH}]{{1,10}}|<hex>|\d{{1,12}}|<n>)-[{KUBERNETES_ALPHABET}]{{5}}(?![\w-])"
 )
 
 
@@ -373,13 +378,14 @@ _RULES: tuple[Callable[[str], str], ...] = (
     ),
     # IPv4, optionally with a port.
     _sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", "<ip>"),
+    # Kubernetes Deployment pod names (#833): before the hex rule, so a
+    # pod-template hash is read by its own ten characters and a hex run of
+    # any other shape (a git sha, a trace id) is no hash; before the duration
+    # and number rules, which would read a suffix such as "2456m" or "-24567"
+    # as a number.
+    _mask_pod_names,
     # Long bare hex (object ids, sha, trace ids) — before the number rule.
     _sub(r"\b[0-9a-fA-F]{8,}\b", "<hex>"),
-    # Kubernetes Deployment pod names (#833), "checkout-<hex>-x2k4p" by now:
-    # after the hex rule, which folds a long pod-template hash, and before
-    # the duration and number rules, which would read a suffix such as
-    # "2456m" or "-24567" as a number.
-    _mask_pod_names,
     # Opaque tokens the hex rule cannot see: base64url / Graph ids / JWT-ish
     # blobs, e.g. an MS Graph notification id
     # "AAMkADAwMDBhYWFhLTExMTEt…Ex4m-AAPl3Qa7AAA=". Mixed case + digits with no

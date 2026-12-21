@@ -270,21 +270,21 @@ A deploy renames every pod, so the fix's own deploy silences the case's id while
 
 | Option | What it does | Trade-off |
 |---|---|---|
-| **A. A built-in rule for the Deployment pod name** (recommended) | `<workload>-<hash>-<suffix>` → `<workload>-<pod>`. The hash is up to 10 characters of the alphabet, a decimal number, or a part the hex rule folded; the suffix is exactly 5 characters of the alphabet; the token stands alone. | Fixes both symptoms for the common case, from the first line, with no learning. The workload name is kept. A name of that exact shape would fold with its siblings, but five letters with no vowel after a hash-like part is not how names are made. |
+| **A. A built-in rule for the Deployment pod name** (recommended) | `<workload>-<hash>-<suffix>` → `<workload>-<pod>`. The hash is up to 10 of the hash's ten characters (`4`–`9`, `b`, `c`, `d`, `f`), a decimal number, or a `<hex>` or `<n>` a template stored before the rule folded; the suffix is exactly 5 characters of the alphabet; the token stands alone. | Fixes both symptoms for the common case, from the first line, with no learning. The workload name is kept. A name of that exact shape would fold with its siblings, but five letters with no vowel after a hash-like part is not how names are made. |
 | B. Also the DaemonSet and Job form `<name>-<suffix>` | Same rule without the hash part. | Five vowel-less characters after any name also match `proxy-https`, `db-pgsql`, `render-html5`. Better left to learning (section 5) and to the similar-lines check below. |
 | C. Leave out host fields of JSON lines | Drop `hostname`, `host`, `pod` values before templating. | Covers any host naming, but which keys is a policy, and a stack can already do it with a mask of its own (#172), e.g. `"hostname":"[^"]*"` → `<host>`. |
 | D. Learning only (#832) | The suffix is learned to vary after enough pods. | Too slow for the case that matters: a single-replica workload shows one new pod per deploy, so the fix's own deploy is the second value at most. |
 
 **The pod rule.**
 
-- **Where it runs:** after the hex rule and before the record-id, duration and number rules. That way a hash the hex rule folded is read as `<hex>`, and an all-digit suffix is not first read as a negative number (`-24567` → `<n>`).
+- **Where it runs:** before the hex rule, and so before the record-id, duration and number rules. A raw hash is read by its own ten characters, so a hex run of another alphabet or length (a git sha, a trace id) is no hash; an all-digit suffix is not first read as a negative number (`-24567` → `<n>`). The `<hex>` and `<n>` alternatives are for templates stored before the rule (`checkout-<hex>-x2k4p`, OpenShift's `api-<n>-x2k4p`): read again today, they are their workload's line.
 - **Cost:** linear in the line, like the other rules, which the CPU-cost test holds.
 - **The forms it covers:** StatefulSet pods (`<name>-<ordinal>`) are already `<name>-<n>`. OpenShift and CronJob forms (`<name>-<number>-<suffix>`) are covered by the decimal alternative.
 
 **At deploy.**
 
 - **New signatures:** every line carrying a Deployment pod name gets a new id. The first window after the deploy reads them as new, so one analysis is paid.
-- **Open cases:** an open case on a pod-named template moves by #793's path, since today's rules now change its stored template. Its old ids fold into its rate.
+- **Open cases:** an open case on a pod-named template moves by #793's path, since today's rules now change its stored template. Its old ids fold into its rate. Two rarer stored forms are not read again as a pod: a pod whose suffix is all digits (`…-<hex><n>`, about 0.12 % of pods) and one whose suffix reads as a duration (`…-<hex>-<n>m`). Their raw lines do change, so the watcher moves such a case on its line today, and it reads `inconclusive` on silence for good (section 3). Accepted: they are rare, the direction is the safe one, and reading `<hex><n>` or `<n>m` as a hash and suffix would fold numbers and durations that are no pod.
 
 ### The similar-lines check
 
@@ -298,12 +298,17 @@ The pod rule covers one naming scheme. A DaemonSet pod, a host name of another s
 - **Timing.** It does not end the wait: a case is judged when its window has passed, as today, so an exact sighting can still come and give `not_healed`.
 - **Storage.**
   - **Column:** `log_signatures.outline`, a generated column (`regexp_replace`, immutable) with an index on `(repo, outline)`. The database computes the outline of stored lines and of the case's templates with the one expression, so there is no second implementation to agree with.
-  - **Cut templates:** compared by their outline's head without the split token, with the 160-character floor `lines_like` uses.
-  - **Migration:** one, the next free number at merge time.
-- **Cost:** one indexed read per stack per sweep, for lines since the earliest deploy among its waiting cases.
-- **Limits:** a renamed token with no digit, no placeholder and no pod suffix is not similar. The case-line check (section 3) does not see such a rename either, but learning (section 5) does once the token varies.
+  - **Cut templates:** compared by their outlines whole, so a cut that falls elsewhere because a token before it changed length is not similar.
+  - **Migration:** one, the next free number at merge time. Its function backs a stored generated column: a later `CREATE OR REPLACE` of it would leave every stored outline computed by the old body while read-time outlines use the new one, so it is changed only by dropping the column and adding it again.
+- **Cost:** one indexed read per stack per sweep. Each waiting case asks for the lines like its templates since its own deploy, other than the ids it reads; the database answers one row per case, their count and the first 50 ids, however many rows share an outline (a stack that logs an id the rules let through gains a row per id: 300,000 rows for 10 of 50 cases took 3.1 s a sweep when each came back to the process).
+- **Limits:** a renamed token with no digit, no placeholder and no pod suffix is not similar: blue/green host names (`checkout-blue` → `checkout-green`), Argo Rollouts' `active` and `preview`, a primary/secondary failover, a short sha of letters only. The case-line check (section 3) does not see such a rename either; learning (section 5) does once the token varies, and a stack mask (#172) folds it today.
 
 **Why it cannot add a path to `healed`:** it only turns `healed` into `inconclusive`.
+
+### Limits of the pod rule
+
+- **A false fold.** Two lines that differ only in a token the rule reads as a pod are one signature, whose window is sized from both, so a case on it can read `healed` sooner than it would alone (the first review's F1: a rare host's error beside a dense one that stops at the deploy read `healed` at +4 h, where `main` reads `not_healed` at +7 h). Reading the hash by its own ten characters before the hex rule closes the shapes the review measured (`orders-prd-pgsql`, a hex run then `-https`). What remains is a token whose parts happen to be the hash's and the suffix's characters: a number then a five-letter vowel-less word (`dump-20261215-pgsql`), a short part of the hash's characters before one (`web-4-xhtml`), a name ending in such a part before a random five (`api-bff-7bxrr`). The rule changes none of the 32,000 lines of the public Loghub sample.
+- **A hex run that is no hash** before a five-letter vowel-less word (`tls-9f86d081884c7d65-https`) is folded to `<hex>` and kept, so its template reads otherwise when read again: the `<hex>` alternative that moves a template stored before the rule reads it as a pod's. A case on such a template is never settled (`rules`), so it reads `inconclusive` on silence, never `healed`, and the watcher does not move it.
 
 ## 5. #832: ids learned from how parts vary
 
