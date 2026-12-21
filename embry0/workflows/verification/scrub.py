@@ -110,6 +110,7 @@ _ASSIGNMENT_RE = re.compile(
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""
 )
 _PREFIX_RE = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+_PREFIXED_RE = re.compile(_PREFIXED)
 #: An empty string whose quotes are escaped, as in JSON inside a string: {\"password\": \"\"}.
 _ESCAPED_EMPTY = re.compile(r"""(\\+)(["'])\1\2""")
 #: The line breaks str.splitlines() splits at (group 1), or a run of anything else: a known value's lines.
@@ -146,7 +147,9 @@ def _redact_assignments(line: str) -> str:
         # JSON inside a string. A backslash is otherwise a character of the value, which main took (KEY=\\\" x9...).
         if not value.strip("\"'") or (structured and _ESCAPED_EMPTY.fullmatch(value)):
             return match.group(0)
-        prefix = _PREFIX_RE.match(value)
+        # A string literal's prefix stays only on a whole literal (b'...'): a word that merely starts like one (RR'x9...)
+        # is a word, and its first characters are the secret's.
+        prefix = _PREFIX_RE.match(value) if _PREFIXED_RE.fullmatch(value) else None
         if prefix:
             return f"{digits}{name}{sep}{prefix.group(1)}{prefix.group(2)}{REDACTED}{prefix.group(2)}"
         if value.startswith('\\"'):

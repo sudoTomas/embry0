@@ -728,3 +728,16 @@ _SINGLE_QUOTED = [
 def test_a_single_quoted_value_goes_to_its_closing_quote(line: str, scrubbed: str) -> None:
     """A quoted value after a bare name goes at least as far as main's reading took it, to its closing quote."""
     assert scrub_output(line) == scrubbed
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"),
+    [
+        (f"PASSWORD=RR'{_VALUE}", f"PASSWORD={REDACTED}"),  # a word that starts like a literal
+        (f"PASSWORD=b'{_VALUE}')))))", f"PASSWORD={REDACTED}"),  # a literal and closers: no whole literal
+        (f"PASSWORD=b'{_VALUE}' next", f"PASSWORD=b'{REDACTED}' next"),  # a whole literal keeps its prefix
+    ],
+)
+def test_a_string_prefix_stays_only_on_a_whole_literal(line: str, scrubbed: str) -> None:
+    """A word that merely starts like a prefixed literal is a word: its first characters are the secret's."""
+    assert scrub_output(line) == scrubbed
