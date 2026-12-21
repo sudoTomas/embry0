@@ -5483,6 +5483,12 @@ deliverable under an "Assumptions" heading.$seed$
         # would collide with. lower(repo) is no column the (state, repo, kind)
         # index serves; this one serves it, and the plain one stays for every
         # other lookup by the repository as stored.
+        #
+        # Plain CREATE INDEX, not CONCURRENTLY: the runner wraps each
+        # migration in a transaction (see migration 16). The build holds a
+        # SHARE lock on leads, which blocks writes to leads, not reads, until
+        # it commits (about 0.2 s for 300k leads in a test database);
+        # migrations run at startup, before this orchestrator writes a lead.
         """
         CREATE INDEX IF NOT EXISTS idx_leads_state_lower_repo_kind ON leads (state, lower(repo), kind);
         """,

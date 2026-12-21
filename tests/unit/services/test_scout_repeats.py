@@ -41,7 +41,13 @@ async def _setup(db: Any) -> tuple[ScoutLoop, FakeRuns, FakeJobs, Any, Any, list
 
 
 async def _harvest(
-    loop: ScoutLoop, runs: FakeRuns, jobs: FakeJobs, job_id: str, report: str, template: str = "kintsugi-trace", area=""
+    loop: ScoutLoop,
+    runs: FakeRuns,
+    jobs: FakeJobs,
+    job_id: str,
+    report: str,
+    template: str = "kintsugi-trace",
+    area: str = "",
 ) -> int:
     await runs.record(job_id=job_id, repo="acme/a", area=area, template=template, now=loop.clock())
     jobs.rows[job_id] = {"status": "completed", "result_summary": report}
@@ -656,3 +662,29 @@ async def test_a_row_whose_grade_cannot_be_read_found_again_as_written_otherwise
     other = "| K-01 | Admin route skips auth | `api/admin.py:12` | High | Remove the route (small) |"
     clock[0] = T0 + timedelta(days=8)
     assert await _harvest(loop, runs, jobs, "job-3", _ledger(other)) == 1, "another seal is another row"
+
+
+async def test_a_lead_stored_with_an_escape_in_its_title_is_found_again_word_for_word(db_with_migrations: Any) -> None:
+    """Before ledger cells were unescaped, a crack written ``user\\_id`` was stored with its backslash; read now it
+    has none. The same crack found again at its line is still that lead, and its decline holds."""
+    from embry0.services.leads import Lead
+
+    loop, runs, jobs, store, decisions, clock = await _setup(db_with_migrations)
+    old = Lead(
+        kind="crack",
+        repo="acme/a",
+        source_key=":api/users.ts:the user id is never set",
+        title="The user\\_id is never set",
+        summary="s",
+        details="Evidence: api/users.ts:12",
+        action="Mend it",
+        severity="medium",
+        paths=("api/users.ts",),
+        data={"template": "kintsugi-trace", "grade": "fracture", "evidence": "api/users.ts:12"},
+    )
+    await store.upsert([old], now=T0)
+    await _decline(decisions, old.id)
+    clock[0] = T0 + timedelta(days=7)
+    found = _ledger(_row("The user\\_id is never set", "`api/users.ts:12`"))
+    assert await _harvest(loop, runs, jobs, "job-1", found) == 0, "the old lead's own crack, escape and all, repeats it"
+    assert (await store.get(old.id))["data"]["repeated"]["count"] == 1
