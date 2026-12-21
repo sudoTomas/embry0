@@ -375,6 +375,19 @@ def test_a_pipe_outside_a_code_span_joins_the_evidence_back_together() -> None:
     assert (lead.severity, lead.paths) == ("high", ("deploy/run.sh",)), (lead.severity, lead.paths)
 
 
+def test_a_fragment_a_pipe_pushes_into_the_grade_column_never_outranks_the_grade_cell() -> None:
+    """With more cells than columns, what stands in the grade column may be the evidence a pipe split, though it
+    starts with a grade word ("break at run.sh:5"): the one cell that is a grade alone is the grade."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Loop never stops | while x | break at run.sh:5 | hairline | Add an exit (small) |
+"""
+    (row,) = parse_ledger(ledger)
+    assert (row["evidence"], row["grade"]) == ("while x | break at run.sh:5", "hairline"), (
+        f"the evidence's fragment rejoins the evidence and the grade cell is the grade: {row}"
+    )
+
+
 def test_a_backtick_nothing_closes_joins_no_cells() -> None:
     """A stray backtick opens a code span that never closes: its cell is left as it is, never joined to the next
     one, and never across a grade to a backtick in the seal."""
@@ -506,13 +519,17 @@ def test_a_row_ending_in_an_escaped_pipe_keeps_its_last_cell() -> None:
 
 
 def test_a_row_with_two_cells_reading_as_a_grade_is_read_as_github_reads_it() -> None:
-    """Which cell is the grade is told only when one cell alone reads as one; a crack that is a grade word is not."""
+    """Which cell is the grade is told only when one cell alone reads as one; a crack that is a grade word is not,
+    whether the grade column holds a grade or not."""
     ledger = """| ID | Crack | Evidence | Grade | Seal |
 |---|---|---|---|---|
 | K-01 | Fracture | api/x.py:1 | hairline | Fix (small) |
+| K-02 | Hairline | api/y.py:2 | maybe | fracture |
 """
-    (row,) = parse_ledger(ledger)
-    assert (row["crack"], row["grade"]) == ("Fracture", "hairline"), row
+    read = {row["id"]: (row["crack"], row["grade"], row["seal"]) for row in parse_ledger(ledger)}
+    assert read == {"K-01": ("Fracture", "hairline", "Fix (small)"), "K-02": ("Hairline", "", "fracture")}, (
+        f"two cells reading as a grade: the row as GitHub reads it, its crack kept: {read}"
+    )
 
 
 def test_a_header_in_bold_is_still_the_ledger_s_header() -> None:
