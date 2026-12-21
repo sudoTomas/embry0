@@ -685,3 +685,25 @@ def test_a_known_value_across_lines_goes_and_the_lines_stay(text: str, known: st
     out = scrub_output(text, [known])
     assert out == scrubbed
     assert scrub_output(out, [known]) == out
+
+
+# ---- round nine: never less of a value than main took ------------------------------------------------------------
+
+#: Single-quoted values, each one value to its closing quote.
+_SINGLE_QUOTED = [
+    (f"password: 'correct horse {_VALUE}\\'", f"password: '{REDACTED}'"),
+    (f"export DB_PASSWORD='p@ss {_VALUE}\\'", f"export DB_PASSWORD='{REDACTED}'"),
+    (f"DB_PASSWORD=' {_VALUE}\\'", f"DB_PASSWORD='{REDACTED}'"),
+    (f"run --password='a b {_VALUE}\\' --verbose", f"run --password='{REDACTED}' --verbose"),
+    (
+        f"DB_PASSWORD: '{ESC}]8;;https://ci.example/x{ESC}\\open {_VALUE}{ESC}]8;;{ESC}\\'",
+        f"DB_PASSWORD: '{REDACTED}'",
+    ),
+    (f"GITHUB_TOKEN: '{ESC}]0;build{ESC}\\{_VALUE}{ESC}]0;done{ESC}\\',", f"GITHUB_TOKEN: '{REDACTED}',"),
+]
+
+
+@pytest.mark.parametrize(("line", "scrubbed"), _SINGLE_QUOTED, ids=[f"{i}" for i in range(len(_SINGLE_QUOTED))])
+def test_a_single_quoted_value_goes_to_its_closing_quote(line: str, scrubbed: str) -> None:
+    """A quoted value after a bare name goes at least as far as main's reading took it, to its closing quote."""
+    assert scrub_output(line) == scrubbed

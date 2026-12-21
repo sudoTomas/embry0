@@ -225,7 +225,7 @@ def test_the_leak_gate_tells_round_six_s_quote_led_value(monkeypatch: pytest.Mon
     (DB_PASSWORD="ab"c:d...), which left the rest readable. The gate's own loop must fail on it."""
     taken = (
         f"(?:{scrub._SEQUENCE}|{scrub._PREFIXED}|{scrub._QUOTED}){scrub._BARE_WORD_ENDS}"
-        f"|{scrub._QUOTED}(?:(?![,;&]?{scrub._ASSIGNED})(?!{scrub._STRING_END})\\S)*+|\\S+"
+        f"|(?:{scrub._QUOTED}|{scrub._MAINS_QUOTED})(?:(?![,;&]?{scrub._ASSIGNED})(?!{scrub._STRING_END})\\S)*+|\\S+"
     )
     round_six = f"(?:{scrub._SEQUENCE}|{scrub._PREFIXED}){scrub._BARE_WORD_ENDS}|{scrub._QUOTED}|\\S+"
     assert taken in scrub._ASSIGNMENT_RE.pattern

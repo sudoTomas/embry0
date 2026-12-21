@@ -58,6 +58,9 @@ _SECRET_NAME = rf"(?=[A-Za-z_])(?:[A-Za-z0-9_]*_)?(?:{_SECRET_WORD})(?:__[A-Za-z
 # character of one long value (a 1 MiB quoted value took 296 MB).
 _QUOTED = r"""(?:"(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+')"""
 _PREFIXED = rf"""[bBrRuUfF]{{1,2}}{_QUOTED}"""
+# A quoted value read as main read it, to the next quote of its kind: after a bare name, the fallback for the
+# reading above, so a quoted value there is never shorter than main's.
+_MAINS_QUOTED = r"""(?:"[^"]*"|'[^']*')"""
 # A quoted value of JSON inside a string. Each character is a plain one, an escape of the outer string (a backslash
 # and one character that is no quote, as the outer "é"), or an escape of the inner string (two backslashes and
 # one character of the outer string, as an inner "\n" or "\""), so the value ends only at a backslash-quote that
@@ -98,7 +101,7 @@ _SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,
 _ASSIGNMENT_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
     rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}|{_QUOTED}){_BARE_WORD_ENDS}"""
-    rf"""|{_QUOTED}(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
+    rf"""|(?:{_QUOTED}|{_MAINS_QUOTED})(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
     rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""
     rf"""((?:{_PREFIXED}|{_SEQUENCE}|{_QUOTED}|{_ESCAPED}){_WORD_ENDS}"""
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""
