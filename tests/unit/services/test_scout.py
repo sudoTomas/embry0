@@ -323,6 +323,8 @@ def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
         ("Break\u2011glass only", "medium"),
         ("Break\u2010glass", "medium"),
         ("__Break__x", "medium"),
+        ("`break;` missing", "medium"),
+        ("`break;` hairline", "medium"),
     ],
 )
 def test_a_grade_cell_that_starts_with_a_grade_keeps_it_whatever_note_follows(cell: str, severity: str) -> None:
@@ -631,11 +633,14 @@ def test_a_row_with_two_cells_reading_as_a_grade_is_read_as_github_reads_it() ->
 |---|---|---|---|---|
 | K-01 | Fracture | api/x.py:1 | hairline | Fix (small) |
 | K-02 | Hairline | api/y.py:2 | maybe | fracture |
+| K-03 | A crack | ps aux | grep x | hairline | fracture | Fix (small) |
 """
     read = {row["id"]: (row["crack"], row["grade"], row["seal"]) for row in parse_ledger(ledger)}
-    assert read == {"K-01": ("Fracture", "hairline", "Fix (small)"), "K-02": ("Hairline", "", "fracture")}, (
-        f"two cells reading as a grade: the row as GitHub reads it, its crack kept: {read}"
-    )
+    assert read == {
+        "K-01": ("Fracture", "hairline", "Fix (small)"),
+        "K-02": ("Hairline", "", "fracture"),
+        "K-03": ("A crack", "", "hairline"),
+    }, f"two cells reading as a grade: the row as GitHub reads it, its crack kept: {read}"
 
 
 def test_a_header_in_bold_is_still_the_ledger_s_header() -> None:
