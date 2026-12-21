@@ -58,6 +58,7 @@ export function useJobEventStream(
   jobId: string | undefined,
   handlers: JobEventStreamHandlers,
   hasEvents: boolean,
+  eventTypes?: readonly string[],
 ): JobEventStreamResult {
   const [isConnected, setIsConnected] = useState(false);
   const [isComplete, setIsComplete] = useState(false);
@@ -135,6 +136,8 @@ export function useJobEventStream(
     [deliver],
   );
 
+  const eventTypesParam = eventTypes && eventTypes.length > 0 ? eventTypes.join(",") : "";
+
   const connect = useCallback(() => {
     if (!jobId) return;
     const attempt = ++connectAttemptRef.current;
@@ -154,8 +157,11 @@ export function useJobEventStream(
       if (attempt !== connectAttemptRef.current) return;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const cursor = lastSeqRef.current > 0 ? `?since_seq=${lastSeqRef.current}` : "";
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/jobs/${jobId}/events${cursor}`, subprotocols);
+      const params = new URLSearchParams();
+      if (lastSeqRef.current > 0) params.set("since_seq", String(lastSeqRef.current));
+      if (eventTypesParam) params.set("event_types", eventTypesParam);
+      const query = params.toString();
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/jobs/${jobId}/events${query ? `?${query}` : ""}`, subprotocols);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -192,7 +198,7 @@ export function useJobEventStream(
 
       ws.onerror = () => ws.close();
     })();
-  }, [jobId, applyLive, markStreamComplete]);
+  }, [jobId, eventTypesParam, applyLive, markStreamComplete]);
 
   useEffect(() => {
     setIsConnected(false);

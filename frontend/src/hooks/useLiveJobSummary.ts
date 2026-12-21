@@ -8,6 +8,19 @@ import { applyTotals, emptyTotals, totalsOf } from "@/lib/eventTotals";
  * summarization cap in ActivityPage.summarizeDetail). */
 const MAX_ACTIVITY_LENGTH = 80;
 
+/** Server-side WS filter (#889): skip high-volume thinking/text/graph payloads not read by summary cards. */
+const SUMMARY_EVENT_TYPES = [
+  "progress",
+  "tool_call",
+  "tool_result",
+  "node_started",
+  "agent_started",
+  "cost_update",
+  "turn_usage",
+  "turn_start",
+  "job_finished",
+] as const;
+
 export interface UseLiveJobSummaryResult {
   /** Latest meaningful event as a one-liner: the latest `progress` event
    * message, falling back to a summarized tool call. Null until either
@@ -191,6 +204,7 @@ export function useLiveJobSummary(jobId: string | undefined): UseLiveJobSummaryR
       },
     },
     hasEvents,
+    SUMMARY_EVENT_TYPES,
   );
 
   return {

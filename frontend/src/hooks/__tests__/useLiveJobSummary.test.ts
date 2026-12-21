@@ -152,7 +152,9 @@ describe("useLiveJobSummary", () => {
     await flushConnect();
 
     expect(lastCreatedWs).not.toBeNull();
-    expect(lastCreatedWs!.url).toBe("ws://localhost:3001/ws/jobs/job-123/events");
+    const url = new URL(lastCreatedWs!.url);
+    expect(`${url.protocol}//${url.host}${url.pathname}`).toBe("ws://localhost:3001/ws/jobs/job-123/events");
+    expect(url.searchParams.get("event_types")).toBeTruthy();
     expect(lastCreatedWs!.protocols).toEqual(["embry0.token.test-ws-token"]);
   });
 
@@ -646,5 +648,19 @@ describe("useLiveJobSummary", () => {
     });
     await flushBatch();
     expect(result.current.toolOpen).toBe(false);
+  });
+
+  it("passes an event_types filter on the WebSocket URL excluding noisy events (#889)", async () => {
+    renderHook(() => useLiveJobSummary("job-filter"));
+    await flushConnect();
+    expect(lastCreatedWs).not.toBeNull();
+    const url = new URL(lastCreatedWs!.url);
+    const types = (url.searchParams.get("event_types") ?? "").split(",").filter(Boolean);
+    expect(types).toContain("progress");
+    expect(types).toContain("tool_call");
+    expect(types).toContain("cost_update");
+    expect(types).toContain("job_finished");
+    expect(types).not.toContain("thinking");
+    expect(types).not.toContain("text");
   });
 });

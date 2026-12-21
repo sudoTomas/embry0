@@ -401,3 +401,31 @@ def test_ws_forwards_a_job_finished_that_landed_during_the_replay_before_closing
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_json()
     assert exc.value.code == 1000
+
+
+def test_ws_filtered_stream_rewrites_prev_seq_without_false_gaps():
+    """#889: filtering out an intermediate event must not make the next matching event look like a bus gap,
+    while a genuine bus drop still preserves the gap."""
+    app = _make_ws_app(auth_dev_mode=True)
+    rows = [{"id": 1, "payload": {"type": "progress", "message": "start"}}]
+    live = [
+        {"type": "thinking", "text": "hidden", "event_seq": 2, "prev_seq": 1},
+        {"type": "progress", "message": "next", "event_seq": 3, "prev_seq": 2},
+        # Real bus drop: seq 4 was never seen by the route; seq 5 points to prev_seq 4.
+        {"type": "progress", "message": "after-drop", "event_seq": 5, "prev_seq": 4},
+        {"type": "job_finished", "status": "completed", "event_seq": 6, "prev_seq": 5},
+    ]
+    app.state.jobs_repo = _LiveRepo(app, "job-filter-gap", live=live, rows=rows)
+    client = TestClient(app)
+    received = []
+    with client.websocket_connect("/ws/jobs/job-filter-gap/events?event_types=progress,job_finished") as ws:
+        while True:
+            try:
+                received.append(ws.receive_json())
+            except WebSocketDisconnect:
+                break
+    assert [m["type"] for m in received] == ["progress", "progress", "progress", "job_finished"]
+    assert received[1]["event_seq"] == 3
+    assert received[1]["prev_seq"] == 1, f"filtered-out seq 2 must not cause false gap: {received[1]}"
+    assert received[2]["event_seq"] == 5
+    assert received[2]["prev_seq"] == 4, f"genuine bus drop must preserve prev_seq=4: {received[2]}"

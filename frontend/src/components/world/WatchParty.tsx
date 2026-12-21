@@ -15,6 +15,18 @@ import { accountWaitWords, describeEvent, formatSeconds } from "@/lib/world";
 /** How many lines of what the party does the watch keeps. */
 export const WATCH_LINES = 14;
 
+/** Server-side WS filter (#889): WatchParty only renders describeEvent types, skipping tool_result/thinking/usage. */
+const WATCH_PARTY_EVENT_TYPES = [
+  "agent_started",
+  "agent_completed",
+  "node_started",
+  "tool_call",
+  "progress",
+  "text",
+  "error",
+  "job_finished",
+] as const;
+
 /**
  * A running job, live: the step it is on, its last tool calls and words,
  * its question if it asked one (answer it here), and Cancel.
@@ -35,6 +47,7 @@ export function WatchParty({ party, canAct }: { party: Party; canAct: boolean })
       onReset: () => setLines([]),
     },
     lines.length > 0,
+    WATCH_PARTY_EVENT_TYPES,
   );
   const inputs = useQuery({
     queryKey: ["world", "inputs", party.job_id],
