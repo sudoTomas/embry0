@@ -13,8 +13,9 @@ Exports:
 from __future__ import annotations
 
 import time
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
+from embry0.orchestration.channels import FoldingLastValue
 from embry0.workflows.qa.qa_yaml_resolve import ResolvedAppConfig
 from embry0.workflows.qa.subtask_result_schema import (
     SubTaskResult,
@@ -25,80 +26,81 @@ from embry0.workflows.qa.subtask_result_schema import (
 class SubTaskState(TypedDict, total=False):
     """LangGraph state for one sub-task subgraph instance.
 
-    `total=False` because the subgraph mutates the dict step by step. By
-    `emit_result_node`, every key has been populated exactly once.
+    `total=False` because the subgraph mutates the dict step by step. Every key
+    uses ``FoldingLastValue`` so a concurrent superstep update folds with a
+    warning instead of raising ``INVALID_CONCURRENT_GRAPH_UPDATE`` (#304, #892).
     """
 
     # Inputs (set in initial_state_for_app)
-    app_name: str
-    parent_run_id: str
-    resolved: ResolvedAppConfig
-    repo: str
-    branch_name: str | None
-    user_env_vars: list[dict[str, str]] | dict[str, str] | None
+    app_name: Annotated[str, FoldingLastValue]
+    parent_run_id: Annotated[str, FoldingLastValue]
+    resolved: Annotated[ResolvedAppConfig, FoldingLastValue]
+    repo: Annotated[str, FoldingLastValue]
+    branch_name: Annotated[str | None, FoldingLastValue]
+    user_env_vars: Annotated[list[dict[str, str]] | dict[str, str] | None, FoldingLastValue]
     # Per-agent model override from job creation (JobCreateRequest.agent_models).
     # Sub-task states are built fresh per app, so the parent's override must be
     # threaded explicitly for run_agent_node to see it.
-    agent_models_override: dict[str, str] | None
+    agent_models_override: Annotated[dict[str, str] | None, FoldingLastValue]
     # #785: the settings the job read when it started (embry0.services.job_settings), threaded in for the same
     # reason, so a sub-task node reads them with job_section as the job's own nodes do: its npm settings.
-    job_settings: dict[str, Any] | None
-    prebaked_image_tag: str | None
+    job_settings: Annotated[dict[str, Any] | None, FoldingLastValue]
+    prebaked_image_tag: Annotated[str | None, FoldingLastValue]
     # Phase-2 C3: shared-volume cache layer.  Set by qa_orchestrator_node when
     # cfg.cache.shared_volume.enabled and the volume has been warmed.  When set,
     # acquire_sandbox_node mounts the volume at /workspace and skips git clone.
-    shared_volume_name: str | None
+    shared_volume_name: Annotated[str | None, FoldingLastValue]
     # #371: the commit this round tests (qa["head_sha"]). acquire_sandbox_node
     # pins a workspace it checks out itself to this commit, and fails the
     # sub-task when the workspace (a shared volume included) holds another.
-    expected_head_sha: str | None
+    expected_head_sha: Annotated[str | None, FoldingLastValue]
     # Phase-2 E1: turbo_remote enabled flag from cache: turbo_remote: enabled.
     # When True, acquire_sandbox_node injects TURBO_* env vars (sourced from
     # os.environ TURBO_API/TURBO_TEAM/TURBO_TOKEN).  When False, no Turbo vars
     # are injected — opinionated Phase-2 decision: boolean gate only; secret
     # plumbing via embry0 secret store is deferred to Phase 3.
-    turbo_remote_enabled: bool
+    turbo_remote_enabled: Annotated[bool, FoldingLastValue]
 
     # Set by acquire_sandbox_node
-    sandbox_id: str | None
-    sandbox_token: str | None
-    artifact_prefix: str | None
-    head_sha: str | None
+    sandbox_id: Annotated[str | None, FoldingLastValue]
+    sandbox_token: Annotated[str | None, FoldingLastValue]
+    artifact_prefix: Annotated[str | None, FoldingLastValue]
+    head_sha: Annotated[str | None, FoldingLastValue]
     # Mixed-value: bool for prebaked_image/shared_volume, list[str] for
     # turbo_remote_hits/turbo_remote_misses (populated by run_qa_node).
-    cache_hits_partial: dict[str, Any] | None
+    cache_hits_partial: Annotated[dict[str, Any] | None, FoldingLastValue]
 
     # Set by boot_app_node on success
-    boot_outcome: str | None  # "passed" | "timeout" | "startup_failed"
-    boot_duration_ms: int | None
+    boot_outcome: Annotated[str | None, FoldingLastValue]  # "passed" | "timeout" | "startup_failed"
+    boot_duration_ms: Annotated[int | None, FoldingLastValue]
     # Phase 5A: stash the full BootResult for collect_artifacts_node so the
     # dashboard's boot drill-down can render attempts / failed_checks /
     # stdout tail. Set on every boot_app_node return path.
-    boot_result: Any  # embry0.workflows.qa.boot.BootResult — Any here to
+    boot_result: Annotated[Any, FoldingLastValue]  # embry0.workflows.qa.boot.BootResult — Any here to
     # avoid an import cycle in this lightweight state module.
-    boot_phase: dict[str, Any] | None  # populated by collect_artifacts_node
+    boot_phase: Annotated[dict[str, Any] | None, FoldingLastValue]  # populated by collect_artifacts_node
     # #238: MinIO key of the best-effort boot-failure screenshot
     # ("<prefix>screenshots/boot-failure.png"), set by boot_app_node on the
     # timeout/startup_failed paths; None when capture failed or was skipped.
-    boot_diagnostic_screenshot_path: str | None
+    boot_diagnostic_screenshot_path: Annotated[str | None, FoldingLastValue]
     # on the boot-failure paths and threaded into emit_result_node.
 
     # Set by exploratory_qa_node (forwarded from legacy qa_node return)
-    agent_outputs: list[dict[str, Any]]
+    agent_outputs: Annotated[list[dict[str, Any]], FoldingLastValue]
     # #643: extra QA agent runs granted after an environmental failure (0 or 1).
-    agent_transient_retries: int
+    agent_transient_retries: Annotated[int, FoldingLastValue]
 
     # Set by any failing node
-    status: SubTaskStatus | None
-    failure_summary: str | None
-    completed_at: float | None
+    status: Annotated[SubTaskStatus | None, FoldingLastValue]
+    failure_summary: Annotated[str | None, FoldingLastValue]
+    completed_at: Annotated[float | None, FoldingLastValue]
 
     # Set by collect_artifacts_node on success path
-    raw_result: dict[str, Any]
+    raw_result: Annotated[dict[str, Any], FoldingLastValue]
 
     # Set by emit_result_node
-    started_at: float
-    subtask_result: SubTaskResult
+    started_at: Annotated[float, FoldingLastValue]
+    subtask_result: Annotated[SubTaskResult, FoldingLastValue]
 
 
 def initial_state_for_app(

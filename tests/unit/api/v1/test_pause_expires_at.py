@@ -95,3 +95,32 @@ async def test_the_expiry_ends_a_pause_when_the_job_says_it_will(
     assert status == ("expired" if expired else "paused"), (
         f"the expiry and the job's pause_expires_at disagree after {paused_for}: {status}, ends {ends}"
     )
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_claim_expired_pause_refuses_job_reparked_with_account_wait(db_with_migrations: Any) -> None:
+    """#892: atomic CAS expiry on JobsRepository must refuse a paused job that acquired account_wait."""
+    from embry0.storage.repositories.jobs import JobsRepository
+
+    db = db_with_migrations
+    jobs = JobsRepository(db)
+    job_id = await jobs.create(repo="acme/app", task="Quota wait race")
+    await jobs.update(job_id, status="running")
+    await jobs.update(
+        job_id,
+        status="paused",
+        account_wait={"provider": "anthropic", "reason": "quota_exhausted", "until": "2026-12-30T00:00:00+00:00"},
+    )
+    if not hasattr(jobs, "claim_expired_pause"):
+        pytest.fail("JobsRepository.claim_expired_pause is required to CAS-guard account_wait IS NULL")
+    assert await jobs.claim_expired_pause(job_id) is False, "must not expire a paused job holding account_wait"
+    assert (await jobs.get(job_id) or {}).get("status") == "paused"
+
+    plain_id = await jobs.create(repo="acme/app", task="Plain paused job")
+    await jobs.update(plain_id, status="running")
+    await jobs.update(plain_id, status="paused")
+    assert await jobs.claim_expired_pause(plain_id) is True, "plain paused job must expire atomically"
+    plain_row = await jobs.get(plain_id) or {}
+    assert plain_row.get("status") == "expired"
+    assert plain_row.get("finished_at") is not None

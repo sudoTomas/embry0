@@ -179,11 +179,18 @@ class _Executor:
         self.went_on.append(job)
 
 
-def _row(job_id: str, until: datetime, *, watch: bool = False, reason: str = "quota_exhausted") -> dict[str, Any]:
+def _row(
+    job_id: str,
+    until: datetime,
+    *,
+    watch: bool = False,
+    reason: str = "quota_exhausted",
+    since: datetime | None = None,
+) -> dict[str, Any]:
     return {
         "job_id": job_id,
         "repo": "acme/app",
-        "account_wait": AccountWait("anthropic", reason, until, watch=watch).record(),
+        "account_wait": AccountWait("anthropic", reason, until, watch=watch, since=since).record(),
     }
 
 
@@ -223,3 +230,39 @@ async def test_the_loop_takes_a_job_once_and_not_while_draining() -> None:
     assert executor.went_on == [], "someone else claimed it"
     draining = _Executor(draining=True)
     assert await AccountWaitLoop(jobs=_Jobs(rows), executor=draining, clock=lambda: NOW).tick() == []
+
+
+@pytest.mark.asyncio
+async def test_the_loop_reparks_a_job_if_go_on_raises() -> None:
+    """#892: if go_on_after_account_wait raises after claim_account_wait, re-park the job instead of stranding it."""
+
+    class _RollbackJobs(_Jobs):
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            super().__init__(rows)
+            self.updates: list[tuple[str, dict[str, Any]]] = []
+
+        async def update(self, job_id: str, **kwargs: Any) -> None:
+            self.updates.append((job_id, kwargs))
+
+    class _FailingExecutor(_Executor):
+        def go_on_after_account_wait(self, job: dict[str, Any]) -> None:
+            raise RuntimeError("executor scheduling failed")
+
+    jobs = _RollbackJobs(
+        [
+            _row("job-boom", NOW - timedelta(seconds=1), since=NOW - timedelta(minutes=10)),
+            _row("job-proxy", NOW - timedelta(seconds=1)),
+        ]
+    )
+    loop = AccountWaitLoop(jobs=jobs, executor=_FailingExecutor(), clock=lambda: NOW)
+    assert await loop.tick() == []
+    assert len(jobs.updates) == 2, f"expected rollback re-park after failed go_on, got {jobs.updates}"
+    job_id, kwargs = jobs.updates[0]
+    assert job_id == "job-boom"
+    assert kwargs["status"] == "paused"
+    assert kwargs["expected_status"] == ("running",)
+    assert kwargs["account_wait"]["provider"] == "anthropic"
+    assert kwargs["count_account_wait"] is True
+    proxy_id, proxy_kwargs = jobs.updates[1]
+    assert proxy_id == "job-proxy"
+    assert proxy_kwargs["count_account_wait"] is False

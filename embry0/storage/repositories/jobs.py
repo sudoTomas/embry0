@@ -1014,6 +1014,27 @@ class JobsRepository:
         )
         return row is not None
 
+    async def claim_expired_pause(self, job_id: str) -> bool:
+        """Atomically expire a paused job only while ``account_wait IS NULL`` (#892).
+
+        Mirrors :meth:`claim_pause`: a job that was resumed and immediately
+        re-parked on an account wait between the reaper's SELECT and UPDATE is
+        refused instead of expired. Stamps ``finished_at`` (#345) and updates
+        the finished-job metrics.
+        """
+        row = await self._db.fetchrow(
+            f"""
+            UPDATE jobs SET status = 'expired', finished_at = COALESCE(finished_at, NOW())
+            WHERE job_id = $1 AND status = 'paused' AND account_wait IS NULL
+            RETURNING {_FINISHED_COLUMNS}
+            """,
+            job_id,
+        )
+        if row is None:
+            return False
+        self._count_finished(row)
+        return True
+
     async def claim_answer_wait(self, job_id: str) -> bool:
         """Take a job waiting for its answers for its resume: ``awaiting_input`` to ``running`` in one statement (#499).
 

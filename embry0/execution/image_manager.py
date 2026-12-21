@@ -288,15 +288,18 @@ class SandboxImageManager:
 
 
 def paused_job_expires_at(job: dict[str, Any], ttl_hours: int) -> datetime | None:
-    """When the paused-job expiry ends ``job``'s pause: its last write plus ``ttl_hours``; None unless it is paused.
+    """When the paused-job expiry ends ``job``'s pause: its last write plus ``ttl_hours``; None unless it is paused
+    without an active ``account_wait``.
 
     The expiry picks a paused job whose ``updated_at`` is older than the TTL
-    (:meth:`ContainerReaper._expire_paused_jobs`), and every write to the job
-    refreshes ``updated_at`` (a trigger), so a job that pauses again has a full
-    TTL from that pause. The dashboard counts down to this instant (#471).
+    (:meth:`ContainerReaper._expire_paused_jobs`), sparing jobs parked on an
+    ``account_wait`` (which may wait longer than ``ttl_hours`` for a quota
+    reset). Every write to the job refreshes ``updated_at`` (a trigger), so a
+    job that pauses again has a full TTL from that pause. The dashboard counts
+    down to this instant (#471).
     """
     updated_at = job.get("updated_at")
-    if job.get("status") != "paused" or not isinstance(updated_at, datetime):
+    if job.get("status") != "paused" or job.get("account_wait") is not None or not isinstance(updated_at, datetime):
         return None
     when = updated_at if updated_at.tzinfo else updated_at.replace(tzinfo=UTC)
     return when + timedelta(hours=ttl_hours)
@@ -494,7 +497,8 @@ class ContainerReaper:
             return
         try:
             rows = await self._db.fetch(
-                "SELECT job_id FROM jobs WHERE status = 'paused' AND updated_at < NOW() - INTERVAL '1 hour' * $1",
+                "SELECT job_id FROM jobs WHERE status = 'paused' AND account_wait IS NULL "
+                "AND updated_at < NOW() - INTERVAL '1 hour' * $1",
                 self._paused_ttl_hours,
             )
             for row in rows:
@@ -506,15 +510,16 @@ class ContainerReaper:
                 # job's sandbox, purged its checkpoint, and reopened its issue.
                 try:
                     if self._jobs_repo is not None:
-                        # Repository update() validates the transition and CAS-guards it.
-                        await self._jobs_repo.update(job_id, status="expired")
+                        # Atomic CAS: paused -> expired only while account_wait IS NULL (#892).
+                        if not await self._jobs_repo.claim_expired_pause(job_id):
+                            raise StatusTransitionConflict(f"job {job_id} no longer paused without account_wait")
                     else:
                         # Fallback for environments where jobs_repo was not
                         # injected — same from-state guard inline.
                         claimed = await self._db.fetchrow(
                             # RAV-1271 / #345: a terminal status carries finished_at.
                             "UPDATE jobs SET status = 'expired', finished_at = COALESCE(finished_at, NOW()) "
-                            "WHERE job_id = $1 AND status = 'paused' RETURNING job_id",
+                            "WHERE job_id = $1 AND status = 'paused' AND account_wait IS NULL RETURNING job_id",
                             job_id,
                         )
                         if claimed is None:
