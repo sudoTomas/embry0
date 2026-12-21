@@ -190,6 +190,25 @@ class SignatureLine:
     last_window_count: int
 
 
+@dataclass(frozen=True)
+class SimilarAsk:
+    """One case's question to :meth:`LogSignaturesRepository.similar_lines` (#833): its ``templates`` under today's
+    rules, its deploy (``since``), and the ids it already reads (``known``), which are not similar lines of it."""
+
+    key: str
+    templates: Sequence[str]
+    since: datetime
+    known: Sequence[str] = ()
+
+
+@dataclass(frozen=True)
+class SimilarLines:
+    """How many lines are like a case's since its deploy, and the first of their ids in order."""
+
+    lines: int
+    signature_ids: tuple[str, ...]
+
+
 class LogSignaturesRepository:
     """Upsert/read operations for the ``log_signatures`` table."""
 
@@ -393,6 +412,61 @@ class LogSignaturesRepository:
             )
             for r in rows
         ]
+
+    async def similar_lines(
+        self, asks: Sequence[SimilarAsk], *, repo: str | None = None, ids_kept: int = 50
+    ) -> dict[str, SimilarLines]:
+        """For each ask, the lines this repo logged after its ``since`` whose outline is one of its templates' (#833):
+        lines that differ from it only in id-like tokens, other than its ``known`` ids. One row per ask that has any:
+        their count and the first ``ids_kept`` of their ids, so the read returns a bounded answer however many rows
+        share an outline (a stack that logs an id the rules let through gains a row per id).
+
+        A template's outline writes every token that holds a digit or a
+        placeholder, and every hyphenated token ending in five characters of
+        Kubernetes' alphabet, as ``<*>`` (``embry0_signature_outline``,
+        migration 174). The database computes it for the stored lines (a
+        generated column, indexed) and for the asks' templates, with the one
+        function. Cut templates compare their outlines whole, so a cut that
+        falls elsewhere because a token before it changed length is not
+        similar. The signatures quiet windows fetched and did not write
+        (``watcher_quiet_sightings``, #841) are read too, each a line seen
+        once at its time.
+        """
+        wanted = [(ask.key, template, ask.since) for ask in asks for template in dict.fromkeys(ask.templates)]
+        if not wanted:
+            return {}
+        known = [(ask.key, sid) for ask in asks for sid in dict.fromkeys(ask.known)]
+        rows = await self._db.fetch(
+            """
+            WITH ask AS (
+                SELECT a.k, embry0_signature_outline(a.t) AS outline, a.since
+                  FROM unnest($2::text[], $3::text[], $4::timestamptz[]) AS a(k, t, since)
+            ), hit AS (
+                SELECT a.k, s.signature_id
+                  FROM ask a
+                  JOIN log_signatures s ON s.repo = $1 AND s.outline = a.outline AND s.last_seen_at > a.since
+                UNION
+                SELECT a.k, q.signature_id
+                  FROM ask a
+                  JOIN watcher_quiet_sightings q
+                    ON q.repo = $1 AND q.seen_at > a.since AND embry0_signature_outline(q.template) = a.outline
+            )
+            SELECT h.k, count(*) AS lines, (array_agg(h.signature_id ORDER BY h.signature_id))[1:$7] AS ids
+              FROM hit h
+             WHERE NOT EXISTS (
+                   SELECT 1 FROM unnest($5::text[], $6::text[]) AS kn(k, sid) WHERE kn.k = h.k AND kn.sid = h.signature_id
+             )
+             GROUP BY h.k
+            """,
+            repo or "",
+            [k for k, _, _ in wanted],
+            [t for _, t, _ in wanted],
+            [since for _, _, since in wanted],
+            [k for k, _ in known],
+            [sid for _, sid in known],
+            ids_kept,
+        )
+        return {str(r["k"]): SimilarLines(int(r["lines"]), tuple(str(each) for each in r["ids"] or ())) for r in rows}
 
     async def samples_of(self, signature_ids: Sequence[str], *, repo: str | None = None) -> dict[str, list[str]]:
         """The raw sample lines these signatures keep, each cut to :data:`RULES_LINE_MAX_CHARS`, by id (#835).

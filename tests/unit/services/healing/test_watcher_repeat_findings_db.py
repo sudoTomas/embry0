@@ -23,6 +23,7 @@ Real repositories, a scripted analysis and a fake tracker (``watcher_harness``).
 from __future__ import annotations
 
 import inspect
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -770,12 +771,14 @@ async def test_a_case_moved_on_a_burst_is_not_judged_healed_on_the_burst_s_rate(
 
 
 def _pod_line(prefix: str, suffix: str) -> str:
-    return f"{prefix} pod checkout-5d8f7bq9mx-{suffix} restarted after the probe failed"
+    """A DaemonSet's pod: ``<name>-<suffix>``, which no rule masks (a Deployment's pod is read as its workload since
+    #833)."""
+    return f"{prefix} pod node-agent-{suffix} restarted after the probe failed"
 
 
 async def test_a_case_on_a_pod_s_line_does_not_flip_between_pods(db_with_migrations: DatabasePool) -> None:
-    """A pod name's five-character suffix is not an id the rule masks, so today's template of a long line cut inside
-    it ends like one stored before the rule. Its own pod's line is among those it fits: it stays, whichever pod a
+    """A DaemonSet pod name's five-character suffix is not an id a rule masks, so today's template of a long line cut
+    inside it ends like one stored before the rule. Its own pod's line is among those it fits: it stays, whichever pod a
     window shows."""
     opening = "WARN readiness probe failed for the deployment while the node was draining " + "and retrying " * 20
     lengths = [k for k in range(200, 320) if normalize_line(_pod_line(opening[:k], "x2k9p")).endswith("-x2…")]
@@ -1095,7 +1098,7 @@ def _signature_reads(db: DatabasePool, monkeypatch: pytest.MonkeyPatch) -> list[
     fetch = db.fetch
 
     async def recording(query: str, *args: Any) -> list[Any]:
-        if "log_signatures" in query and "last_seen_at >=" in query:
+        if "log_signatures" in query and "last_seen_at >" in query:
             reads.append(" ".join(query.split()))
         return await fetch(query, *args)
 
@@ -1107,8 +1110,8 @@ async def test_a_sweep_reads_its_cases_lines_once_and_without_their_samples(
     db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Three watcher cases of one stack, their fixes shipped: one read of the lines their templates fit for the whole
-    sweep, and of ids, templates, times and counts only. Samples are most of a row; read whole for each waiting case
-    on every sweep they came to megabytes a case."""
+    sweep, and one of the lines like them (#833), and of ids, templates, times and counts only. Samples are most of a
+    row; read whole for each waiting case on every sweep they came to megabytes a case."""
     db = db_with_migrations
     now = datetime.now(UTC)
     for what, key in (("stock lookup", "ENG-41"), ("price lookup", "ENG-42"), ("reservation", "ENG-43")):
@@ -1120,8 +1123,14 @@ async def test_a_sweep_reads_its_cases_lines_once_and_without_their_samples(
 
     tally = await _sweep(db)
     assert tally["checked"] == 3, f"the fixture: {tally}"
-    assert len(reads) == 1, f"the sweep read the lines {len(reads)} times for three cases of one stack: {reads}"
-    assert "sample_lines" not in reads[0] and "*" not in reads[0], f"the sweep read whole rows: {reads[0]}"
+    held = [read for read in reads if "template = ANY" in read]
+    alike = [read for read in reads if "embry0_signature_outline" in read]
+    assert (len(held), len(alike), len(reads)) == (1, 1, 2), (
+        f"the sweep read the lines {len(reads)} times for three cases of one stack: {reads}"
+    )
+    assert all("sample_lines" not in read and not re.search(r"SELECT \*|\w\.\*", read) for read in reads), (
+        f"the sweep read whole rows: {reads}"
+    )
 
 
 async def test_a_tick_that_shows_none_of_a_held_case_s_lines_reads_no_signature_memory(

@@ -145,9 +145,27 @@ by default, or the stack's own (the deployment's to set).
 
 A finding is keyed on its log signature: the line with its variable parts
 masked (`embry0/services/log_signatures.py`). The built-in masks cover
-timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, long opaque
-tokens, upper-case record numbers such as `ORD00000000001`, numbers, thread
-names, and, last, per-request correlation ids such as
+timestamps, pids, e-mail addresses, UUIDs, IP addresses, hex, Kubernetes
+Deployment pod names such as `checkout-7d9f8c6b5-x2k4p`, read as
+`checkout-<pod>` (#833: a JSON logger writes the pod's name as the host,
+and a deploy renames every pod; the five-character suffix is Kubernetes' own
+alphabet, which has no vowels, and the pod-template hash ten of its
+characters, `4` to `9`, `b`, `c`, `d` and `f`, read before the hex rule, so a
+hex run of another shape is no hash; a DaemonSet's or a Job's
+`<name>-<suffix>` is not read so, as `proxy-https` has that shape, nor is a
+name that ends in one of 16 words of that alphabet such as `https`, `pgsql`
+or `html5`; a `<hex>` or `<n>` before a suffix is a pod's hash only in a
+template stored before the rule, never a stack mask's on a line. Two lines
+that differ only in a token the rule reads as a pod are one signature, whose
+window is sized from both, so a case on it can read healed sooner than it
+would alone: a number then a five-letter word with no vowel that is not one
+of the 16 (`build-20261215-sshfs`) still reads as a pod. A hex run that is
+no hash, a decimal or a number of 13 digits or more before such a word is
+kept as `<hex>` or `<n>`, so the template reads as a pod's when read again;
+a case on it is judged by its own raw samples, which still give its
+template, and one with no sample is never settled),
+long opaque tokens, upper-case record numbers such as `ORD00000000001`,
+numbers, thread names, and, last, per-request correlation ids such as
 `checkout-lq3k9z2a-x81fp0ce`, read as `checkout-<id>`: a name, then two
 parts that are not a name's. Beside a run of hex or a leading number
 (`trace-<hex>-…`, `upload-<n>-…`) the other part is a name only as a word
@@ -199,7 +217,12 @@ failed for record <record>: upstream timeout`.
   cannot match an empty string anywhere. `replacement` is a placeholder like
   the built-in ones: a lower-case word in angle brackets, at most 32
   characters with them, that the built-in masks leave as it is (`<deadbeef>`
-  is hex to them); `<id>` when left out. At most 50 masks. Anything else is a
+  is hex to them); `<id>` when left out. A mask that writes `<hex>` or `<n>`
+  over a pod's hash (`\b[0-9a-f]{6,}\b` → `<hex>`) turns the pod rule off for
+  the stack, since the rule reads those as a hash only in a template stored
+  before it: each new pod's line is then a line of its own, similar to the
+  last pod's, so a case whose error goes on in new pods reads inconclusive
+  rather than healed, and each new pod's line is filed again. At most 50 masks. Anything else is a
   422 naming the entry, such as `settings.signature_masks.0.pattern: Value
   error, 'rec_[' is not a Python regular expression: unterminated character
   set at position 4`, or `... 'rec_(?=\d)\w+' cannot be used as a mask:
@@ -342,12 +365,34 @@ failed for record <record>: upstream timeout`.
   template, its samples or the stack's masks change, and drops a closed
   case's, so a tick costs a lookup per open case. Raw lines stay in the
   process: the evidence holds ids and counts only.
-  What it cannot see: a line that changed in a way none of the case's
-  templates fits, so that case's silence can still read as healed once its
-  window has passed. Known ways: an id the rules leave unmasked, such as a pod
-  name a deploy renames (#833); a stack mask narrowed so that the case's own
-  samples still fit it while its other ids no longer do (#835: its line today
-  is its stored template); and a case whose row kept no samples.
+- **Similar lines** (#833). A line can change under a case in a token no
+  rule masks: a DaemonSet's pod, a host name of another shape, an id the
+  rules let through. Its new template is then another signature, which the
+  case's templates do not fit. So the sweep also reads, for each case, the
+  lines whose outline is its own: the template with every token that holds a
+  digit or a placeholder, and every hyphenated token ending in five
+  characters of Kubernetes' alphabet, written `<*>`
+  (`log_signatures.outline`, computed by the database with one function for
+  the stored lines and for the case's templates). One seen since the deploy
+  turns a would-be `healed` into `inconclusive`, never into `not_healed`, as
+  two lines that differ only in such a token may be two problems (`HTTP2` and
+  `HTTP3`, two node types). It does not end the wait: the case is judged once
+  its window has passed, so a sighting of its own line can still give
+  `not_healed`. The verdict names them (`similar_signature_ids`, the first
+  50, and `similar_lines`). Cut templates compare their outlines whole, so a
+  cut that falls elsewhere because a token before it changed length is not
+  similar.
+  The read answers one row per waiting case, the count and the first 50
+  ids, however many lines share an outline.
+  What it cannot see: a line that changed in a token with no digit, no
+  placeholder and no pod's suffix, which no rule masks; its silence can still
+  read as healed once the window has passed. The common ones at a deploy are
+  blue/green host names (`checkout-blue` → `checkout-green`), Argo Rollouts'
+  `active` and `preview`, and a primary/secondary failover; a stack mask
+  (#172) that folds the name, such as `checkout-(blue|green)` → `checkout`,
+  makes them one line. Among them too: a stack mask narrowed so that the
+  case's own samples still fit it, while its other ids, which no longer do,
+  hold no digit (#835).
 
 The analysis is told what is already reported: every finding of the stack
 still open in the ledger, whatever its age (the most recently seen 50, the

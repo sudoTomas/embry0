@@ -511,10 +511,27 @@ async def test_a_renamed_placeholder_s_working_fix_reads_inconclusive(db_with_mi
     assert verdicts == ["inconclusive"], f"a case moved on its line today read {verdicts}"
 
 
-async def test_a_narrowed_mask_that_still_fits_the_samples_is_not_seen(db_with_migrations: DatabasePool) -> None:
-    """A known limit, as on `main`: the mask narrowed to records of letters, the row's samples one such record. Its
-    line today is its stored template, so the case is settled, and the records with digits that go on read raw and
-    are not its lines. It reads healed when its window passes, four days after the fix, on `main` and here alike."""
+@pytest.mark.parametrize(
+    ("narrowed", "sample", "others", "expected"),
+    [
+        (NARROWED, LETTERS, (SECOND, THIRD), "inconclusive"),
+        (
+            {"pattern": r"\brec_[a-m]{24}\b", "replacement": "<record>"},
+            "rec_abcdefghijklmabcdefghijk",
+            ("rec_nopqrstuvwxyznopqrstuvw", "rec_zyxwvutsrqponzyxwvutsrqp"),
+            "healed",
+        ),
+    ],
+    ids=["other-ids-hold-a-digit", "other-ids-hold-none"],
+)
+async def test_a_narrowed_mask_that_still_fits_the_samples_is_seen_only_through_similar_lines(
+    db_with_migrations: DatabasePool, narrowed: dict[str, str], sample: str, others: tuple[str, str], expected: str
+) -> None:
+    """#835's known limit, and what #833's similar lines make of it: the mask narrowed so that the row's samples (one
+    record) still fit it. Its line today is its stored template, so the case is settled, and the records that no
+    longer fit read raw and are not its lines. Where their ids hold a digit, their lines are similar to the case's
+    (its placeholder and their id both outline to one token), so silence is inconclusive. Where they hold none, the
+    case reads healed when its window passes, four days after the fix, as on `main`: the limit that remains."""
     db = db_with_migrations
     now = datetime.now(UTC)
     service = _service(db)
@@ -530,15 +547,16 @@ async def test_a_narrowed_mask_that_still_fits_the_samples_is_not_seen(db_with_m
     )
     for hour in range(24):
         await _record(
-            db, STORED, at=now - 54 * HOUR + hour * HOUR, samples=[LINE.format(rid=LETTERS)] if hour == 0 else None
+            db, STORED, at=now - 54 * HOUR + hour * HOUR, samples=[LINE.format(rid=sample)] if hour == 0 else None
         )
     case_id = str(case["id"])
     await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - 7 * HOUR)
     await service.record_deploy(case_id, sha="d-1", marker_at=now - 6 * HOUR)
-    for record in (SECOND, THIRD):
-        await _record(db, normalize_line(LINE.format(rid=record), compile_masks([NARROWED])), at=now - 3 * HOUR)
-    await _sweep(db, [NARROWED], at=now + 5 * 24 * HOUR).run_once()
-    assert await _verdicts(db, case_id) == ["healed"], "the known limit changed: say so where it is listed"
+    for record in others:
+        await _record(db, normalize_line(LINE.format(rid=record), compile_masks([narrowed])), at=now - 3 * HOUR)
+    await _sweep(db, [narrowed], at=now + 5 * 24 * HOUR).run_once()
+    verdicts = await _verdicts(db, case_id)
+    assert verdicts == [expected], f"a narrowed mask the samples still fit read {verdicts}: say so where it is listed"
 
 
 async def test_a_stack_s_samples_are_its_own(db_with_migrations: DatabasePool) -> None:

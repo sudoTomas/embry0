@@ -325,3 +325,31 @@ def test_the_rules_bound_tells_a_rule_that_backtracks() -> None:
     line = "a" * 16_384
     measured = cost(same(lambda: rule.sub("<email>", line)), [line], runs=1)
     assert measured > RULES_COST, f"a rule that backtracks cost {measured:.0f} passes of re, within the bound"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a-" * 100_000,  # one token start, then hyphens that each could begin a name's next word
+        "a-b" * 66_000,  # a name of words, never a hash and a suffix
+        "a" + "-bcdfg" * 33_000,  # suffix-shaped parts, one token, a name far longer than a name may be
+        " checkout-7d9f8c6b5-x2k4p" * 8_000,  # a pod name at every token start
+        " a-b-c-d-e-f-g-h-bcd" * 10_000,  # names that run to a hash and stop short of a suffix
+        "a-<hex>-" * 25_000,  # folded hashes, one token
+        "a-<n>-" * 33_000,  # folded numbers, one token
+        " a-bcd4567-x2k4" * 13_000,  # hashes of the hash's characters, a suffix one short
+        "_a-" * 66_000,  # starts that are not token starts
+        " a-4-https" * 20_000,  # a word no pod ends in, at every token start
+        " a-<hex>-x2k4p" * 14_000,  # a stored pod name at every token start
+    ],
+)
+@pytest.mark.parametrize("rule", ["_mask_pod_names", "_stored_pod_names"])
+def test_the_pod_name_rule_reads_a_line_of_200000_characters_at_once(rule: str, line: str) -> None:
+    """#833: tried only where a token starts, with the name, the hash and the suffix bounded: linear, on a line and
+    on a stored template read again. On a tree without the rule there is nothing to measure, and the test holds
+    there."""
+    apply: Callable[[str], str] = getattr(log_signatures, rule, lambda text: text)
+    measured = cost(same(lambda: apply(line)), [line])
+    assert measured < RULES_COST, (
+        f"the pod name rule ({rule}) cost {measured:.1f} passes of re over a line of {len(line):,} characters"
+    )
