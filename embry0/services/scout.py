@@ -395,9 +395,12 @@ _GRADE_NOTED = re.compile(
 )
 #: The grade word at the start of a grade cell, whatever follows it (``__Break__``, ``Break.``, ``Break(likely)``,
 #: ``Break because any user can delete``), never a word or identifier it begins: a letter or digit of any script, a
-#: lone underscore or a hyphen joined to a word after it gives none (``Breaking``, ``Breakdown``, ``Break2``,
-#: ``break_on_error``, ``Break-glass``), while a closing ``__`` is bold.
-_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![^\W_]|_(?!_)|-\w)", re.IGNORECASE)
+#: lone underscore, or a hyphen (``-``, U+2010 or U+2011) joined to a word after it gives none (``Breaking``,
+#: ``Breakdown``, ``Break2``, ``break_on_error``, ``Break-glass``, ``Break‑glass``), while a closing ``__`` is bold
+#: unless a word follows it (``__Break__x`` is not bold).
+_GRADE_WORD = re.compile(
+    r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![^\W_]|_(?!_(?!\w))|[-\u2010\u2011]\w)", re.IGNORECASE
+)
 
 
 def _is_grade(cell: str) -> bool:
@@ -448,9 +451,13 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
     at = header.index("grade")
     before, after = header[:at], header[at + 1 :]
     graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
-    if len(cells) == len(header) and grade_of(cells[at]):
-        # As many cells as columns, and the grade column gives a grade: read as GitHub shows it, so a cell elsewhere
-        # that is only a grade word (evidence `break`, a seal `Break (small)`) never outranks it.
+    if len(cells) > len(header):
+        # A pipe only pushes the grade to the right, so a grade word alone left of the grade column is another
+        # column's; one right after an empty cell is the operand of a `||` (`[ -n "$x" ] || break`).
+        graded = [i for i in graded if i >= at and segments[i - 1] != ""]
+    if len(cells) == len(header):
+        # As many cells as columns: read as GitHub shows it, so a cell elsewhere that is only a grade word (evidence
+        # `break`, a seal `Break (small)`) never outranks the grade column, whatever that holds.
         graded = []
     if len(graded) == 1:
         g = graded[0]
@@ -469,7 +476,15 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
         row["grade"] = ""
         return row
     row = dict(zip(header, cells, strict=False))
-    if not grade_of(row["grade"]):
+    # More cells than columns: a pipe may have pushed code or prose into the grade column (`grep -E 'continue|break'`)
+    # and the grade past it. While a later cell starts with a grade, the grade column gives one only as a word on its
+    # own, as the ledger was always read.
+    pushed = (
+        len(cells) > len(header)
+        and _clean(row["grade"]).lower().split(" ")[0] not in _GRADES
+        and any(grade_of(cell) for cell in cells[at + 1 :])
+    )
+    if pushed or not grade_of(row["grade"]):
         # What stood where the grade belongs is kept with the evidence, never read as a grade.
         if row["grade"] and "evidence" in row:
             row["evidence"] = f"{row['evidence']} | {row['grade']}".strip(" |")

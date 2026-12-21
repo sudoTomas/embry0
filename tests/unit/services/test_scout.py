@@ -318,6 +318,11 @@ def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
         ("Break2", "medium"),
         ("break_on_error", "medium"),
         ("hairline_crack", "medium"),
+        ("Break-1", "medium"),
+        ("Break-", "high"),
+        ("Break\u2011glass only", "medium"),
+        ("Break\u2010glass", "medium"),
+        ("__Break__x", "medium"),
     ],
 )
 def test_a_grade_cell_that_starts_with_a_grade_keeps_it_whatever_note_follows(cell: str, severity: str) -> None:
@@ -438,8 +443,13 @@ def test_a_code_span_is_never_joined_across_a_grade_with_a_note(separator: str) 
             "medium",
         ),
         ("| K-01 | Loop spins | a.py:3 | break2 never set | Hairline - cosmetic log | Set it (small) |", "medium"),
+        (
+            "| K-01 | Switch falls through | app.js:40 case 'a' | ``break;`` missing | Fracture - wrong branch "
+            "| Add it (small) |",
+            "medium",
+        ),
     ],
-    ids=["code-span", "identifier", "word-and-digit"],
+    ids=["code-span", "identifier", "word-and-digit", "double-backtick-span"],
 )
 def test_code_or_an_identifier_a_pipe_pushes_into_the_grade_column_is_no_grade(row: str, severity: str) -> None:
     """Review of #802: a bare pipe in the evidence pushes its next words into the grade column. A code span or an
@@ -449,6 +459,102 @@ def test_code_or_an_identifier_a_pipe_pushes_into_the_grade_column_is_no_grade(r
         "acme/app", "", "job-1", f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n{row}\n"
     )
     assert lead.severity == severity, f"code pushed into the grade column is no grade: {lead.severity}, {lead.data}"
+
+
+@pytest.mark.parametrize(
+    ("row", "severity"),
+    [
+        pytest.param(
+            "| K-01 | The lint misses labelled jumps | lint.sh:5 grep -nE 'continue|break' src/ "
+            "| Hairline - labels are rare | Match labels (small) |",
+            "medium",
+            id="regex-alternation",
+        ),
+        pytest.param(
+            '| K-01 | The scan misses returns | scan.sh:9 rg "return|break" | Hairline - noise only | Add the case (small) |',
+            "medium",
+            id="regex-alternation-double-quoted",
+        ),
+        pytest.param(
+            '| K-01 | The loop stops at the first blank line | sync.sh:22 [ -n "$l" ] || break '
+            "| Fracture - later lines are never synced | Use continue (small) |",
+            "medium",
+            id="or-break",
+        ),
+        pytest.param(
+            "| K-01 | The handler never resumes | worker.py:88 on error | break, then nothing restarts it "
+            "| Fracture - jobs pile up | Restart it (small) |",
+            "medium",
+            id="prose-comma",
+        ),
+        pytest.param(
+            "| K-01 | The flag is lost | io.c:40 mode = FLAG_A | BREAK; | Fracture - mode is wrong | Keep the flag (small) |",
+            "medium",
+            id="c-bitwise-or",
+        ),
+        pytest.param(
+            "| K-01 | Switch falls through | app.js:40 case a | break; missing | Fracture - wrong branch | Add it (small) |",
+            "medium",
+            id="unquoted-break-semicolon",
+        ),
+        # Accepted: five cells, the seal missing; GitHub shows "break; missing" in the grade column, and refusing it
+        # would cost plain rows whose seal starts with a grade word.
+        pytest.param(
+            "| K-01 | Switch falls through | app.js:40 case a | break; missing | Fracture |",
+            "high",
+            id="five-cells-seal-missing",
+        ),
+        pytest.param(
+            "| K-01 | Admin route skips auth | api/admin.py:12 | Break. | Break up the handler (small) |",
+            "high",
+            id="five-cells-seal-starts-with-a-grade",
+        ),
+        pytest.param(
+            "| K-01 | Loop never exits | break | Hairline - log only | Add exit (small) | |",
+            "low",
+            id="extra-empty-cell",
+        ),
+        pytest.param(
+            "| K-01 | Loop never exits | break | cat x | Hairline - log only | Add exit (small) |",
+            "medium",
+            id="lone-grade-left-of-the-grade-column",
+        ),
+        pytest.param(
+            "| K-01 | Loop never exits | a.py:3 | Severe | Break (small) |", "medium", id="lone-seal-beside-no-grade"
+        ),
+        pytest.param(
+            "| K-01 | Loop never exits | break | missing | Add exit (small) |",
+            "medium",
+            id="lone-evidence-beside-no-grade",
+        ),
+        pytest.param(
+            "| K-01 | Output unchecked | run.sh:5 | Break. | Pipe a | b (large) |", "high", id="seal-pipe-break-dot"
+        ),
+        pytest.param(
+            "| K-01 | Admin route skips auth | api/admin.py:12 | Break! | Add the guard (small) | note |",
+            "high",
+            id="extra-cell-break-bang",
+        ),
+        # Below main, the true grade: `|| break` is an operand, and the lone Hairline after it is the grade.
+        pytest.param(
+            '| K-01 | The loop stops early | sync.sh:22 [ -n "$l" ] || break | Hairline | Use continue (small) |',
+            "low",
+            id="or-break-then-the-grade",
+        ),
+    ],
+)
+def test_text_a_pipe_pushes_into_the_grade_column_never_reads_as_a_grade(row: str, severity: str) -> None:
+    """Review of #802: a bare pipe in the evidence pushes code or prose into the grade column (``grep -nE
+    'continue|break'``, ``[ -n "$l" ] || break``, ``FLAG_A | BREAK;``), and a cell elsewhere that is only a grade word
+    outranked the grade column in a longer row or one whose grade column holds none. Such text gives a grade only as
+    a word on its own, as main reads it; a lone grade left of the grade column or after a `||` is another column's."""
+    (lead,) = crack_leads(
+        "acme/app", "", "job-1", f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n{row}\n"
+    )
+    assert lead.severity == severity, (
+        f"pushed text is no grade: {lead.severity}, grade {lead.data['grade']!r}, evidence {lead.data['evidence']!r}, "
+        f"seal {lead.data['seal']!r}"
+    )
 
 
 def test_a_cell_that_is_only_a_grade_word_never_outranks_the_grade_column() -> None:
