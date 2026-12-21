@@ -14,8 +14,6 @@ are written through ``PUT /config/settings``.
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import dataclasses
 import os
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
@@ -35,6 +33,7 @@ from embry0.settings.store import Snapshot, build_snapshot
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.scout import ScoutRunsRepository
 from tests.fixtures.provider_catalogue import LOCAL_SERVER, store_providers
+from tests.fixtures.scout_ticker import production_tickers
 from tests.fixtures.settings_reads import snapshots_taken
 from tests.unit.metrics.test_lifespan_wiring import stub_container_runtime  # noqa: F401 - a fixture
 
@@ -390,21 +389,12 @@ async def test_a_write_landing_during_a_tick_never_mixes_two_versions_of_the_doc
     )
 
 
-async def test_the_production_scout_s_ticker_does_not_run_beside_a_test_s_ticks(
-    app: Any, db_with_migrations: DatabasePool
-) -> None:
-    """What every test here rests on: the ticker the lifespan starts returns without a tick, so it never reads a
-    scouting run a test records, nor starts one of its own."""
-    await _put(app, "scout:\n  max_in_flight: 10\n" + MODEL)
-    runs = ScoutRunsRepository(db_with_migrations)
-    await runs.record(job_id="done-0", repo="acme/widgets", area="", template="kintsugi-trace", now=NOW)
-    ticker = asyncio.create_task(app.state.scout.start())
-    done, _ = await asyncio.wait({ticker}, timeout=5)
-    ticker.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await ticker
-    unread = [str(run["job_id"]) for run in await runs.unharvested()]
-    assert done and unread == ["done-0"], (
-        "the production scout's ticker returns before its first tick, so a run a test recorded waits for the "
-        f"test's own tick: {'it returned' if done else 'it was still ticking 5 seconds on'}, unread runs {unread}"
+async def test_the_production_scout_s_ticker_does_not_run_beside_a_test_s_ticks(app: Any) -> None:
+    """What every test here rests on: the ticker the lifespan started runs the stopped ``start``, so it never ticks
+    beside a test's own loop. It is the lifespan's own task that is looked at, so a stop applied only after the
+    lifespan started its ticker is caught, as a fresh call of ``start`` would not catch it."""
+    running = production_tickers()
+    assert not running, (
+        "the lifespan's scout ticker runs the production start(), so its first tick can land beside a test's: "
+        f"{len(running)} running"
     )
