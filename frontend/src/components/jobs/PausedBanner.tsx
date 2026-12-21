@@ -37,9 +37,11 @@ export function PausedBanner({
   const [guidance, setGuidance] = useState("");
   const [timeRemaining, setTimeRemaining] = useState("");
 
-  const canContinue = !options || options.includes("continue_retrying");
-  const canMergeAsIs = Boolean(options?.includes("merge_as_is"));
-  const canDiscard = !options || options.includes("abandon");
+  const hasOptions = Boolean(options && options.length > 0);
+  const canContinue = !hasOptions || options!.includes("continue_retrying");
+  const canMergeAsIs = Boolean(hasOptions && options!.includes("merge_as_is"));
+  const canDiscard = !hasOptions || options!.includes("abandon");
+  const safePrUrl = prUrl && /^https?:\/\//i.test(prUrl) ? prUrl : undefined;
 
   useEffect(() => {
     if (!expiresAt) {
@@ -72,22 +74,24 @@ export function PausedBanner({
             <div className="text-xs text-amber-400/60 mt-0.5">{timeRemaining}</div>
           )}
         </div>
-        {prUrl && (
+        {safePrUrl && (
           <a
-            href={prUrl}
+            href={safePrUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-200 underline"
           >
-            Pull request <ExternalLink className="w-3 h-3" />
+            Pull request <ExternalLink className="w-3 h-3" aria-hidden="true" />
           </a>
         )}
       </div>
 
       {budget && (
         <div className="px-4 pb-3 text-xs text-amber-200/80" data-testid="paused-budget">
-          Over budget: ${budget.spent.toFixed(2)} spent of ${budget.cap.toFixed(2)}. Continue lets it spend $
-          {budget.continue_adds.toFixed(2)} more.
+          Over budget: ${budget.spent.toFixed(2)} spent of ${budget.cap.toFixed(2)}.
+          {canContinue && budget.continue_adds > 0
+            ? ` Continue lets it spend $${budget.continue_adds.toFixed(2)} more.`
+            : ""}
         </div>
       )}
 
