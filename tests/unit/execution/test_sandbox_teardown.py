@@ -128,7 +128,7 @@ async def test_paused_job_expiry_tears_down_through_destroy_despite_a_hung_stop(
     reaper = _reaper(daemon, db=db, paused_ttl_hours=0)
     reaper._jobs_repo = jobs
     await reaper._expire_paused_jobs()
-    assert jobs.update.await_count == 2, "a hung stop ended the expiry sweep"
+    assert jobs.claim_expired_pause.await_count == 2, "a hung stop ended the expiry sweep"
     assert daemon.removed() == [FULL_JOB_A, FULL_JOB_B], f"sent {daemon.sent}"
     assert daemon.unenrolled() == [FULL_JOB_A, FULL_JOB_B], "expiry skipped the proxy unenroll"
 

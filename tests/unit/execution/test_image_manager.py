@@ -53,14 +53,14 @@ async def test_check_proxy_image_present_uses_correct_image_tag():
 
 @pytest.mark.asyncio
 async def test_expire_paused_jobs_uses_jobs_repo():
-    """_expire_paused_jobs must call jobs_repo.update, not raw db.execute for status."""
+    """_expire_paused_jobs must call jobs_repo.claim_expired_pause, not raw db.execute for status."""
     mock_db = AsyncMock()
     mock_db.fetch = AsyncMock(return_value=[{"job_id": "job-abc"}])
     # fetchrow returns None (no associated issue)
     mock_db.fetchrow = AsyncMock(return_value=None)
 
     mock_jobs_repo = AsyncMock()
-    mock_jobs_repo.update = AsyncMock()
+    mock_jobs_repo.claim_expired_pause = AsyncMock(return_value=True)
 
     mock_docker = MagicMock()
     mock_docker.build_stop_cmd = MagicMock(return_value=["docker", "stop"])
@@ -76,8 +76,8 @@ async def test_expire_paused_jobs_uses_jobs_repo():
 
     await reaper._expire_paused_jobs()
 
-    # jobs_repo.update must have been called with status="expired"
-    mock_jobs_repo.update.assert_awaited_once_with("job-abc", status="expired")
+    # jobs_repo.claim_expired_pause must have been called atomically
+    mock_jobs_repo.claim_expired_pause.assert_awaited_once_with("job-abc")
 
     # Raw db.execute must NOT have been called with a SET status statement
     for c in mock_db.execute.call_args_list:
@@ -138,7 +138,7 @@ async def test_expire_paused_jobs_purge_failure_does_not_break_loop(monkeypatch)
     mock_db.fetchrow = AsyncMock(return_value=None)
 
     mock_jobs_repo = AsyncMock()
-    mock_jobs_repo.update = AsyncMock()
+    mock_jobs_repo.claim_expired_pause = AsyncMock(return_value=True)
 
     mock_docker = MagicMock()
     mock_docker.build_stop_cmd = MagicMock(return_value=["docker", "stop"])
@@ -157,7 +157,7 @@ async def test_expire_paused_jobs_purge_failure_does_not_break_loop(monkeypatch)
     await reaper._expire_paused_jobs()
 
     # Status update must still have happened
-    mock_jobs_repo.update.assert_awaited_once_with("job-fail-purge", status="expired")
+    mock_jobs_repo.claim_expired_pause.assert_awaited_once_with("job-fail-purge")
 
 
 @pytest.mark.asyncio
@@ -235,7 +235,6 @@ async def test_expire_paused_jobs_claim_race_skips_destroy_and_purge(monkeypatch
     leave the sandbox, checkpoint, and issue alone. Previously the sandbox
     was destroyed BEFORE the status write, so the race killed live work."""
     import embry0.orchestration.checkpoint as ckpt_mod
-    from embry0.storage.repositories.jobs import StatusTransitionConflict
 
     purge_calls: list[tuple[str, str]] = []
 
@@ -249,7 +248,7 @@ async def test_expire_paused_jobs_claim_race_skips_destroy_and_purge(monkeypatch
     mock_db.fetchrow = AsyncMock(return_value=None)
 
     mock_jobs_repo = AsyncMock()
-    mock_jobs_repo.update = AsyncMock(side_effect=StatusTransitionConflict("resumed"))
+    mock_jobs_repo.claim_expired_pause = AsyncMock(return_value=False)
     mock_issues_repo = AsyncMock()
 
     mock_docker = MagicMock()
@@ -507,7 +506,7 @@ def _reaper_with_paused_jobs(job_ids: list[str]) -> tuple[ContainerReaper, Async
     mock_db.fetch = AsyncMock(return_value=[{"job_id": j} for j in job_ids])
     mock_db.fetchrow = AsyncMock(return_value=None)
     mock_jobs_repo = AsyncMock()
-    mock_jobs_repo.update = AsyncMock()
+    mock_jobs_repo.claim_expired_pause = AsyncMock(return_value=True)
     mock_docker = MagicMock()
     mock_docker.build_stop_cmd = MagicMock(return_value=["docker", "stop"])
     mock_docker.build_rm_cmd = MagicMock(return_value=["docker", "rm"])
@@ -527,7 +526,7 @@ async def test_expire_paused_jobs_announces_job_finished_for_each_expired_job() 
     reaper, jobs_repo = _reaper_with_paused_jobs(["job-a", "job-b"])
     reaper.on_job_finished = _on_finished
     await reaper._expire_paused_jobs()
-    assert jobs_repo.update.await_count == 2
+    assert jobs_repo.claim_expired_pause.await_count == 2
     assert sorted(announced) == ["job-a", "job-b"], "every expired job must be announced once"
 
 
@@ -539,14 +538,14 @@ async def test_expire_paused_jobs_announcement_failure_does_not_stop_the_sweep()
     reaper, jobs_repo = _reaper_with_paused_jobs(["job-a", "job-b"])
     reaper.on_job_finished = _boom
     await reaper._expire_paused_jobs()  # must not raise
-    assert jobs_repo.update.await_count == 2, "the sweep still expires every job"
+    assert jobs_repo.claim_expired_pause.await_count == 2, "the sweep still expires every job"
 
 
 @pytest.mark.asyncio
 async def test_expire_paused_jobs_without_a_callback_behaves_as_before() -> None:
     reaper, jobs_repo = _reaper_with_paused_jobs(["job-a"])
     await reaper._expire_paused_jobs()
-    jobs_repo.update.assert_awaited_once_with("job-a", status="expired")
+    jobs_repo.claim_expired_pause.assert_awaited_once_with("job-a")
 
 
 # -- the stage the self-build path builds (#328) ----------------------------------------------------------------

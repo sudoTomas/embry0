@@ -510,8 +510,9 @@ class ContainerReaper:
                 # job's sandbox, purged its checkpoint, and reopened its issue.
                 try:
                     if self._jobs_repo is not None:
-                        # Repository update() validates the transition and CAS-guards it.
-                        await self._jobs_repo.update(job_id, status="expired")
+                        # Atomic CAS: paused -> expired only while account_wait IS NULL (#892).
+                        if not await self._jobs_repo.claim_expired_pause(job_id):
+                            raise StatusTransitionConflict(f"job {job_id} no longer paused without account_wait")
                     else:
                         # Fallback for environments where jobs_repo was not
                         # injected — same from-state guard inline.
