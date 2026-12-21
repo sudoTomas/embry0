@@ -431,3 +431,72 @@ async def test_without_the_run_s_store_the_section_is_read_over_its_database(mon
     await _run(slots=slots, state={"agent_models_override": {"*": _LOCAL}}, configurable={"settings_store": None})
     assert built and all(isinstance(db, _Db) for db in built), f"the store was not built over the run's db: {built}"
     assert ([t.get("cap") for t in slots.taken], slots.wait_seconds) == ([2], [5.0])
+
+
+@pytest.mark.asyncio
+async def test_local_first_upstream_http_falls_back_to_cloud_and_opens_circuit() -> None:
+    """#887: a 502/unreachable local server falls back to the cloud model at once and opens a cooldown."""
+    from embry0.services.local_server_health import LocalServerHealth
+
+    slots = _Slots()
+    now = [1000.0]
+    health = LocalServerHealth(clock=lambda: now[0])
+    models_called: list[str] = []
+    seen: list[dict[str, Any]] = []
+    traces = _Traces()
+
+    async def _run_model(**kwargs: Any) -> AgentOutput:
+        m = kwargs["config"]["model"]
+        models_called.append(m)
+        if m == _LOCAL:
+            return AgentOutput(
+                agent_type="analysis",
+                output="",
+                is_error=True,
+                error_message="custom answered HTTP 502: server unreachable",
+                error_code=ErrorCode.UPSTREAM_HTTP.value,
+                cost_usd=0.0,
+            )
+        return AgentOutput(agent_type="analysis", output="cloud ok", cost_usd=0.05)
+
+    class _Runner:
+        run = staticmethod(_run_model)
+
+    cloud = BUILTIN_SEED["analysis"]["model"]
+    common_cfg = {
+        "db": _Db(),
+        "settings_store": BudgetStore(),
+        "traces_repo": traces,
+        "job_id": "job-1",
+        "llm_providers": ("anthropic", "custom"),
+        "local_slots": slots,
+        "local_server_health": health,
+    }
+
+    update = await run_agent_node(
+        state={"sandbox_container_id": "c1", "total_cost_usd": 0.0, "job_id": "job-1", "local_first_model": _LOCAL},
+        agent_runner=_Runner(),
+        agent_type="analysis",
+        prompt="read the logs",
+        agent_definition=dict(BUILTIN_SEED["analysis"]),
+        credentials={"api_key": "", "oauth_token": "oauth-xyz"},
+        config={"configurable": common_cfg},
+        on_event=seen.append,
+    )
+    assert models_called == [_LOCAL, cloud], f"expected immediate fallback from local to cloud, got {models_called}"
+    assert update["agent_outputs"][-1]["is_error"] is False
+    assert update["agent_outputs"][-1]["output"] == "cloud ok"
+
+    # Next job during cooldown skips the dead local server completely without burning a run.
+    models_called.clear()
+    await run_agent_node(
+        state={"sandbox_container_id": "c1", "total_cost_usd": 0.0, "job_id": "job-2", "local_first_model": _LOCAL},
+        agent_runner=_Runner(),
+        agent_type="analysis",
+        prompt="read the logs",
+        agent_definition=dict(BUILTIN_SEED["analysis"]),
+        credentials={"api_key": "", "oauth_token": "oauth-xyz"},
+        config={"configurable": {**common_cfg, "job_id": "job-2"}},
+        on_event=seen.append,
+    )
+    assert models_called == [cloud], f"open circuit must skip dead local server directly, got {models_called}"
