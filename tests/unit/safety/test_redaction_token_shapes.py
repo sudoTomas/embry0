@@ -532,16 +532,20 @@ def test_an_assignment_inside_a_json_string_keeps_the_json_valid(line: str, reda
 @pytest.mark.parametrize(
     ("line", "redacted"),
     [
-        ('token=>"password": ' + PASSWORD, f'token={REDACTED}"password": {REDACTED}'),
-        ('GITHUB_TOKEN="password": ' + PASSWORD, f'GITHUB_TOKEN="password": {REDACTED}'),
-        ('api_key => "token": ' + PASSWORD, f'api_key ={REDACTED} "token": {REDACTED}'),
-        ("secret='token': " + PASSWORD, f"secret='token': {REDACTED}"),  # in single quotes
+        ('token=>"password": ' + PASSWORD, f'token=>"{REDACTED}"'),
+        ('GITHUB_TOKEN="password": ' + PASSWORD, f'GITHUB_TOKEN="{REDACTED}"'),
+        ('api_key => "token": ' + PASSWORD, f'api_key => "{REDACTED}"'),
+        ("secret='token': " + PASSWORD, f"secret='{REDACTED}'"),  # in single quotes
+        ('password="token":' + PASSWORD, f'password="{REDACTED}"'),  # no space after the separator
+        ('token=>"password": [a, ' + PASSWORD + "]", f'token=>"{REDACTED}"'),  # a list after it
+        ('"api_key" => "DB_PASSWORD":(`)' + PASSWORD + ", x", f'"api_key" => "{REDACTED}", x'),  # a word, no tuple
+        ('token=>"a_token": "password": ' + PASSWORD, f'token=>"{REDACTED}"'),  # one name after another
         ('{"password": "token"}', f'{{"password": "{REDACTED}"}}'),  # a value that only reads as a name
     ],
 )
-def test_a_quoted_secret_name_is_never_taken_for_the_value_before_it(line: str, redacted: str) -> None:
-    """A quoted secret name with its own separator after it is the next name, not the value of the one before: taken
-    as that value, it left its own value readable."""
+def test_a_quoted_secret_name_goes_with_its_own_value_as_the_value_before_it(line: str, redacted: str) -> None:
+    """A quoted secret name with its own separator after it is taken with its own value, as the value of the name
+    before it, so both go."""
     for name, function in ALL_FOUR[:2]:
         assert function(line) == redacted, f"{name}: {function(line)!r}"
 

@@ -62,9 +62,19 @@ _SECRET_KEY_NAME = (
 
 #: A string literal's prefix and quote: b'...', r"...".
 _STRING_PREFIX = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
-#: A quoted value, unless it is a quoted secret name with its own separator after it: in token=>"password": x9...,
-#: "password" is the next name, and taken as the value it left that name's value readable.
-_QUOTED_VALUE = rf""""(?!{_SECRET_KEY_NAME}"\s*(?:=>|[:=]))[^"\n]*"|'(?!{_SECRET_KEY_NAME}'\s*(?:=>|[:=]))[^'\n]*'"""
+#: A list, a tuple or a string literal with a prefix (Django's QueryDict, parse_qs, b'...'). The repeats in a list and
+#: a tuple are possessive: one that could give back its turns kept the state to do so for each, about 200 bytes for
+#: each character of a long list.
+_LISTED = (
+    r"""(?:\[(?:"[^"\n]*"|'[^'\n]*'|[^\[\]"'\n])*+\]|\((?:"[^"\n]*"|'[^'\n]*'|[^()"'\n])*+\)"""
+    r"""|[bBrRuUfF]{1,2}(?:"[^"\n]*"|'[^'\n]*'))"""
+)
+#: A quoted value. A quoted secret name with its own separator after it (token=>"password": x9...) is taken with the
+#: value after it, as one value, so both go.
+_QUOTED_VALUE = (
+    rf""""(?!{_SECRET_KEY_NAME}"\s*(?:=>|[:=]))[^"\n]*"|'(?!{_SECRET_KEY_NAME}'\s*(?:=>|[:=]))[^'\n]*'"""
+    rf"""|(?:["']{_SECRET_KEY_NAME}["']\s*(?:=>|[:=])\s*)++(?:{_LISTED}[)\]}}>]*(?=[\s,;&]|$)|"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)?"""
+)
 #: The end of a quoted name's prefix: the name's closing quote, then the separator. A quote before the name alone is
 #: no quoted name's: it may open the string the assignment stands in ({"cmd": "DB_PASSWORD=[x] ./run.sh"}).
 _QUOTED_NAME_END = re.compile(r"""["']\s*(?:=>|[:=])\s*$""")
@@ -263,15 +273,11 @@ _PATTERNS: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     # it, with only closing brackets (a repr's ">" too) and then a separator or the line's end after it: read as a
     # word, only its "[" or "b" went, and the marker stood before the secret (#826). A word that only starts with
     # one ("[Ab3]x9...", "[ab]}cd", a password that begins with a bracket) is a word, taken as main takes it. The
-    # closing brackets go with the value after a bare name (an env line), where they may be the secret's own. The
-    # repeats in a list and a tuple are possessive: one that could give back its turns kept the state to do so for
-    # each, about 200 bytes for each character of a long list.
+    # closing brackets go with the value after a bare name (an env line), where they may be the secret's own.
     (
         re.compile(
             rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*(?:=>|[:=])\s*)"
-            r"""((\[(?:"[^"\n]*"|'[^'\n]*'|[^\[\]"'\n])*+\]|\((?:"[^"\n]*"|'[^'\n]*'|[^()"'\n])*+\)"""
-            r"""|[bBrRuUfF]{1,2}(?:"[^"\n]*"|'[^'\n]*'))[)\]}>]*(?=[\s,;&]|$)|"""
-            rf"""{_QUOTED_VALUE}|[^\s,;&"']+)"""
+            rf"""(({_LISTED})[)\]}}>]*(?=[\s,;&]|$)|{_QUOTED_VALUE}|[^\s,;&"']+)"""
         ),
         _keep_quotes,
     ),
