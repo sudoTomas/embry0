@@ -287,10 +287,10 @@ def test_template_validates_and_routes_to_the_generic_node(agent_type, template)
 
 
 def test_the_fixed_routes_triage_is_not_offered_are_the_specialist_templates():
-    """The seeded rows say what SPECIALIST_TEMPLATE_NAMES said before #167: those ten, and no other."""
+    """The seeded rows say what SPECIALIST_TEMPLATE_NAMES said before #167, plus analysis-default (#885)."""
     fixed = {name for name, seeded in BUILTIN_PIPELINE_TEMPLATES.items() if fixed_route(seeded)}
     hidden = {name for name, seeded in BUILTIN_PIPELINE_TEMPLATES.items() if not offered_to_triage(seeded)}
-    assert fixed == set(SPECIALISTS.values()), f"the fixed routes: {sorted(fixed)}"
+    assert fixed == set(SPECIALISTS.values()) | {"analysis-default"}, f"the fixed routes: {sorted(fixed)}"
     assert hidden == set(SPECIALISTS.values()), f"the templates triage is not offered: {sorted(hidden)}"
 
 
