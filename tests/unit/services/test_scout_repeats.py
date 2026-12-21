@@ -41,7 +41,13 @@ async def _setup(db: Any) -> tuple[ScoutLoop, FakeRuns, FakeJobs, Any, Any, list
 
 
 async def _harvest(
-    loop: ScoutLoop, runs: FakeRuns, jobs: FakeJobs, job_id: str, report: str, template: str = "kintsugi-trace", area=""
+    loop: ScoutLoop,
+    runs: FakeRuns,
+    jobs: FakeJobs,
+    job_id: str,
+    report: str,
+    template: str = "kintsugi-trace",
+    area: str = "",
 ) -> int:
     await runs.record(job_id=job_id, repo="acme/a", area=area, template=template, now=loop.clock())
     jobs.rows[job_id] = {"status": "completed", "result_summary": report}
