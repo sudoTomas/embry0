@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { Pause, Play, MessageSquare, Trash2 } from "lucide-react";
+import { Pause, Play, MessageSquare, Trash2, GitMerge, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import type { PauseBudget } from "@/lib/types";
 
@@ -14,6 +14,8 @@ interface PausedBannerProps {
   latestReview?: string;
   /** A job over its budget: a continue lets it spend `continue_adds` more. */
   budget?: PauseBudget;
+  /** Choices offered by the pause interrupt (`continue_retrying`, `merge_as_is`, `abandon`). */
+  options?: string[];
   prUrl?: string;
   /** When the paused-job expiry ends this pause (`pause_expires_at` on the job, #471): the backend's own instant,
    * counted from the pause itself, so a job that paused again shows its full time. */
@@ -25,6 +27,8 @@ interface PausedBannerProps {
 export function PausedBanner({
   latestReview,
   budget,
+  options,
+  prUrl,
   expiresAt,
   onResume,
   onDiscard,
@@ -32,6 +36,10 @@ export function PausedBanner({
   const [showGuidance, setShowGuidance] = useState(false);
   const [guidance, setGuidance] = useState("");
   const [timeRemaining, setTimeRemaining] = useState("");
+
+  const canContinue = !options || options.includes("continue_retrying");
+  const canMergeAsIs = Boolean(options?.includes("merge_as_is"));
+  const canDiscard = !options || options.includes("abandon");
 
   useEffect(() => {
     if (!expiresAt) {
@@ -64,6 +72,16 @@ export function PausedBanner({
             <div className="text-xs text-amber-400/60 mt-0.5">{timeRemaining}</div>
           )}
         </div>
+        {prUrl && (
+          <a
+            href={prUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-xs text-amber-300 hover:text-amber-200 underline"
+          >
+            Pull request <ExternalLink className="w-3 h-3" />
+          </a>
+        )}
       </div>
 
       {budget && (
@@ -83,34 +101,50 @@ export function PausedBanner({
 
       {/* Actions */}
       <div className="px-4 py-3 flex items-center gap-2 border-t border-amber-500/10 bg-amber-500/[0.03]">
-        <Button
-          size="sm"
-          onClick={() => onResume("continue_retrying", guidance || undefined)}
-          className="gap-1.5"
-        >
-          <Play className="w-3 h-3" /> Continue
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => setShowGuidance(!showGuidance)}
-          className="gap-1.5 text-white/60"
-        >
-          <MessageSquare className="w-3 h-3" /> Add Guidance
-        </Button>
+        {canContinue && (
+          <>
+            <Button
+              size="sm"
+              onClick={() => onResume("continue_retrying", guidance || undefined)}
+              className="gap-1.5"
+            >
+              <Play className="w-3 h-3" /> Continue
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowGuidance(!showGuidance)}
+              className="gap-1.5 text-white/60"
+            >
+              <MessageSquare className="w-3 h-3" /> Add Guidance
+            </Button>
+          </>
+        )}
+        {canMergeAsIs && (
+          <Button
+            variant={canContinue ? "outline" : "default"}
+            size="sm"
+            onClick={() => onResume("merge_as_is")}
+            className="gap-1.5"
+          >
+            <GitMerge className="w-3 h-3" /> Merge as is
+          </Button>
+        )}
         <div className="flex-1" />
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={onDiscard}
-          className="gap-1.5 text-destructive/60 hover:text-destructive"
-        >
-          <Trash2 className="w-3 h-3" /> Discard
-        </Button>
+        {canDiscard && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={onDiscard}
+            className="gap-1.5 text-destructive/60 hover:text-destructive"
+          >
+            <Trash2 className="w-3 h-3" /> Discard
+          </Button>
+        )}
       </div>
 
       {/* Guidance input */}
-      {showGuidance && (
+      {canContinue && showGuidance && (
         <div className="px-4 pb-3">
           <textarea
             value={guidance}

@@ -25,6 +25,7 @@ export interface InterruptData {
   retry_count?: number;
   latest_review?: string;
   budget?: PauseBudget;
+  options?: string[];
 }
 
 /** One agent run (`run_id`); a retried node is a second state, not a replacement. */
@@ -124,6 +125,7 @@ export function useAgentStates(
           retry_count: event.summary?.retry_count,
           latest_review: event.summary?.latest_review ?? (reviewError ? `Review error: ${reviewError}` : undefined),
           budget: event.summary?.budget,
+          options: Array.isArray(event.summary?.options) ? event.summary.options : undefined,
         };
         return;
       }

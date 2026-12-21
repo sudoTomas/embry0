@@ -57,3 +57,37 @@ describe("PausedBanner budget", () => {
     expect(screen.queryByTestId("paused-budget")).not.toBeInTheDocument();
   });
 });
+
+describe("PausedBanner options (#888)", () => {
+  it("hides Continue and Add Guidance when continue_retrying is not offered", () => {
+    render(
+      <PausedBanner
+        jobId="job-1"
+        options={["abandon"]}
+        onResume={vi.fn()}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Guidance" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Discard" })).toBeInTheDocument();
+  });
+
+  it("renders Merge as is and PR link when offered", async () => {
+    const onResume = vi.fn();
+    render(
+      <PausedBanner
+        jobId="job-1"
+        options={["merge_as_is", "abandon"]}
+        prUrl="https://github.com/acme/widgets/pull/42"
+        onResume={onResume}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    const prLink = screen.getByRole("link", { name: /pull request/i });
+    expect(prLink).toHaveAttribute("href", "https://github.com/acme/widgets/pull/42");
+    await userEvent.click(screen.getByRole("button", { name: /Merge as is/i }));
+    expect(onResume).toHaveBeenCalledWith("merge_as_is");
+  });
+});
