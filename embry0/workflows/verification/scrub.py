@@ -111,6 +111,7 @@ _ASSIGNMENT_RE = re.compile(
 )
 _PREFIX_RE = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
 _PREFIXED_RE = re.compile(_PREFIXED)
+_SEQUENCE_RE = re.compile(_SEQUENCE)
 #: An empty string whose quotes are escaped, as in JSON inside a string: {\"password\": \"\"}.
 _ESCAPED_EMPTY = re.compile(r"""(\\+)(["'])\1\2""")
 #: The line breaks str.splitlines() splits at (group 1), or a run of anything else: a known value's lines.
@@ -137,7 +138,10 @@ def _redact_assignments(line: str) -> str:
         # The quote a marker that stands alone takes after a quoted name, escaped as the name's is, so JSON stays JSON.
         mark = next((c for c in sep if c in "'\""), "") if structured else ""
         named = f"\\{mark}" if mark and sep.lstrip().startswith("\\") else mark
-        if value[:1] in "[(" and value[-1:] in "])":
+        # A list or a tuple keeps its brackets only when the value is one whole, opened and closed by a pair: a word
+        # that merely starts and ends with a bracket ("(x9(...)", "[x9...)") is a word, and its brackets are the
+        # secret's characters.
+        if value[:1] + value[-1:] in ("[]", "()") and _SEQUENCE_RE.fullmatch(value):
             inner = value[1:-1]
             if not inner.strip(" \t\"',"):
                 return match.group(0)  # an empty list holds nothing

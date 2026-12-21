@@ -522,7 +522,7 @@ def test_a_scalar_after_an_escaped_name_keeps_the_escaped_quotes() -> None:
         ("password=[1, 2]", f"password=[{REDACTED}]"),  # a list with no string: no quote
         ("password=[\\\\ ]", f"password=[{REDACTED}]"),  # a list of a backslash pair holds a value
         ("<Config password=['a', '" + _VALUE + "']>", f"<Config password={REDACTED}"),  # closers go with the list
-        ("PASSWORD=[ab]]]]]]", f"PASSWORD=[{REDACTED}]"),  # however many
+        ("PASSWORD=[ab]]]]]]", f"PASSWORD={REDACTED}"),  # however many
         ("PASSWORD=[abc],,,,,,", f"PASSWORD={REDACTED}"),
         ("PASSWORD=(abc)>>>>>> next", f"PASSWORD={REDACTED} next"),
         ("PASSWORD=[abcdef" + _VALUE, f"PASSWORD={REDACTED}"),  # a word that only starts with a bracket: no list
@@ -754,4 +754,20 @@ def test_a_string_prefix_stays_only_on_a_whole_literal(line: str, scrubbed: str)
 def test_a_marker_after_a_bare_name_takes_no_escaped_quotes(line: str, scrubbed: str) -> None:
     """Main wrote no quote for a value that starts with an escaped one: written around the marker, an escaped quote
     stood beside the rest of the line as if it were the value's."""
+    assert scrub_output(line) == scrubbed
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"),
+    [
+        ("x_auth=(ab$;Gp(S^) 3yL", f"x_auth={REDACTED} 3yL"),  # a "(" inside: no tuple
+        ("key=[p1p5>13NfF|c#X_H[tHO@) */X", f"key={REDACTED} */X"),
+        ("token=[Y5Cs5Sz) k9G", f"token={REDACTED} k9G"),  # opened by "[", closed by ")"
+        ("x_auth = (Ns`2x49]'{U0br*Awy] > x", f"x_auth = {REDACTED} > x"),
+        ("password=['a', 'b'] next", f"password=['{REDACTED}'] next"),  # a whole list keeps its brackets
+    ],
+)
+def test_a_word_that_starts_and_ends_with_a_bracket_keeps_none(line: str, scrubbed: str) -> None:
+    """Only a whole list or tuple keeps its brackets: a word that merely starts and ends with one is a word, and its
+    brackets are the secret's characters, which main hid."""
     assert scrub_output(line) == scrubbed
