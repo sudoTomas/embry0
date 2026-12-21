@@ -439,10 +439,28 @@ def test_the_spacing_around_a_separator_is_kept(line: str, scrubbed: str) -> Non
     assert scrub_output(line) == scrubbed
 
 
-@pytest.mark.parametrize("line", ["password=\\ next", 'password="" next', "token='' next", "{'password': []}"])
-def test_a_value_of_quotes_or_backslashes_alone_is_kept(line: str) -> None:
-    """Nothing to hide, and a marker there would read as if a secret had been removed."""
+@pytest.mark.parametrize(
+    "line",
+    ['password="" next', "token='' next", "{'password': []}", json.dumps({"log": json.dumps({"password": ""})})],
+)
+def test_a_value_of_quotes_alone_is_kept(line: str) -> None:
+    """Nothing to hide, and a marker there would read as if a secret had been removed. After a quoted name an empty
+    string whose quotes are escaped, as in JSON inside a string, is empty too."""
     assert scrub_output(line) == line
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"),
+    [
+        ("password=\\ next", f"password={REDACTED} next"),
+        ('KEY=\\\\" next', f"KEY={REDACTED} next"),
+        ('password=\\"\\" next', f'password=\\"{REDACTED}\\" next'),  # after a bare name, escaped quotes too
+        (json.dumps({"cmd": "token= '\\\\ cd"}), json.dumps({"cmd": f"token= '{REDACTED}' cd"})),
+    ],
+)
+def test_a_value_of_backslashes_and_quotes_is_a_value(line: str, scrubbed: str) -> None:
+    """A backslash is a character of a value, which main took: a value of backslashes and quotes is redacted."""
+    assert scrub_output(line) == scrubbed
 
 
 @pytest.mark.parametrize(
@@ -502,7 +520,7 @@ def test_a_scalar_after_an_escaped_name_keeps_the_escaped_quotes() -> None:
         ("{'password': b'" + _VALUE + "'}", f"{{'password': b'{REDACTED}'}}"),  # the prefix stays
         ("password=['a', '" + _VALUE + "']", f"password=['{REDACTED}']"),  # a bare name's list: its strings' quote
         ("password=[1, 2]", f"password=[{REDACTED}]"),  # a list with no string: no quote
-        ("password=[\\\\ ]", "password=[\\\\ ]"),  # a list of a backslash pair alone holds nothing
+        ("password=[\\\\ ]", f"password=[{REDACTED}]"),  # a list of a backslash pair holds a value
         ("<Config password=['a', '" + _VALUE + "']>", f"<Config password={REDACTED}"),  # closers go with the list
         ("PASSWORD=[ab]]]]]]", f"PASSWORD=[{REDACTED}]"),  # however many
         ("PASSWORD=[abc],,,,,,", f"PASSWORD={REDACTED}"),

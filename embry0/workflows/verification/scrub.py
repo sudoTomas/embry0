@@ -110,6 +110,8 @@ _ASSIGNMENT_RE = re.compile(
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""
 )
 _PREFIX_RE = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+#: An empty string whose quotes are escaped, as in JSON inside a string: {\"password\": \"\"}.
+_ESCAPED_EMPTY = re.compile(r"""(\\+)(["'])\1\2""")
 #: The line breaks str.splitlines() splits at (group 1), or a run of anything else: a known value's lines.
 _LINE_BREAK = re.compile(r"(\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])|[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 #: The most passes of the assignment rule over one line (see _redact_assignments).
@@ -136,12 +138,14 @@ def _redact_assignments(line: str) -> str:
         named = f"\\{mark}" if mark and sep.lstrip().startswith("\\") else mark
         if value[:1] in "[(" and value[-1:] in "])":
             inner = value[1:-1]
-            if not inner.strip(" \t\"',\\"):
+            if not inner.strip(" \t\"',"):
                 return match.group(0)  # an empty list holds nothing
             quote = next((c for c in inner if c in "'\""), "") or named
             return f"{digits}{name}{sep}{value[0]}{quote}{REDACTED}{quote}{value[-1]}"
-        if not value.strip("\"'\\"):
-            return match.group(0)  # an empty value, or quotes and backslashes alone
+        # Empty: quotes alone, as main read it, or after a quoted name an empty string whose quotes are escaped, as in
+        # JSON inside a string. A backslash is otherwise a character of the value, which main took (KEY=\\\" x9...).
+        if not value.strip("\"'") or (structured and _ESCAPED_EMPTY.fullmatch(value)):
+            return match.group(0)
         prefix = _PREFIX_RE.match(value)
         if prefix:
             return f"{digits}{name}{sep}{prefix.group(1)}{prefix.group(2)}{REDACTED}{prefix.group(2)}"
