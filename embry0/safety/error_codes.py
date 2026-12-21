@@ -115,6 +115,7 @@ class ErrorCode(StrEnum):
     UPSTREAM_HTTP = "ERR_UPSTREAM_HTTP"  # an HTTP call to a forge / tracker / provider failed and nothing handled it
     JOB_STATE_CONFLICT = "ERR_JOB_STATE_CONFLICT"  # a job status transition lost a race (StatusTransitionConflict)
     ORGANIZATION_REMOVED = "ERR_ORGANIZATION_REMOVED"  # a job asked for on a removed organization's repository: none starts (OrganizationRemoved, #721)
+    REGISTRATION_REFUSED = "ERR_REGISTRATION_REFUSED"  # a write would register a repository, or store its QA config, that this deployment never registers: a verify repository (RegistrationRefused, spec 2026-12-10 section 17); nothing is written
     SANDBOX_LEFTOVERS = "ERR_SANDBOX_LEFTOVERS"  # processes an earlier step left in the job's sandbox could not all be stopped, so a step that may push the job's branch did not start (#395)
     AGENT_ROLE_REVOKED = "ERR_AGENT_ROLE_REVOKED"  # a step's agent was deleted, or no longer holds the role (coder) its step was planned with, when the step started (#395)
     ABANDONED = "ERR_ABANDONED"  # a person chose "abandon" at the max-retries pause (or gave no usable choice)
@@ -252,6 +253,7 @@ ERROR_CATEGORIES: dict[ErrorCode, FailureCategory] = {
     ErrorCode.UPSTREAM_HTTP: _C.INFRA,
     ErrorCode.JOB_STATE_CONFLICT: _C.INFRA,
     ErrorCode.ORGANIZATION_REMOVED: _C.CONFIG,
+    ErrorCode.REGISTRATION_REFUSED: _C.CONFIG,
     ErrorCode.AGENT_ROLE_REVOKED: _C.CONFIG,
     ErrorCode.SANDBOX_LEFTOVERS: _C.INFRA,
     ErrorCode.ABANDONED: _C.CANCELLED,
@@ -340,6 +342,7 @@ _EXCEPTION_CODES: tuple[tuple[str, ErrorCode], ...] = (
     ("embry0.orchestration.restart:ExecutorDraining", ErrorCode.INTERRUPTED_BY_SHUTDOWN),
     ("embry0.orchestration.budget:BudgetOverrunError", ErrorCode.BUDGET_OVERRUN),
     ("embry0.storage.repositories.repos:UnregisteredRepoError", ErrorCode.REPO_UNREGISTERED),
+    ("embry0.storage.repositories.repos:RegistrationRefused", ErrorCode.REGISTRATION_REFUSED),
     ("embry0.storage.repositories.jobs:StatusTransitionConflict", ErrorCode.JOB_STATE_CONFLICT),
     ("embry0.storage.repositories.jobs:OrganizationRemoved", ErrorCode.ORGANIZATION_REMOVED),
     ("embry0.execution.sandbox_processes:LeftoversNotStopped", ErrorCode.SANDBOX_LEFTOVERS),

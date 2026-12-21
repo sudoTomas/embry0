@@ -67,6 +67,15 @@ def _first_error(exc: yaml.YAMLError | ValidationError) -> str:
 @router.post("/repos/bootstrap")
 async def bootstrap(req: BootstrapRequest, request: Request) -> dict[str, Any]:
     await enforce_repo_allowlist(request, req.repo, action="bootstrap a repository")
+    from embry0.storage.repositories.repos import RegistrationRefused
+    from embry0.workflows.verification_runs.config import verify_repository_refusal
+
+    # Bootstrap stores a QA config, which registers the repository (spec 2026-12-10, section 17).
+    refused = await verify_repository_refusal(
+        getattr(request.app.state, "settings", None), req.repo, action="bootstrap a repository"
+    )
+    if refused is not None:
+        raise RegistrationRefused(refused)  # the app answers it: 422, ERR_REGISTRATION_REFUSED
     config = request.app.state.config
     try:
         result = await bootstrap_repo(

@@ -21,7 +21,7 @@ dispatched or started.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -120,3 +120,26 @@ def is_named(names: frozenset[str], repo: str) -> bool:
     from embry0.storage.repo_renames import repo_slug_variants
 
     return bool(repo) and any(variant.lower() in names for variant in repo_slug_variants(repo))
+
+
+async def verify_repository_refusal(settings_store: Any, repo: str, *, action: str) -> str | None:
+    """Why ``action`` is refused on ``repo``, when some settings layer names it as a ``workflow_repository``, else
+    None (section 17): a verify repository is never a job's repository, so nothing registers it as one, nor runs a
+    job's setup on it."""
+    if not await is_verify_repository(settings_store, repo):
+        return None
+    return (
+        f"cannot {action}: {repo} is a verify repository (a verification_runs section names it workflow_repository), "
+        "never a job's repository"
+    )
+
+
+def registration_guard(settings_store: Callable[[], Any]) -> Callable[[str, str], Awaitable[str | None]]:
+    """The guard the registry and the QA-config store ask before every write (``repos.RegistrationGuard``): it
+    refuses a verify repository (:func:`verify_repository_refusal`) as the settings store ``settings_store()`` returns
+    when asked reads now."""
+
+    async def refusal(repo: str, action: str) -> str | None:
+        return await verify_repository_refusal(settings_store(), repo, action=action)
+
+    return refusal

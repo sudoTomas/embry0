@@ -173,3 +173,38 @@ def test_production_runs_the_github_workflow_backend_with_what_it_cannot_work_wi
     assert backend.pins is app.state.verification_runs.repo, "the verify repository's GitHub id must be kept"
     assert backend.github_token == "test-token-32-characters-or-longer-x", "the target is read with the forge token"
     assert app.state.verification_runs.backends["github_workflow"] is backend, "the engine runs another backend"
+
+
+def test_production_refuses_a_verify_repository_wherever_it_registers_or_stores_a_qa_config() -> None:
+    """The #369 class: the registry and the QA-config store construct without their guard, and then every path that
+    registers a repository, or stores a QA config (which registers it), registers a verify repository. Production
+    hands both the guard, and the onboard pipeline's QA-config store too; each reads the app's settings at each write
+    (the lifespan replaces the store)."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.storage.repositories.repos import RegistrationRefused
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    app = create_app()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    app.state.settings = FakeSettings("acme/verify")
+    executor = app.state.issue_executor
+    executor._settings = FakeSettings("acme/verify")  # noqa: SLF001
+    onboard_store = executor._build_graph_config("job-1")["configurable"]["qa_configs_repo"]  # noqa: SLF001
+
+    async def go() -> None:
+        with pytest.raises(RegistrationRefused, match="verify repository"):
+            await app.state.repos_repo.register("Acme/Verify", forge="github")
+        for store in (app.state.qa_configs_repo, onboard_store):
+            with pytest.raises(RegistrationRefused, match="verify repository"):
+                await store.upsert_recorded("acme/verify", "version: 2\n")
+            with pytest.raises(RegistrationRefused, match="verify repository"):
+                await store.check_refused("acme/verify")  # what a write on the caller's transaction asks first
+
+    asyncio.run(go())

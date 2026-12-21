@@ -1019,7 +1019,12 @@ async def _init_app_state(
     # #527: the operator's repo renames, installed process-wide before merge
     # sync, the PR webhook or the healing ledger normalise a URL through them.
     configure_repo_renames(app_config.repo_renames)
-    app.state.repos_repo = ReposRepository(db, default_forge=app_config.default_forge)
+    from embry0.workflows.verification_runs.config import registration_guard
+
+    # Spec 2026-12-10, section 17: a verify repository is never registered, nor given a QA config (which registers
+    # it), whatever the path. The settings store is read at each write: the lifespan replaces it.
+    refuse_registration = registration_guard(lambda: getattr(app.state, "settings", None))
+    app.state.repos_repo = ReposRepository(db, default_forge=app_config.default_forge, refuse=refuse_registration)
     # The github_workflow backend quarantines a verify credential GitHub refuses, refuses a verify repository embry0
     # runs jobs on, and keeps the GitHub id each verify repository's slug was first checked with (spec 2026-12-10,
     # sections 6 and 17): what it needs exists only from here.
@@ -1071,7 +1076,9 @@ async def _init_app_state(
     # ADR 0014: an owner's versioned standards and each repository's mode under them.
     app.state.standards_repo = StandardsRepository(db)
     app.state.repo_standard_state_repo = RepoStandardStateRepository(db)
-    app.state.qa_configs_repo = RepoQAConfigsRepository(db, default_forge=app_config.default_forge)
+    app.state.qa_configs_repo = RepoQAConfigsRepository(
+        db, default_forge=app_config.default_forge, refuse=refuse_registration
+    )
     # ADR 0019: every change to a repo's test setup and preferences, for history and undo.
     app.state.repo_config_revisions_repo = RepoConfigRevisionsRepository(db)
     from embry0.storage.repositories.repo_setup_proposals import RepoSetupProposalsRepository
@@ -3437,6 +3444,16 @@ def create_app(
         # #721: whichever route asked for the job, the answer says why none started and what brings it back.
         return JSONResponse(
             status_code=409, content={"detail": str(exc), "error_code": ErrorCode.ORGANIZATION_REMOVED.value}
+        )
+
+    from embry0.storage.repositories.repos import RegistrationRefused
+
+    @app.exception_handler(RegistrationRefused)
+    async def registration_refused_handler(request: Request, exc: RegistrationRefused) -> JSONResponse:
+        # Whichever route would have registered it, or stored its QA config: a repository this deployment never
+        # registers (a verify repository, spec 2026-12-10, section 17).
+        return JSONResponse(
+            status_code=422, content={"detail": str(exc), "error_code": ErrorCode.REGISTRATION_REFUSED.value}
         )
 
     from embry0.storage.database import StoredValueTooDeep

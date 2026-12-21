@@ -241,6 +241,9 @@ async def apply_proposal(
     revision_id: int | None = None
     registered: list[str] = []
     try:
+        # Asked before the transaction opens: the guard reads the settings on a connection of its own, which a pool
+        # every such transaction holds would never give it.
+        await configs.check_refused(repo)
         async with app_state.db.transaction() as conn:
             applied = await proposals.decide(proposal_id, status="applied", decided_by=actor, conn=conn)
             if applied:

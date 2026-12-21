@@ -230,6 +230,20 @@ async def test_the_verify_repository_itself_takes_no_binding(client: AsyncClient
     await _bind(client, bindings["bindings"])  # the repository it verifies takes it
 
 
+async def test_a_verify_repository_registered_before_a_layer_named_it_takes_no_binding(client: AsyncClient) -> None:
+    """The binding path's own refusal: a verify repository registered before a layer named it registers nothing when
+    bound (its row exists), so the registry's refusal is never asked; the binding is refused all the same."""
+    verify = await _token(client, "verify-bot")
+    await client.app.state.repos_repo.register("acme/verify", forge="github")  # type: ignore[attr-defined]
+    await _configure(client)
+    refused = await client.put(
+        "/api/v1/repos/acme/verify/-/credentials", json={"bindings": [{"credential_id": verify, "role": "verify"}]}
+    )
+    assert refused.status_code == 422 and "verify repository" in refused.text, refused.text
+    left = await client.app.state.credentials_repo.bindings_for_scope("repo", "acme/verify")  # type: ignore[attr-defined]
+    assert left == [], f"the verify repository was bound: {left}"
+
+
 async def test_a_verify_repository_s_old_bindings_can_be_cleared(client: AsyncClient) -> None:
     """A binding made on the repository before a layer named it as the verify repository is cleared with an empty
     list, which registers nothing; any other list is refused, and says so."""
@@ -247,3 +261,54 @@ async def test_a_verify_repository_s_old_bindings_can_be_cleared(client: AsyncCl
     left = await client.app.state.credentials_repo.bindings_for_scope("repo", "acme/verify")  # type: ignore[attr-defined]
     assert left == [], f"the verify repository still holds {left}"
     assert await repos.registered_as("acme/verify") is None, "clearing its bindings registered the verify repository"
+
+
+async def test_a_verify_repository_is_never_registered_through_the_api_or_a_qa_config(client: AsyncClient) -> None:
+    """Section 17: a verify repository is never a job's repository. Once a layer names it, nothing that registers it
+    is taken: registering it (POST /repos), and every path that stores a QA config for it, which registers it (the
+    QA config write, bootstrap, an onboard job, skipping testing). Another repository still is registered."""
+    await _configure(client)
+    qa = "version: 2\nqa_required: never\nworkspace_provider:\n  type: npm-workspaces-turbo\n"
+    for spelled in ("acme/verify", "Acme/Verify"):
+        answers = {
+            "POST /repos": await client.post("/api/v1/repos", json={"repo": spelled, "forge": "github"}),
+            "PUT qa-config": await client.put(f"/api/v1/repos/{spelled}/-/qa-config", content=qa),
+            "POST /repos/bootstrap": await client.post("/api/v1/repos/bootstrap", json={"repo": spelled}),
+            "POST /jobs onboard": await client.post("/api/v1/jobs", json={"pipeline": "onboard", "repo": spelled}),
+            "POST skip-testing": await client.post(f"/api/v1/repos/{spelled}/-/setup/skip-testing"),
+        }
+        for path, answer in answers.items():
+            assert answer.status_code == 422 and "verify repository" in answer.text, (spelled, path, answer.text)
+            assert answer.json().get("error_code") == "ERR_REGISTRATION_REFUSED", (spelled, path, answer.text)
+    assert await client.app.state.repos_repo.registered_as("acme/verify") is None  # type: ignore[attr-defined]
+    other = await client.post("/api/v1/repos", json={"repo": "acme/other", "forge": "github"})
+    assert other.status_code == 201, other.text
+
+
+async def test_a_verify_repository_set_up_before_a_layer_named_it_takes_no_qa_config(client: AsyncClient) -> None:
+    """A repository registered, given a QA config and drafted a setup proposal before a layer named it: once named,
+    neither undoing a change to its QA config nor applying the proposal stores one (both write through the QA-config
+    store, which refuses it), and what it held is left as it was."""
+    from embry0.services.bootstrap import render_starter_qa_yaml
+
+    app = client.app  # type: ignore[attr-defined]
+    await app.state.repos_repo.register("acme/verify", forge="github")
+    first = "version: 2\nqa_required: never\nworkspace_provider:\n  type: npm-workspaces-turbo\n"
+    assert (await client.put("/api/v1/repos/acme/verify/-/qa-config", content=first)).status_code == 200
+    second = await client.put("/api/v1/repos/acme/verify/-/qa-config", content=first.replace("never", "always"))
+    assert second.status_code == 200, second.text
+    revision_id = second.json()["revision_id"]
+    stored = await app.state.qa_configs_repo.get("acme/verify")
+    proposals = app.state.repo_setup_proposals_repo
+    proposal_id = await proposals.create("acme/verify", base_updated_at=stored["updated_at"], created_by="x")
+    await proposals.finish(proposal_id, status="pending", proposed_yaml=render_starter_qa_yaml("acme/verify"))
+    await _configure(client)
+    answers = {
+        "undo": await client.post(f"/api/v1/repos/acme/verify/-/history/{revision_id}/undo", json={}),
+        "apply": await client.post(f"/api/v1/repos/acme/verify/-/setup/proposal/{proposal_id}/apply", json={}),
+    }
+    for path, answer in answers.items():
+        assert answer.status_code == 422 and "verify repository" in answer.text, (path, answer.text)
+        assert answer.json().get("error_code") == "ERR_REGISTRATION_REFUSED", (path, answer.text)
+    assert (await app.state.qa_configs_repo.get("acme/verify"))["yaml_text"] == stored["yaml_text"]
+    assert (await proposals.get(proposal_id))["status"] == "pending", "the refused apply decided the proposal"
