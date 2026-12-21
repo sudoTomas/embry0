@@ -294,3 +294,22 @@ def test_an_old_title_s_escapes_are_read_as_markdown_reads_them(stored: str, cel
         f"the old title {stored!r} and the crack {cell!r} {'are' if same else 'are not'} one claim: "
         f"{stored_lead.claim!r} against {found.title!r}"
     )
+
+
+def test_an_escaped_backslash_before_punctuation_stays_one_backslash() -> None:
+    """Markdown reads ``\\\\`` as one backslash, so ``C:\\\\.config`` keeps a backslash before its dot where
+    ``C:\\.config`` does not."""
+    from embry0.services.scout_identity import title_claim
+
+    assert title_claim("The path C:\\\\.config is read").split() == [
+        "The",
+        "path",
+        "C",
+        ":",
+        "\\",
+        ".",
+        "config",
+        "is",
+        "read",
+    ]
+    assert title_claim("The path C:\\.config is read") != title_claim("The path C:\\\\.config is read")
