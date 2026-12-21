@@ -166,6 +166,7 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
     # Replay persisted events strictly newer than since_seq, tracking the
     # highest seq we send so we can dedupe the live stream below.
     watermark = since_seq
+    last_sent_seq = since_seq
     replayed_finished = False
     client_gone: asyncio.Task[Any] | None = None
     next_event: asyncio.Task[Any] | None = None
@@ -188,7 +189,13 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
                     replayed_finished = True
                 if not _passes_filter(payload, wanted_types):
                     continue
+                if wanted_types and last_sent_seq > 0 and isinstance(payload.get("prev_seq"), int):
+                    # #889: persisted rows carry the unfiltered prev_seq; rewrite to the
+                    # last delivered seq so skipped replay rows do not trigger REST gap-fills.
+                    payload = {**payload, "prev_seq": last_sent_seq}
                 await websocket.send_json(payload)
+                if isinstance(row_id, int) and row_id > last_sent_seq:
+                    last_sent_seq = row_id
         except Exception:
             logger.warning("event_replay_failed", job_id=job_id, exc_info=True)
 
@@ -198,13 +205,31 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
             # then on the queue, not in the rows. Forward it so this session
             # still gets the terminal payload (status, pr_url, cost); the
             # client marks complete on the close and would never ask again.
+            last_bus_seq = watermark
+            bus_gap_pending = False
             while not queue.empty():
                 event = queue.get_nowait()
                 event_seq = event.get("event_seq")
                 if isinstance(event_seq, int) and event_seq <= watermark:
                     continue
+                prev_bus_seq = last_bus_seq
+                raw_prev = event.get("prev_seq")
+                if isinstance(raw_prev, int) and raw_prev > prev_bus_seq:
+                    bus_gap_pending = True
+                if isinstance(event_seq, int) and event_seq > last_bus_seq:
+                    last_bus_seq = event_seq
                 if _is_job_finished(event) and _passes_filter(event, wanted_types):
-                    await websocket.send_json(event)
+                    outbound = event
+                    if wanted_types and not bus_gap_pending and isinstance(raw_prev, int) and last_sent_seq > 0:
+                        outbound = {**event, "prev_seq": last_sent_seq}
+                    await websocket.send_json(outbound)
+                    if isinstance(event_seq, int) and event_seq > last_sent_seq:
+                        last_sent_seq = event_seq
+                    bus_gap_pending = False
+                elif _passes_filter(event, wanted_types):
+                    # A matching non-terminal event was skipped during the finished-job
+                    # drain; keep job_finished's real prev_seq so the client gap-fills it.
+                    bus_gap_pending = True
             logger.info("ws_closed_finished_job", job_id=job_id, replayed_terminal=replayed_finished)
             await websocket.close(code=FINISHED_CLOSE_CODE)
             return
@@ -213,6 +238,8 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
         # replayed). Watch the socket alongside the queue: a client that
         # leaves while the job is quiet must not stay subscribed until the
         # next event (#505).
+        last_bus_seq = watermark
+        bus_gap_pending = False
         client_gone = asyncio.create_task(_wait_for_disconnect(websocket))
         while True:
             next_event = asyncio.create_task(queue.get())
@@ -224,11 +251,25 @@ async def job_events(websocket: WebSocket, job_id: str) -> None:
             event_seq = event.get("event_seq")
             if isinstance(event_seq, int) and event_seq <= watermark:
                 continue  # already delivered via replay
+            prev_bus_seq = last_bus_seq
+            raw_prev = event.get("prev_seq")
+            if isinstance(raw_prev, int) and raw_prev > prev_bus_seq:
+                # Sticky across filtered-out events so a dropped matching event
+                # followed by a filtered event never erases the gap signal (#889).
+                bus_gap_pending = True
+            if isinstance(event_seq, int) and event_seq > last_bus_seq:
+                last_bus_seq = event_seq
             # The terminal event is checked before the filter: a client that
             # filters it out still has its socket closed (review focus 2).
             finished = _is_job_finished(event)
             if _passes_filter(event, wanted_types):
-                await websocket.send_json(event)
+                outbound = event
+                if wanted_types and not bus_gap_pending and isinstance(raw_prev, int) and last_sent_seq > 0:
+                    outbound = {**event, "prev_seq": last_sent_seq}
+                await websocket.send_json(outbound)
+                if isinstance(event_seq, int) and event_seq > last_sent_seq:
+                    last_sent_seq = event_seq
+                bus_gap_pending = False
             if finished:
                 logger.info("ws_closed_finished_job", job_id=job_id, replayed_terminal=False)
                 await websocket.close(code=FINISHED_CLOSE_CODE)
