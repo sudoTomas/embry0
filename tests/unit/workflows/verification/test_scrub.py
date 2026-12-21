@@ -771,3 +771,19 @@ def test_a_word_that_starts_and_ends_with_a_bracket_keeps_none(line: str, scrubb
     """Only a whole list or tuple keeps its brackets: a word that merely starts and ends with one is a word, and its
     brackets are the secret's characters, which main hid."""
     assert scrub_output(line) == scrubbed
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"),
+    [
+        ("Authorization: Bearer F=password=KG9zBgpQp7IS", f"Authorization: {REDACTED}"),
+        ("Authorization: Bearer 7tE2i=password=kIumOK~#e_t", f"Authorization: {REDACTED}"),
+        ("Authorization: Bearer password=gfnSEpQ+vIwZ~\x83VxiAI&d*QT", f"Authorization: {REDACTED}"),
+        ("Authorization: Bearer abcdefghijklmnop rest", f"Authorization: {REDACTED} rest"),  # 16 characters
+        ("Authorization: Bearer abcdefghijklmno rest", "Authorization: Bearer abcdefghijklmno rest"),  # 15: no token
+    ],
+)
+def test_a_bearer_token_holding_an_assignment_goes_whole(line: str, scrubbed: str) -> None:
+    """An assignment inside a bearer token takes the token's tail, and what is left is too short to count as a token on
+    its own: the bearer rule reads the marker as part of the token, so its head goes too."""
+    assert scrub_output(line) == scrubbed

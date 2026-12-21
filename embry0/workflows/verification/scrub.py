@@ -120,8 +120,15 @@ _LINE_BREAK = re.compile(r"(\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029])|[^\n\r\v\f
 _ASSIGNMENT_PASSES = 8
 # Credential shapes that are secret wherever they appear, named or not, come from the one set of token rules
 # (``embry0.safety.redaction.redact_token_shapes``, #57): a token glued to the word before it included. Only the
-# bearer rule is this scrubber's own, kept narrower than the redactor's ("Basic" in a test log is a word).
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")
+# bearer rule is this scrubber's own, kept narrower than the redactor's ("Basic" in a test log is a word). It runs after
+# the assignments, as main's did, and reads a marker inside a token as part of it: an assignment inside one (Bearer
+# x9=password=...) took the token's tail, and what was left was too short to count as a token on its own.
+_BEARER_RE = re.compile(r"\bBearer\s+((?:[A-Za-z0-9._~+/=-]|" + re.escape(REDACTED) + r")++)")
+
+
+def _redact_bearer(match: re.Match[str]) -> str:
+    """A bearer token of 16 characters or more, a marker inside it counted as its own characters."""
+    return REDACTED if len(match.group(1)) >= 16 else match.group(0)
 
 
 def _redact_private_keys(text: str) -> str:
@@ -200,6 +207,6 @@ def scrub_output(text: str, known_values: Iterable[str] = ()) -> str:
     lines = []
     for line in _redact_private_keys(text).splitlines():
         scrubbed = _redact_assignments(line)
-        scrubbed = redact_token_shapes(_BEARER_RE.sub(REDACTED, scrubbed))
+        scrubbed = redact_token_shapes(_BEARER_RE.sub(_redact_bearer, scrubbed))
         lines.append(scrubbed)
     return "\n".join(lines)
