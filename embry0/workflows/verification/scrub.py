@@ -74,8 +74,11 @@ _SEQUENCE = rf"""[\[(](?:{_QUOTED}|\\[^"']|[^\[\](){{}}"'\\])*+[\])]"""
 # that starts with a bracket, and taking "[Ab3]" left the rest after the marker. After a quoted name (JSON, a repr) a
 # separator or a closing bracket follows it; after a bare name (an env line), where a word runs to the next space,
 # only closing brackets and separators then a space or the line's end do, so "(];#x9..." and "[ab]}cd" stay one word.
+# After a bare name those closing brackets and separators go with a list, a tuple or a prefixed literal, as main's word
+# took them: they may be the secret's own ([ab]]]]]).
 _WORD_ENDS = r"""(?![^\s,;)\]}])"""
 _BARE_WORD_ENDS = r"""(?=[),;\]}>]*(?:\s|$))"""
+_BARE_CLOSERS = r"""[),;\]}>]*(?=\s|$)"""
 # Where an assignment starts: a secret name where a word starts, then its separator. The rest of a word after a quoted
 # value stops there, or at the one "," ";" or "&" before it, so the name stays for the rule to read with its value,
 # which may stand after a space (PASSWORD="ab";TOKEN= x9...): taken with the word, that value was left behind. Only a
@@ -100,7 +103,7 @@ _NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
 _SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,}}\])])*+)"""
 _ASSIGNMENT_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
-    rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}|{_QUOTED}){_BARE_WORD_ENDS}"""
+    rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}){_BARE_CLOSERS}|{_QUOTED}{_BARE_WORD_ENDS}"""
     rf"""|(?:{_QUOTED}|{_MAINS_QUOTED})(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
     rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""
     rf"""((?:{_PREFIXED}|{_SEQUENCE}|{_QUOTED}|{_ESCAPED}){_WORD_ENDS}"""

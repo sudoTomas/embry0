@@ -503,7 +503,10 @@ def test_a_scalar_after_an_escaped_name_keeps_the_escaped_quotes() -> None:
         ("password=['a', '" + _VALUE + "']", f"password=['{REDACTED}']"),  # a bare name's list: its strings' quote
         ("password=[1, 2]", f"password=[{REDACTED}]"),  # a list with no string: no quote
         ("password=[\\\\ ]", "password=[\\\\ ]"),  # a list of a backslash pair alone holds nothing
-        ("<Config password=['a', '" + _VALUE + "']>", f"<Config password=['{REDACTED}']>"),  # a repr's closing ">"
+        ("<Config password=['a', '" + _VALUE + "']>", f"<Config password={REDACTED}"),  # closers go with the list
+        ("PASSWORD=[ab]]]]]]", f"PASSWORD=[{REDACTED}]"),  # however many
+        ("PASSWORD=[abc],,,,,,", f"PASSWORD={REDACTED}"),
+        ("PASSWORD=(abc)>>>>>> next", f"PASSWORD={REDACTED} next"),
         ("PASSWORD=[abcdef" + _VALUE, f"PASSWORD={REDACTED}"),  # a word that only starts with a bracket: no list
         ("{'password': ab'" + _VALUE + "'}", f"{{'password': '{REDACTED}'}}"),  # a word that runs into a quote
     ],
@@ -560,7 +563,7 @@ def test_a_quoted_name_glued_after_a_quoted_value_keeps_its_own_value_redacted(l
     [
         ('"password": auth=(x9}' + _VALUE, f'"password": auth={REDACTED}'),
         ('{"token": api_key=[a}' + _VALUE + "}", f'{{"token": api_key={REDACTED}'),
-        ('{"password": 0_password=[x,' + _VALUE + "]}", f'{{"password": 0_password=[{REDACTED}]}}'),
+        ('{"password": 0_password=[x,' + _VALUE + "]}", f'{{"password": 0_password={REDACTED}'),
         ('"password": x(api_key=[a}' + _VALUE, f'"password": "{REDACTED}"api_key={REDACTED}'),  # inside it
         ('{"token": true, "n": 1}', f'{{"token": "{REDACTED}", "n": 1}}'),  # a scalar holding none
     ],
