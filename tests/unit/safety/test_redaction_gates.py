@@ -7,9 +7,10 @@ memory per character of one value. These tests look for each over generated inpu
 thought of, and each gate's own test runs the gate's loop on a redactor that must fail it.
 
 - The leak gate writes a seeded corpus of random passwords into the forms secrets turn up in (env lines, YAML, JSON,
-  reprs, lists, arrows, JSON escaped in a string, secrets known by value) and token-shaped secrets into
-  plain text, runs each redactor and a frozen copy of main's (tests/fixtures/main_redactors) over them, and fails on
-  any line of which more characters stay readable here than there. Where main is no floor, nothing may stay readable:
+  reprs, lists, arrows, JSON escaped in a string, shell, dotenv and YAML single quotes, secrets known by value) and
+  token-shaped secrets into plain text, runs each redactor and a frozen copy of main's (tests/fixtures/main_redactors)
+  over them, and fails on any line of which more characters stay readable here than there. A second corpus of
+  passwords holding a space goes into the same name forms, judged against main alone. Where main is no floor, nothing may stay readable:
   the scrubber's output on every form but a URL's password and a bare arrow's value (main's scrubber left every
   password in JSON whole), a secret known by value, and a token of a known shape. The token rules alone have no rules
   for names, so only the token forms judge them.
@@ -67,6 +68,9 @@ NAMING = ("redact_secrets", "redact_log_text", "scrub_output")
 
 #: A password's characters: letters, digits and every ASCII punctuation mark, which a secret may hold anywhere.
 PASSWORD_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
+#: The same with a space, for a second corpus judged against main alone: on an unquoted value every redactor stops at a
+#: space, main's too, so no bar of nothing can hold there. A quoted value holding one must still go as far as main's.
+SPACED_CHARACTERS = PASSWORD_CHARACTERS + " "
 #: The passwords in the corpus, and the shortest run of a secret's characters that counts as readable.
 PASSWORDS, RUN = 3_000, 5
 ESC = "\x1b"
@@ -80,6 +84,21 @@ def _in_repr(text: str) -> str:
     return repr(text)[1:-1]
 
 
+def _in_shell_quotes(text: str) -> str:
+    """``text`` as shell single quotes hold it: a quote inside ends them, so it is written as '\\''."""
+    return text.replace("'", "'\\''")
+
+
+def _in_yaml_quotes(text: str) -> str:
+    """``text`` as YAML single quotes hold it: a quote inside is written twice."""
+    return text.replace("'", "''")
+
+
+def _no_quotes(text: str) -> str:
+    """``text`` without single quotes, which dotenv single quotes cannot hold."""
+    return text.replace("'", "")
+
+
 #: Where a password stands under a secret name: the line, and the password as the line writes it.
 NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     "env": lambda pw: (f"DB_PASSWORD={pw}", pw),
@@ -90,6 +109,10 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     "after a quoted value": lambda pw: (f'export PASSWORD="bob";TOKEN= {pw}', pw),
     "call after a quoted value": lambda pw: (f'connect(password="bob",token= {json.dumps(pw)})', _in_json(pw)),
     "export quoted": lambda pw: (f"export DB_PASSWORD={json.dumps(pw)}", _in_json(pw)),
+    "export single": lambda pw: (f"export DB_PASSWORD='{_in_shell_quotes(pw)}'", _in_shell_quotes(pw)),
+    "dotenv single": lambda pw: (f"DB_PASSWORD='{_no_quotes(pw)}'", _no_quotes(pw)),
+    "yaml single": lambda pw: (f"password: '{_in_yaml_quotes(pw)}'", _in_yaml_quotes(pw)),
+    "flag single": lambda pw: (f"run --password='{_in_shell_quotes(pw)}' --verbose", _in_shell_quotes(pw)),
     "json": lambda pw: (json.dumps({"user": "bob", "password": pw}), _in_json(pw)),
     "json compact": lambda pw: (json.dumps({"n": 5, "password": pw}, separators=(",", ":")), _in_json(pw)),
     "json msg holds assignment": lambda pw: (json.dumps({"msg": f"login user=bob password={pw}"}), _in_json(pw)),
@@ -118,10 +141,11 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     ),
 }
 #: The name forms the scrubber leaves nothing of: all but a URL's password (#845), the value after a bare "=>", which
-#: ends at a separator, as in Ruby and PHP, and a quoted shell value in JSON escaped in a string, which the password's
-#: own escaped quotes can end early. Main's scrubber left every password in JSON, a repr or a list whole, so main is no
+#: ends at a separator, as in Ruby and PHP, and two whose quotes the password's own can end early: a quoted shell value
+#: in JSON escaped in a string, and a shell single-quoted one, whose escaped quote ('\'') ends a run of quotes at the
+#: line's end as main's quotes did. Main's scrubber left every password in JSON, a repr or a list whole, so main is no
 #: floor for it there.
-SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow", "docker log of a quoted export"}
+SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow", "docker log of a quoted export", "export single", "flag single"}
 #: Where a password stands that the redactor knows by value: the line, and the value it is given. Nothing of it may
 #: stay readable.
 KNOWN: dict[str, Callable[[str], tuple[str, str]]] = {
@@ -195,7 +219,17 @@ def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None) -> list[
             for form, make_line in TOKENS.items():
                 judge(name, form, make_line(token), token, (), 0)
         if stop_after is not None and len(worse) >= stop_after:
-            break
+            return worse
+    # The passwords with a space, under a name, each against main's redactor.
+    for _ in range(PASSWORDS):
+        password = "".join(rng.choice(SPACED_CHARACTERS) for _ in range(rng.randint(12, 32)))
+        for name in here:
+            if name in NAMING:
+                for form, make in NAMED.items():
+                    line, written = make(password)
+                    judge(name, f"{form}, spaced", line, written, (), None)
+        if stop_after is not None and len(worse) >= stop_after:
+            return worse
     return worse
 
 
@@ -416,6 +450,44 @@ def test_the_time_gate_tells_a_quadratic_rule_that_is_cheap_at_its_long_length()
     assert _superlinear({"quadratic": redactor}, _units(), stop_after=1), (
         f"the time gate passes a rule that takes {QUADRATIC_AT_LONG * 1e3:.0f} ms at {LONG} characters and four times "
         "as long for each doubling"
+    )
+
+
+#: What a quadratic rule costs at LONG in the slow path's own test: more than SLOW, so the gate confirms it at twice LONG.
+QUADRATIC_SLOW_AT_LONG = 0.1
+
+
+def test_the_time_gate_tells_a_quadratic_rule_too_slow_to_confirm_at_check() -> None:
+    """A redactor whose cost grows with the square of its input and is QUADRATIC_SLOW_AT_LONG at LONG is confirmed at
+    twice LONG, where it costs four times as much: the gate's own loop must find it there."""
+    quadratic = re.compile(r"[^\0]*\0")  # searched in text with no NUL, each start reads to the end
+    per_square = min(_seconds(quadratic.search, "x" * 2_000) for _ in range(3)) / 2_000**2
+    scale = (QUADRATIC_SLOW_AT_LONG / per_square) ** 0.5 / LONG
+
+    def redactor(text: str, known: Sequence[str]) -> str:
+        quadratic.search("x" * int(len(text) * scale))
+        return text
+
+    assert _superlinear({"quadratic": redactor}, _units(), stop_after=1), (
+        f"the time gate passes a rule that takes {QUADRATIC_SLOW_AT_LONG * 1e3:.0f} ms at {LONG} characters and four "
+        "times as long for each doubling"
+    )
+
+
+def test_the_time_gate_s_closer_units_tell_a_string_end_read_to_its_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round seven's first stop at the end of a JSON string read a run of closers to its end from each place in it:
+    quadratic where the run ends with a byte that ends no string, as the frame after a quoted value has it. The units
+    made of closers must find it on their own, every other unit a plain letter."""
+    bounded = r"""(?:\\{0,4}["']|[)\]}>,;]|\\[nrt]){1,16}"""
+    unbounded = r"""(?:\\*["']|[)\]}>,;]|\\[nrt])+"""
+    assert bounded in scrub._ASSIGNMENT_RE.pattern
+    monkeypatch.setattr(scrub, "_ASSIGNMENT_RE", re.compile(scrub._ASSIGNMENT_RE.pattern.replace(bounded, unbounded)))
+    closers = {index: unit for index, unit in enumerate(_units()) if index % 5 == 2}
+    held = set("".join(CLOSERS))
+    assert all(set(unit) <= held for unit in closers.values()), "a unit the gate makes of closers holds others"
+    units = [closers.get(index, "x") for index in range(UNITS)]
+    assert _superlinear({"scrub_output": HERE["scrub_output"]}, units, stop_after=1), (
+        "the time gate's closer units pass a stop that reads a run of closers to its end"
     )
 
 
