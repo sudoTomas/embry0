@@ -394,8 +394,10 @@ _GRADE_NOTED = re.compile(
     r"\s*(\*\*|__)?\s*(" + "|".join(_GRADES) + r")\s*(\*\*|__)?\s*(?:-(?![a-z])|[:,\u2013\u2014])", re.IGNORECASE
 )
 #: The grade word at the start of a grade cell, whatever follows it (``__Break__``, ``Break.``, ``Break(likely)``,
-#: ``Break because any user can delete``), never a word it begins (``Breaking``, ``Breakdown``, ``Break-glass``).
-_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![a-z]|-[a-z])", re.IGNORECASE)
+#: ``Break because any user can delete``), never a word or identifier it begins: a letter or digit of any script, a
+#: lone underscore or a hyphen joined to a word after it gives none (``Breaking``, ``Breakdown``, ``Break2``,
+#: ``break_on_error``, ``Break-glass``), while a closing ``__`` is bold.
+_GRADE_WORD = re.compile(r"\s*(?:\*\*|__)?\s*(" + "|".join(_GRADES) + r")(?![^\W_]|_(?!_)|-\w)", re.IGNORECASE)
 
 
 def _is_grade(cell: str) -> bool:
@@ -403,10 +405,29 @@ def _is_grade(cell: str) -> bool:
     return bool(_GRADE_CELL.fullmatch(cell) or _GRADE_NOTED.match(cell))
 
 
+#: An inline code span: its backtick run, its text, and a closing run of the same length.
+_CODE_SPAN = re.compile(r"(`+)([^`]+)\1")
+
+
+def _set_aside_code(cell: str) -> str:
+    """``cell`` with each code span that starts with a grade word but holds more (`` `break;` ``,
+    `` `break_on_error()` ``) replaced by a mark no grade starts with: such a span is code a pipe pushed into the
+    grade column, never a grade. A span that holds only a grade (`` `break` ``, `` `**Break**` ``) stays."""
+
+    def code(span: re.Match[str]) -> str:
+        text = span.group(2)
+        return (
+            "\x00" if _GRADE_WORD.match(text.replace("**", "")) and not _GRADE_CELL.fullmatch(text) else span.group(0)
+        )
+
+    return _CODE_SPAN.sub(code, cell)
+
+
 def grade_of(cell: str) -> str:
     """The grade word a grade cell gives, lower-cased; '' for a cell that gives none. Its bold and backticks are set
-    aside first, as :func:`_clean` sets them aside (`` `break` ``, ``**`Break`**``)."""
-    found = _GRADE_WORD.match(re.sub(r"\*\*|`", "", cell or ""))
+    aside first, as :func:`_clean` sets them aside (`` `break` ``, ``**`Break`**``), once a code span that holds more
+    than a grade is set aside as code (:func:`_set_aside_code`)."""
+    found = _GRADE_WORD.match(re.sub(r"\*\*|`", "", _set_aside_code(cell or "")))
     return found.group(1).lower() if found else ""
 
 
@@ -427,6 +448,10 @@ def _columns(header: Sequence[str], segments: Sequence[str]) -> dict[str, str]:
     at = header.index("grade")
     before, after = header[:at], header[at + 1 :]
     graded = [i for i, cell in enumerate(cells) if _GRADE_CELL.fullmatch(cell)]
+    if len(cells) == len(header) and grade_of(cells[at]):
+        # As many cells as columns, and the grade column gives a grade: read as GitHub shows it, so a cell elsewhere
+        # that is only a grade word (evidence `break`, a seal `Break (small)`) never outranks it.
+        graded = []
     if len(graded) == 1:
         g = graded[0]
         left = list(segments[:g])

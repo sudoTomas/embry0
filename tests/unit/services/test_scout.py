@@ -313,6 +313,10 @@ def test_a_grade_with_a_note_or_dressed_up_keeps_its_grade() -> None:
         ("Breakdown: see logs", "medium"),
         ("Break-glass only", "medium"),
         ("hairline-crack", "medium"),
+        ("Break_glass", "medium"),
+        ("Break2", "medium"),
+        ("break_on_error", "medium"),
+        ("hairline_crack", "medium"),
     ],
 )
 def test_a_grade_cell_that_starts_with_a_grade_keeps_it_whatever_note_follows(cell: str, severity: str) -> None:
@@ -405,6 +409,69 @@ def test_a_code_span_is_never_joined_across_a_grade_with_a_note(separator: str) 
     ), f"the grade cell keeps the evidence and the seal apart and its code span whole: {row}"
     (lead,) = crack_leads("acme/app", "", "job-1", ledger)
     assert lead.severity == "low", f"the grade with a note after {separator!r} grades it: {lead.severity}"
+
+
+@pytest.mark.parametrize(
+    ("row", "severity"),
+    [
+        (
+            "| K-01 | Switch falls through | app.js:40 case 'a' | `break;` missing | Fracture - wrong branch | Add it (small) |",
+            "medium",
+        ),
+        (
+            "| K-01 | Retry loop never stops | worker.py:88 retries | break_on_error is never read | Fracture - retries "
+            "forever | Read the flag (small) |",
+            "medium",
+        ),
+        ("| K-01 | Loop spins | a.py:3 | break2 never set | Hairline - cosmetic log | Set it (small) |", "medium"),
+    ],
+    ids=["code-span", "identifier", "word-and-digit"],
+)
+def test_code_or_an_identifier_a_pipe_pushes_into_the_grade_column_is_no_grade(row: str, severity: str) -> None:
+    """Review of #802: a bare pipe in the evidence pushes its next words into the grade column. A code span or an
+    identifier that only begins with a grade word (`` `break;` ``, ``break_on_error``, ``break2``) read as that
+    grade, higher than main reads the row."""
+    (lead,) = crack_leads(
+        "acme/app", "", "job-1", f"| ID | Crack | Evidence | Grade | Seal |\n|---|---|---|---|---|\n{row}\n"
+    )
+    assert lead.severity == severity, f"code pushed into the grade column is no grade: {lead.severity}, {lead.data}"
+
+
+def test_a_cell_that_is_only_a_grade_word_never_outranks_the_grade_column() -> None:
+    """Review of #802: in a row with a cell for every column, a cell elsewhere that is only a grade word (evidence
+    ``break``, a seal ``Break (small)``) was taken for the grade over the grade column's own, noted grade."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | Loop never exits | break | Hairline - log only | Add exit (small) |
+| K-02 | The switch falls through | break (missing) | Fracture - wrong branch | Add it (small) |
+| K-03 | Typo in log | log.py:3 | Hairline - cosmetic | Break (small) |
+"""
+    read = {
+        lead.title: (lead.severity, lead.data["evidence"], lead.data["seal"])
+        for lead in crack_leads("acme/app", "", "job-1", ledger)
+    }
+    assert read == {
+        "Loop never exits": ("low", "break", "Add exit (small)"),
+        "The switch falls through": ("medium", "break (missing)", "Add it (small)"),
+        "Typo in log": ("low", "log.py:3", "Break (small)"),
+    }, f"the grade column's grade, each cell its own words: {read}"
+
+
+def test_an_ungraded_row_keeps_the_code_spans_a_pipe_split() -> None:
+    """Review of #802: the plain split stands in only when it gives a grade; an ungraded row keeps the code-span
+    repair, so its title is whole and its seal keeps its size."""
+    ledger = """| ID | Crack | Evidence | Grade | Seal |
+|---|---|---|---|---|
+| K-01 | The `a | b` default grants admin | api/auth.ts:41 | High | Fix it (small) |
+| K-02 | Admin route skips auth | api/admin.py:12 | High | Run `make a | tee log` (large) |
+| K-03 | The `role || 'admin'` default grants admin | api/auth.ts:41 | P1 | Fix it (large) |
+"""
+    read = sorted((lead.title, lead.effort) for lead in crack_leads("acme/app", "", "job-1", ledger))
+    assert read == [
+        ("Admin route skips auth", "large"),
+        ("The a | b default grants admin", "small"),
+        ("The role || 'admin' default grants admin", "large"),
+    ], f"each title whole and each seal's size kept: {read}"
 
 
 def test_stray_backticks_never_cost_a_grade_the_plain_split_reads() -> None:
