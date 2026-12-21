@@ -111,7 +111,12 @@ async def is_verify_repository(settings_store: Any, repo: str) -> bool:
     there is no settings store to read."""
     if settings_store is None or not repo:
         return False
+    return is_named(verify_repositories(await settings_store.snapshot()), repo)
+
+
+def is_named(names: frozenset[str], repo: str) -> bool:
+    """Whether ``repo``, under any of its slugs (``REPO_RENAMES``, any letter case), is one of ``names``, the lowercase
+    verify repositories :func:`verify_repositories` reads."""
     from embry0.storage.repo_renames import repo_slug_variants
 
-    names = verify_repositories(await settings_store.snapshot())
-    return any(variant.lower() in names for variant in repo_slug_variants(repo))
+    return bool(repo) and any(variant.lower() in names for variant in repo_slug_variants(repo))

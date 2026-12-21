@@ -42,11 +42,13 @@ class FakeCases:
 @dataclass
 class FakeEngine:
     """What the receiver asks of the verification-run engine: wake a waiter, read a run's row, and whether a GitHub id
-    is one kept for a verify repository."""
+    is one kept for a verify repository's name. Its repository is the real class's spec, so a renamed method fails
+    here as it would in production (the #369 class)."""
 
     rows: dict[str, dict[str, Any]] = field(default_factory=dict)
     woken: list[str] = field(default_factory=list)
-    kept: set[int] = field(default_factory=set)
+    #: The GitHub id kept for each verify repository's name.
+    kept: dict[str, int] = field(default_factory=dict)
 
     def wake(self, run_id: str) -> bool:
         self.woken.append(run_id)
@@ -54,13 +56,20 @@ class FakeEngine:
 
     @property
     def repo(self) -> Any:
+        from unittest.mock import create_autospec
+
+        from embry0.storage.repositories.verification_runs import VerificationRunsRepository
+
         async def get(run_id: str) -> dict[str, Any] | None:
             return self.rows.get(run_id)
 
-        async def is_verify_repository_id(github_id: Any) -> bool:
-            return github_id in self.kept
+        async def is_verify_repository_id(github_id: Any, names: Any) -> bool:
+            return isinstance(github_id, int) and any(self.kept.get(name) == github_id for name in names)
 
-        return SimpleNamespace(get=get, is_verify_repository_id=is_verify_repository_id)
+        repo = create_autospec(VerificationRunsRepository, instance=True)
+        repo.get.side_effect = get
+        repo.is_verify_repository_id.side_effect = is_verify_repository_id
+        return repo
 
 
 class FakeSettings:
@@ -292,6 +301,25 @@ async def test_a_dispatched_run_of_the_verify_repository_under_any_rename_spelli
     assert cases.opened == [], f"a {delivered_from} run dispatched to {dispatched_to} opened a case: {resp.json()}"
 
 
+@pytest.mark.usefixtures("renamed")
+@pytest.mark.parametrize(
+    ("named", "delivered_from"),
+    [("acme/verify", "acme/old-verify"), ("acme/old-verify", "Acme/Verify")],
+    ids=["named-new-delivered-old", "named-old-delivered-new"],
+)
+async def test_the_verify_repository_is_known_by_name_under_any_rename_spelling(
+    named: str, delivered_from: str
+) -> None:
+    """With no id kept, the name alone: a delivery under another REPO_RENAMES spelling of the name a layer gives is
+    the verify repository's. Its failing CI opens no case, and under auto_register it is never registered."""
+    app, cases, _engine = _app(verify=named, engine=FakeEngine())
+    app.state.repos_repo, app.state.organizations_repo = FakeReposRepo(), FakeOrgsRepo()
+    app.state.org_repos_repo, app.state.db = FakeFactsRepo(), None
+    resp = await _post(app, github_workflow_run(repo=delivered_from))
+    assert cases.opened == [], f"a failing run of {delivered_from}, {named} renamed, opened a case: {resp.json()}"
+    assert app.state.repos_repo.rows == {}, f"{delivered_from} was registered: {app.state.repos_repo.rows}"
+
+
 def _from(payload: dict[str, Any], github_id: int) -> dict[str, Any]:
     payload["repository"]["id"] = github_id
     return payload
@@ -301,7 +329,9 @@ async def test_a_failing_run_of_a_renamed_verify_repository_opens_no_ci_case() -
     """S-d: the verify repository renamed (acme/verify, its GitHub id 2 kept, now acme/verify-old) while the settings
     still give the old name: its failing verdicts are still a verify repository's, by the id, and open no case."""
     run_id = new_run_id()
-    app, cases, _engine = _app(verify="acme/verify", engine=FakeEngine(rows={run_id: _row(run_id)}, kept={2}))
+    app, cases, _engine = _app(
+        verify="acme/verify", engine=FakeEngine(rows={run_id: _row(run_id)}, kept={"acme/verify": 2})
+    )
     resp = await _post(app, _from(_verify_run(run_id, repo="acme/verify-old"), 2))
     assert cases.opened == [], f"a verdict of the renamed verify repository opened a case: {resp.json()}"
     other = await _post(app, _from(github_workflow_run(repo="acme/backend"), 1))
@@ -311,10 +341,22 @@ async def test_a_failing_run_of_a_renamed_verify_repository_opens_no_ci_case() -
 async def test_a_renamed_verify_repository_is_never_registered_from_a_delivery() -> None:
     """S-d: under an organization that registers repositories from deliveries, a delivery from the renamed verify
     repository registers nothing: it is a verify repository by its kept id, whatever its name now."""
-    app, _cases, _engine = _app(verify="acme/verify", engine=FakeEngine(kept={2}))
+    app, _cases, _engine = _app(verify="acme/verify", engine=FakeEngine(kept={"acme/verify": 2}))
     app.state.repos_repo, app.state.organizations_repo = FakeReposRepo(), FakeOrgsRepo()
     app.state.org_repos_repo, app.state.db = FakeFactsRepo(), None
     await _post(app, _from(github_workflow_run(repo="acme/verify-old", name="verify", conclusion="success"), 2))
     assert app.state.repos_repo.rows == {}, f"the renamed verify repository was registered: {app.state.repos_repo.rows}"
     await _post(app, _from(github_workflow_run(repo="acme/backend", conclusion="success"), 1))
     assert list(app.state.repos_repo.rows) == ["acme/backend"], app.state.repos_repo.rows
+
+
+async def test_an_id_kept_for_a_name_no_setting_gives_now_is_an_ordinary_repository_s() -> None:
+    """S-e: an id kept for a name a setting once gave (a mistyped workflow_repository, corrected; a verify repository
+    replaced) is not a verify repository's: its own CI failing opens its case, and auto_register registers it."""
+    engine = FakeEngine(kept={"acme/verify": 2, "acme/infra": 5})
+    app, cases, _engine = _app(verify="acme/verify", engine=engine)
+    app.state.repos_repo, app.state.organizations_repo = FakeReposRepo(), FakeOrgsRepo()
+    app.state.org_repos_repo, app.state.db = FakeFactsRepo(), None
+    resp = await _post(app, _from(github_workflow_run(repo="acme/infra"), 5))
+    assert [c["repo"] for c in cases.opened] == ["acme/infra"], f"its failing CI opened no case: {resp.json()}"
+    assert "acme/infra" in app.state.repos_repo.rows, "it was not registered under auto_register"

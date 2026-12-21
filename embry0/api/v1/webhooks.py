@@ -633,16 +633,24 @@ async def _is_verification_run(request: Request, payload: dict[str, Any], run_id
 
 
 async def _is_verify_repository_delivery(state: Any, payload: dict[str, Any], repo: str) -> bool:
-    """Whether a delivery comes from a verify repository (spec 2026-12-10, section 17): one a settings layer names as
-    ``workflow_repository``, under any of its slugs, or one whose GitHub id is kept for a verify repository's name,
-    whatever it is called now (a renamed verify repository's deliveries keep its id)."""
-    from embry0.workflows.verification_runs.config import is_verify_repository
+    """Whether a delivery comes from a verify repository (spec 2026-12-10, section 17): one a settings layer names now
+    as ``workflow_repository``, under any of its slugs, or the repository whose GitHub id is kept for such a name,
+    whatever it is called now (a renamed verify repository's deliveries keep its id). An id kept for a name no layer
+    gives any more is an ordinary repository's."""
+    from embry0.workflows.verification_runs.config import is_named, verify_repositories
 
-    if await is_verify_repository(getattr(state, "settings", None), repo):
+    store = getattr(state, "settings", None)
+    if store is None:
+        return False
+    names = verify_repositories(await store.snapshot())
+    if not names:
+        return False
+    if is_named(names, repo):
         return True
-    runs = getattr(getattr(state, "verification_runs", None), "repo", None)
-    known = getattr(runs, "is_verify_repository_id", None)
-    return known is not None and bool(await known((payload.get("repository") or {}).get("id")))
+    engine = getattr(state, "verification_runs", None)
+    if engine is None:
+        return False
+    return bool(await engine.repo.is_verify_repository_id((payload.get("repository") or {}).get("id"), names))
 
 
 _GITHUB_EVENT_HANDLERS: dict[str, Callable[[Request, dict[str, Any], str], Awaitable[dict[str, Any]]]] = {

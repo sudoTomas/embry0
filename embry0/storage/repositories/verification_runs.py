@@ -30,6 +30,7 @@ from typing import Any
 import asyncpg
 
 from embry0.storage.database import DatabasePool
+from embry0.storage.repo_renames import repo_slug_variants
 from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, LIVE_STATUSES
 
 #: The statuses of the branch's live run, as the table's own SQL names them (migration 165, pinned by its test).
@@ -167,14 +168,20 @@ class VerificationRunsRepository:
             raise RuntimeError(f"no verify repository kept for {repo}")
         return int(row["github_id"])
 
-    async def is_verify_repository_id(self, github_id: Any) -> bool:
-        """Whether ``github_id`` is the GitHub id kept for some verify repository: its deliveries are a verify
-        repository's whatever its name now (spec 2026-12-10, section 17)."""
-        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
+    async def is_verify_repository_id(self, github_id: Any, names: Collection[str]) -> bool:
+        """Whether ``github_id`` is the GitHub id kept for one of ``names``, the verify repositories the settings name
+        now, under any of their ``REPO_RENAMES`` spellings and in any letter case (spec 2026-12-10, section 17): a
+        renamed verify repository's deliveries keep its id, and an id kept under an old name an operator declared is
+        the same repository's. Only for those names: an id kept for a name no setting gives any more (a mistyped one
+        corrected, a verify repository replaced) is an ordinary repository's again."""
+        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0 or not names:
             return False
+        spellings = {variant.lower() for name in names for variant in (name, *repo_slug_variants(name))}
         return bool(
             await self._db.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM verification_verify_repositories WHERE github_id = $1)", github_id
+                "SELECT EXISTS (SELECT 1 FROM verification_verify_repositories WHERE github_id = $1 AND repo = ANY($2))",
+                github_id,
+                sorted(spellings),
             )
         )
 

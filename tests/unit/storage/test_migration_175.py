@@ -61,9 +61,15 @@ async def test_the_table_takes_a_lowercase_slug_and_a_positive_id_only(
 
 @pytest.mark.requires_postgres
 async def test_a_kept_id_is_known_as_a_verify_repository_s_whatever_its_name(db_with_migrations: DatabasePool) -> None:
-    """The receiver asks by the GitHub id a delivery carries: a renamed verify repository is still one."""
+    """The receiver asks by the GitHub id a delivery carries, for the names the settings give now: a renamed verify
+    repository is still one; an id kept for a name no setting gives is not."""
     repo = VerificationRunsRepository(db_with_migrations)
     await repo.keep_verify_repository("acme/verify", 101)
-    assert await repo.is_verify_repository_id(101) is True
+    await repo.keep_verify_repository("acme/infra", 105)
+    names = frozenset({"acme/verify"})
+    assert await repo.is_verify_repository_id(101, names) is True
+    assert await repo.is_verify_repository_id(101, frozenset({"Acme/Verify"})) is True
+    assert await repo.is_verify_repository_id(105, names) is False, "an id kept for a name no setting gives now"
+    assert await repo.is_verify_repository_id(101, frozenset()) is False
     for other in (102, 0, -1, None, "101", True):
-        assert await repo.is_verify_repository_id(other) is False, other
+        assert await repo.is_verify_repository_id(other, names) is False, other
