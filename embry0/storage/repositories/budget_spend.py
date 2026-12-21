@@ -21,16 +21,27 @@ from embry0.storage.repositories.gate_refusal import gate_refusal_sql
 # Slop-O-Meter's judgments: ``background_spend``, #164) counts against the
 # same caps, call by call.
 _ROLLUP_SQL = """
+WITH month_jobs AS (
+    SELECT
+        j.job_id,
+        COALESCE(j.started_at, j.created_at) AS ts,
+        j.total_cost_usd
+    FROM jobs j
+    WHERE COALESCE(j.started_at, j.created_at) >= date_trunc('month', NOW())
+)
 SELECT
     COALESCE(SUM(c.cost) FILTER (WHERE c.ts >= date_trunc('day', NOW())), 0)   AS daily,
     COALESCE(SUM(c.cost) FILTER (WHERE c.ts >= date_trunc('month', NOW())), 0) AS monthly
 FROM (
     SELECT
-        COALESCE(j.started_at, j.created_at) AS ts,
+        j.ts,
         GREATEST(j.total_cost_usd, COALESCE(t.trace_cost, 0.0)) AS cost
-    FROM jobs j
+    FROM month_jobs j
     LEFT JOIN (
-        SELECT job_id, SUM(cost_usd) AS trace_cost FROM traces GROUP BY job_id
+        SELECT job_id, SUM(cost_usd) AS trace_cost
+        FROM traces
+        WHERE job_id IN (SELECT job_id FROM month_jobs)
+        GROUP BY job_id
     ) t ON t.job_id = j.job_id
     UNION ALL
     SELECT b.at AS ts, b.cost_usd AS cost
