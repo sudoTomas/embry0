@@ -413,16 +413,29 @@ the same (#832):
 
 - **What it reads.** For each fresh line of a tick (one after the end of
   the last window the stack's ticks read and recorded, so a window read
-  again is not counted again), its frame: the line under the stack's masks and the built-in
-  rules, with each correlation-id token left out. For each token, its place
-  in the frame and a hash of its value; never the value
-  (`signature_parts`, migration 179).
+  again is not counted again), its frame: the template the built-in rules
+  make of it under the stack's masks, cut where that template is cut, with
+  each correlation-id token left out. Lines that share a template share a
+  frame. For each token, its place in the frame and a hash of its name and
+  parts; never the value (`signature_parts`, migration 179). Each
+  signature row and quiet sighting keeps its line's frame too.
 - **What it decides.** A place that shows `learned_ids_min_values` (3)
-  distinct values is an id: its token is written `<name>-<id>` whatever its
-  characters. One seen in `learned_ids_min_ticks` (3) ticks with fewer is a
-  name: kept whole. A name that later shows enough values becomes an id; an
-  id stays one. A token with no decision is judged by its characters, as
-  before, so a line seen once is templated exactly as it was.
+  distinct values, brought by more than one tick, is an id: its token is
+  written `<name>-<id>` whatever its characters. One window cannot make
+  one, however many values its lines show (a noisy client, a source that
+  sets the token): a later tick must bring a value too. One seen in
+  `learned_ids_min_ticks` (3) ticks with fewer values is a name: kept
+  whole. A name that later shows enough values becomes an id; an id stays
+  one, also when `learned_ids_min_values` is raised. A token with no
+  decision is judged by its characters, as before, so a line seen once is
+  templated exactly as it was.
+- **Undoing it.** Delete the stack's rows from `signature_parts`
+  (`DELETE FROM signature_parts WHERE repo = '<stack>'`, one place by its
+  `frame_id` and `part`). Its running watcher finds its store holds fewer
+  decisions than it read and reads them all again on its next tick, and the
+  sweep reads the store on every pass, so no restart is needed. Turning the
+  stack `off` or `shadow` stops applying them at once, for both. A stack
+  forgets, once a day, the frames it has not logged for 30 days.
 - **`learned_ids`**, a key of the watcher section that a stack may set in its
   own row, like every key of that section: `off` learns nothing; `shadow`,
   the default, learns and logs each tick how many lines its decisions would
@@ -435,12 +448,20 @@ the same (#832):
   lands on a signature that exists, and an open case on the escaped template
   moves to it as on any mask added. Twins learned to be names split: the
   case's own raw line, read under the decisions, moves the case to its twin's
-  line (see *A case's line today* above), and the other twin's line is a
-  similar line, so the case is not read as healed while either fires. Each
-  split line is new to the signature memory, so one analysis is paid for it.
-- **Lines longer than a template** (320 characters) may get a frame their
-  stored template does not have; a decision does not reach those stored
-  templates, and the case's raw line is what follows them.
+  line (see *A case's line today* above). Each split line is new to the
+  signature memory, so one analysis is paid for it.
+- **A name keeps its token whole**, so another value of it is another
+  template: the other twin's line, or the same instance id after a deploy
+  restarted it. Confirm-healed reads a line of the case's frame, since its
+  deploy, as a similar line whatever its characters (the outline sees a
+  renamed token only when it holds a digit), so the case is not read as
+  healed while it fires: `inconclusive`, where `main`, which masks both
+  values, reads `not_healed`.
+- **Lines longer than a template** (320 characters) whose token a name
+  decision keeps whole are cut elsewhere than the shape rule cuts them, so
+  their stored template, read again, does not find its line's decision: a
+  case on one is never settled while the stack is `on`, and a working fix
+  reads `inconclusive` rather than `healed`. The safe way; a cost.
 
 ## What confirm-healed counts as observed
 

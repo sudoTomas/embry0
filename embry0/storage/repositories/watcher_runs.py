@@ -118,6 +118,8 @@ class QuietSighting:
     template: str
     last_seen_at: datetime
     last_window_count: int = 1
+    #: #832: its line's frame, as a signature row keeps it (``LogCluster.frame_id``).
+    frame_id: str | None = None
 
 
 class RecordedTime(list[Span]):
@@ -265,10 +267,10 @@ class WatcherRunsRepository:
         if quiet_sightings:
             try:
                 await self._insert_many(
-                    "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at) "
-                    "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id, signature_id) DO NOTHING",
+                    "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at, frame_id) "
+                    "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (run_id, signature_id) DO NOTHING",
                     [
-                        (run_id, repo, each.signature_id, storable(each.template), each.last_seen_at)
+                        (run_id, repo, each.signature_id, storable(each.template), each.last_seen_at, each.frame_id)
                         for each in quiet_sightings
                     ],
                 )

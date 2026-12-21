@@ -55,6 +55,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 
 from embry0.services.linear_regex import LinearPattern, compile_linear
 
@@ -527,14 +528,36 @@ def normalize_line(line: str, masks: SignatureMasks = ()) -> str:
     correlation-id tokens they cover; every other token is judged by its
     shape, as without them.
     """
+    before, correlation, after = _split_rules()
     out = _masked(line, masks)
+    for rule in before:
+        out = rule(out)
+    if correlation is None:
+        return _finish(out, after)
     learned = learned_of(masks)
-    for rule in _RULES:
-        out = _mask_learned_ids(out, learned) if learned is not None and rule is _mask_correlation_ids else rule(out)
-    out = out.strip()
-    if len(out) > TEMPLATE_MAX_CHARS:
-        out = out[:TEMPLATE_MAX_CHARS] + "…"
-    return out
+    if learned is None:
+        return _finish(correlation(out), after)
+    return LineReading.of(out).template(learned)
+
+
+def _split_rules() -> tuple[
+    Sequence[Callable[[str], str]], Callable[[str], str] | None, Sequence[Callable[[str], str]]
+]:
+    """:data:`_RULES` before the correlation-id rule, that rule, and the rules after it (read each time, as a test may
+    replace them)."""
+    rules = _RULES
+    for index, rule in enumerate(rules):
+        if rule is _mask_correlation_ids:
+            return rules[:index], rule, rules[index + 1 :]
+    return rules, None, ()
+
+
+def _finish(text: str, after: Sequence[Callable[[str], str]]) -> str:
+    """``text`` past the correlation-id rule: the rules after it, then trimmed and cut as a template is."""
+    for rule in after:
+        text = rule(text)
+    text = text.strip()
+    return text[:TEMPLATE_MAX_CHARS] + CUT_MARK if len(text) > TEMPLATE_MAX_CHARS else text
 
 
 # ---- ids learned from how parts vary (#832) ------------------------------------------------------------------------
@@ -546,7 +569,6 @@ _WRITTEN_ID = r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-<id>(?![\w-])"
 _FRAME_TOKEN = re.compile(f"{_CORRELATION_ID.pattern}|{_WRITTEN_ID}")
 #: What stands for a left-out token in a frame.
 FRAME_PLACE = "<?>"
-_WHITESPACE = re.compile(r"\s+")
 #: What a part of a frame may be decided to be: an id (its token is written ``<name>-<id>``) or a name (kept whole).
 VARIABLE, NAME = "variable", "name"
 
@@ -555,9 +577,15 @@ VARIABLE, NAME = "variable", "name"
 class LearnedIds:
     """What a stack has learned of its correlation-id tokens (#832): for each frame, by the place of a token in it,
     whether that token is an id (``variable``) or a name (``name``). A token with no decision is judged by its shape.
+    ``version`` changes whenever the decisions do, for a reader that keeps what it made with them.
     """
 
     decisions: Mapping[str, Mapping[int, str]]
+    version: int = 0
+
+    def names_in(self, frame: str) -> bool:
+        """Whether a place of ``frame`` is decided a name: its token is kept whole, whatever its value."""
+        return NAME in self.decisions.get(frame, {}).values()
 
 
 class _LearnedMasks(tuple):  # type: ignore[type-arg]
@@ -583,48 +611,96 @@ def learned_of(masks: SignatureMasks) -> LearnedIds | None:
 
 def _pre_correlation(line: str, masks: SignatureMasks) -> str:
     """``line`` under the stack's masks and every built-in rule before the correlation-id rule."""
+    before, _, _ = _split_rules()
     out = _masked(line, masks)
-    for rule in _RULES:
-        if rule is _mask_correlation_ids:
-            break
+    for rule in before:
         out = rule(out)
     return out
 
 
-def _frame(text: str) -> str:
-    """The frame of ``text`` as it reaches the correlation-id rule: each candidate token, raw or written, as
-    :data:`FRAME_PLACE`, spaces collapsed and cut as a template is. Two lines with one frame differ only in those
-    tokens; a raw line and a template made from it, not cut, have the same frame."""
-    out = _WHITESPACE.sub(" ", _FRAME_TOKEN.sub(FRAME_PLACE, text)).strip()
-    return out[:TEMPLATE_MAX_CHARS] + CUT_MARK if len(out) > TEMPLATE_MAX_CHARS else out
+@dataclass(frozen=True)
+class LineReading:
+    """One line as it reaches the correlation-id rule (#832): what every learned reading of it starts from, computed
+    once. ``shape`` is the template the shape rule makes of it, :attr:`frame` its frame's id (:meth:`of`)."""
+
+    text: str
+    shape: str
+    #: The shape rule's template before it is cut, what the frame is read from.
+    uncut: str
+
+    @classmethod
+    def of(cls, text: str) -> LineReading:
+        """``text``, a line as it reaches the correlation-id rule. Its frame is the template the shape rule makes of
+        it, with each correlation-id token in it, raw or written, as :data:`FRAME_PLACE`: cut where that template is
+        cut, so lines that share a template under the shape rule share a frame, and two lines with one frame differ
+        only in those tokens. A template not cut has its line's frame."""
+        _, correlation, after = _split_rules()
+        uncut = _finish_uncut(correlation(text) if correlation is not None else text, after)
+        return cls(text, uncut[:TEMPLATE_MAX_CHARS] + CUT_MARK if len(uncut) > TEMPLATE_MAX_CHARS else uncut, uncut)
+
+    @cached_property
+    def frame(self) -> str:
+        """The id of the line's frame (:meth:`of`), read when first asked for: clustering needs it once a signature."""
+        framed = (
+            _FRAME_TOKEN.sub(FRAME_PLACE, self.uncut[:TEMPLATE_MAX_CHARS]) + CUT_MARK
+            if len(self.uncut) > TEMPLATE_MAX_CHARS
+            else _FRAME_TOKEN.sub(FRAME_PLACE, self.uncut)
+        )
+        return signature_id(framed)
+
+    def observations(self) -> list[tuple[str, int, str]]:
+        """What the line shows of its correlation-id tokens: for each raw one, its frame id, its place among the
+        frame's tokens and a 12-hex hash of its name and two parts. Never the value itself."""
+        return [
+            (self.frame, place, _value_id(found.group(1), found.group(2), found.group(3)))
+            for place, found in enumerate(_FRAME_TOKEN.finditer(self.text))
+            if found.group(2) is not None
+        ]
+
+    def template(self, learned: LearnedIds | None) -> str:
+        """The line's template, its tokens judged by ``learned`` where it decided them and by their shape elsewhere."""
+        decided = learned.decisions.get(self.frame) if learned is not None else None
+        if not decided:
+            return self.shape
+        _, _, after = _split_rules()
+        return _finish(_written(self.text, decided), after)
+
+
+def _finish_uncut(text: str, after: Sequence[Callable[[str], str]]) -> str:
+    for rule in after:
+        text = rule(text)
+    return text.strip()
+
+
+def read_line(line: str, masks: SignatureMasks = ()) -> LineReading:
+    """``line`` read once as it reaches the correlation-id rule under ``masks`` (:class:`LineReading`)."""
+    return LineReading.of(_pre_correlation(line, masks))
 
 
 def frame_id(line: str, masks: SignatureMasks = ()) -> str:
-    """The id of ``line``'s frame under ``masks`` (:func:`_frame`)."""
-    return signature_id(_frame(_pre_correlation(line, masks)))
+    """The id of ``line``'s frame under ``masks`` (:meth:`LineReading.of`)."""
+    return LineReading.of(_pre_correlation(line, masks)).frame
 
 
-def _value_id(first: str, second: str) -> str:
-    return hashlib.sha256(f"{first}-{second}".encode("utf-8", "replace")).hexdigest()[:12]
+def _value_id(name: str, first: str, second: str) -> str:
+    return hashlib.sha256(f"{name}-{first}-{second}".encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def observe(line: str, masks: SignatureMasks = ()) -> list[tuple[str, int, str]]:
-    """What ``line`` shows of its correlation-id tokens (#832): for each raw one, its frame id, its place among the
-    frame's tokens and a 12-hex hash of its two parts. Never the value itself."""
-    text = _pre_correlation(line, masks)
-    frame = signature_id(_frame(text))
-    return [
-        (frame, place, _value_id(found.group(2), found.group(3)))
-        for place, found in enumerate(_FRAME_TOKEN.finditer(text))
-        if found.group(2) is not None
-    ]
+    """What ``line`` shows of its correlation-id tokens (#832, :meth:`LineReading.observations`)."""
+    return LineReading.of(_pre_correlation(line, masks)).observations()
 
 
 def _mask_learned_ids(text: str, learned: LearnedIds) -> str:
     """:func:`_mask_correlation_ids`, but each token a decision covers is written as decided: an id as
     ``<name>-<id>``, as the shape rule writes it, so a decision never reshapes a masked token; a name whole. A token
     already written stays as it is."""
-    decided = learned.decisions.get(signature_id(_frame(text)), {})
+    decided = learned.decisions.get(LineReading.of(text).frame)
+    return _written(text, decided) if decided else _mask_correlation_ids(text)
+
+
+def _written(text: str, decided: Mapping[int, str]) -> str:
+    """``text`` with each correlation-id token written as ``decided`` says by its place, or by its shape."""
     place = -1
 
     def write(found: re.Match[str]) -> str:
@@ -885,6 +961,9 @@ class LogCluster:
     services: list[str] = field(default_factory=list)
     first_seen: datetime | None = None
     last_seen: datetime | None = None
+    #: #832: its first line's frame (:func:`frame_id`), kept with its row so that confirm-healed can read the lines of
+    #: a case's frame; None for a cluster not made from lines.
+    frame_id: str | None = None
 
     @property
     def span_seconds(self) -> float:
@@ -921,17 +1000,20 @@ def cluster_entries(
     stack's own (:func:`normalize_line`).
     """
     buckets: dict[str, LogCluster] = {}
+    learned = learned_of(masks)
     for raw in entries:
         entry = LogEntry(line=raw) if isinstance(raw, str) else raw
         if not entry.line or not entry.line.strip():
             continue
-        template = normalize_line(entry.line, masks)
+        # Read once: the template (as normalize_line makes it) and the frame (#832) come from the same reading.
+        reading = read_line(entry.line, masks)
+        template = reading.template(learned)
         if not template:
             continue
         sig = signature_id(template)
         cluster = buckets.get(sig)
         if cluster is None:
-            cluster = LogCluster(signature_id=sig, template=template, count=0)
+            cluster = LogCluster(signature_id=sig, template=template, count=0, frame_id=reading.frame)
             buckets[sig] = cluster
         cluster.count += 1
         if len(cluster.samples) < samples_per_cluster:

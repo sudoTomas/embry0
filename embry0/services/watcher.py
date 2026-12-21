@@ -42,7 +42,7 @@ import hashlib
 import inspect
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -63,6 +63,7 @@ from embry0.services.log_liveness import SERVICE_LABEL, UNKNOWN_SERVICE, Span, s
 from embry0.services.log_signatures import (
     EarlierTemplate,
     LearnedIds,
+    LineReading,
     LineToday,
     LogCluster,
     LogEntry,
@@ -74,7 +75,7 @@ from embry0.services.log_signatures import (
     learned_of,
     line_today,
     normalize_line,
-    observe,
+    read_line,
     signature_id,
     storable,
     with_learned,
@@ -472,11 +473,6 @@ def _fresh_entries(entries: Sequence[LogEntry], prior: dict[str, Any], masks: Si
     return fresh
 
 
-def _templates_made(entries: Sequence[LogEntry], masks: SignatureMasks) -> list[str]:
-    """The template each entry's line gets under ``masks``, in order: what a stack in shadow compares (#832)."""
-    return [normalize_line(entry.line, masks) for entry in entries]
-
-
 def _compiled_masks(stored: Any, *, stack: str) -> SignatureMasks:
     """A stack's stored signature masks, compiled; none, with a warning, when they cannot be.
 
@@ -533,6 +529,10 @@ _RECORDED_MARGIN = timedelta(minutes=2)
 _READ_SLACK = timedelta(minutes=1)
 #: How far back the watcher looks for the lines a case's template fits before it moves the case to one of them.
 _REKEY_MEMORY_DAYS = 30
+#: #832: how long a stack keeps what it learned of a frame it no longer logs, as long as the watcher remembers a line
+#: when it moves a case to it; and how often a watcher forgets the older ones.
+_PARTS_KEPT = timedelta(days=_REKEY_MEMORY_DAYS)
+_PARTS_PRUNE_EVERY = timedelta(days=1)
 #: Closed cases read for the one a regression links back to by its template (:meth:`WatcherService._closed_case_holding`).
 _REGRESSION_SCAN_LIMIT = 200
 
@@ -703,9 +703,13 @@ class WatcherService:
         self._signatures = signatures_repo
         self._parts = parts_repo
         # #832: the stack's learned decisions as last read, and when the latest of them was made: each tick reads
-        # only the ones made since, as a decision only moves forward.
-        self._learned: dict[str, dict[int, str]] = {}
+        # only the ones made since, as a decision only moves forward, and all of them again when the store went back
+        # (rows deleted or pruned). Replaced, never changed in place, so a view of them stays as it was made; each
+        # change bumps the view's version, what a reader that keeps what it made with them keys on.
+        self._learned: dict[str, Mapping[int, str]] = {}
         self._learned_since: datetime | None = None
+        self._learned_view = LearnedIds({})
+        self._parts_pruned_at: datetime | None = None
         self._cases = cases_repo
         self._recorder = case_recorder
         self._deploy_sync = deploy_sync
@@ -1201,13 +1205,12 @@ class WatcherService:
         missing = [each for each in wanted if each not in self._samples]
         if missing:
             self._samples.update(await self._signatures.samples_of(missing, repo=self._repo or None))
-        # #832: on a stack that applies what it learned, the masks carry its decisions, which read a line too.
+        # #832: on a stack that applies what it learned, the masks carry its decisions, which read a line too; the
+        # decisions' version changes whenever they do.
         learned = learned_of(masks)
         rules = (
             tuple((pattern.pattern, replacement) for pattern, replacement in masks),
-            None
-            if learned is None
-            else tuple(sorted((frame, tuple(sorted(places.items()))) for frame, places in learned.decisions.items())),
+            None if learned is None else (id(learned.decisions), learned.version),
         )
         if rules != self._read_under:
             self._read_today, self._read_under = {}, rules
@@ -1366,38 +1369,46 @@ class WatcherService:
         decisions would give another template, applying none. ``on`` returns
         the masks carrying the decisions, read after this window's lines were
         folded in, so a part this window decides is decided for it too.
-        Learning is best effort: a store that cannot be read or written costs
-        no tick, and keeps the decisions last read.
+        Once a day the stack forgets the parts it has not seen for
+        :data:`_PARTS_KEPT`. Learning is best effort: a store that cannot be
+        read or written costs no tick, and keeps the decisions last read.
         """
         mode = settings.learned_ids
         if mode == "off" or self._parts is None or not entries:
             return masks
+        readings: list[LineReading] = []
         try:
+            # Each line read once as it reaches the correlation-id rule: its observations, and in shadow both
+            # templates.
+            readings = [read_line(entry.line, masks) for entry in entries]
             since = await self._runs.read_through(repo=self._repo)
             seen: dict[tuple[str, int], tuple[int, set[str]]] = {}
-            for entry in entries:
+            for entry, reading in zip(entries, readings, strict=True):
                 if since is not None and entry.timestamp is not None and entry.timestamp <= since:
                     continue
-                for frame, place, value in observe(entry.line, masks):
+                for frame, place, value in reading.observations():
                     lines, values = seen.get((frame, place), (0, set()))
                     values.add(value)
                     seen[(frame, place)] = (lines + 1, values)
+            now = self._now()
             await self._parts.observe(
                 seen,
                 repo=self._repo or None,
-                at=self._now(),
+                at=now,
                 min_values=settings.learned_ids_min_values,
                 min_ticks=settings.learned_ids_min_ticks,
             )
+            if self._parts_pruned_at is None or now - self._parts_pruned_at >= _PARTS_PRUNE_EVERY:
+                await self._parts.prune(repo=self._repo or None, before=now - _PARTS_KEPT)
+                self._parts_pruned_at = now
             await self._read_decisions()
         except Exception:
             logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
-        learned = with_learned(masks, self._learned_ids())
         if mode == "on":
-            return learned
-        now_made = _templates_made(entries, masks)
-        would_make = _templates_made(entries, learned)
-        changed = [after for before, after in zip(now_made, would_make, strict=True) if before != after]
+            return with_learned(masks, self._learned_view)
+        changed = [
+            after for reading in readings if (after := reading.template(self._learned_view)) != reading.template(None)
+        ]
         logger.info(
             "watcher_learned_ids_shadow",
             stack=self._repo,
@@ -1437,17 +1448,32 @@ class WatcherService:
             await self._read_decisions()
         except Exception:
             logger.warning("watcher_learned_ids_failed", stack=self._repo, exc_info=True)
-        return with_learned(masks, self._learned_ids())
+        return with_learned(masks, self._learned_view)
 
     async def _read_decisions(self) -> None:
-        """Fold in the decisions the stack's store made since the last read (#832)."""
-        assert self._parts is not None
-        found, self._learned_since = await self._parts.decisions(repo=self._repo or None, since=self._learned_since)
-        for frame, places in found.items():
-            self._learned.setdefault(frame, {}).update(places)
+        """Fold in the decisions the stack's store made since the last read (#832).
 
-    def _learned_ids(self) -> LearnedIds:
-        return LearnedIds({frame: dict(places) for frame, places in self._learned.items()})
+        A decision only moves forward, so those made since are all that
+        changed, unless the store went back: its rows deleted (the way to
+        reset a stack's learning) or pruned. Then it holds fewer decisions
+        than were read, and every one is read again, so the watcher and the
+        sweep, which reads the store each pass, never disagree for long.
+        """
+        assert self._parts is not None
+        repo = self._repo or None
+        found, since = await self._parts.decisions(repo=repo, since=self._learned_since)
+        learned = dict(self._learned)
+        for frame, places in found.items():
+            learned[frame] = {**learned.get(frame, {}), **places}
+        if sum(len(places) for places in learned.values()) != await self._parts.decided(repo=repo):
+            found, since = await self._parts.decisions(repo=repo)
+            learned = {frame: dict(places) for frame, places in found.items()}
+            logger.info("watcher_learned_ids_reread", stack=self._repo, decided_frames=len(learned))
+        elif not found:
+            self._learned_since = since
+            return
+        self._learned, self._learned_since = learned, since
+        self._learned_view = LearnedIds(learned, self._learned_view.version + 1)
 
     async def _quiet_sightings(
         self, entries: Sequence[LogEntry], window_end: datetime, settings: WatcherSettings
@@ -1466,7 +1492,9 @@ class WatcherService:
         except Exception:
             logger.warning("log_clustering_failed", stack=self._repo, exc_info=True)
             return []
-        return [QuietSighting(c.signature_id, c.template, c.last_seen or window_end) for c in clusters]
+        return [
+            QuietSighting(c.signature_id, c.template, c.last_seen or window_end, frame_id=c.frame_id) for c in clusters
+        ]
 
     async def _forget_kept(self, now: datetime) -> None:
         """Drop the stack's live time and quiet sightings no case can count any more (``KEPT_FOR``). Best effort:

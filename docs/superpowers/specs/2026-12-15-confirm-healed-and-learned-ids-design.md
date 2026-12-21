@@ -334,18 +334,20 @@ A single token does not carry the evidence. What makes a value a variable is tha
 ### Design
 
 - **Candidate tokens.** What the correlation-id rule matches today: a name, then two hyphen-joined parts of 6 to 24 lower-case letters and digits (or parts an earlier rule folded), standing alone. A `<name>-<id>` token, which the shape rule or a decision wrote, also counts as a candidate when a frame is computed. Nothing else is ever a candidate, so nothing else can be merged by this.
-- **The frame.** The line under the stack's masks and every built-in rule except the correlation-id judgement, with each candidate token written `<?>`, whitespace collapsed and cut as a template is. Two lines with the same frame are otherwise identical.
-  - A raw line and any template made from it have the same frame, whether its tokens were masked or not. A property test holds this over a corpus and every decision state.
+- **The frame.** The template the built-in rules make of the line under the stack's masks (the shape rule judging every token), cut where that template is cut, with each candidate token written `<?>`. Two lines with the same frame are otherwise identical, and lines that share a template under the shape rule share a frame (the first review's band: a frame cut at its own length read a few characters further into the line than the template, so two spellings of one cut template got two frames and two decisions, and a case on the first went on settled while the error went on as the second).
+  - A raw line and a template made from it, not cut, have the same frame, whether its tokens were masked or not. A property test holds this over a corpus and every decision state.
   - A slot is a frame id and the ordinal of a candidate in it.
+  - Each signature row and quiet sighting keeps its line's frame (`frame_id`), for confirm-healed (below).
 - **Evidence, per stack and slot,** in a new table `signature_parts`:
   - lines seen;
   - ticks that saw it;
-  - up to K distinct values, each a 12-hex hash of the token's two parts and never the value itself;
+  - up to K distinct values, each a 12-hex hash of the token's name and two parts and never the value itself, so tokens of two names never pool as one value;
+  - how many ticks brought a value it had not kept;
   - first and last seen;
   - the decision and when it was made.
 - **Decisions, which only move forward:**
   - **Undecided** until the evidence says otherwise.
-  - **Variable** once the slot has shown at least K distinct values, `learned_ids_min_values`, 3 by default.
+  - **Variable** once the slot has shown at least K distinct values, `learned_ids_min_values`, 3 by default, brought by more than one tick: one window cannot decide an id for good, however many values its lines show (one noisy source, a client that sets the token).
   - **Name** once it has been seen in at least `learned_ids_min_ticks` ticks (3 by default) with fewer than K values.
   - A name becomes variable if K values appear later. Nothing goes back.
 - **Rendering:**
@@ -363,7 +365,7 @@ A single token does not carry the evidence. What makes a value a variable is tha
 
 - **What it needs to see.** K distinct values in one slot of one frame, for a part to be called an id. A part seen in K or more ticks with fewer values is called a name.
   - The values are those of lines in the stack's own windows. Another stack's lines never count.
-  - A burst of K requests in one window is enough. A warning that comes back weekly with a new id takes K weeks.
+  - A burst of K requests in one window is not enough: a later tick must bring a value too. A warning that comes back weekly with a new id takes K weeks.
 - **How it avoids merging distinct problems.**
   - Only candidate tokens can be masked, and only within one frame: every other word of the two lines must be equal.
   - With K = 3, a pair of twin names stays two signatures, and the three pairs above are kept apart once seen.
@@ -371,16 +373,19 @@ A single token does not carry the evidence. What makes a value a variable is tha
   - Name decisions need several ticks, so a single request that logs one line many times is not read as a name.
 - **One-line histories.** A slot seen once stays undecided, so the shape rule writes it exactly as today. Learning only changes a template where evidence contradicts the shape rule. A recurring line with a fresh id each time is written as today until its K-th distinct id, and masked from then on whatever its characters: escapes in that frame drop to none.
 - **Cost.**
-  - **Per line:** one more linear scan, to find candidates and the frame, and a hash.
-  - **Per tick:** one batched upsert and one read, both keyed on the window's frames (at most the window's 200 lines).
+  - **Per line:** one more linear scan, to find candidates and the frame, and a hash. Each line is read once as it reaches the correlation-id rule, for its observations and, in `shadow`, both of its templates. Measured over the first review's 200-line window: clustering, which now keeps each signature's frame, 15.6 → 17.7 ms; `shadow`'s learning and comparison 54 ms → 21 ms (25 ms with a decision in every frame), about 1.2 times clustering on top of it rather than 3.4.
+  - **Per tick:** one batched upsert, a count and a read of the decisions made since the last, keyed on the window's frames (at most the window's 200 lines). The watcher's line-today cache is keyed on a version of its decisions, which changes only when they do.
   - **Storage:** one row per stack and slot, at most K short hashes each.
   - The pull request measures all of this with the CPU-cost test and query counts, as #793 did.
 - **Migrating existing signatures and cases without re-filing.**
   - **At deploy:** the memory is empty, so every token is undecided, every template is exactly today's, and no id changes.
   - **Afterwards:** decisions change templates only where they contradict the shape rule.
     - **An escape learned to vary** folds into `<name>-<id>`, which already exists for most frames because the shape rule masked most of its values. So it is not new, and nothing is filed. An open case on an escaped template moves by #793's path: today's rules change its stored template.
-    - **A twin pair learned to be names** splits into two templates. A rule that masks less is invisible to #793's check. Section 3 handles it: the case's samples give its line today. Confirm-healed reads both lines, and silence is `inconclusive`. The case moves if its samples name one twin. The dedupe counts a proposal on either twin as a recurrence while the case cannot move. A split is new to the signature memory, so one analysis is paid per split frame.
+    - **A twin pair learned to be names** splits into two templates. A rule that masks less is invisible to #793's check. Section 3 handles it: the case's samples give its line today. The case moves if its samples name one twin. The dedupe counts a proposal on either twin as a recurrence while the case cannot move. A split is new to the signature memory, so one analysis is paid per split frame.
+    - **A name keeps its token whole**, so another value of it is another template: the other twin, or the same instance id after the fix's deploy restarted it. Neither is held by the case's templates, and #833's outline sees it only when the token holds a digit; the first review found a case healed while its error went on under a letter-only id that changed at the deploy (`healed` +6 h, `main` `not_healed` +1 h), and a case healed while its letter-only twin fired. So confirm-healed reads, for a case whose frame has a place decided a name, every line of that frame since the deploy as a similar line, whatever its characters: `inconclusive`, never `healed` while it fires (`main`, which masks both values, reads `not_healed`).
+    - **A cut template whose token a name decision keeps whole** is cut elsewhere than the shape rule cuts it, so it does not have its line's frame: read again, it does not find the decision, and the case is never settled while the stack is `on` (`rules`). A working fix reads `inconclusive` rather than `healed`. Reading its decisions from its raw samples' frame would settle it; not done, a cost on long lines only.
   - **Shadow first.** In `shadow` the watcher learns and logs, per tick, how many lines' templates a decision would change and in which direction (`watcher_learned_ids_shadow`), and applies none. An operator turns a stack `on` after reading that.
+- **Undoing and forgetting.** Deleting a stack's rows resets it. A running watcher keeps the decisions it read and reads only those made since, so after each read it compares how many it holds with how many the store decides; when the store holds fewer (rows deleted or pruned), it reads them all again, with no restart. Once a day a watcher forgets the parts its stack has not seen for 30 days.
 
 ### Replace the shape rule, or keep it as the first guess
 

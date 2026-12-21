@@ -89,12 +89,47 @@ def test_a_raw_line_and_its_template_have_one_frame() -> None:
         assert api.frame_id(line) == api.frame_id(template), (line, template)
 
 
+def test_clustering_makes_the_templates_normalize_line_makes() -> None:
+    """Clustering reads each line once for its template and its frame: the template is the one normalize_line makes,
+    with the stack's decisions and without, spaces and tabs included."""
+    api = _api()
+    lines = [line.replace(" ", space) for line, space in zip(_lines(836, 400), ["  ", "\t", " "] * 200)]
+    decisions: dict[str, dict[int, str]] = {}
+    for line in lines[:200]:
+        for frame, place, _ in api.observe(line):
+            decisions.setdefault(frame, {})[place] = "name" if place % 2 else "variable"
+    for masks in ((), _learned(decisions)):
+        made = {cluster.template for cluster in log_signatures.cluster_entries(lines, masks=masks)}
+        assert made == {normalize_line(line, masks) for line in lines}, "clustering made other templates"
+
+
 def test_lines_that_differ_only_in_their_tokens_share_a_frame() -> None:
     api = _api()
     rng = random.Random(1)
     frames = {api.frame_id(f"WARN [checkout-{_rid(rng)}-{_rid(rng)}] stock lookup failed") for _ in range(50)}
     assert len(frames) == 1, f"one message gave {len(frames)} frames"
     assert api.frame_id("WARN [checkout-a1b2c3d4-e5f6g7h8] stock lookup refused") not in frames
+
+
+def test_lines_that_share_a_template_under_the_shape_rule_share_a_frame() -> None:
+    """The first review's band: two spellings of one error that part a few characters past the template's cut. They
+    are one template on main, so they must be one frame, and one decision judges both: a frame cut at its own length
+    read further into the line than the template, and the two got two frames."""
+    api = _api()
+    head = '{"level":50,"msg":"worker stalled","worker":"inst-lq3k9z2a-x81fp0ce","detail":"' + "w" * 252
+    alpha, omega = head + ' alpha tail"}', head + ' omega tail"}'
+    assert normalize_line(alpha) == normalize_line(omega), "the fixture: one template on main"
+    assert api.frame_id(alpha) == api.frame_id(omega), "two spellings that share a template got two frames"
+    assert api.frame_id(head + ' alpha tail more and more"}') == api.frame_id(alpha)
+
+
+def test_values_of_different_names_are_different_values() -> None:
+    """A place's values hash its token's name with its parts, so tokens of two names never count as one value."""
+    api = _api()
+    [(frame, place, orders)] = api.observe("refused orders-x7k2p9q1-m3n8b2v4 at the gateway")
+    [(other_frame, other_place, billing)] = api.observe("refused billing-x7k2p9q1-m3n8b2v4 at the gateway")
+    assert (frame, place) == (other_frame, other_place), "the fixture: one frame and place"
+    assert orders != billing, "two names with the same parts were one value"
 
 
 def test_observations_name_each_raw_token_s_place_and_never_its_value() -> None:

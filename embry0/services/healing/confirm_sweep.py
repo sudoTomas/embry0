@@ -56,6 +56,8 @@ from embry0.services.log_signatures import (
     LineToday,
     SignatureMasks,
     compile_masks,
+    frame_id,
+    learned_of,
     line_today,
     rules_change_beyond_stored_pods,
     with_learned,
@@ -331,6 +333,21 @@ def _plain(case: dict[str, Any], today: LineToday | None) -> set[str]:
     """The case's stored template when its raw samples read as it: read as main reads it, with no stored-pod step."""
     stored = str(case.get("signature") or "")
     return {stored} if today is not None and today.reads_as(stored) else set()
+
+
+def _named_frames(
+    case: dict[str, Any], samples: dict[str, list[str]], templates: Sequence[str], masks: SignatureMasks
+) -> list[str]:
+    """The frames of a case's line, from its raw samples and its templates, in which its stack decided a place a name
+    (#832). Such a token is kept whole, so another value of it (an instance id that changed at the deploy, a twin
+    name) is another template, held by none of the case's and similar to it only when the token holds a digit; a
+    line of one of these frames since the deploy is read as a similar line, whatever its characters."""
+    learned = learned_of(masks)
+    if learned is None:
+        return []
+    lines = [line for sid in _ids_of(case) for line in samples.get(sid, [])]
+    frames = dict.fromkeys(frame_id(line, masks) for line in [*lines, *templates])
+    return [frame for frame in frames if learned.names_in(frame)]
 
 
 def _ids_of(case: dict[str, Any]) -> list[str]:
@@ -624,6 +641,7 @@ class ConfirmHealedSweep:
                                 *earlier_ids,
                                 *(each.signature_id for each in competing),
                             ],
+                            frames=_named_frames(case, samples, templates_of, masks),
                         )
                     )
                 similar = await self._signatures.similar_lines(asks, repo=repo or None, ids_kept=_HELD_IDS_KEPT)

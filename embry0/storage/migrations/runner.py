@@ -5788,9 +5788,13 @@ deliverable under an "Assumptions" heading.$seed$
         # twin names. A stack now learns from its own lines: for each frame (a
         # line with its correlation-id tokens left out) and each token's place
         # in it, how many lines and ticks showed it and up to K hashes of its
-        # values, never a value itself. K distinct values make it an id; enough
-        # ticks with fewer, a name. A decision only moves forward (none, name,
-        # id). Empty at first, so no template changes when this lands.
+        # values, never a value itself. K distinct values, brought by more
+        # than one tick, make it an id; enough ticks with fewer, a name. A
+        # decision only moves forward (none, name, id). Empty at first, so no
+        # template changes when this lands. Each signature and quiet sighting
+        # also keeps its frame, so confirm-healed can read the lines of a
+        # case's frame: a name decision keeps a token whole, and another value
+        # of it is another template the outline may not see (no digit).
         """
         CREATE TABLE IF NOT EXISTS signature_parts (
             repo          TEXT NOT NULL DEFAULT '',
@@ -5799,6 +5803,7 @@ deliverable under an "Assumptions" heading.$seed$
             lines         BIGINT NOT NULL DEFAULT 0,
             ticks         INTEGER NOT NULL DEFAULT 0,
             value_ids     TEXT[] NOT NULL DEFAULT '{}',
+            value_ticks   INTEGER NOT NULL DEFAULT 0,
             decision      TEXT CHECK (decision IN ('variable', 'name')),
             first_seen_at TIMESTAMPTZ NOT NULL,
             last_seen_at  TIMESTAMPTZ NOT NULL,
@@ -5807,6 +5812,11 @@ deliverable under an "Assumptions" heading.$seed$
         );
         CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_decided
             ON signature_parts (repo, decided_at) WHERE decision IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_last_seen ON signature_parts (repo, last_seen_at);
+        ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS frame_id TEXT;
+        CREATE INDEX IF NOT EXISTS idx_log_signatures_repo_frame
+            ON log_signatures (repo, frame_id, last_seen_at) WHERE frame_id IS NOT NULL;
+        ALTER TABLE watcher_quiet_sightings ADD COLUMN IF NOT EXISTS frame_id TEXT;
         """,
     ),
 ]
