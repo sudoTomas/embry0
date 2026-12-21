@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -660,12 +661,25 @@ class FakeJobs:
         return self.rows.get(job_id)
 
 
+async def _stored(store: Any, lead_id: str) -> dict[str, Any]:
+    """A lead the test stored, read back; it must be there."""
+    row = await store.get(lead_id)
+    assert row is not None, f"lead {lead_id} is stored"
+    return dict(row)
+
+
 class FakeLeads:
     """The leads store as the scout uses it: what it added, and what it saw again."""
 
     def __init__(self) -> None:
         self.stored: list[tuple[list[Any], dict[str, str | None] | None]] = []
         self.seen: list[list[str]] = []
+
+    async def expire(
+        self, *, before: Mapping[str, datetime], now: datetime, templates: Collection[str]
+    ) -> list[dict[str, Any]]:
+        """The in-memory store expires nothing; the expiry's own tests run on the database."""
+        return []
 
     async def scout_leads(self, repo: str, kind: str, template: str, anchors: Any) -> list[dict[str, Any]]:
         added = [lead for batch, _ in self.stored for lead in batch]
@@ -732,14 +746,10 @@ class Policy:
         return TickSettings(section=self.current, models=await self.models(), enrollment=self.enrollment)
 
 
-async def _nothing_expires(*, before: datetime, now: datetime, templates: Any) -> list[dict[str, Any]]:
-    """The in-memory store expires nothing; the expiry's own tests run on the database."""
-    return []
-
-
-def make_loop(*, repos: list[str], areas: dict[str, list[Area]] | None = None, refuse: Any = None, **settings: Any):
+def make_loop(
+    *, repos: list[str], areas: dict[str, list[Area]] | None = None, refuse: Any = None, **settings: Any
+) -> tuple[Any, FakeRuns, FakeJobs, FakeLeads, Any]:
     runs, jobs, leads = FakeRuns(), FakeJobs(), FakeLeads()
-    leads.expire = _nothing_expires  # type: ignore[attr-defined]
     submitted: list[tuple[str, Unit, str]] = []
 
     async def list_repos() -> list[str]:
@@ -799,7 +809,7 @@ async def test_a_removed_organization_s_repository_is_skipped_and_the_others_sti
     async def refusing(**kwargs: Any) -> str:
         if str(kwargs.get("repo", "")).startswith("gone/"):
             raise OrganizationRemoved("gone")
-        return await create(**kwargs)
+        return str(await create(**kwargs))
 
     jobs.create = refusing  # type: ignore[method-assign]
     with capture_logs() as logs:
@@ -829,6 +839,7 @@ async def test_finished_jobs_are_harvested_once_into_leads_with_their_area() -> 
 
     assert await loop.harvest() == 3
     ((stored, areas),) = leads.stored
+    assert areas is not None, "each lead's area is passed"
     assert [lead.kind for lead in stored] == ["crack"] * 3 and set(areas.values()) == {"Leads"}
     assert [r.get("harvested") for r in runs.rows] == [3, 0, None], "a failed job yields nothing; a running one waits"
     assert await loop.harvest() == 0 and len(leads.stored) == 1, "a harvested job is never read again"
@@ -1041,7 +1052,7 @@ async def test_a_scout_lead_nobody_answered_expires_after_its_severity_s_days_an
 
     clock[0] = T0 + timedelta(days=91)
     await loop.tick()
-    assert (await store.get(high))["state"] == "expired", "after 90 days unanswered a high crack expires too"
+    assert (await _stored(store, high))["state"] == "expired", "after 90 days unanswered a high crack expires too"
 
     late_medium = other("crack", "::a medium crack found late", {"template": "kintsugi-trace"})
     late_low = other("crack", "::a low crack found late", {"template": "kintsugi-trace"}, "low")
@@ -1051,7 +1062,7 @@ async def test_a_scout_lead_nobody_answered_expires_after_its_severity_s_days_an
     assert await loop.expire() == 0, "with scout.lead_expiry_days null no lead expires"
     loop.settings.set(lead_expiry_days={"medium": None})
     assert await loop.expire() == 1, "a severity set to null never expires; the others keep their days"
-    states = {lead.id: (await store.get(lead.id))["state"] for lead in (late_medium, late_low)}
+    states = {lead.id: (await _stored(store, lead.id))["state"] for lead in (late_medium, late_low)}
     assert states == {late_medium.id: "open", late_low.id: "expired"}, states
 
 
@@ -1076,23 +1087,23 @@ async def test_an_expired_crack_found_again_graded_worse_is_offered_again_at_its
     medium = next(r["id"] for r in await store.list(repo="acme/a", kind="crack") if r["severity"] == "medium")
     clock[0] = T0 + timedelta(days=30)
     await loop.tick()
-    assert (await store.get(medium))["state"] == "expired"
+    assert (await _stored(store, medium))["state"] == "expired"
 
     clock[0] = T0 + timedelta(days=40)
     worse = LEDGER.replace("| fracture | Match both spellings", "| break | Match both spellings")
     await runs.record(job_id="job-2", repo="acme/a", area="", template="kintsugi-trace", now=clock[0])
     jobs.rows["job-2"] = {"status": "completed", "result_summary": worse}
     await loop.harvest()
-    title = (await store.get(medium))["title"]
+    title = (await _stored(store, medium))["title"]
     offered = [p for p in await store.open_leads() if p["title"] == title and p["severity"] == "high"]
     assert len(offered) == 1, f"the same crack found again graded break is offered as high: {offered}"
     high = offered[0]["id"]
 
     clock[0] = T0 + timedelta(days=100)
     await loop.tick()
-    assert (await store.get(high))["state"] == "open", (
+    assert (await _stored(store, high))["state"] == "open", (
         "its 90 days as a high lead count from when it was found again, not from when it was first seen"
     )
     clock[0] = T0 + timedelta(days=131)
     await loop.tick()
-    assert (await store.get(high))["state"] == "expired", "after 90 days unanswered as a high lead it expires"
+    assert (await _stored(store, high))["state"] == "expired", "after 90 days unanswered as a high lead it expires"
