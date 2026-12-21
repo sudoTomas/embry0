@@ -149,6 +149,18 @@ def _tool_call(raw: Any, index: int) -> tuple[ToolCall, dict[str, Any]]:
     return ToolCall(call_id, name, parsed), entry
 
 
+#: Floor and attempt cap for shrinking max_tokens after HTTP 402 budget_exceeded (#893).
+_MIN_BUDGET_RETRY_OUTPUT_TOKENS = 512
+_MAX_BUDGET_SHRINK_RETRIES = 3
+
+
+def _shrunk_output_tokens(current: int) -> int | None:
+    """Next smaller output-token limit to try after a budget_exceeded refusal, or None if already at floor."""
+    if current <= _MIN_BUDGET_RETRY_OUTPUT_TOKENS:
+        return None
+    return max(_MIN_BUDGET_RETRY_OUTPUT_TOKENS, current // 4)
+
+
 class _ChatCompletionsWire:
     """OpenAI chat completions with function tools."""
 
@@ -238,15 +250,31 @@ class _ChatCompletionsWire:
             if not self._window or room is not None:
                 room_bound = room is not None
                 body[field_name] = min(tokens, room) if room is not None else tokens
-        try:
-            data = await self._post(body)
-        except ProviderHTTPError as exc:
-            if not (room_bound and exc.status == 400 and exc.error_code is ErrorCode.CONTEXT_WINDOW_EXCEEDED):
+        budget_retries = 0
+        while True:
+            try:
+                data = await self._post(body)
+                break
+            except ProviderHTTPError as exc:
+                if room_bound and exc.status == 400 and exc.error_code is ErrorCode.CONTEXT_WINDOW_EXCEEDED:
+                    # The request was nearer the window's end than estimated: named no limit, the server answers in the
+                    # room the request truly leaves, so naming one never fails a request that naming none would not.
+                    room_bound = False
+                    del body[field_name]
+                    continue
+                if (
+                    exc.status == 402
+                    and exc.error_code is ErrorCode.BUDGET_CALL_REFUSED
+                    and self._output_limit is not None
+                    and field_name in body
+                    and budget_retries < _MAX_BUDGET_SHRINK_RETRIES
+                ):
+                    smaller = _shrunk_output_tokens(int(body[field_name]))
+                    if smaller is not None:
+                        body[field_name] = smaller
+                        budget_retries += 1
+                        continue
                 raise
-            # The request was nearer the window's end than estimated: named no limit, the server answers in the room
-            # the request truly leaves, so naming one never fails a request that naming none would not.
-            del body[field_name]
-            data = await self._post(body)
         # Some gateways answer 200 with an error object instead of a completion.
         if isinstance(data.get("error"), dict):
             raise ProviderHTTPError(self._provider, 200, str(data["error"].get("message") or data["error"]))

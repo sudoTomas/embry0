@@ -51,7 +51,10 @@ class _FakeMessages:
         kw = dict(kw)
         kw["messages"] = list(kw.get("messages", []))
         self.calls.append(kw)
-        return self._responses.pop(0)
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 class _FakeClient:
@@ -766,3 +769,21 @@ def test_an_answer_stopped_at_max_tokens_fails_the_run(env, monkeypatch, content
     assert len(client.messages.calls) == 1, "the run went on past a cut answer"
     assert not (env / "out.txt").exists(), "a tool call of a cut answer was run"
     assert out.input_tokens == 50 and out.output_tokens == 10, "the cut turn is still counted"
+
+
+def test_xai_budget_exceeded_402_shrinks_max_tokens_and_retries(env, monkeypatch):
+    """#893: when xai-proxy returns HTTP 402 budget_exceeded, shrink max_tokens and retry."""
+
+    class _Budget402(Exception):
+        status_code = 402
+
+    exc = _Budget402(
+        "Error code: 402 - {'error': {'type': 'budget_exceeded', 'message': 'embry0 budget_exceeded: fewer output tokens may fit'}}"
+    )
+    client = _install(monkeypatch, [exc, _Resp([_Block("text", text="fitted")], "end_turn", _Usage(10, 5))])
+    out = _run(_invocation(), [])
+    assert not out.is_error, f"expected shrink-and-retry to succeed, got: {out.error_message}"
+    assert out.output == "fitted"
+    assert len(client.messages.calls) == 2
+    assert client.messages.calls[1]["max_tokens"] < client.messages.calls[0]["max_tokens"]
+    assert client.messages.calls[1]["max_tokens"] >= 512
