@@ -301,9 +301,10 @@ export async function installOrganizationWebhook(owner: string): Promise<OrgWebh
 
 /**
  * Why the context audit would start a repository's audit now (`first`, `changed`, `aged`), or why not. `held`:
- * its files changed, but its newest audit failed and the wait after that failure is not over.
+ * its files changed, but its newest audit failed and the wait after that failure is not over. `settling`: its files
+ * changed less than `context_audit.settle_minutes` ago.
  */
-export type ContextAuditReason = "first" | "changed" | "aged" | "live" | "current" | "held" | "off";
+export type ContextAuditReason = "first" | "changed" | "aged" | "live" | "current" | "held" | "settling" | "off";
 
 /** A repository's newest context-audit job, with what its report counted. */
 export interface ContextAuditJob {
@@ -334,6 +335,8 @@ export interface ContextAuditRepo {
   reason: ContextAuditReason;
   /** While `reason` is `held`, when the wait after its failed audit ends; null otherwise, and while it is held until forced. */
   held_until?: string | null;
+  /** While `reason` is `settling`, when it is due: its edits settled, or its change pending `days`, whichever first; null otherwise. */
+  settles_at?: string | null;
 }
 
 /** What the context audit reads for one owner: each registered repository with instruction files. */

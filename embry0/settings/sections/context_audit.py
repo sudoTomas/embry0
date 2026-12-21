@@ -12,6 +12,7 @@ An operator writes it the way they would say it::
         - ".roo/rules/**/*.md"
       exclude_dirs: [node_modules, vendor, dist]
       failure_retry_hours: 6   # a change after a failed audit waits this long
+      settle_minutes: 60       # a change waits until the files stay unchanged this long
       check_minutes: 60
       read_concurrency: 4
       rate_reserve_percent: 20
@@ -29,7 +30,9 @@ with git (:mod:`embry0.services.context_audit_command`), so both read the
 rules the repository resolves at that moment. ``failure_retry_hours`` is how
 long a change to the files waits after an audit that failed, so files edited
 again and again do not start a paid audit on every wake while a failure
-repeats; a layer may set it beside ``days``. How often the schedule looks,
+repeats; ``settle_minutes`` is how long the files must stay unchanged after a
+change before it starts an audit, so a burst of edits costs one audit; a
+layer may set both beside ``days``. How often the schedule looks,
 how many repositories it reads at once and the forge calls it leaves to
 the jobs pace the forge calls every organization's audits make together,
 so they are the deployment's alone.
@@ -70,6 +73,8 @@ DAYS_MAX: Final = 365
 
 #: The most ``failure_retry_hours`` takes: the longest interval, past which it never holds anyway.
 FAILURE_RETRY_HOURS_MAX: Final = DAYS_MAX * 24
+#: The most ``settle_minutes`` takes: a day, the shortest interval.
+SETTLE_MINUTES_MAX: Final = 1440
 
 #: A glob as the section stores it; :func:`check_glob` checks the rest.
 Glob = Annotated[str, StringConstraints(max_length=MAX_GLOB_LENGTH)]
@@ -138,6 +143,25 @@ class ContextAuditSettings(SectionModel):
             "ERR_BUDGET_OVERRUN) waits days instead: the same run hits them again. 0: a change is due at once "
             "after any other failure. A run by hand reads it too, and starts a held repository at once when it "
             "names it with force, as after raising a cap or fixing a configuration."
+        ),
+    )
+    # A person editing the files commits again and again; each commit that
+    # changed them made the repository due at the next wake, so a burst of
+    # edits after an audit that did its work cost one audit per wake.
+    settle_minutes: int = Field(
+        default=60,
+        ge=0,
+        le=SETTLE_MINUTES_MAX,
+        description=(
+            "How long a repository's instruction files must stay unchanged on its default branch after a change "
+            "before the change makes it due: a burst of edits then costs one audit, of the files as they settled. "
+            "The change is timed by the commit date of the first head the schedule read the files at as they "
+            "are, or by the read before it when that read still saw other files and is later (a commit pushed "
+            "long after it was made). A first audit does not wait for it, and a change pending days since the "
+            "schedule first saw it is due without waiting, so files edited without a pause are still audited once "
+            "an interval, or every two intervals when the orchestrator restarts more often than that. "
+            "After a failed audit the later of this and failure_retry_hours applies. 0: a change is due at the "
+            "next wake. A run by hand reads it too, and starts a settling repository when it names it with force."
         ),
     )
     # A wake reads the forge: one commit listing per repository, and its tree
@@ -242,17 +266,18 @@ CONTEXT_AUDIT = Section(
     model=ContextAuditSettings,
     summary=(
         "Which files the context audit reads in a repository, how often its schedule looks, how many "
-        "repositories it reads at once, and how long a change waits after a failed audit."
+        "repositories it reads at once, and how long a change waits for its edits to settle or after a failed "
+        "audit."
     ),
     # Whether a repository is audited, how often and with a pull request,
-    # how long a change waits after a failed audit, and which files steer an
-    # agent there are its owner's choices: an organization may set them for
-    # its repositories and a repository for itself (one taken out with
-    # days: false, one audited more often). How often the schedule looks,
+    # how long a change waits to settle and after a failed audit, and which
+    # files steer an agent there are its owner's choices: an organization may
+    # set them for its repositories and a repository for itself (one taken
+    # out with days: false, one audited more often). How often the schedule looks,
     # how many repositories it reads at once and what it leaves of a
     # credential's rate limit bound the forge calls every organization's
     # audits make together, so they stay the deployment's. No env: no key
     # was ever a variable.
-    org_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}),
-    repo_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours"}),
+    org_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours", "settle_minutes"}),
+    repo_keys=frozenset({"days", "open_prs", "files", "exclude_dirs", "failure_retry_hours", "settle_minutes"}),
 )
