@@ -1104,8 +1104,9 @@ class ContextAuditLoop:
         # Each repository whose files differ from those its newest audit read: that audit, and when the schedule
         # first saw the difference. Such a change is due by then plus days, edits paused or not.
         self._pending: dict[str, tuple[tuple[str | None, datetime], datetime]] = {}
-        # The repositories this process has surveyed with an interval: a change pending at the first such survey
-        # may be pending from before a restart, so its cap cannot count from that read alone.
+        # The repositories this process has surveyed with an interval since it last saw their schedule off: a
+        # change pending at the first such survey may be pending from before a restart or while the schedule was
+        # off, so its cap cannot count from that read alone.
         self._surveyed: set[str] = set()
         # What was last logged about each owner skipped, and about each
         # repository of an owner its last read could not read, so a standing
@@ -1432,18 +1433,21 @@ class ContextAuditLoop:
         next change starts it again.
 
         The process's first survey of a repository with an interval (after a
-        restart, or once the schedule is turned on) cannot tell how long its
-        change was pending before, so it counts from the earlier of the
-        change and the newest audit's interval end (``days`` after it
-        finished, or started when it did not finish its work). However often
-        the orchestrator restarts, no change then waits more than two
-        intervals for its cap. Inside one process the change's own time
-        counts, so a burst after a quiet period longer than ``days`` still
-        settles first.
+        restart, or once the schedule is turned back on: a tick that skips
+        the repository, or a survey of it, with the schedule off forgets it)
+        cannot tell how long its change was pending before, so it counts from
+        the earlier of the change and the newest audit's interval end
+        (``days`` after it finished, or started when it did not finish its
+        work). However often the orchestrator restarts, no change then waits
+        more than two intervals for its cap. Inside one process the change's
+        own time counts, so a burst after a quiet period longer than ``days``
+        still settles first.
         """
         first = days is not None and repo not in self._surveyed
         if days is not None:
             self._surveyed.add(repo)
+        else:
+            self._surveyed.discard(repo)
         if newest is None or newest.fingerprint is None or newest.fingerprint == context.fingerprint:
             self._pending.pop(repo, None)
             return None
@@ -1542,7 +1546,10 @@ class ContextAuditLoop:
             try:
                 if registered is None:
                     registered = await self._registry.list_all()
-                scheduled = [repo for repo in _owned(org, registered) if settings.days(org, repo) is not None]
+                owned = _owned(org, registered)
+                scheduled = [repo for repo in owned if settings.days(org, repo) is not None]
+                # A repository with the schedule off is surveyed afresh once it is back on (_pending_since).
+                self._surveyed.difference_update(set(owned) - set(scheduled))
                 if not scheduled:
                     continue
                 if org.forge != "github":

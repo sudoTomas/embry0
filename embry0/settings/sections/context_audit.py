@@ -159,7 +159,7 @@ class ContextAuditSettings(SectionModel):
             "are, or by the read before it when that read still saw other files and is later (a commit pushed "
             "long after it was made). A first audit does not wait for it, and a change pending days since the "
             "schedule first saw it is due without waiting, so files edited without a pause are still audited once "
-            "an interval. "
+            "an interval, or every two intervals when the orchestrator restarts more often than that. "
             "After a failed audit the later of this and failure_retry_hours applies. 0: a change is due at the "
             "next wake. A run by hand reads it too, and starts a settling repository when it names it with force."
         ),

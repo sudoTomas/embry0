@@ -397,11 +397,37 @@ async def test_a_burst_after_a_quiet_period_costs_one_audit_of_the_settled_files
 async def test_a_restart_mid_burst_costs_an_audit_only_two_intervals_after_the_newest(
     quiet_minutes: int, expected: list[int]
 ) -> None:
-    """Days 1, the orchestrator restarting at +30 in the middle of a burst. The first read after it counts the cap
-    from one interval after the newest audit at most: under two intervals after it, the burst still settles into
-    one audit; over two, the files as they stood at +30 are audited at once, then the rest of the burst."""
+    """Days 1, the orchestrator restarting at +30 in the middle of a short burst. The first read after it counts the
+    cap from one interval after the newest audit at most: a burst over before two intervals after it still settles
+    into one audit; one after two intervals costs the files as they stood at +30 at once, then the rest of it."""
     started = await _burst(1, quiet_minutes, restart_at=30)
     assert [minute for minute, _ in started] == expected, f"the burst cost {started}"
+
+
+@pytest.mark.parametrize(
+    ("restart_at", "expected"),
+    [(None, [885]), (30, [735, 885])],
+    ids=["no restart", "a restart 30 minutes in"],
+)
+@pytest.mark.asyncio
+async def test_a_restart_in_a_burst_still_going_two_intervals_after_the_newest_costs_an_audit(
+    restart_at: int | None, expected: list[int]
+) -> None:
+    """Days 1, a burst of edits every 45 minutes from 36 hours after the newest audit (more than one interval, under
+    two) for 14 hours, so past two intervals after it. Without a restart it settles into one audit, at +885 after
+    it began. A restart 30 minutes in makes the first read after it count the cap from one interval after the
+    newest audit, so it is due at two intervals (+735 after the burst began), mid-burst, before the settled one."""
+    world = World(org("acme", days=1), repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    begin = 36 * 60
+    started = await _edits_every_45_minutes(
+        world,
+        begin + 2 * 24 * 60,
+        edit_from=begin + 10,
+        edit_until=begin + 14 * 60,
+        restarts=frozenset() if restart_at is None else frozenset({begin + restart_at}),
+    )
+    assert [minute - begin for minute in started] == expected, f"audits started at {started}"
 
 
 @pytest.mark.asyncio
@@ -496,19 +522,20 @@ def _restart(world: World) -> None:
     )
 
 
-async def _never_settling(
+async def _edits_every_45_minutes(
     world: World,
     span: int,
     *,
     edit_from: int = 10,
+    edit_until: int | None = None,
     restarts: frozenset[int] = frozenset(),
     reverts: frozenset[int] = frozenset(),
 ) -> list[int]:
-    """A wake every 15 minutes over [15, span); CLAUDE.md edited every 45 minutes from ``edit_from``, so the files
-    never stay unchanged an hour (a minute in ``reverts`` puts the audited files back instead); the orchestrator
-    restarts before the wakes in ``restarts``; each audit does its work a minute after it starts. Returns when
-    audits started."""
-    edits = set(range(edit_from, span, 45)) | set(reverts)
+    """A wake every 15 minutes over [15, span); CLAUDE.md edited every 45 minutes from ``edit_from`` until
+    ``edit_until`` (to the end by default), so the files never stay unchanged an hour meanwhile (a minute in
+    ``reverts`` puts the audited files back instead); the orchestrator restarts before the wakes in ``restarts``;
+    each audit does its work a minute after it starts. Returns when audits started."""
+    edits = set(range(edit_from, span if edit_until is None else edit_until, 45)) | set(reverts)
     started: list[int] = []
     for minute in range(15, span, 15):
         for at in sorted(e for e in edits if minute - 15 < e <= minute):
@@ -539,10 +566,31 @@ async def test_restarts_more_often_than_days_never_hold_a_change_past_two_interv
     world = World(org("acme", days=days), repos=(reg("acme/web"),), settle_minutes=60)
     await _first_audit(world)
     span = span_days * 24 * 60
-    started = await _never_settling(world, span, restarts=frozenset(range(restart_every, span, restart_every)))
+    started = await _edits_every_45_minutes(world, span, restarts=frozenset(range(restart_every, span, restart_every)))
     gaps = [b - a for a, b in zip([0, *started], started, strict=False)]
     assert started and max(gaps) <= 2 * days * 24 * 60 + 30, (
         f"audits started at {started} (gaps {gaps}): a change waited more than two intervals"
+    )
+    assert span - started[-1] <= 2 * days * 24 * 60 + 30, (
+        f"audits started at {started}: none in the last {span - started[-1]} minutes"
+    )
+
+
+@pytest.mark.asyncio
+async def test_after_a_restart_the_cap_counts_the_repositorys_own_interval() -> None:
+    """The organization's interval is 7 days and acme/web's own layer says 1. With an edit every 45 minutes and a
+    restart every 20 hours, the first survey after each restart counts one of the repository's intervals after the
+    newest audit, so audits come at most two days apart. Counted with the organization's 7 there would be none in
+    6 days."""
+    docs = Documents(settle_minutes=60)
+    docs.write("repository:acme/web", days=1)
+    world: Any = Audits(docs, "acme/web")
+    await _first_audit(world)
+    span = 6 * 24 * 60
+    started = await _edits_every_45_minutes(world, span, restarts=frozenset(range(20 * 60, span, 20 * 60)))
+    gaps = [b - a for a, b in zip([0, *started], started, strict=False)]
+    assert started and max(gaps) <= 2 * 24 * 60 + 30 and span - started[-1] <= 2 * 24 * 60 + 30, (
+        f"audits started at {started} (gaps {gaps}): the floor did not count the repository's own interval"
     )
 
 
@@ -553,7 +601,7 @@ async def test_a_restart_inside_the_interval_counts_the_cap_from_the_change_it_r
     the wake after +2885."""
     world = World(org("acme", days=1), repos=(reg("acme/web"),), settle_minutes=60)
     await _first_audit(world)
-    started = await _never_settling(world, 2400, restarts=frozenset({705}))
+    started = await _edits_every_45_minutes(world, 2400, restarts=frozenset({705}))
     assert started == [2130], f"audits started at {started}"
 
 
@@ -567,30 +615,88 @@ async def test_after_a_restart_the_cap_counts_from_when_the_newest_audit_finishe
     world.forge.put("acme/web", HEAD, {"CLAUDE.md": "a" * 40})
     assert await world.loop.tick() == ["acme/web"]
     world.jobs.finish("acme/web", "completed", T0 + timedelta(minutes=600))
-    started = await _never_settling(world, 3700, edit_from=2110, restarts=frozenset({2130}))
+    started = await _edits_every_45_minutes(world, 3700, edit_from=2110, restarts=frozenset({2130}))
     assert started == [3480], f"audits started at {started}"
 
 
+@pytest.mark.parametrize(
+    ("restart", "read_at"),
+    [(True, 3 * 24 * 60), (False, None), (False, 120), (False, 3 * 24 * 60)],
+    ids=[
+        "a restart and a read while off",
+        "the same process",
+        "the same process, read early while off",
+        "the same process, read just before turned on",
+    ],
+)
 @pytest.mark.asyncio
-async def test_turning_the_schedule_on_counts_a_change_pending_while_off_from_the_interval() -> None:
-    """The schedule off from +20 while CLAUDE.md is edited every 45 minutes; the orchestrator restarted at +3 days
-    and the read endpoint read the repository while off. Turned on again (days 1), the change pending since +10
-    is due at the next wake: its cap counts from one interval after the newest audit, not from the edit that
-    read saw, which would hold it unaudited another day."""
+async def test_turning_the_schedule_on_counts_a_change_pending_while_off_from_the_interval(
+    restart: bool, read_at: int | None
+) -> None:
+    """Days 1: audited at +0 and surveyed with the interval until +60, then the schedule is off for 3 days while
+    CLAUDE.md is edited every 45 minutes and the loop keeps waking. Turned on again, the change pending since +70
+    is due at the next wake: its cap counts from one interval after the newest audit, not from the edit the first
+    survey after it sees, which would hold it nearly another day. That holds whether or not the orchestrator
+    restarted or the repository was read while the schedule was off."""
     stored = org("acme", days=1)
     world = World(stored, repos=(reg("acme/web"),), settle_minutes=60)
     await _first_audit(world)
+    for minute in (15, 30, 45, 60):
+        world.clock.now = T0 + timedelta(minutes=minute)
+        assert await world.loop.tick() == []
     stored.settings.pop("context_audit_days")
-    for minute in range(10, 3 * 24 * 60, 45):
-        _commit(world, minute)
-    _restart(world)
-    world.clock.now = T0 + timedelta(days=3)
-    await world.loop.survey(stored)
+    for minute in range(75, 3 * 24 * 60 + 1, 15):
+        for at in range(70, minute + 1, 45):
+            if at > minute - 15:
+                _commit(world, at)
+        world.clock.now = T0 + timedelta(minutes=minute)
+        if restart and minute == 3 * 24 * 60:
+            _restart(world)
+        if minute == read_at:
+            await world.loop.survey(stored)
+        assert await world.loop.tick() == []
     stored.settings["context_audit_days"] = 1
-    world.clock.now += timedelta(minutes=15)
-    assert await world.loop.tick() == ["acme/web"], (
-        "a change pending two intervals while the schedule was off waited again after it was turned on"
-    )
+    world.clock.now = T0 + timedelta(days=3, minutes=15)
+    started = await world.loop.tick()
+    reason = "" if started else (await world.loop.survey(stored, refresh=False)).repos[0].reason
+    assert started == ["acme/web"], f"turned on 3 days after the newest audit, the repository read {reason!r}"
+
+
+@pytest.mark.parametrize(
+    ("toggle", "expected"),
+    [("off for a wake", [45, 120]), ("off and on within a wake, read while off", [30, 120])],
+    ids=["off for a wake", "off and on within a wake, read while off"],
+)
+@pytest.mark.asyncio
+async def test_turning_the_schedule_on_mid_burst_costs_an_audit_as_a_restart_does(
+    toggle: str, expected: list[int]
+) -> None:
+    """Days 1, a burst at +10, +25, +40 and +55 after 3 quiet days. The schedule goes off before the +30 wake and
+    back on either before the +45 wake (the +30 tick skips the repository) or before the +30 wake itself, with the
+    read endpoint reading the repository while it was off. Either way the first survey with the interval again
+    counts the cap from one interval after the newest audit, long passed, so the files as they stood are audited
+    then, and the settled ones at +120: the cost the docs give for a restart in such a burst."""
+    stored = org("acme", days=1)
+    world = World(stored, repos=(reg("acme/web"),), settle_minutes=60)
+    await _first_audit(world)
+    quiet = 3 * 24 * 60
+    edits = {quiet + k for k in (10, 25, 40, 55)}
+    started: list[int] = []
+    for minute in range(quiet, quiet + 4 * 60, 15):
+        for at in sorted(e for e in edits if minute - 15 < e <= minute):
+            _commit(world, at)
+        world.clock.now = T0 + timedelta(minutes=minute)
+        if minute == quiet + 30:
+            stored.settings.pop("context_audit_days")
+            if toggle != "off for a wake":
+                await world.loop.survey(stored)
+                stored.settings["context_audit_days"] = 1
+        if minute == quiet + 45 and toggle == "off for a wake":
+            stored.settings["context_audit_days"] = 1
+        if await world.loop.tick():
+            started.append(minute - quiet)
+            world.jobs.finish("acme/web", "completed", world.clock.now + timedelta(minutes=1))
+    assert started == expected, f"audits started at {started} after the quiet days"
 
 
 @pytest.mark.asyncio
@@ -599,7 +705,7 @@ async def test_files_back_as_audited_clear_the_pending_change() -> None:
     +10 is cleared, and the cap counts again from the next change, +730: due at +2175, not at +1455."""
     world = World(org("acme", days=1), repos=(reg("acme/web"),), settle_minutes=60)
     await _first_audit(world)
-    started = await _never_settling(world, 2400, reverts=frozenset({700}))
+    started = await _edits_every_45_minutes(world, 2400, reverts=frozenset({700}))
     assert started == [2175], f"audits started at {started}"
 
 
