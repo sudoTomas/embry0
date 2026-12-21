@@ -457,6 +457,18 @@ class AccountWaitLoop:
                 self._executor.go_on_after_account_wait({**job, "account_wait": wait.record()})
             except Exception:
                 logger.exception("account_wait_go_on_failed", job_id=job_id)
+                repark = getattr(self._jobs, "update", None)
+                if repark is not None:
+                    try:
+                        await repark(
+                            job_id,
+                            status="paused",
+                            account_wait=wait.record(),
+                            expected_status=("running",),
+                            count_account_wait=wait.since is not None,
+                        )
+                    except Exception:
+                        logger.exception("account_wait_repark_failed", job_id=job_id)
                 continue
             started.append(job_id)
             logger.info(

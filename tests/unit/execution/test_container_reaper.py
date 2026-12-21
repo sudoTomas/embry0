@@ -119,6 +119,36 @@ async def test_reaps_old_container_with_non_utc_tz_abbrev():
     assert daemon.removed == ["abc123"]
 
 
+@pytest.mark.asyncio
+async def test_expire_paused_jobs_skips_account_wait_jobs():
+    """#892: _expire_paused_jobs must filter account_wait IS NULL so long quota waits (>48h) are not killed."""
+    from embry0.execution.image_manager import paused_job_expires_at
+
+    daemon = _Daemon([])
+    reaper = _reaper(daemon)
+    db = MagicMock()
+    db.fetch = AsyncMock(return_value=[{"job_id": "job-paused-plain"}])
+    db.fetchrow = AsyncMock(side_effect=[{"job_id": "job-paused-plain"}, None])
+    reaper._db = db
+    reaper._jobs_repo = None
+    await reaper._expire_paused_jobs()
+    sql = db.fetch.await_args.args[0]
+    assert "account_wait IS NULL" in sql, f"paused expiry query must spare account_wait jobs: {sql}"
+    fallback_sql = db.fetchrow.await_args_list[0].args[0]
+    assert "account_wait IS NULL" in fallback_sql, (
+        f"fallback paused expiry CAS must spare account_wait jobs: {fallback_sql}"
+    )
+
+    now = datetime.now(UTC)
+    assert (
+        paused_job_expires_at(
+            {"status": "paused", "updated_at": now, "account_wait": {"provider": "anthropic"}},
+            48,
+        )
+        is None
+    ), "account_wait jobs must not report a pause_expires_at countdown"
+
+
 # ---- #620: selection by label, not by name ---------------------------------
 
 
