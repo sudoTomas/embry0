@@ -217,7 +217,12 @@ failed for record <record>: upstream timeout`.
   cannot match an empty string anywhere. `replacement` is a placeholder like
   the built-in ones: a lower-case word in angle brackets, at most 32
   characters with them, that the built-in masks leave as it is (`<deadbeef>`
-  is hex to them); `<id>` when left out. At most 50 masks. Anything else is a
+  is hex to them); `<id>` when left out. A mask that writes `<hex>` or `<n>`
+  over a pod's hash (`\b[0-9a-f]{6,}\b` → `<hex>`) turns the pod rule off for
+  the stack, since the rule reads those as a hash only in a template stored
+  before it: each new pod's line is then a line of its own, similar to the
+  last pod's, so a case whose error goes on in new pods reads inconclusive
+  rather than healed, and each new pod's line is filed again. At most 50 masks. Anything else is a
   422 naming the entry, such as `settings.signature_masks.0.pattern: Value
   error, 'rec_[' is not a Python regular expression: unterminated character
   set at position 4`, or `... 'rec_(?=\d)\w+' cannot be used as a mask:

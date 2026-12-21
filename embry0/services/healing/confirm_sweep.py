@@ -33,7 +33,7 @@ case stays ``verified`` for a person to decide.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -50,7 +50,14 @@ from embry0.services.healing.confirm import (
     plan_verification,
 )
 from embry0.services.healing.lifecycle import Stage, Verdict
-from embry0.services.log_signatures import EarlierTemplate, LineToday, SignatureMasks, compile_masks, line_today
+from embry0.services.log_signatures import (
+    EarlierTemplate,
+    LineToday,
+    SignatureMasks,
+    compile_masks,
+    line_today,
+    rules_change_beyond_stored_pods,
+)
 from embry0.services.loop_schedule import seconds_until_next_run
 from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES, SimilarAsk
 from embry0.storage.repositories.watcher_runs import RecordedTime
@@ -277,12 +284,17 @@ def observed_spans(recorded: RecordedTime, services: Sequence[str] | None) -> li
 
 
 def _quiet_sightings_of(
-    sightings: Sequence[Any], templates: Sequence[str], masks: SignatureMasks, *, known: set[str]
+    sightings: Sequence[Any],
+    templates: Sequence[str],
+    masks: SignatureMasks,
+    *,
+    known: set[str],
+    plain: Collection[str] = (),
 ) -> list[Any]:
     """The quiet windows' sightings that are a case's: under one of its ids, or a line one of its templates fits
     under today's rules (the memory's own lines are matched the same way, ``_StackLines.held``). Whether one came
     after the deploy is the caller's to read, as for the memory's rows."""
-    fits = [EarlierTemplate.of(template, masks) for template in templates]
+    fits = [EarlierTemplate.of(template, masks, stored_pods=template not in plain) for template in templates]
     return [each for each in sightings if each.signature_id in known or any(fit.holds(each.template) for fit in fits)]
 
 
@@ -313,6 +325,12 @@ def _templates_of(case: dict[str, Any], today: LineToday | None = None) -> list[
     )
 
 
+def _plain(case: dict[str, Any], today: LineToday | None) -> set[str]:
+    """The case's stored template when its raw samples read as it: read as main reads it, with no stored-pod step."""
+    stored = str(case.get("signature") or "")
+    return {stored} if today is not None and today.reads_as(stored) else set()
+
+
 def _ids_of(case: dict[str, Any]) -> list[str]:
     """Every signature id a case has had: its own, then each it was moved from, each once."""
     ids = [case.get("signature_id"), *(case.get("rekeyed_from") or ())]
@@ -334,10 +352,13 @@ def _unsettled_by(case: dict[str, Any], masks: SignatureMasks, today: LineToday 
     to the line its raw samples give (``moved_on_line_today``: for a mask removed or narrowed, one record's line), or
     none of its ids was ever recorded (``no_row``). Empty when it is settled.
 
-    A stored template that reads otherwise again is not held against a case whose raw samples still read as it
-    (:meth:`LineToday.reads_as`): its line's id is as it was (#833, a ``<hex>`` or ``<n>`` before a vowel-less word
-    that was no pod)."""
-    kept = today is not None and today.reads_as(str(case.get("signature") or ""))
+    A stored template that reads otherwise again only by the stored pod step is not held against a case whose raw
+    samples still read as it (:meth:`LineToday.reads_as`): its line's id is as it was (#833, a ``<hex>`` or ``<n>``
+    before a vowel-less word that was no pod). A template today's rules change otherwise (a cut inside an id they
+    leave as it is, a stack mask) is ``rules`` as before #833, whatever the samples say. Such a case's lines are read
+    as main reads them (:func:`_plain`), so a pod line of another host is a similar line, not a sighting."""
+    stored = str(case.get("signature") or "")
+    kept = today is not None and today.reads_as(stored) and not rules_change_beyond_stored_pods(stored, masks)
     return [
         reason
         for reason, applies in (
@@ -382,17 +403,26 @@ class _StackLines:
     def reads(self, case: dict[str, Any], since: datetime) -> tuple[list[str], list[str], list[Any]]:
         """What the sweep reads of a case: its templates (its stored one, each it had before a move, its line today),
         the ids it had before a move, and the lines its templates fit under other ids logged at or after ``since``."""
-        templates = _templates_of(case, self.line_today(case)[0])
+        today = self.line_today(case)[0]
+        templates = _templates_of(case, today)
         signature_id = case.get("signature_id")
         earlier_ids = list(
             dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
         )
-        return templates, earlier_ids, self.held(templates, since, known={str(signature_id), *earlier_ids})
+        return (
+            templates,
+            earlier_ids,
+            self.held(templates, since, known={str(signature_id), *earlier_ids}, plain=_plain(case, today)),
+        )
 
-    def held(self, templates: Sequence[str], since: datetime, *, known: set[str]) -> list[Any]:
+    def held(
+        self, templates: Sequence[str], since: datetime, *, known: set[str], plain: Collection[str] = ()
+    ) -> list[Any]:
         """The lines logged at or after ``since`` that one of ``templates`` fits under today's rules, other than
         ``known`` ids."""
-        earlier = [EarlierTemplate.of(template, self.masks) for template in templates]
+        earlier = [
+            EarlierTemplate.of(template, self.masks, stored_pods=template not in plain) for template in templates
+        ]
         return [
             line
             for line in self.lines
@@ -573,10 +603,14 @@ class ConfirmHealedSweep:
                     deployed_at = _anchor(case)
                     assert deployed_at is not None  # waiting holds only cases with one
                     templates_of, earlier_ids, competing = read.reads(case, deployed_at)
+                    plain = _plain(case, read.line_today(case)[0])
                     asks.append(
                         SimilarAsk(
                             key=str(case["id"]),
-                            templates=[EarlierTemplate.of(each, masks).again for each in templates_of],
+                            templates=[
+                                EarlierTemplate.of(each, masks, stored_pods=each not in plain).again
+                                for each in templates_of
+                            ],
                             since=deployed_at,
                             known=[
                                 str(case.get("signature_id")),
@@ -707,6 +741,7 @@ class ConfirmHealedSweep:
                 templates,
                 stack.masks if stack is not None else (),
                 known={str(signature_id), *earlier_ids},
+                plain=_plain(case, today),
             )
             if recorded_time is not None
             else []

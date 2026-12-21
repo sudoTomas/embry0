@@ -577,7 +577,7 @@ def _cut_head(template: str) -> str | None:
 _CUT_INSIDE_AN_ID = re.compile(r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-([a-z0-9]{6,24})-[a-z0-9]*\Z")
 
 
-def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
+def _rules_changed(stored: str, masks: SignatureMasks, *, stored_pods: bool = True) -> bool:
     """Whether today's rules change what ``stored`` holds whole.
 
     A template that was not cut is compared whole. A cut one is compared
@@ -593,10 +593,10 @@ def _rules_changed(stored: str, masks: SignatureMasks) -> bool:
     the watcher leaves it there (``WatcherService._rekey_held_cases``).
     """
     if not stored.endswith(CUT_MARK):
-        return normalize_line(_stored_pod_names(stored), masks) != stored
+        return normalize_line(_stored_pod_names(stored) if stored_pods else stored, masks) != stored
     body = stored[: -len(CUT_MARK)]
     head = _without_cut_token(body).rstrip()
-    if normalize_line(_stored_pod_names(head), masks) != head:
+    if normalize_line(_stored_pod_names(head) if stored_pods else head, masks) != head:
         return True
     cut_id = _CUT_INSIDE_AN_ID.search(body)
     return cut_id is not None and not _reads_as_name(cut_id.group(1))
@@ -615,13 +615,14 @@ class EarlierTemplate:
     head: str | None
 
     @classmethod
-    def of(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate:
+    def of(cls, stored: str, masks: SignatureMasks = (), *, stored_pods: bool = True) -> EarlierTemplate:
         """``stored`` under today's rules, whether or not they change it: what confirm-healed asks which of today's
         lines a case holds, so that a sighting of any of them since its deploy reads as not healed."""
         head = None
         if stored.endswith(CUT_MARK):
-            head = normalize_line(_stored_pod_names(_without_cut_token(stored[: -len(CUT_MARK)])), masks)
-        return cls(normalize_line(_stored_pod_names(stored), masks), head)
+            cut = _without_cut_token(stored[: -len(CUT_MARK)])
+            head = normalize_line(_stored_pod_names(cut) if stored_pods else cut, masks)
+        return cls(normalize_line(_stored_pod_names(stored) if stored_pods else stored, masks), head)
 
     @classmethod
     def read(cls, stored: str, masks: SignatureMasks = ()) -> EarlierTemplate | None:
@@ -676,6 +677,11 @@ class EarlierTemplate:
 
 def _opens(head: str, text: str) -> bool:
     return len(head) >= CUT_HEAD_MIN_CHARS and text.startswith(head)
+
+
+def rules_change_beyond_stored_pods(stored: str, masks: SignatureMasks = ()) -> bool:
+    """Whether today's rules change ``stored`` other than by reading a stored pod hash (:func:`_stored_pod_names`)."""
+    return _rules_changed(stored, masks, stored_pods=False)
 
 
 def same_signature(stored: str, template: str, masks: SignatureMasks = ()) -> bool:

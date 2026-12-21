@@ -263,13 +263,16 @@ async def _case_on(db: DatabasePool, line: str, now: datetime, *, samples: bool 
     return case_id
 
 
-async def _judged(db: DatabasePool, case_id: str) -> tuple[list[str], dict[str, Any]]:
+async def _judged(
+    db: DatabasePool, case_id: str, masks: list[dict[str, str]] | None = None
+) -> tuple[list[str], dict[str, Any]]:
     await ConfirmHealedSweep(
         cases_repo=HealingCasesRepository(db),
         cases_service=_service(db),
         signatures_repo=LogSignaturesRepository(db),
         config=SimpleNamespace(watcher_repo=REPO),
         commenter=AsyncMock(),
+        signature_masks=AsyncMock(return_value=masks) if masks is not None else None,
     ).run_once()
     case = await _service(db).get(case_id)
     assert case is not None
@@ -553,6 +556,7 @@ class _Played:
     verdict: str | None = None
     after: timedelta | None = None
     moves: list[str] = field(default_factory=list)
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 #: The hour a played case opens: the hour after its own line first fired, as a finding is anchored on a recorded line.
@@ -567,13 +571,17 @@ async def _played(
     masks: list[dict[str, str]] | None = None,
     fixed: bool = False,
     hours: int | None = None,
+    dense_goes_on: bool = False,
+    dense_quiet: bool = False,
 ) -> _Played:
     """The reviews' fold histories, in time order: hourly ticks with real clustering and the watcher's own re-key of
     its open cases, and a sweep every half hour after the deploy on recorded time. The case is ``rare``'s error, every
     ten hours from hour 5, which its fix does not stop (``fixed``: does). ``dense`` fires every hour and stops at the
-    deploy, as a deploy's restart clears it. With ``hours``, only that many hours are played and nothing is swept."""
+    deploy, as a deploy's restart clears it (``dense_goes_on``: it goes on, its own error; ``dense_quiet``: after the
+    deploy its windows are quiet, so only quiet sightings keep it). With ``hours``, only that many hours are played
+    and nothing is swept."""
     from embry0.services.log_signatures import LogEntry, cluster_entries
-    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+    from embry0.storage.repositories.watcher_runs import QuietSighting, WatcherRunsRepository
     from tests.unit.services.healing.watcher_harness import build_watcher
 
     stack_masks = masks or []
@@ -590,7 +598,8 @@ async def _played(
         at = t0 + hour * HOUR
         start = at - HOUR
         raw = [rare_line] * 2 if hour % 10 == 5 and not (fixed and at > deploy) else []
-        raw += [dense_line] * 2 if dense_line and at <= deploy else []
+        quiet = dense_quiet and dense_line is not None and at > deploy and not raw
+        raw += [dense_line] * 2 if dense_line and (at <= deploy or dense_goes_on) and not quiet else []
         entries = [
             LogEntry(line=line, timestamp=start + timedelta(minutes=5 + 7 * n), service="svc")
             for n, line in enumerate(raw)
@@ -599,14 +608,18 @@ async def _played(
         if clusters:
             read_time = await svc._read_time(start, at, start)
             await LogSignaturesRepository(db).record_window(clusters, repo=REPO, observed_at=start, read_time=read_time)
+        dense_template = normalize_line(dense_line, compiled) if quiet and dense_line else ""
         await runs.create(
             window_start=start,
             window_end=at,
-            action="no_change",
+            action="skipped_quiet" if quiet else "no_change",
             log_lines=max(len(raw), 8),
             repo=REPO,
             recorded_from=start,
             recorded_to=at - 2 * MINUTE,
+            quiet_sightings=[QuietSighting(signature_id(dense_template), dense_template, start + 5 * MINUTE, 2)]
+            if quiet
+            else None,
         )
         if played.case_id and clusters:
             svc._now = lambda when=at: when  # type: ignore[method-assign]
@@ -647,7 +660,9 @@ async def _played(
                 assert found is not None
                 events = [e for e in found["events"] if e["event"] == "verdict_recorded"]
                 if events:
-                    played.verdict, played.after = events[0]["detail"]["updates"]["healed_verdict"], half - deploy
+                    updates = events[0]["detail"]["updates"]
+                    played.verdict, played.after = updates["healed_verdict"], half - deploy
+                    played.evidence = updates.get("verdict_evidence") or {}
         hour += 1
     return played
 
@@ -743,6 +758,190 @@ async def test_a_case_whose_own_samples_still_give_its_template_is_settled(db_wi
 
 
 @pytest.mark.requires_postgres
+@pytest.mark.parametrize(
+    ("rare", "dense", "masks"),
+    [
+        pytest.param("tls-9f86d081884c7d65-sshfs", "tls-5d8f7b49c6-nfsd4", None, id="a-hex-run"),
+        pytest.param("web-1.25-sshfs", "web-125-nfsd4", None, id="a-decimal"),
+        pytest.param("sync-1734567890123-sshfs", "sync-5d8f7b49c6-nfsd4", None, id="a-long-number"),
+        pytest.param(
+            "tls-0x9f86d081884c7d65-sshfs",
+            "tls-5d8f7b49c6-nfsd4",
+            [{"pattern": "0x[0-9a-f]+", "replacement": "<hex>"}],
+            id="a-mask-s-hex",
+        ),
+    ],
+)
+async def test_another_host_s_pod_line_is_no_sighting_of_a_case_its_samples_keep(
+    db_with_migrations: DatabasePool, rare: str, dense: str, masks: list[dict[str, str]] | None
+) -> None:
+    """The third review's F6: a case its own raw samples keep, whose fix works, beside another host of its message
+    whose token is a pod's today and whose error goes on. Its stored template is read as main reads it, so that line
+    is no sighting of its own (it read not_healed an hour after the fix, and the case went back for a retry); it is a
+    similar line, so the case is inconclusive. Main, with no similar lines, reads healed at +1 d 7 h."""
+    played = await _played(db_with_migrations, rare, dense, masks=masks, fixed=True, dense_goes_on=True)
+    assert played.verdict == "inconclusive", (
+        f"a working fix beside another host's pod line read {played.verdict} at +{played.after}: {played.evidence}"
+    )
+    assert played.evidence.get("similar_lines"), f"not for the similar line: {played.evidence}"
+
+
+@pytest.mark.requires_postgres
+async def test_another_host_s_pod_line_seen_only_in_a_quiet_window_is_no_sighting_of_a_kept_case(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """F6 through quiet windows: since the fix, the other host's pod line goes on, but each window after the deploy is
+    quiet, so only its quiet sightings keep it. For a case its samples keep, that is a similar line, as in the
+    memory, not a sighting of its own."""
+    played = await _played(
+        db_with_migrations,
+        "tls-9f86d081884c7d65-sshfs",
+        "tls-5d8f7b49c6-nfsd4",
+        fixed=True,
+        dense_goes_on=True,
+        dense_quiet=True,
+    )
+    assert played.verdict == "inconclusive", (
+        f"another host's pod line, kept in quiet windows, made it {played.verdict} at +{played.after}: {played.evidence}"
+    )
+
+
+#: A peer's line long enough to be cut, the peer near its start: the cut head holds it.
+LONG_PEER = '{{"level":50,"peer":"{host}","msg":"connection terminated unexpectedly ' + "and was retried " * 40 + '"}}'
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize("beside", [True, False], ids=["beside", "alone"])
+async def test_a_kept_case_on_a_cut_template_reads_its_head_as_main_does(
+    db_with_migrations: DatabasePool, beside: bool
+) -> None:
+    """F6 for a long line: the case's cut template holds a hex run that is no hash in its head, and its samples keep
+    it. Its head is read as main reads it, so another host's pod line, also cut, is not a sighting of its own; nor is
+    it a similar line, as its cut falls elsewhere (cut templates compare whole). Its silence counts: healed, as on
+    main, with or without that line."""
+    verdict = "healed"
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    line = LONG_PEER.format(host="tls-9f86d081884c7d65-sshfs")
+    stored = normalize_line(line)
+    assert stored.endswith(log_signatures.CUT_MARK) and "tls-<hex>-sshfs" in stored, f"the fixture: {stored[:80]}"
+    case_id = await _case_on(db, line, now)
+    if beside:
+        await _record(db, LONG_PEER.format(host="tls-5d8f7b49c6-nfsd4"), at=now - 2 * HOUR)
+    verdicts, evidence = await _judged(db, case_id)
+    assert verdicts == [verdict], (
+        f"a kept case on a cut template ({'beside a pod line' if beside else 'alone'}) read {verdicts}: {evidence}"
+    )
+
+
+@pytest.mark.requires_postgres
+async def test_a_case_opened_before_the_rule_holds_its_new_pods_before_the_watcher_moves_it(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The sweep alone: a case opened before the rule on a pod's line, not moved yet, whose error goes on in a new pod
+    since the fix. Its samples read otherwise than its stored template, so it is read through the stored pod step:
+    the new pod's line is its own, and it is not healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    raw = JSON.format(pod="checkout-5d8f7b49c6-x2k4p")
+    stored = _template_before_the_pod_rule(raw)
+    assert "checkout-<hex>-x2k4p" in stored, f"the fixture: {stored}"
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Payment provider rejects settlements",
+        signature=stored,
+        signature_id=signature_id(stored),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-41", "https://linear.test/ENG-41"),
+        at=now - 3 * 24 * HOUR,
+    )
+    for hour in range(48):
+        at = now - 54 * HOUR + hour * HOUR
+        await LogSignaturesRepository(db).record_window(
+            [
+                LogCluster(
+                    signature_id=signature_id(stored),
+                    template=stored,
+                    count=24,
+                    samples=[raw],
+                    first_seen=at,
+                    last_seen=at + timedelta(minutes=10),
+                )
+            ],
+            repo=REPO,
+            observed_at=at,
+        )
+    case_id = str(case["id"])
+    await service.record_merge(case_id, merge_sha="m-1", resolution_path=ResolutionPath.EMBRY0, at=now - 7 * HOUR)
+    await service.record_deploy(case_id, sha="d-1", marker_at=now - 6 * HOUR)
+    await _record(db, JSON.format(pod="checkout-7c6b5d4f96-q8w7b"), at=now - 2 * HOUR)
+    verdicts, evidence = await _judged(db, case_id)
+    assert verdicts == ["not_healed"], f"its error going on in a new pod read {verdicts}: {evidence}"
+
+
+def _cut_inside_an_id(job: str) -> str:
+    """A line whose template today is cut inside ``job``, an id of three parts the rules leave as it is."""
+    filler = "settlement request retried by the scheduler " * 12
+    for length in range(400):
+        line = f'{{"level":50,"msg":"{filler[:length]}","job":"{job}","more":"payload follows"}}'
+        if EarlierTemplate.read(normalize_line(line)) is not None:
+            return line
+    raise AssertionError(f"no filler cuts the template inside {job!r}")
+
+
+@pytest.mark.requires_postgres
+async def test_a_template_of_today_s_cut_inside_an_id_is_not_settled_by_its_samples(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's C1: today's rules leave the line's id as it is, but its template is cut inside it, so the
+    template reads as changed. The guard is for the stored pod step alone; for any other change a case is as on main:
+    not settled, its silence says nothing."""
+    db = db_with_migrations
+    case_id = await _case_on(db, _cut_inside_an_id("checkout-lq3k9z2a-x81fp0ce-aa"), datetime.now(UTC))
+    verdicts, evidence = await _judged(db, case_id)
+    assert verdicts == ["inconclusive"], f"a silent case on a template cut inside an id read {verdicts}: {evidence}"
+    assert "rules" in evidence.get("unsettled_by", []), f"not unsettled by its template: {evidence}"
+
+
+@pytest.mark.requires_postgres
+async def test_a_stack_mask_that_moves_a_second_spelling_leaves_the_case_unsettled(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's M1, as main reads it. The error's line has two spellings the whitespace rule makes one, and
+    the case's samples hold the first. A mask added since matches the second spelling's text and a placeholder of the
+    stored template, so it moves the second spelling to a template the stored one, read again, does not hold. The
+    samples still give the stored template, but the change is not the stored pod step: the case is not settled, so
+    the second spelling going on cannot read as the fix's silence."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    first = '{"level":50,"msg":"connection  terminated after 5 tries","peer":"db"}'
+    second = '{"level":50,"msg":"connection terminated after 5 tries","peer":"db"}'
+    masks = [{"pattern": "after <n>|connection terminated", "replacement": "<m>"}]
+    assert normalize_line(first) == normalize_line(second), "the fixture: the two spellings are one line"
+    case_id = await _case_on(db, first, now)
+    moved = normalize_line(second, compile_masks(masks))
+    await LogSignaturesRepository(db).record_window(
+        [
+            LogCluster(
+                signature_id=signature_id(moved),
+                template=moved,
+                count=3,
+                samples=[second],
+                first_seen=now - 2 * HOUR,
+                last_seen=now - 2 * HOUR + 10 * MINUTE,
+            )
+        ],
+        repo=REPO,
+        observed_at=now - 2 * HOUR,
+    )
+    verdicts, evidence = await _judged(db, case_id, masks)
+    assert verdicts == ["inconclusive"], f"the second spelling going on under the mask read {verdicts}: {evidence}"
+    assert "rules" in evidence.get("unsettled_by", []), f"not unsettled by its template: {evidence}"
+
+
+@pytest.mark.requires_postgres
 @pytest.mark.parametrize(("samples", "verdict"), [(True, "healed"), (False, "inconclusive")], ids=["samples", "none"])
 async def test_a_template_that_reads_otherwise_again_is_settled_by_the_case_s_own_samples(
     db_with_migrations: DatabasePool, samples: bool, verdict: str
@@ -816,32 +1015,49 @@ def _proposal(title: str, quote: str) -> str:
 
 @pytest.mark.requires_postgres
 @pytest.mark.parametrize(
-    ("closed_on", "kept", "new_line", "linked"),
+    ("closed_on", "kept", "new_line", "linked", "masks"),
     [
-        pytest.param("tls-9f86d081884c7d65-sshfs", None, "tls-5d8f7b49c6-nfsd4", False, id="another-host-s-pod-line"),
+        pytest.param(
+            "tls-9f86d081884c7d65-sshfs", None, "tls-5d8f7b49c6-nfsd4", False, None, id="another-host-s-pod-line"
+        ),
+        pytest.param(
+            "tls-0x9f86d081884c7d65-sshfs",
+            None,
+            "tls-5d8f7b49c6-nfsd4",
+            False,
+            [{"pattern": "0x[0-9a-f]+", "replacement": "<hex>"}],
+            id="under-a-stack-mask",
+        ),
         pytest.param(
             "checkout-5d8f7b49c6-x2k4p",
             "checkout-<hex>-x2k4p",
             "checkout-7c6b5d4f96-q8w7b",
             True,
+            None,
             id="its-own-pod-renamed",
         ),
     ],
 )
 async def test_a_regression_links_back_only_to_a_closed_case_whose_line_it_is(
-    db_with_migrations: DatabasePool, closed_on: str, kept: str | None, new_line: str, linked: bool
+    db_with_migrations: DatabasePool,
+    closed_on: str,
+    kept: str | None,
+    new_line: str,
+    linked: bool,
+    masks: list[dict[str, str]] | None,
 ) -> None:
     """A regression is linked back to the closed case whose template holds its line when read again (#290, #793).
     A case closed on a template that reads as a pod's again, whose own raw line still gives that template, is not
-    another host's pod line's: that finding is filed with no link. A case closed before the rule, on a pod's line,
-    is still found by its template."""
+    another host's pod line's: that finding is filed with no link, under the stack's masks too (the third review's
+    R6: a template a mask made is kept only when its samples are read under that mask). A case closed before the
+    rule, on a pod's line, is still found by its template."""
     from tests.unit.services.healing.watcher_harness import build_watcher
 
     db = db_with_migrations
     now = datetime.now(UTC)
     raw = PEER.format(host=closed_on)
-    stored = _template_before_the_pod_rule(raw) if kept else normalize_line(raw)
-    assert (kept or "<hex>-sshfs") in stored, f"the fixture: {stored}"
+    stored = _template_before_the_pod_rule(raw) if kept else normalize_line(raw, compile_masks(masks or []))
+    assert (kept or "tls-<hex>-sshfs") in stored, f"the fixture: {stored}"
     service = _service(db)
     case = await service.open_case(
         repo=REPO,
@@ -872,7 +1088,13 @@ async def test_a_regression_links_back_only_to_a_closed_case_whose_line_it_is(
         "UPDATE healing_cases SET stage = 'closed', closed_at = NOW() - interval '5 days' WHERE id = $1", closed_id
     )
     line = PEER.format(host=new_line)
-    svc, _, _ = build_watcher(db, repo=REPO, first_ticket=50, deliverables=[_proposal("Connections drop", line)])
+    svc, _, _ = build_watcher(
+        db,
+        repo=REPO,
+        first_ticket=50,
+        deliverables=[_proposal("Connections drop", line)],
+        watcher_signature_masks=masks or [],
+    )
     svc._fetch_log_entries = AsyncMock(return_value=_as_entries([line] * 3, base=now - HOUR))  # type: ignore[method-assign]
     assert (await svc.run_once())["action"] == "proposed", "the fixture: the new line's finding was not filed"
     row = await db.fetchrow("SELECT parent_case_id FROM healing_cases WHERE id <> $1", closed_id)
