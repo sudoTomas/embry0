@@ -139,3 +139,70 @@ def test_glob_over_a_parent_dir_leaves_out_read_denied_files(tmp_path):
     assert not err
     assert "key.txt" not in out, f"Glob listed a Read-denied file: {out!r}"
     assert "open.txt" in out, f"Glob must still list the allowed file: {out!r}"
+
+
+def test_grep_skips_heavy_dependency_directories(tmp_path):
+    """#891: Grep must prune node_modules, .venv, target, dist, etc."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.ts").write_text("needle_token = 1\n")
+    for skipped in ("node_modules", ".venv", "target", "dist"):
+        d = tmp_path / skipped
+        d.mkdir()
+        (d / "noise.txt").write_text("needle_token = 2\n")
+
+    out, err = execute_tool("Grep", {"pattern": "needle_token"}, cwd=str(tmp_path))
+
+    assert not err
+    assert "app.ts" in out
+    for skipped in ("node_modules", ".venv", "target", "dist"):
+        assert skipped not in out, f"Grep should skip {skipped}/: {out!r}"
+
+
+def test_bash_async_does_not_block_event_loop_and_kills_process_group(tmp_path):
+    """#891: execute_tool_async runs Bash asynchronously without freezing the event loop
+    and terminates timed-out child process groups cleanly."""
+    import asyncio
+
+    from embry0.agents.xai_tools import execute_tool_async
+
+    async def _run():
+        ticks = 0
+
+        async def _ticker():
+            nonlocal ticks
+            for _ in range(5):
+                await asyncio.sleep(0.05)
+                ticks += 1
+
+        ticker = asyncio.create_task(_ticker())
+        out, err = await execute_tool_async(
+            "Bash",
+            {"command": "sleep 0.3 && echo ok"},
+            cwd=str(tmp_path),
+        )
+        await ticker
+        assert not err and "ok" in out
+        assert ticks >= 2, f"event loop was blocked during Bash execution (ticks={ticks})"
+
+        # Timeout kills child process group rather than leaving orphans.
+        pid_file = tmp_path / "child.pid"
+        out2, err2 = await execute_tool_async(
+            "Bash",
+            {"command": f"sleep 30 & echo $! > {pid_file}; wait", "timeout": 1},
+            cwd=str(tmp_path),
+        )
+        assert err2 and "timed out" in out2
+        if pid_file.exists():
+            import os
+
+            child_pid = int(pid_file.read_text().strip())
+            await asyncio.sleep(0.05)
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                os.kill(child_pid, 9)
+                raise AssertionError(f"grandchild pid {child_pid} survived Bash timeout")
+
+    asyncio.run(_run())

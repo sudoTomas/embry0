@@ -885,3 +885,55 @@ async def test_skill_mounts_are_the_managers_record_without_the_daemon_path() ->
     assert specs == [
         {"source_id": "superpowers", "plugin_name": "superpowers", "container_path": "/opt/embry0/skills/superpowers"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_runner_cleans_up_process_and_sandbox_on_cancellation() -> None:
+    """#891: CancelledError must kill docker exec and stop the in-sandbox runner instead of leaking it."""
+    killed = False
+
+    class _SlowStdout:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            await asyncio.sleep(60)
+            return b""
+
+    class _SlowProc:
+        def __init__(self) -> None:
+            self.stdout = _SlowStdout()
+            self.stderr = _ChunkedStderr([])
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            await asyncio.sleep(60)
+            return 0
+
+        def kill(self) -> None:
+            nonlocal killed
+            killed = True
+
+    proc = _SlowProc()
+    runner = _runner_with_proc(proc)  # type: ignore[arg-type]
+    runner._stop_runner_in_sandbox = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    task = asyncio.create_task(
+        runner.run(container="c-cancel", config={"agent_type": "developer", "timeout_seconds": 60})
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert killed, "docker exec process must be killed on CancelledError"
+    runner._stop_runner_in_sandbox.assert_awaited_once_with("c-cancel")
+
+
+def test_host_timeout_adds_grace_margin_for_real_runs() -> None:
+    """#891: host wait_for gives the in-sandbox runner a grace margin to flush final_result before docker exec kill."""
+    from embry0.execution.agent_runner import _host_timeout_seconds
+
+    assert _host_timeout_seconds(180) > 180
+    assert _host_timeout_seconds(1200) == 1230.0
+    assert _host_timeout_seconds(5) == 5.0

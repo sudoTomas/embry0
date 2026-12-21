@@ -626,3 +626,68 @@ def test_the_run_s_record_carries_the_model_s_output_limit_to_the_sandbox(server
     server.answer(completion(content="ok"))
     _run(_invocation(provider="deepseek", model="deepseek-flash", provider_record=record))
     assert _body_of_first_call(server).get("max_tokens") == 6_000
+
+
+def test_turn_start_emitted_before_wire_call_and_tool_evidence_captured(custom, workspace) -> None:
+    """#891: turn_start must fire before wire.turn() returns (preventing false idle kills),
+    and captured messages keep compact tool summaries for max-turns recovery."""
+    import asyncio
+
+    from embry0.agents._tool_loop import ToolCall, Turn, run_tool_loop
+    from embry0.agents.xai_tools import execute_tool
+
+    seen: list[str] = []
+
+    class _Wire:
+        def tool_defs(self, defs):
+            return defs
+
+        async def turn(self, *, system, tools, messages):
+            seen.append("wire.turn")
+            if len([s for s in seen if s == "wire.turn"]) == 1:
+                return Turn(
+                    parts=[],
+                    tool_calls=[ToolCall(id="c1", name="Read", input={"file_path": "a.txt"})],
+                    wants_tools=True,
+                    usage=None,
+                    assistant_message={"role": "assistant", "content": ""},
+                )
+            return Turn(
+                parts=[("text", "all done")],
+                tool_calls=[],
+                wants_tools=False,
+                usage=None,
+                assistant_message={"role": "assistant", "content": "all done"},
+            )
+
+        def tool_result_messages(self, results):
+            return [{"role": "tool", "tool_call_id": r.tool_id, "content": str(r.content)} for r in results]
+
+        def failure(self, exc):
+            return ("ERR_UNKNOWN", str(exc))
+
+        async def close(self):
+            return None
+
+    (workspace / "a.txt").write_text("hello world\n")
+
+    def _writer(ev):
+        if ev.get("type") == "turn_start":
+            seen.append("turn_start")
+
+    out = asyncio.run(
+        run_tool_loop(
+            _invocation(max_turns=2),
+            config={"_test_writer": _writer},
+            resume_messages=None,
+            make_wire=lambda: _Wire(),
+            execute_builtin=execute_tool,
+            make_mcp_client=lambda *_a, **_kw: None,
+            compute_cost=lambda *_a, **_kw: 0.0,
+            unpriced_log_event="unpriced",
+        )
+    )
+    assert seen[:2] == ["turn_start", "wire.turn"], f"turn_start must precede wire.turn, got {seen}"
+    assert any("Read" in str(m.get("content", "")) for m in (out.messages or [])), (
+        f"captured messages should retain tool-call evidence for recovery: {out.messages}"
+    )

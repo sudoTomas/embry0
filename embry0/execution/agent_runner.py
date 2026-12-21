@@ -314,6 +314,18 @@ class _RunnerExit:
         return False
 
 
+#: Grace seconds the host adds above the in-sandbox timeout so the sandbox runner
+#: can flush its final_result (cost, tokens, session) before docker exec is killed (#891).
+_HOST_TIMEOUT_GRACE_SECONDS = 30.0
+
+
+def _host_timeout_seconds(timeout_seconds: float) -> float:
+    """Host wait_for budget: adds a grace margin for real runs (>= 30s) without slowing short tests."""
+    if timeout_seconds >= _HOST_TIMEOUT_GRACE_SECONDS:
+        return float(timeout_seconds) + _HOST_TIMEOUT_GRACE_SECONDS
+    return float(timeout_seconds)
+
+
 class AgentRunner:
     """Runs agents inside sandbox containers via docker exec."""
 
@@ -473,9 +485,10 @@ class AgentRunner:
 
         watchdog = IdleWatchdog(grace_seconds=idle_grace, on_timeout=_on_idle)
 
-        # Shared with the timeout path below, which returns without
+        # Shared with the timeout/cancel paths below, which exit without
         # _read_and_wait ever finishing.
         stderr_chunks: deque[bytes] = deque()
+        stderr_task_ref: list[asyncio.Task[None]] = []
 
         def _stderr_text() -> str:
             return b"".join(stderr_chunks).decode("utf-8", errors="replace")
@@ -504,6 +517,7 @@ class AgentRunner:
                         buffered -= len(stderr_chunks.popleft())
 
             stderr_task = asyncio.create_task(_drain_stderr())
+            stderr_task_ref.append(stderr_task)
 
             if proc.stdout is not None:
                 async for raw_line in proc.stdout:
@@ -707,8 +721,22 @@ class AgentRunner:
 
         watchdog.start()
         try:
-            result = await asyncio.wait_for(_read_and_wait(), timeout=timeout_seconds)
+            result = await asyncio.wait_for(_read_and_wait(), timeout=_host_timeout_seconds(timeout_seconds))
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            for t in stderr_task_ref:
+                t.cancel()
+            try:
+                await asyncio.shield(self._stop_runner_in_sandbox(container))
+            except Exception:
+                pass
+            raise
         except TimeoutError:
+            for t in stderr_task_ref:
+                t.cancel()
             try:
                 proc.kill()
             except Exception:
