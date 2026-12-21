@@ -699,6 +699,39 @@ async def test_turning_the_schedule_on_mid_burst_costs_an_audit_as_a_restart_doe
     assert started == expected, f"audits started at {started} after the quiet days"
 
 
+@pytest.mark.parametrize("read_each_wake", [False, True], ids=["ticks only", "a read before every tick"])
+@pytest.mark.asyncio
+async def test_another_repository_with_the_schedule_off_does_not_make_this_one_s_survey_a_first_one(
+    read_each_wake: bool,
+) -> None:
+    """acme/web's own layer says days 1 and acme/api's turns the schedule off for it. acme/web is audited at +0, and
+    after 3 quiet days a burst at +10, +25, +40 and +55 settles into one audit at +120. Forgetting is per
+    repository: a tick skipping acme/api, or a read of the organization while acme/api is off, must not make
+    acme/web's next survey a first one, which would audit its half-edited files at +15."""
+    docs = Documents(settle_minutes=60)
+    docs.write("repository:acme/web", days=1)
+    docs.write("repository:acme/api", days=False)
+    world: Any = Audits(docs, "acme/web", "acme/api")
+    world.forge.put("acme/api", HEAD, {"CLAUDE.md": "b" * 40})
+    await _first_audit(world)
+    stored = world.loop._organizations.orgs[0]
+    quiet = 3 * 24 * 60
+    edits = {quiet + k for k in (10, 25, 40, 55)}
+    started: list[int] = []
+    for minute in range(15, quiet + 4 * 60, 15):
+        for at in sorted(e for e in edits if minute - 15 < e <= minute):
+            _commit(world, at)
+        world.clock.now = T0 + timedelta(minutes=minute)
+        if read_each_wake:
+            await world.loop.survey(stored)
+        for repo in await world.loop.tick():
+            started.append(minute - quiet)
+            world.jobs.finish(repo, "completed", world.clock.now + timedelta(minutes=1))
+    assert started == [120], (
+        f"acme/web's audits after the quiet days: {started}: acme/api's schedule being off made its survey a first one"
+    )
+
+
 @pytest.mark.asyncio
 async def test_files_back_as_audited_clear_the_pending_change() -> None:
     """The files go back to what the newest audit read at +700, read by the +705 wake, so the change pending since
