@@ -1212,20 +1212,22 @@ verification_runs:
   # who reads the verify repository's runs reads, and it is shown on the job
   # page: a secret belongs in the credential registry or the job's
   # environment, never here. Refused, never cut: more than 2000 characters;
-  # only whitespace; a control character but line break and tab, a format
-  # character, or a space but the plain one. Refused, as a best effort that
-  # reads text with a small model of the shell (quotes, line continuations,
-  # command separators, sh -c), not a shell's parse: a credential written in,
-  # which is a known token shape anywhere, a private key block, a URL with a
-  # password, a credential header (Authorization, PRIVATE-TOKEN, X-API-Key,
-  # X-Auth-Token, Cookie) or a bearer token, a value assigned to a secret's
-  # name, or a password given to a flag. docs/configuration.md (Verification
-  # runs) lists each, and the commands refused though they carry none, which
-  # go in a script in the repository that the command runs. A reference
-  # ($NAME, ${NAME}, $(...)) unquoted or in double quotes is never refused; in
-  # single quotes $ is literal, but in an sh -c script it is the inner
-  # shell's. The deployment's document or a repository's layer may set it, not
-  # an organization's.
+  # only whitespace; a last line ending in a backslash (a line continuation
+  # into nothing, since a run's command is sent without its surrounding
+  # spaces, tabs and line breaks); a control character but line break and tab,
+  # a format character, or a space but the plain one. Refused, as a best
+  # effort that reads text with a small model of the shell (quotes, line
+  # continuations, command separators, sh -c), not a shell's parse: a
+  # credential written in, which is a known token shape anywhere, a private
+  # key block, a URL with a password, a credential header (Authorization,
+  # PRIVATE-TOKEN, X-API-Key, X-Auth-Token, Cookie) or a bearer token, a value
+  # assigned to a secret's name, or a password given to a flag.
+  # docs/configuration.md (Verification runs) lists each, and the commands
+  # refused though they carry none, which go in a script in the repository
+  # that the command runs. A reference ($NAME, ${NAME}, $(...)) unquoted or in
+  # double quotes is never refused; in single quotes $ is literal, but in an
+  # sh -c script it is the inner shell's. The deployment's document or a
+  # repository's layer may set it, not an organization's.
   # command: ''
 
   # Where a run runs. github_workflow: a workflow_dispatch run of a workflow

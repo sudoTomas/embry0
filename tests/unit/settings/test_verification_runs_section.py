@@ -92,6 +92,9 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ("command", "make \u202egate"),
         ("command", "make\u00a0gate"),
         ("command", "make\u2003gate"),
+        ("command", "make gate \\\n"),
+        ("command", "make gate \\ \t\n"),
+        ("command", "make gate \\\\\\"),
         ("command", 7),
         ("backend", "sysbox"),
         ("status_context", "-gate"),
@@ -278,3 +281,15 @@ def test_a_layer_s_value_over_the_deployment_s_ceiling_is_dropped_and_logged(
     within = [rows[0], {"scope": layer, "data": {"verification_runs": {key: limit}}}]
     kept = build_snapshot(CATALOG, [{**row, "generation": 1, "updated_at": None} for row in within], token=())
     assert kept.get(_section(), repo="acme/backend").model_dump()[key] == limit, "a value at the ceiling is kept"
+
+
+def test_a_last_line_ending_in_a_line_continuation_is_refused_and_a_literal_backslash_is_not() -> None:
+    """A run's command is sent without its surrounding whitespace (RunRequest.command), so a last line's backslash
+    would escape nothing instead of continuing the line: refused. An escaped backslash (two) is a literal one, and a
+    continuation inside the command is bash's own."""
+    from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
+
+    for kept in ("make gate \\\\\n", "make \\\n  gate\n", "printf '%s' a\\\\"):
+        assert VERIFICATION_RUNS.validate({"command": kept}).command == kept, kept
+    with pytest.raises(ValueError, match="ends in a backslash"):
+        VERIFICATION_RUNS.validate({"command": "make gate \\\n"})
