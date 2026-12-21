@@ -1187,26 +1187,26 @@ async def run_agent_node(
         )
 
     # Local models: a run on the operator's own server holds one of its slots
-    # for the length of the run. A local-first run takes one only if it is
-    # free now, else it runs on its own model; any other run waits for one.
+    # for the length of the run. A local-first run takes one only if the server
+    # is healthy and a slot is free now, else it runs on its own model; any
+    # other run waits for one.
     local_slots: Any = None
     lease_id: str | None = None
+    local_server_id: str | None = None
+    local_health = configurable.get("local_server_health")
+    if local_health is None:
+        from embry0.services.local_server_health import default_local_server_health
+
+        local_health = default_local_server_health()
     job_ref = str(configurable.get("job_id") or state.get("job_id") or "")
     if invocation.provider == "custom":
         slots_and_cap = await _local_slots(config)
         if slots_and_cap is not None:
             local_slots, cap = slots_and_cap
             server = await _local_server(state, configurable)
+            local_server_id = server
             if invocation.local_first is not None:
-                lease_id = await local_slots.try_acquire(
-                    cap=cap,
-                    server=server,
-                    job_id=job_ref,
-                    agent_type=agent_type,
-                    model=invocation.model,
-                    run_seconds=invocation.timeout_seconds,
-                )
-                if lease_id is None:
+                if local_health.is_open(server):
                     local_model = invocation.model
                     try:
                         invocation = await _resolve_ready(None)
@@ -1224,12 +1224,45 @@ async def run_agent_node(
                         on_event(
                             events.progress(
                                 message=(
-                                    f"{agent_type} runs on {invocation.model}: every slot of the local model "
-                                    f"{local_model} is taken."
+                                    f"{agent_type} runs on {invocation.model}: local model {local_model} is in "
+                                    "cooldown after upstream HTTP errors."
                                 ),
                                 node=node or agent_type,
                             )
                         )
+                else:
+                    lease_id = await local_slots.try_acquire(
+                        cap=cap,
+                        server=server,
+                        job_id=job_ref,
+                        agent_type=agent_type,
+                        model=invocation.model,
+                        run_seconds=invocation.timeout_seconds,
+                    )
+                    if lease_id is None:
+                        local_model = invocation.model
+                        try:
+                            invocation = await _resolve_ready(None)
+                        except AuthConfigError as exc:
+                            return _stamp_loaded_preferences(
+                                _auth_error_updates(agent_type, exc, state), state, loaded_prefs
+                            )
+                        if spent_wait is not None:
+                            return _stamp_loaded_preferences(
+                                _spent_before_run_updates(agent_type, spent_wait, state, wait_policy),
+                                state,
+                                loaded_prefs,
+                            )
+                        if on_event is not None:
+                            on_event(
+                                events.progress(
+                                    message=(
+                                        f"{agent_type} runs on {invocation.model}: every slot of the local model "
+                                        f"{local_model} is taken."
+                                    ),
+                                    node=node or agent_type,
+                                )
+                            )
             # A run that has to use the local model: one whose own model is
             # on it, or that moved to it (a fallback, a model a person named).
             if invocation.provider == "custom" and lease_id is None and invocation.local_first is None:
@@ -1760,6 +1793,58 @@ async def run_agent_node(
     # spent or rate-limited moves at once to the next ready model and runs
     # again; with nowhere to move it parks the job until the account resets.
     failed_code = str(getattr(result, "error_code", None) or "") if result.is_error else ""
+    if invocation.provider == "custom" and local_server_id is not None:
+        if not result.is_error:
+            local_health.record_success(local_server_id)
+        elif failed_code == ErrorCode.UPSTREAM_HTTP.value:
+            cooldown = local_health.record_failure(local_server_id)
+            logger.warning(
+                "local_server_circuit_opened",
+                server=local_server_id,
+                model=invocation.model,
+                cooldown_seconds=cooldown,
+                job_id=job_ref,
+            )
+            if invocation.local_first is not None and _account_moves < _MAX_ACCOUNT_MOVES:
+                fallback_state = {
+                    **state,
+                    "local_first_model": None,
+                    "agent_outputs": [*(state.get("agent_outputs") or []), output_entry],
+                    "total_cost_usd": new_total,
+                }
+                if on_event is not None:
+                    on_event(
+                        events.progress(
+                            message=(
+                                f"{agent_type} hit an upstream HTTP error on local model {invocation.model}; "
+                                f"falling back to {invocation.local_first.get('instead_of')}."
+                            ),
+                            node=node or agent_type,
+                        )
+                    )
+                again = await run_agent_node(
+                    fallback_state,
+                    agent_runner,
+                    agent_type,
+                    prompt,
+                    model=model,
+                    tools=tools,
+                    max_turns=max_turns,
+                    timeout_seconds=timeout_seconds,
+                    network=network,
+                    on_event=on_event,
+                    agent_definition=agent_definition,
+                    template_config=template_config,
+                    credentials=credentials,
+                    global_defaults=global_defaults,
+                    config=config,
+                    resume_session=resume_session,
+                    node=node,
+                    workspace_config=workspace_config,
+                    _account_moves=_account_moves + 1,
+                )
+                again["agent_outputs"] = [output_entry, *(again.get("agent_outputs") or [])]
+                return again
     if failed_code in ACCOUNT_PAUSE_REASONS:
         moved = await _after_spent_account(
             result,
