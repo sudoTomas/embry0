@@ -47,6 +47,19 @@ async def test_rollup_counts_in_flight_spend_from_traces():
 
 
 @pytest.mark.asyncio
+async def test_rollup_scopes_jobs_and_traces_to_current_month():
+    """#884: the 5-second meter rollup must not full-scan historical jobs and traces."""
+    db = FakeDB(row={"daily": 0, "monthly": 0})
+    await BudgetSpendRepository(db).spend_rollup()
+    sql = db.queries[0][0]
+    assert "WHERE COALESCE(j.started_at, j.created_at) >= date_trunc('month', NOW())" in sql, (
+        "jobs subquery must filter to the current month before joining traces"
+    )
+    traces_clause = sql[sql.index("FROM traces") :]
+    assert "WHERE job_id IN" in traces_clause, "traces aggregation must restrict to current-month jobs"
+
+
+@pytest.mark.asyncio
 async def test_dispatch_count_passes_actor_and_window():
     since = datetime(2026, 9, 17, 11, 0, tzinfo=UTC)
     db = FakeDB(value=3)
