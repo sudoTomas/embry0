@@ -172,9 +172,10 @@ _UPDATABLE_FIELDS = frozenset(
 
 
 def _text_or_none(value: Any) -> str | None:
-    """A str as is, anything else None: the correlation columns are TEXT, and a
-    non-string in the payload must not fail the INSERT and drop the event."""
-    return value if isinstance(value, str) else None
+    """A non-empty str as is, anything else None: the correlation columns are TEXT,
+    a non-string must not fail the INSERT, and an empty string must stay NULL so
+    retention and fallback queries do not mistake it for a filled type (#894)."""
+    return value if isinstance(value, str) and value else None
 
 
 def job_repository_sql(alias: str = "") -> str:

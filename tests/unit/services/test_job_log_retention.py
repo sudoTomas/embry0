@@ -335,3 +335,27 @@ async def test_job_log_retention_alone_keeps_every_agent_session(db_with_migrati
 
     assert result.events == 1, "the old Write was not redacted, so this test did not exercise the sweep"
     assert await _sessions(db) == {old_done}, "JOB_LOG_RETENTION_DAYS deleted a saved agent session"
+
+
+def test_text_or_none_normalizes_empty_string_to_none() -> None:
+    """#894: empty string event_type must normalize to None on write, not persist ''."""
+    from embry0.storage.repositories.jobs import _text_or_none
+
+    assert _text_or_none("") is None, "empty string must become None"
+    assert _text_or_none("tool_call") == "tool_call"
+    assert _text_or_none(None) is None
+    assert _text_or_none(123) is None
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_job_log_retention_redacts_rows_with_empty_string_event_type(db_with_migrations: DatabasePool) -> None:
+    """#894: legacy rows with event_type = '' must be matched and redacted, not silently skipped."""
+    db = db_with_migrations
+    old_done = await _job(db, "completed")
+    await _log(db, old_done, _write(), OLD)
+    await db.execute("UPDATE job_logs SET event_type = '' WHERE job_id = $1", old_done)
+
+    result = await JobLogRetentionSweep(JobLogRetentionRepository(db), retention_days=30).run_once(now=NOW)
+
+    assert result.events == 1, f"empty-string event_type row was silently skipped: {result}"

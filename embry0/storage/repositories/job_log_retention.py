@@ -19,16 +19,17 @@ from embry0.storage.repositories.jobs import RELEASED_JOB_STATUSES
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # A tool event of either type: the column when it is filled, the text when not.
+# NULLIF treats legacy empty-string event_type rows the same as NULL (#894).
 _TOOL_EVENT = """
     (l.event_type IN ('tool_call', 'tool_result')
-     OR (l.event_type IS NULL
+     OR (NULLIF(l.event_type, '') IS NULL
          AND (l.text LIKE '%"type": "tool_call"%' OR l.text LIKE '%"type": "tool_result"%')))
 """
 
 # A tool event that still carries code: any result, or a call of a tool in $code_tools.
 _CODE_EVENT = """
-    ((COALESCE(l.event_type, 'tool_result') = 'tool_result' AND l.text LIKE '%"type": "tool_result"%')
-     OR (COALESCE(l.event_type, 'tool_call') = 'tool_call' AND l.text LIKE '%"type": "tool_call"%'
+    ((COALESCE(NULLIF(l.event_type, ''), 'tool_result') = 'tool_result' AND l.text LIKE '%"type": "tool_result"%')
+     OR (COALESCE(NULLIF(l.event_type, ''), 'tool_call') = 'tool_call' AND l.text LIKE '%"type": "tool_call"%'
          AND l.text ~ ('"tool_name": "(' || array_to_string($5::text[], '|') || ')"')))
 """
 
