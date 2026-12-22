@@ -20,9 +20,9 @@ repository layers may override every key.
 from __future__ import annotations
 
 import unicodedata
-from typing import Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, get_args
 
-from pydantic import Field, field_validator
+from pydantic import Field, StringConstraints, field_validator
 
 from embry0.settings.registry import UNPRINTABLE_CATEGORIES, Section, SectionModel
 
@@ -32,6 +32,34 @@ AUTONOMY_LEVELS: Final[tuple[AutonomyLevel, ...]] = get_args(AutonomyLevel)
 
 MAX_AUTO_MERGE_PATHS: Final = 50
 MAX_AUTO_MERGE_PATH_LENGTH: Final = 200
+
+AutoMergeGlob = Annotated[str, StringConstraints(min_length=1, max_length=MAX_AUTO_MERGE_PATH_LENGTH)]
+
+
+def _glob_pattern_problems(pattern: str) -> list[str]:
+    """Validate one repository-relative POSIX glob pattern for ``auto_merge_paths``."""
+    problems: list[str] = []
+    if not pattern or pattern != pattern.strip():
+        problems.append("lists a path pattern that is empty or has leading/trailing spaces")
+        return problems
+    if len(pattern) > MAX_AUTO_MERGE_PATH_LENGTH:
+        problems.append(f"lists a path pattern longer than {MAX_AUTO_MERGE_PATH_LENGTH} characters")
+    if any(unicodedata.category(ch) in UNPRINTABLE_CATEGORIES for ch in pattern):
+        problems.append("lists a path pattern that is not one line of plain text")
+    if "\\" in pattern:
+        problems.append("lists a path pattern using backslashes (use '/' separators)")
+    segments = pattern.split("/")
+    if any(seg == "" for seg in segments):
+        problems.append("lists a path pattern with a leading, trailing, or doubled '/'")
+    if any(seg in (".", "..") for seg in segments):
+        problems.append("lists a path pattern containing '.' or '..' segments")
+    if any("**" in seg and seg != "**" for seg in segments):
+        problems.append("lists a path pattern with '**' embedded inside a segment (use '**' as a full segment)")
+    if any(a == "**" and b == "**" for a, b in zip(segments, segments[1:], strict=False)):
+        problems.append("lists a path pattern with consecutive '**' segments")
+    if segments == ["**"]:
+        problems.append("lists bare '**' (narrow auto_merge_paths to specific subdirectories or files)")
+    return problems
 
 
 def _validate_globs(value: Any) -> tuple[str, ...]:
@@ -43,20 +71,15 @@ def _validate_globs(value: Any) -> tuple[str, ...]:
     if any(not isinstance(item, str) for item in value):
         problems.append("lists a path pattern that is not text")
     texts = [item for item in value if isinstance(item, str)]
-    if any(not item.strip() for item in texts):
-        problems.append("lists an empty path pattern")
-    if any(len(item) > MAX_AUTO_MERGE_PATH_LENGTH for item in texts):
-        problems.append(f"lists a path pattern longer than {MAX_AUTO_MERGE_PATH_LENGTH} characters")
-    if any(unicodedata.category(ch) in UNPRINTABLE_CATEGORIES for item in texts for ch in item):
-        problems.append("lists a path pattern that is not one line of plain text")
-    if any(item.strip().startswith("/") or ".." in item.strip().split("/") for item in texts):
-        problems.append("lists a path pattern that is absolute or traverses parent directories")
-    normalized = [item.strip() for item in texts]
-    if len(set(normalized)) != len(normalized):
+    for item in texts:
+        for problem in _glob_pattern_problems(item):
+            if problem not in problems:
+                problems.append(problem)
+    if len(set(texts)) != len(texts):
         problems.append("lists a path pattern twice")
     if problems:
         raise ValueError("; ".join(problems))
-    return tuple(normalized)
+    return tuple(texts)
 
 
 class AutonomySettings(SectionModel):
@@ -72,12 +95,15 @@ class AutonomySettings(SectionModel):
             "review, QA, and empirical merge-rate thresholds pass)."
         ),
     )
-    auto_merge_paths: tuple[str, ...] = Field(
+    auto_merge_paths: tuple[AutoMergeGlob, ...] = Field(
         default=(),
+        max_length=MAX_AUTO_MERGE_PATHS,
         description=(
-            "Repository-relative path glob patterns eligible for L3 auto-merge (for example `docs/**` or `tests/**`). "
-            "Every changed file in a pull request must match at least one pattern. Empty by default so L3 never "
-            "auto-merges without explicit allowlisted paths."
+            "Repository-relative POSIX path glob patterns eligible for L3 auto-merge (for example `docs/**` or "
+            f"`tests/**`). At most {MAX_AUTO_MERGE_PATHS} patterns, each at most {MAX_AUTO_MERGE_PATH_LENGTH} "
+            "characters; bare `**`, backslashes, and `.` / `..` segments are refused. Every changed file in a "
+            "pull request must match at least one pattern. Empty by default so L3 never auto-merges without "
+            "explicit allowlisted paths."
         ),
     )
     auto_merge_min_merge_rate: float = Field(

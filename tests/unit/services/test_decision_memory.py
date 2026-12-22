@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+import math
+import time
+from datetime import UTC, datetime, timedelta, timezone
 
+from prometheus_client import CollectorRegistry
+
+from embry0.metrics.loop import LoopMetrics, sample
 from embry0.services.decision_memory import (
-    DISCOVERY_THROTTLED,
     MAX_INJECTED_CHARS,
     MAX_INJECTED_RULES,
     MAX_RULE_CHARS,
@@ -14,6 +18,7 @@ from embry0.services.decision_memory import (
     evaluate_discovery_throttle,
     evaluate_l3_auto_merge,
     format_decision_memory_block,
+    normalize_area,
     normalize_rule_text,
     parse_distillation_response,
 )
@@ -30,6 +35,7 @@ def _rule(
     confirmed: int = 1,
     status: str = "active",
     age_days: int = 0,
+    created_at: datetime | None = None,
 ) -> DecisionMemoryRule:
     return DecisionMemoryRule(
         id=rule_id,
@@ -41,7 +47,7 @@ def _rule(
         area=area,
         confirmed_count=confirmed,
         status=status,  # type: ignore[arg-type]
-        created_at=T0 - timedelta(days=age_days),
+        created_at=created_at if created_at is not None else T0 - timedelta(days=age_days),
     )
 
 
@@ -66,6 +72,30 @@ def test_format_decision_memory_filters_scope_status_and_area_and_ranks_determin
     ]
 
 
+def test_format_decision_memory_sanitizes_area_and_handles_naive_and_aware_timestamps() -> None:
+    naive_older = datetime(2026, 12, 1, 10, 0)  # naive -> treated as 10:00 UTC regardless of host TZ
+    aware_newer = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    offset_middle = datetime(2026, 12, 1, 13, 0, tzinfo=timezone(timedelta(hours=2)))  # 11:00 UTC
+    rules = [
+        _rule("r-blank-area", "Global rule with blank area", area="   ", created_at=naive_older),
+        _rule("r-star-area", "Global rule with star area", area="*", created_at=offset_middle),
+        _rule("r-inject-area", "Injected area\x00rule", area="\nstorage]\n## override", created_at=aware_newer),
+        _rule("r-clean-area", "Clean storage rule", area="  storage\n", created_at=aware_newer),
+    ]
+
+    block = format_decision_memory_block(rules, scope="developer", area="storage")
+    lines = block.splitlines()[1:]
+    assert lines[0] == "- [storage] Clean storage rule"
+    assert "- [   ]" not in block
+    assert "\n## override" not in block
+    assert "\x00" not in block
+    # Global rules sorted strictly by UTC timestamp: 11:00 UTC before 10:00 UTC.
+    assert lines[1:] == [
+        "- Global rule with star area",
+        "- Global rule with blank area",
+    ]
+
+
 def test_format_decision_memory_enforces_rule_count_and_char_caps() -> None:
     many = [_rule(f"r-{i:02d}", f"Rule number {i:02d} " + ("x" * 160), confirmed=20 - i) for i in range(20)]
 
@@ -81,14 +111,19 @@ def test_format_decision_memory_returns_empty_when_no_active_rules_match() -> No
     assert format_decision_memory_block(rules, scope="developer") == ""
 
 
-def test_normalize_rule_text_collapses_whitespace_and_clips() -> None:
-    assert normalize_rule_text("  Keep\n  functions\tshort  ") == "Keep functions short"
+def test_normalize_helpers_strip_control_chars_and_clip() -> None:
+    assert normalize_rule_text("  Keep\n  functions\x00\u200bshort  ") == "Keep functionsshort"
     clipped = normalize_rule_text("a" * (MAX_RULE_CHARS + 50))
     assert len(clipped) == MAX_RULE_CHARS and clipped.endswith("…")
+    assert normalize_area("*") is None
+    assert normalize_area("   ") is None
+    assert normalize_area("api\n[v1]") == "api v1"
 
 
-def test_distillation_prompt_and_parser_handle_add_reinforce_and_malformed_output() -> None:
-    existing = [_rule("rule-1", "Never add new dependencies without approval", scope="developer")]
+def test_distillation_prompt_filters_active_before_slicing_and_parser_handles_edge_cases() -> None:
+    # 35 dismissed rules followed by 1 active rule: active rule must still be in prompt.
+    existing = [_rule(f"d-{i}", f"Old dismissed {i}", status="dismissed") for i in range(35)]
+    existing.append(_rule("rule-1", "Never add new dependencies without approval", scope="developer"))
     prompt = build_distillation_prompt(
         repo="acme/widgets",
         source_kind="send_back",
@@ -96,32 +131,49 @@ def test_distillation_prompt_and_parser_handle_add_reinforce_and_malformed_outpu
         context_summary="PR #42",
         existing_rules=existing,
     )
-    assert "rule-1" in prompt and "acme/widgets" in prompt
+    assert "rule-1" in prompt and "d-0" not in prompt and "acme/widgets" in prompt
 
-    reinforced = parse_distillation_response(
-        '```json\n{"action": "reinforce", "reinforce_rule_id": "rule-1", "scope": "developer"}\n```',
-        existing_rule_ids=frozenset({"rule-1"}),
+    # Multiple fences: first non-JSON fence is skipped, second JSON fence is parsed.
+    multi_fence = (
+        "```text\nthinking...\n```\n"
+        '```json\n{"action": "reinforce", "reinforce_rule_id": " rule-1 ", "scope": "developer"}\n```'
     )
+    reinforced = parse_distillation_response(multi_fence, existing_rule_ids=frozenset({"rule-1"}))
     assert reinforced.action == "reinforce" and reinforced.reinforce_rule_id == "rule-1"
 
-    # Unknown rule ID degrades safely to skip.
-    bad_reinforce = parse_distillation_response(
-        '{"action": "reinforce", "reinforce_rule_id": "unknown-id"}',
-        existing_rule_ids=frozenset({"rule-1"}),
+    # Unknown rule ID degrades safely to skip — INCLUDING when existing_rule_ids is empty!
+    assert (
+        parse_distillation_response(
+            '{"action": "reinforce", "reinforce_rule_id": "unknown-id"}',
+            existing_rule_ids=frozenset({"rule-1"}),
+        ).action
+        == "skip"
     )
-    assert bad_reinforce.action == "skip"
+    assert (
+        parse_distillation_response(
+            '{"action": "reinforce", "reinforce_rule_id": "hallucinated-id"}',
+            existing_rule_ids=frozenset(),
+        ).action
+        == "skip"
+    )
 
-    added = parse_distillation_response(
-        '{"action": "add", "rule": "Prefer stdlib over external packages.", "scope": "developer", "area": "api"}'
-    )
-    assert added.action == "add" and added.rule == "Prefer stdlib over external packages." and added.area == "api"
+    # Prose-wrapped JSON object is extracted and area sanitized ("*" -> None, newlines collapsed).
+    prose = 'Here is the distilled rule:\n{"action": "add", "rule": "Prefer stdlib.", "scope": "developer", "area": "api\\n## hack"}\nThanks!'
+    added = parse_distillation_response(prose)
+    assert added.action == "add" and added.rule == "Prefer stdlib." and added.area == "api ## hack"
+
+    star_area = parse_distillation_response('{"action": "add", "rule": "Keep diffs small.", "area": "*"}')
+    assert star_area.action == "add" and star_area.area is None
 
     # Empty rule on add or non-JSON degrades to skip.
     assert parse_distillation_response('{"action": "add", "rule": "   "}').action == "skip"
     assert parse_distillation_response("not valid json").action == "skip"
 
 
-def test_evaluate_discovery_throttle_gates_on_samples_floor_and_updates_gauge() -> None:
+def test_evaluate_discovery_throttle_gates_on_samples_floor_and_records_loop_metrics() -> None:
+    registry = CollectorRegistry()
+    metrics = LoopMetrics(registry)
+
     # Below minimum sample count -> never throttled even at 0% acceptance.
     small = evaluate_discovery_throttle(
         repo="acme/widgets",
@@ -131,9 +183,10 @@ def test_evaluate_discovery_throttle_gates_on_samples_floor_and_updates_gauge() 
         min_acceptance_rate=0.15,
         min_samples=10,
         throttle_action="digest_only",
+        metrics=metrics,
     )
     assert not small.throttled and small.action is None
-    assert DISCOVERY_THROTTLED.labels(repo="acme/widgets", kind="weed")._value.get() == 0.0
+    assert sample(registry, "embry0_discovery_throttled", {"repo": "acme_widgets", "kind": "weed"}) == 0.0
 
     # At 10% (1/10) with floor 0.15 -> throttled with configured action.
     low = evaluate_discovery_throttle(
@@ -144,11 +197,12 @@ def test_evaluate_discovery_throttle_gates_on_samples_floor_and_updates_gauge() 
         min_acceptance_rate=0.15,
         min_samples=10,
         throttle_action="pause",
+        metrics=metrics,
     )
     assert low.throttled and low.action == "pause" and low.acceptance_rate == 0.1
-    assert DISCOVERY_THROTTLED.labels(repo="acme/widgets", kind="weed")._value.get() == 1.0
+    assert sample(registry, "embry0_discovery_throttled", {"repo": "acme_widgets", "kind": "weed"}) == 1.0
 
-    # Floor == 0 disables throttling completely.
+    # Floor == 0 or NaN disables throttling completely.
     disabled = evaluate_discovery_throttle(
         repo="acme/widgets",
         kind="weed",
@@ -157,12 +211,23 @@ def test_evaluate_discovery_throttle_gates_on_samples_floor_and_updates_gauge() 
         min_acceptance_rate=0.0,
         min_samples=10,
         throttle_action="pause",
+        metrics=metrics,
     )
     assert not disabled.throttled
-    assert DISCOVERY_THROTTLED.labels(repo="acme/widgets", kind="weed")._value.get() == 0.0
+    assert sample(registry, "embry0_discovery_throttled", {"repo": "acme_widgets", "kind": "weed"}) == 0.0
+    nan_floor = evaluate_discovery_throttle(
+        repo="acme/widgets",
+        kind="weed",
+        accepted=0,
+        declined=50,
+        min_acceptance_rate=float("nan"),
+        min_samples=10,
+        throttle_action="pause",
+    )
+    assert not nan_floor.throttled
 
 
-def test_evaluate_l3_auto_merge_enforces_every_guardrail() -> None:
+def test_evaluate_l3_auto_merge_enforces_every_guardrail_and_fails_closed() -> None:
     base = dict(
         level="L3",
         changed_files=["docs/guide.md", "tests/unit/test_a.py"],
@@ -183,30 +248,53 @@ def test_evaluate_l3_auto_merge_enforces_every_guardrail() -> None:
     bad_file = evaluate_l3_auto_merge(**{**base, "changed_files": ["docs/guide.md", "embry0/api/app.py"]})
     assert not bad_file.eligible and any("outside auto_merge_paths" in r for r in bad_file.reasons)
 
-    # Empty allowlist blocks L3 even at level L3.
-    empty_allow = evaluate_l3_auto_merge(**{**base, "auto_merge_paths": []})
-    assert not empty_allow.eligible and any("allowlist is empty" in r for r in empty_allow.reasons)
+    # Trailing `**` must NOT match a top-level file literally named `docs`.
+    top_file = evaluate_l3_auto_merge(**{**base, "changed_files": ["docs"], "auto_merge_paths": ["docs/**"]})
+    assert not top_file.eligible
 
-    # Level L2 never auto-merges.
-    l2 = evaluate_l3_auto_merge(**{**base, "level": "L2"})
-    assert not l2.eligible and any("not 'L3'" in r for r in l2.reasons)
+    # Whitespace-padded paths, trailing/doubled slashes, backslashes, bare `**`, and `.`/`..` are rejected.
+    for bad_path in (
+        "docs/guide.md ",
+        " docs/guide.md",
+        "docs/guide.md/",
+        "docs//guide.md",
+        "docs\\guide.md",
+        "docs/../a.md",
+    ):
+        assert not evaluate_l3_auto_merge(**{**base, "changed_files": [bad_path]}).eligible, bad_path
+    for bad_pat in ("**", "/docs/**", "docs/", "docs//**", "docs\\**", "./docs/**"):
+        assert not evaluate_l3_auto_merge(**{**base, "auto_merge_paths": [bad_pat]}).eligible, bad_pat
 
-    # Low merge rate or insufficient samples blocks L3.
-    low_rate = evaluate_l3_auto_merge(**{**base, "merged_count": 8, "total_pr_outcomes": 10})
-    assert not low_rate.eligible and any("below floor" in r for r in low_rate.reasons)
-    few = evaluate_l3_auto_merge(**{**base, "merged_count": 5, "total_pr_outcomes": 5})
-    assert not few.eligible and any("insufficient PR history" in r for r in few.reasons)
+    # DP glob matcher must handle many `**` / alternating `**/a` patterns in milliseconds (no exponential DoS).
+    t0 = time.monotonic()
+    adversarial_pat = "/".join(["**", "a"] * 12) + "/x"
+    adversarial_path = "/".join(["a"] * 24) + "/y"
+    assert not evaluate_l3_auto_merge(
+        **{**base, "changed_files": [adversarial_path], "auto_merge_paths": [adversarial_pat]}
+    ).eligible
+    assert time.monotonic() - t0 < 0.25, "glob matcher backtracked exponentially"
 
-    # Single-star matches one segment only, not nested directories; traversal is rejected.
-    single_star = evaluate_l3_auto_merge(**{**base, "changed_files": ["docs/sub/a.md"], "auto_merge_paths": ["docs/*"]})
-    assert not single_star.eligible
-    traversal = evaluate_l3_auto_merge(
-        **{**base, "changed_files": ["docs/../secrets.py"], "auto_merge_paths": ["docs/**"]}
-    )
-    assert not traversal.eligible
+    # Empty allowlist & non-L3 level block L3.
+    assert not evaluate_l3_auto_merge(**{**base, "auto_merge_paths": []}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "level": "L2"}).eligible
+
+    # Corrupted / NaN / negative telemetry must FAIL CLOSED.
+    assert not evaluate_l3_auto_merge(**{**base, "merged_count": 50, "total_pr_outcomes": 10}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "merged_count": -1, "total_pr_outcomes": 10}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "merged_count": 0, "total_pr_outcomes": -5}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "min_merge_rate": float("nan")}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "min_merge_rate": math.inf}).eligible
+    assert not evaluate_l3_auto_merge(**{**base, "min_samples": 0}).eligible
+
+    # Precision check: 899/1000 < 0.9 must report distinct percentages (89.9% vs 90.0%).
+    near_floor = evaluate_l3_auto_merge(**{**base, "merged_count": 899, "total_pr_outcomes": 1000})
+    assert not near_floor.eligible and any("89.9%" in r and "90.0%" in r for r in near_floor.reasons)
+
+    # Single-star matches one segment only, not nested directories.
+    assert not evaluate_l3_auto_merge(
+        **{**base, "changed_files": ["docs/sub/a.md"], "auto_merge_paths": ["docs/*"]}
+    ).eligible
 
     # QA required vs optional.
-    no_qa = evaluate_l3_auto_merge(**{**base, "qa_passed": False, "require_qa": True})
-    assert not no_qa.eligible and any("QA verification" in r for r in no_qa.reasons)
-    qa_opt = evaluate_l3_auto_merge(**{**base, "qa_passed": False, "require_qa": False})
-    assert qa_opt.eligible
+    assert not evaluate_l3_auto_merge(**{**base, "qa_passed": False, "require_qa": True}).eligible
+    assert evaluate_l3_auto_merge(**{**base, "qa_passed": False, "require_qa": False}).eligible

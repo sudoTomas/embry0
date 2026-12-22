@@ -131,10 +131,12 @@ autonomy:
   # CI, review, QA, and empirical merge-rate thresholds pass).
   # level: L1
 
-  # Repository-relative path glob patterns eligible for L3 auto-merge (for
-  # example `docs/**` or `tests/**`). Every changed file in a pull request
-  # must match at least one pattern. Empty by default so L3 never auto-merges
-  # without explicit allowlisted paths.
+  # Repository-relative POSIX path glob patterns eligible for L3 auto-merge
+  # (for example `docs/**` or `tests/**`). At most 50 patterns, each at most
+  # 200 characters; bare `**`, backslashes, and `.` / `..` segments are
+  # refused. Every changed file in a pull request must match at least one
+  # pattern. Empty by default so L3 never auto-merges without explicit
+  # allowlisted paths.
   # auto_merge_paths: []
 
   # Minimum trailing 30-day empirical merge rate (between 0.5 and 1.0)

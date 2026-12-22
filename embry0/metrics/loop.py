@@ -128,6 +128,8 @@ class LoopMetrics:
         self._reason = BoundedLabel(name="reason", limit=40)
         self._state_key = BoundedLabel(name="key", limit=80)
         self._section = BoundedLabel(name="section", limit=12)
+        self._discovery_repo = BoundedLabel(name="repo", limit=64)
+        self._discovery_kind = BoundedLabel(name="kind", limit=24)
 
         # ---- watcher ------------------------------------------------------
         # #378: `stack` is the watched repo. Without it two watchers write one
@@ -540,6 +542,14 @@ class LoopMetrics:
             for state in ("queued", "running"):
                 self.verification_runs_active.labels(backend=backend, state=state).set(0)
 
+        # ---- discovery throttling (#897) ----------------------------------
+        self._discovery_throttled = Gauge(
+            "embry0_discovery_throttled",
+            "1 when a (repo, finder kind) discovery loop is throttled due to low trailing acceptance rate, else 0.",
+            ["repo", "kind"],
+            registry=r,
+        )
+
         # ---- the DB snapshot itself ---------------------------------------
         self.snapshot_last_success = Gauge(
             "embry0_loop_snapshot_last_success_timestamp_seconds",
@@ -882,6 +892,14 @@ class LoopMetrics:
     def sandbox_git_refused(self, step: str) -> None:
         """embry0 refused one of its own git steps in a sandbox (``embry0.execution.sandbox_git``)."""
         self._sandbox_git_refusals.labels(step=enum_label(GitStep, step)).inc()
+
+    @_never_raises
+    def discovery_throttled(self, *, repo: str, kind: str, throttled: bool) -> None:
+        """Record whether a ``(repo, finder_kind)`` discovery loop is currently throttled (#897)."""
+        self._discovery_throttled.labels(
+            repo=self._discovery_repo(repo),
+            kind=self._discovery_kind(kind),
+        ).set(1.0 if throttled else 0.0)
 
 
 def _one_of(value: str, allowed: Iterable[str], *, other: str) -> str:
