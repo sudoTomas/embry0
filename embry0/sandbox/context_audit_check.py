@@ -27,7 +27,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -36,6 +35,8 @@ from urllib.parse import unquote
 
 _MAX_FINDINGS = 200
 _MAX_FILE_BYTES = 512_000
+_MAX_WALK_FILES = 50_000
+_SKIPPED_WALK_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "build", "dist", "vendor", "__pycache__"})
 
 _EXTENSIONS = frozenset(
     {
@@ -93,11 +94,11 @@ _EXACT_FILENAMES = frozenset({"dockerfile", "makefile"})
 
 _PLACEHOLDER_PREFIXES = ("path/to/", "foo/", "bar/", "baz/", "example/", "your-", "my-", "some/")
 
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})([^\n]*)")
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _NPM_SCRIPT_RE = re.compile(r"(?:^|[;&|]\s*|\s)(?:npm|pnpm|yarn)\s+run\s+([A-Za-z0-9][A-Za-z0-9:_.-]*)\b")
 _MAKE_DEF_RE = re.compile(r"^([A-Za-z0-9_.\s-]+?)\s*:(?!=)")
-_MAKE_TARGET_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MAKE_TARGET_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _MAKE_OTHER_FILE_FLAGS = frozenset({"-C", "-f", "--directory", "--file", "--makefile"})
 _MAKE_VALUE_FLAGS = frozenset(
     {"-j", "-l", "-o", "-W", "-I", "--jobs", "--load-average", "--old-file", "--what-if", "--include-dir"}
@@ -138,17 +139,18 @@ def _read_text_safe(root: Path, candidate: Path) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def _tracked_files(root: Path) -> set[str]:
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True,
-            check=True,
-            timeout=15,
-        )
-        return {entry.decode("utf-8", "replace") for entry in proc.stdout.split(b"\x00") if entry}
-    except (OSError, subprocess.SubprocessError):
-        return set()
+def _repo_files(root: Path) -> set[str]:
+    """Walk ``root`` directly (no subprocess) to collect relative file paths within ``root``."""
+    found: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _SKIPPED_WALK_DIRS]
+        rel_dir = Path(dirpath).relative_to(root)
+        for name in filenames:
+            rel = name if rel_dir == Path(".") else (rel_dir / name).as_posix()
+            found.add(rel)
+            if len(found) >= _MAX_WALK_FILES:
+                return found
+    return found
 
 
 def _load_npm_scripts(root: Path, tracked: set[str]) -> set[str] | None:
@@ -378,7 +380,7 @@ def _extract_make_targets(command_text: str) -> list[str]:
                 continue
             if "=" in tok:
                 continue
-            if _MAKE_TARGET_TOKEN_RE.match(tok):
+            if _MAKE_TARGET_TOKEN_RE.fullmatch(tok):
                 seg_targets.append(tok)
         if not other_makefile:
             targets.extend(seg_targets)
@@ -398,7 +400,7 @@ def _extract_npm_scripts(command_text: str) -> list[str]:
 def check_files(root: Path, rel_paths: Iterable[str]) -> dict[str, Any]:
     """Deterministically verify references across ``rel_paths`` inside ``root``."""
     root = root.resolve()
-    tracked = _tracked_files(root)
+    tracked = _repo_files(root)
     npm_scripts = _load_npm_scripts(root, tracked)
     make_targets = _load_make_targets(root)
 
@@ -438,7 +440,7 @@ def check_files(root: Path, rel_paths: Iterable[str]) -> dict[str, Any]:
         fence_lang = ""
 
         for line_no, line in enumerate(text.splitlines(), start=1):
-            fence_match = _FENCE_RE.match(line)
+            fence_match = _FENCE_RE.fullmatch(line)
             if fence_match:
                 marker, info = fence_match.group(1), fence_match.group(2)
                 if in_fence_char is None:
