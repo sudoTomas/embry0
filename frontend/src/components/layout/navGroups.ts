@@ -1,4 +1,5 @@
 import {
+  Bell,
   Bot,
   Castle,
   Building2,
@@ -75,6 +76,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
   {
     label: "Work",
     items: [
+      { path: "/inbox", label: "Inbox", icon: Bell },
       { path: "/console", label: "Console", icon: SquareTerminal },
       { path: "/issues", label: "Issues", icon: CircleDot },
       // Decisions (spec 2026-10-27): quests to review and quests on offer, one card each.

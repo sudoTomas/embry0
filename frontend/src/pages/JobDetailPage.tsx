@@ -8,7 +8,10 @@ import { buttonVariants } from "@/components/ui/Button";
 import { cn } from "@/lib/utils";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/Tabs";
 import { useJob, useUpdateDoneWhen } from "@/hooks/useJobs";
+import { useDecision } from "@/hooks/useDecisions";
 import { useRegisteredRepos } from "@/hooks/useRepos";
+import { addressesOf, byOf, useAuthStore, useIsAdmin } from "@/stores/authStore";
+import { DecisionCard } from "@/components/decisions/DecisionCard";
 import { useJobInputs } from "@/hooks/useInputs";
 import { useTraces } from "@/hooks/useTraces";
 import { useJobLogs } from "@/hooks/useJobLogs";
@@ -75,6 +78,17 @@ export function JobDetailPage() {
   const { agents, prUrl, interruptData, pausedForInput } = useAgentStates(events, job?.status, pipelineGraph);
   const jobFinished = isTerminalStatus(job?.status);
   const live = !!job && !jobFinished && !isComplete;
+  const reviewable =
+    !!job &&
+    jobFinished &&
+    job.status !== "pr_merged" &&
+    job.status !== "cancelled" &&
+    job.status !== "expired";
+  const { data: jobDecision } = useDecision(reviewable && jobId ? `done:${jobId}` : null);
+  const isAdmin = useIsAdmin();
+  const by = useAuthStore((s) => byOf(s.user));
+  const user = useAuthStore((s) => s.user);
+  const me = useMemo(() => addressesOf(user), [user]);
 
   // A job with an issue number but no issue row (made through POST /jobs)
   // links to the issue on its forge; the repository's row names the forge
@@ -272,6 +286,11 @@ export function JobDetailPage() {
         <div className="px-4 py-3 rounded-lg border border-warning/30 bg-warning/10">
           <div className="text-sm font-medium text-warning mb-1">Pipeline partly passed</div>
           {job.error_message && <div className="text-xs text-muted-foreground">{job.error_message}</div>}
+        </div>
+      )}
+      {jobDecision && (
+        <div data-testid="job-inline-decision">
+          <DecisionCard decision={jobDecision} canAnswer={jobDecision.can_answer ?? isAdmin} by={by} me={me} />
         </div>
       )}
       {jobFinished && <DeliverablesCard jobId={job.job_id} />}

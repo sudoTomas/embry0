@@ -252,6 +252,20 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
     expect(within(screen.getByTestId("decision-card")).queryByRole("button", { name: "Merge" })).toBeNull();
   });
 
+  it("honors per-decision can_answer for non-admin repo owners and merge approvers (#896)", () => {
+    admin.current = false;
+    const allowed = { ...REVIEW, id: "done:job-allowed", can_answer: true };
+    const denied = { ...REVIEW, id: "done:job-denied", title: "Other repo PR", can_answer: false };
+    mockUseDecisions.mockImplementation((filters: { for?: string }) =>
+      filters.for === "me" ? { data: [allowed] } : { data: [allowed, denied] },
+    );
+    renderPage("/decisions?stage=done");
+    const cards = screen.getAllByTestId("decision-card");
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]).getByRole("button", { name: "Merge" })).toBeInTheDocument();
+    expect(within(cards[1]).queryByRole("button", { name: "Merge" })).toBeNull();
+  });
+
   it("keeps the game's words while the game layer is on", () => {
     render(
       <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>

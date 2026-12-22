@@ -6,6 +6,7 @@ import { prefersReducedMotion } from "@/hooks/useReducedMotion";
 import { useLayoutStore } from "@/stores/layoutStore";
 import { useIsAdmin } from "@/stores/authStore";
 import { useAwaitingIndicator } from "@/hooks/useAwaitingIndicator";
+import { useInboxCounts } from "@/hooks/useInbox";
 import { useIsNarrow } from "@/hooks/useIsNarrow";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { OrchestratorStatus } from "./OrchestratorStatus";
@@ -192,6 +193,9 @@ export function Sidebar() {
   // and mirrors into document.title ("(2⚠) …") — the sidebar is mounted on
   // every route, so the title stays honest app-wide.
   const awaitingCount = useAwaitingIndicator();
+  const inboxCounts = useInboxCounts({ for: "me" });
+  const inboxAttentionCount =
+    (inboxCounts.data?.unblock_now ?? 0) + (inboxCounts.data?.ready_to_ship ?? 0);
   // The game's entries only while the game is on, and the home page at "/"
   // (the settings document's ui section, issue 177).
   const groups = navGroupsFor(NAV_GROUPS, useUiSettings());
@@ -254,7 +258,13 @@ export function Sidebar() {
                   key={item.path}
                   item={item}
                   sidebarOpen={sidebarOpen}
-                  badge={item.path === "/console" ? awaitingCount : undefined}
+                  badge={
+                    item.path === "/inbox"
+                      ? inboxAttentionCount
+                      : item.path === "/console"
+                        ? awaitingCount
+                        : undefined
+                  }
                   onNavigate={narrow ? closeDrawer : undefined}
                 />
               ))}
