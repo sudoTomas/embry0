@@ -239,6 +239,32 @@ class LeadsRepository:
             or 0
         )
 
+    async def open_scout_lead_counts(self, repos: Sequence[str], *, templates: Collection[str]) -> dict[str, int]:
+        """Count unanswered open scout leads per lowercased repository slug (#899).
+
+        Only counts rows with ``state = 'open'`` that have no decision in
+        ``proposal_decisions``, so accepting, declining, or snoozing leads
+        actually drains the backlog cap.
+        """
+        lowered = sorted({r.lower() for r in repos if r})
+        tmpl = sorted({str(t) for t in templates if t})
+        if not lowered or not tmpl:
+            return {}
+        rows = await self._db.fetch(
+            """
+            SELECT lower(leads.repo) AS repo, count(*)::int AS open_count
+            FROM leads
+            WHERE leads.state = 'open'
+              AND lower(leads.repo) = ANY($1::text[])
+              AND leads.data->>'template' = ANY($2::text[])
+              AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
+            GROUP BY lower(leads.repo)
+            """,
+            lowered,
+            tmpl,
+        )
+        return {str(r["repo"]): int(r["open_count"]) for r in rows}
+
     async def close(self, lead_id: str, *, now: datetime) -> bool:
         """Close one open lead (a knowledge map's weed whose bloat marks were all taken back); whether it was open."""
         result = await self._db.execute(

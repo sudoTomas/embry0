@@ -82,6 +82,22 @@ class ScoutSettings(SectionModel):
         le=10000,
         description="Most scouting jobs started in any 24 hours; null sets no cap, and 0 starts none.",
     )
+    skip_unchanged_commits: bool = Field(
+        default=True,
+        description=(
+            "Skip re-scouting a repository or area when its default branch HEAD commit SHA has not changed "
+            "since the last non-failed scouting run for that unit. Set false to re-scout on revisit_hours alone."
+        ),
+    )
+    max_open_leads_per_repo: int | None = Field(
+        default=15,
+        ge=0,
+        le=500,
+        description=(
+            "Pause starting new scouting jobs for a repository while it already has at least this many open, "
+            "unanswered scout leads; null sets no backlog cap, and 0 pauses scouting."
+        ),
+    )
     lead_expiry_days: dict[Severity, ExpiryDays | None] | None = Field(
         default_factory=lambda: dict(DEFAULT_LEAD_EXPIRY_DAYS),
         description=(
@@ -121,6 +137,8 @@ SCOUT = Section(
     # the scout starts and spends across every organization, so they stay
     # the deployment's. So does how long an unanswered lead stays offered:
     # one statement expires every repository's leads at each tick (#798).
-    org_keys=frozenset({"templates", "revisit_hours", "max_leads_per_job"}),
+    org_keys=frozenset(
+        {"templates", "revisit_hours", "max_leads_per_job", "skip_unchanged_commits", "max_open_leads_per_repo"}
+    ),
     repo_keys=frozenset(),
 )
