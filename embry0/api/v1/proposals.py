@@ -529,7 +529,12 @@ class LeadYes:
     """A lead's yes (an offer's Start, a knowledge map's removal), recorded before its job starts, so that a lead is
     never left running while still on offer (asked again, and started again by the next yes). :meth:`started` names
     the job and finishes the answer; :meth:`withdraw` takes the yes back when the start failed, so a refused start
-    leaves the lead on offer."""
+    leaves the lead on offer.
+
+    A yes that names no job holds its lead for ``HELD_YES_FOR`` only (:func:`~embry0.services.proposals.held_yes`):
+    one its start left behind (a take-back that failed, a job that could not be named, a process that died) puts the
+    lead on offer again after that. Each such failure is logged as an error naming the lead, and its job when it has
+    one."""
 
     request: Request
     proposal: Proposal
@@ -537,8 +542,18 @@ class LeadYes:
     decision_id: Any
 
     async def started(self, job_id: str) -> dict[str, Any]:
-        await _state(self.request, "proposals_repo").attach_job(self.decision_id, job_id)
-        return await _answered(self.request, self.proposal, "accept", by=self.by, job_id=job_id)
+        try:
+            await _state(self.request, "proposals_repo").attach_job(self.decision_id, job_id)
+        except BaseException:
+            # The job runs, but its yes names no job: the lead is on offer again once HELD_YES_FOR has passed.
+            logger.error("lead_job_not_named", proposal_id=self.proposal.id, job_id=job_id, exc_info=True)
+            raise
+        try:
+            return await _answered(self.request, self.proposal, "accept", by=self.by, job_id=job_id)
+        except BaseException:
+            # The yes names its job; its audit row or its hand-off's settle is missing.
+            logger.error("lead_answer_not_finished", proposal_id=self.proposal.id, job_id=job_id, exc_info=True)
+            raise
 
     async def withdraw(self) -> None:
         import anyio
@@ -549,7 +564,8 @@ class LeadYes:
             try:
                 await _state(self.request, "proposals_repo").withdraw(self.decision_id)
             except Exception:  # noqa: BLE001 - the start's own error is the one to answer; this one is logged
-                logger.warning("lead_yes_not_withdrawn", proposal_id=self.proposal.id, exc_info=True)
+                # Nothing started, but the lead reads as answered until HELD_YES_FOR has passed.
+                logger.error("lead_yes_not_withdrawn", proposal_id=self.proposal.id, exc_info=True)
 
 
 async def hold_lead_yes(request: Request, row: dict[str, Any], *, by: str, reason: str) -> LeadYes:

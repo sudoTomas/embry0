@@ -165,7 +165,7 @@ class FakeLeads:
 
 class FakeProposals(ProposalAnswers):
     def __init__(self) -> None:
-        super().__init__(datetime.now)
+        super().__init__(lambda: datetime.now(UTC))
 
 
 @pytest.fixture
