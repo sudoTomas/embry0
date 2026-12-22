@@ -12,13 +12,13 @@ export interface UiSettings {
   home: HomePage;
 }
 
-/** What a deployment that never wrote the section reads: the game on, the guild as its home. */
-export const UI_DEFAULTS: UiSettings = { game: true, home: "guild" };
+/** What a deployment that never wrote the section reads: the game off, the Overview as its home. */
+export const UI_DEFAULTS: UiSettings = { game: false, home: "overview" };
 
-/** An answer as the dashboard reads it: anything but `game: false` keeps the game, and only "overview" moves the home. */
+/** An answer as the dashboard reads it: only `game: true` enables the game, and only "guild" moves the home. */
 export function normalizeUiSettings(raw: unknown): UiSettings {
   const answer = (raw && typeof raw === "object" ? raw : {}) as Partial<Record<keyof UiSettings, unknown>>;
-  return { game: answer.game !== false, home: answer.home === "overview" ? "overview" : "guild" };
+  return { game: answer.game === true, home: answer.home === "guild" ? "guild" : "overview" };
 }
 
 /** Where a browser keeps the last answer, so its next visit draws at once instead of waiting for the read. */

@@ -43,8 +43,11 @@ class _Characters(FakeProgression):
 
 @pytest.fixture
 def app(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from tests.unit.api.v1.test_world_api import _opt_in_settings
+
     app = create_app(Embry0Config(_env_file=None, auth_dev_mode=True, webhook_dev_mode=True))
     app.state.db = None
+    app.state.settings = _opt_in_settings()
     app.state.world_repo = FakeRepo()
     app.state.world_cache = WorldCache()
     app.state.progression = _Characters()

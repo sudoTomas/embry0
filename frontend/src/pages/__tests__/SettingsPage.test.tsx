@@ -53,7 +53,6 @@ describe("SettingsPage", () => {
       "Context",
       "Integrations",
       "API keys",
-      "Game content",
     ]);
     await userEvent.click(screen.getByRole("tab", { name: "General" }));
     await userEvent.click(screen.getByRole("tab", { name: "Policy" }));
@@ -61,7 +60,14 @@ describe("SettingsPage", () => {
   });
 
   it("has a Game content tab for the progression content pack (#176)", async () => {
-    renderAt("/settings?tab=game");
+    render(
+      <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>
+        <MemoryRouter initialEntries={["/settings?tab=game"]}>
+          <SettingsPage />
+          <Search />
+        </MemoryRouter>
+      </UiSettingsContext.Provider>,
+    );
     expect(screen.queryByRole("tab", { name: "Game content" }), "the tab is listed").not.toBeNull();
     expect(screen.queryByText("game content panel"), "?tab=game opens it").not.toBeNull();
   });
@@ -80,7 +86,13 @@ describe("SettingsPage", () => {
   });
 
   it("keeps the Game content tab while the game is on", () => {
-    renderAt("/settings?tab=game");
+    render(
+      <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>
+        <MemoryRouter initialEntries={["/settings?tab=game"]}>
+          <SettingsPage />
+        </MemoryRouter>
+      </UiSettingsContext.Provider>,
+    );
     expect(screen.getByRole("tab", { name: "Game content" })).toBeInTheDocument();
     expect(screen.getByText("game content panel")).toBeInTheDocument();
   });

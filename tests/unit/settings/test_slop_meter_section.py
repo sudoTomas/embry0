@@ -58,7 +58,7 @@ OLD_NUMBERS = {
     "interval_hours": 24.0,  # SLOP_METER_INTERVAL_SECONDS=86400
     "api_calls_per_tick": 200,  # SLOP_METER_API_CALLS_PER_TICK
     "rate_reserve": 2_000,  # SLOP_METER_RATE_RESERVE
-    "enabled": True,
+    "enabled": False,  # opt-in by default (#900)
     "bots": [],
     "ai_agents": [],
 }

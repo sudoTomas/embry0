@@ -17,11 +17,12 @@ function nav(ui: UiSettings): Record<string, string[]> {
   return Object.fromEntries(navGroupsFor(NAV_GROUPS, ui).map((g) => [g.label, g.items.map((i) => `${i.label} ${i.path}`)]));
 }
 
-describe("the settings document's ui section, as the dashboard reads it (#177)", () => {
-  it("keeps the game on with the guild as its home when nothing is written", () => {
-    expect(UI_DEFAULTS).toEqual({ game: true, home: "guild" });
-    expect(homePage(UI_DEFAULTS)).toBe("guild");
-    expect(navGroupsFor(NAV_GROUPS, UI_DEFAULTS), "the defaults draw the sidebar exactly as before").toEqual(NAV_GROUPS);
+describe("the settings document's ui section, as the dashboard reads it (#177, #900)", () => {
+  it("defaults to ops console with game off and Overview as home when nothing is written", () => {
+    expect(UI_DEFAULTS).toEqual({ game: false, home: "overview" });
+    expect(homePage(UI_DEFAULTS)).toBe("overview");
+    expect(nav(UI_DEFAULTS).Overview).toEqual(["Overview /"]);
+    expect(navGroupsFor(NAV_GROUPS, { game: true, home: "guild" })).toEqual(NAV_GROUPS);
   });
 
   it("opens on the Overview while the game is off, whatever home says", () => {
@@ -46,11 +47,11 @@ describe("the settings document's ui section, as the dashboard reads it (#177)",
     ]);
   });
 
-  it("reads anything but game: false as the game on, and anything but overview as the guild", () => {
-    expect(normalizeUiSettings({ game: false, home: "overview" })).toEqual({ game: false, home: "overview" });
+  it("reads only game: true as the game on, and only guild as the guild home", () => {
+    expect(normalizeUiSettings({ game: true, home: "guild" })).toEqual({ game: true, home: "guild" });
     expect(normalizeUiSettings({})).toEqual(UI_DEFAULTS);
     expect(normalizeUiSettings(null)).toEqual(UI_DEFAULTS);
-    expect(normalizeUiSettings({ game: "false", home: "map" })).toEqual(UI_DEFAULTS);
+    expect(normalizeUiSettings({ game: "true", home: "map" })).toEqual(UI_DEFAULTS);
   });
 
   it("drops the Game content tab while the game is off, and opens General for a link to it", () => {

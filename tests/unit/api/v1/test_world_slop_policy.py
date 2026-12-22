@@ -32,7 +32,7 @@ class _Meters:
 class _Settings:
     def __init__(self, level: Any) -> None:
         self.rows = [
-            {"scope": "deployment", "data": {}, "generation": 1, "updated_at": None},
+            {"scope": "deployment", "data": {"ui": {"game": True}}, "generation": 1, "updated_at": None},
             {"scope": "organization:acme", "data": {"slop_policy": {"dungeon_min_level": level}}, "generation": 1},
         ]
 

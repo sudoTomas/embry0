@@ -36,7 +36,6 @@ from embry0.services.proposals import Proposal
 from embry0.services.quests import Diary, DiaryTier, QuestState, Task
 from embry0.services.world import WorldCache
 from embry0.storage.repositories.api_keys import ApiKeyRow, hash_token
-from tests.fixtures.asks import asks_snapshot
 from tests.unit.api.v1.test_asks_api import FakeAsks, ask
 from tests.unit.api.v1.test_world_api import FakeProgression, FakeRepo
 
@@ -296,7 +295,21 @@ class GameProgression(FakeProgression):
 
 class AsksSettings:
     async def snapshot(self) -> Any:
-        return asks_snapshot({"enabled": True, "hours": "00-24", "weekdays": "mon-sun", "max_open_per_person": 5})
+        from embry0.settings.sections import CATALOG
+        from embry0.settings.store import build_snapshot
+
+        rows = [
+            {
+                "scope": "deployment",
+                "data": {
+                    "asks": {"enabled": True, "hours": "00-24", "weekdays": "mon-sun", "max_open_per_person": 5},
+                    "ui": {"game": True},
+                },
+                "generation": 1,
+                "updated_at": None,
+            }
+        ]
+        return build_snapshot(CATALOG, rows, token=(), log=False)
 
 
 @contextmanager

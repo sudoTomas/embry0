@@ -131,7 +131,7 @@ The meter reads the registered, active repositories enrolled in it: `background.
 
 A repository that leaves the meter's scope, opted out or unregistered, loses its mirror and everything the meter kept of it `background.prune_after_days` (a week) later, unless it comes back first; one made inactive is not read and keeps what was read ([what it keeps](#what-it-keeps)).
 
-The loop is on by default and reads what is enrolled. `slop_meter.enabled: false` turns the reading off; turned on again, the meter reads within five minutes.
+The loop is off by default (`slop_meter.enabled: false`). Set `slop_meter.enabled: true` in the settings document to start reading enrolled repositories; once enabled, the meter reads within five minutes.
 
 ## What it reads, and how much
 
