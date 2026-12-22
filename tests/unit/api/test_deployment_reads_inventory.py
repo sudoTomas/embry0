@@ -217,7 +217,10 @@ UNREAD_HERE: dict[str, str] = {
 #: The queries each route is also read with.
 QUERIES: dict[str, tuple[str, ...]] = {
     "/api/v1/config/providers/{provider_name}/usage": ("?fresh=true",),
-    "/api/v1/admin/retention/preview": ("?job_log_days=1&agent_session_days=1&qa_image_days=1",),
+    "/api/v1/admin/retention/preview": (
+        "?job_log_days=1&agent_session_days=1&qa_image_days=1",
+        "?job_log_delete_days=1",
+    ),
     "/api/v1/users": ("?limit=1&offset=0",),
     "/api/v1/config/settings/revisions": ("?limit=1",),
 }

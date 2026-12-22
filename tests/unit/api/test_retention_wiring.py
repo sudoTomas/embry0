@@ -43,6 +43,9 @@ def test_the_job_log_sweep_reads_its_setting_and_is_started() -> None:
     assert passed.get("retention_days") == "config.job_log_retention_days", (
         "JobLogRetentionSweep is not given JOB_LOG_RETENTION_DAYS"
     )
+    assert passed.get("delete_after_days") == "config.job_log_delete_after_days", (
+        "JobLogRetentionSweep is not given JOB_LOG_DELETE_AFTER_DAYS"
+    )
     assert ast.unparse(call.args[0]).startswith("JobLogRetentionRepository("), "the sweep needs its repository"
     assert _started("job_log_retention"), "app.py never starts the job log retention loop"
 

@@ -38,6 +38,7 @@ _CODE_EVENT = """
 class CandidateJob:
     job_id: str
     created_at: datetime
+    ended_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,21 +60,25 @@ class JobLogRetentionRepository:
         limit: int,
         code_tools: Sequence[str],
         marker: str,
+        exclude_before: datetime | None = None,
     ) -> list[CandidateJob]:
         """Ended jobs, in (created_at, job_id) order after ``after``, holding a code event older than ``cutoff``.
 
         ``marker`` is the text a redacted event carries; such events no longer count.
+        When ``exclude_before`` is given (dry-run preview with TTL row deletion
+        enabled), rows that the delete pass would remove are excluded.
         """
         after_at, after_id = after or (_EPOCH, "")
         rows = await self._db.fetch(
             f"""
-            SELECT j.job_id, j.created_at FROM jobs j
+            SELECT j.job_id, j.created_at, COALESCE(j.finished_at, j.created_at) AS ended_at FROM jobs j
             WHERE j.status = ANY($1::text[])
               AND j.created_at < $2
               AND (j.created_at, j.job_id) > ($3, $4)
               AND EXISTS (
                 SELECT 1 FROM job_logs l
                 WHERE l.job_id = j.job_id AND l.stream = 'pipeline' AND l.created_at < $2
+                  AND ($8::timestamptz IS NULL OR NOT (COALESCE(j.finished_at, j.created_at) < $8 AND l.created_at < $8))
                   AND l.text NOT LIKE ('%' || $6 || '%')
                   AND {_CODE_EVENT}
               )
@@ -87,8 +92,107 @@ class JobLogRetentionRepository:
             list(code_tools),
             marker,
             limit,
+            exclude_before,
         )
-        return [CandidateJob(job_id=r["job_id"], created_at=r["created_at"]) for r in rows]
+        return [CandidateJob(job_id=r["job_id"], created_at=r["created_at"], ended_at=r["ended_at"]) for r in rows]
+
+    async def count_deletable_rows(self, *, cutoff: datetime) -> tuple[int, int]:
+        """Count ``(jobs, rows)`` in ``job_logs`` eligible for TTL row deletion before ``cutoff``."""
+        row = await self._db.fetchrow(
+            """
+            SELECT COUNT(DISTINCT l.job_id) AS jobs, COUNT(*) AS rows
+            FROM job_logs l
+            JOIN jobs j ON j.job_id = l.job_id
+            WHERE j.status = ANY($1::text[])
+              AND COALESCE(j.finished_at, j.created_at) < $2
+              AND l.created_at < $2
+            """,
+            sorted(str(status) for status in RELEASED_JOB_STATUSES),
+            cutoff,
+        )
+        if row is None:
+            return 0, 0
+        return int(row["jobs"] or 0), int(row["rows"] or 0)
+
+    async def deletable_jobs(
+        self,
+        *,
+        cutoff: datetime,
+        after: tuple[datetime, str] | None,
+        limit: int,
+    ) -> list[CandidateJob]:
+        """Ended jobs, in (created_at, job_id) order after ``after``, with at least one log row older than ``cutoff``."""
+        after_at, after_id = after or (_EPOCH, "")
+        rows = await self._db.fetch(
+            """
+            SELECT j.job_id, j.created_at, COALESCE(j.finished_at, j.created_at) AS ended_at
+            FROM jobs j
+            WHERE j.status = ANY($1::text[])
+              AND COALESCE(j.finished_at, j.created_at) < $2
+              AND (j.created_at, j.job_id) > ($3, $4)
+              AND EXISTS (
+                SELECT 1 FROM job_logs l
+                WHERE l.job_id = j.job_id AND l.created_at < $2
+              )
+            ORDER BY j.created_at, j.job_id
+            LIMIT $5
+            """,
+            sorted(str(status) for status in RELEASED_JOB_STATUSES),
+            cutoff,
+            after_at,
+            after_id,
+            limit,
+        )
+        return [CandidateJob(job_id=r["job_id"], created_at=r["created_at"], ended_at=r["ended_at"]) for r in rows]
+
+    async def delete_job_rows_batch(
+        self,
+        job_ids: Sequence[str],
+        *,
+        cutoff: datetime,
+        after_id: int,
+        limit: int,
+    ) -> tuple[int, int, list[str]]:
+        """Delete up to ``limit`` expired ``job_logs`` rows for ``job_ids`` with ``id > after_id``.
+
+        Uses the ``(job_id, id)`` index and a monotonic ``after_id`` cursor so
+        draining a large backlog runs in strictly O(N) work without re-scanning
+        dead tuples or untouched jobs. Returns ``(deleted_rows, max_id, distinct_job_ids)``.
+        """
+        if not job_ids:
+            return 0, after_id, []
+        async with self._db.transaction() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH victims AS (
+                    SELECT l.id
+                    FROM job_logs l
+                    WHERE l.job_id = ANY($1::text[])
+                      AND l.created_at < $2
+                      AND l.id > $3
+                    ORDER BY l.id
+                    LIMIT $4
+                ),
+                deleted AS (
+                    DELETE FROM job_logs l
+                    USING victims v
+                    WHERE l.id = v.id
+                    RETURNING l.id, l.job_id
+                )
+                SELECT
+                    COUNT(*) AS rows,
+                    COALESCE(MAX(id), $3) AS max_id,
+                    COALESCE(ARRAY_AGG(DISTINCT job_id), ARRAY[]::text[]) AS job_ids
+                FROM deleted
+                """,
+                list(job_ids),
+                cutoff,
+                after_id,
+                limit,
+            )
+        if row is None:
+            return 0, after_id, []
+        return int(row["rows"] or 0), int(row["max_id"] or after_id), [str(j) for j in (row["job_ids"] or [])]
 
     async def tool_events(self, job_id: str) -> list[LogRow]:
         """Every tool event of the job, oldest first."""

@@ -105,6 +105,10 @@ class JobLogRetentionResult:
     bytes: int = 0
     #: Verification runs whose code-bearing columns were blanked (spec 2026-12-10, section 10).
     verification_runs: int = 0
+    #: TTL row deletion threshold in days (#894), or None when row deletion is disabled.
+    delete_after_days: int | None = None
+    deleted_jobs: int = 0
+    deleted_rows: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +117,9 @@ class JobLogRetentionResult:
             "events": self.events,
             "bytes": self.bytes,
             "verification_runs": self.verification_runs,
+            "delete_after_days": self.delete_after_days,
+            "deleted_jobs": self.deleted_jobs,
+            "deleted_rows": self.deleted_rows,
         }
 
 
@@ -199,15 +206,25 @@ def redact_event(
     return None
 
 
-def plan_job(rows: Sequence[LogRow], *, cutoff: datetime, redacted_at: str) -> list[Rewrite]:
+def plan_job(
+    rows: Sequence[LogRow],
+    *,
+    cutoff: datetime,
+    redacted_at: str,
+    exclude_before: datetime | None = None,
+) -> list[Rewrite]:
     """The rewrites one job's tool events need: those created before ``cutoff`` that still carry code.
 
     ``rows`` are all of the job's tool events, newer ones included, so a
     result can be matched to its call. A row whose text is not a JSON object
-    is left alone.
+    is left alone. When ``exclude_before`` is set (dry-run preview alongside
+    TTL deletion), rows older than ``exclude_before`` are skipped because the
+    delete pass removes them first.
     """
     events: list[tuple[LogRow, dict[str, Any]]] = []
     for row in rows:
+        if exclude_before is not None and row.created_at < exclude_before:
+            continue
         try:
             event = json.loads(row.text)
         except (TypeError, ValueError):
@@ -232,72 +249,142 @@ def plan_job(rows: Sequence[LogRow], *, cutoff: datetime, redacted_at: str) -> l
 
 
 class JobLogRetentionSweep:
-    """Redacts the code in job events older than ``retention_days``; off when that is None."""
+    """Redacts code in job events older than ``retention_days`` and deletes rows older than ``delete_after_days``."""
 
     def __init__(
         self,
         repo: JobLogRetentionRepository,
         *,
         retention_days: int | None,
+        delete_after_days: int | None = None,
         interval_seconds: int = _DAY_SECONDS,
         batch_jobs: int = 50,
+        delete_batch_rows: int = 5000,
         verification_runs: VerificationRunsRepository | None = None,
     ) -> None:
         self._repo = repo
         self._verification_runs = verification_runs
         self._days = retention_days
+        self._delete_after_days = delete_after_days
         self._interval = interval_seconds
         self._batch = batch_jobs
+        self._delete_batch_rows = max(1, delete_batch_rows)
 
     @property
     def enabled(self) -> bool:
-        return self._days is not None
+        return self._days is not None or self._delete_after_days is not None
 
     @property
     def retention_days(self) -> int | None:
         return self._days
+
+    @property
+    def delete_after_days(self) -> int | None:
+        return self._delete_after_days
 
     async def run_once(
         self,
         *,
         dry_run: bool = False,
         retention_days: int | None = None,
+        delete_after_days: int | None = None,
         now: datetime | None = None,
     ) -> JobLogRetentionResult:
-        """One pass at ``retention_days`` (default: the configured value). Nothing to do without one."""
+        """One pass at ``retention_days`` and/or ``delete_after_days``. Nothing to do when both are unset."""
         days = retention_days if retention_days is not None else self._days
-        result = JobLogRetentionResult(retention_days=days)
-        if days is None:
+        delete_days = delete_after_days if delete_after_days is not None else self._delete_after_days
+        result = JobLogRetentionResult(retention_days=days, delete_after_days=delete_days)
+        if days is None and delete_days is None:
             return result
         now = now or datetime.now(UTC)
-        cutoff = now - timedelta(days=days)
-        redacted_at = now.isoformat()
-        tools = sorted(CODE_INPUT_FIELDS)
-        after: tuple[datetime, str] | None = None
-        while True:
-            page = await self._repo.candidate_jobs(
-                cutoff=cutoff, after=after, limit=self._batch, code_tools=tools, marker=REDACTED_MARKER
-            )
-            if not page:
-                break
-            for job in page:
-                rewrites = plan_job(await self._repo.tool_events(job.job_id), cutoff=cutoff, redacted_at=redacted_at)
-                if not rewrites:
-                    continue
-                if not dry_run:
-                    await self._repo.rewrite([(r.id, r.text) for r in rewrites])
-                result.jobs += 1
-                result.events += len(rewrites)
-                result.bytes += sum(r.bytes_removed for r in rewrites)
-            after = (page[-1].created_at, page[-1].job_id)
-            await asyncio.sleep(0)  # let other tasks run between batches
-        if self._verification_runs is not None:
-            from embry0.storage.repositories.jobs import TERMINAL_JOB_STATUSES
 
-            result.verification_runs = await self._verification_runs.blank_code(
-                ended_before=cutoff, ended_jobs=TERMINAL_JOB_STATUSES, dry_run=dry_run
-            )
-        logger.info("job_log_retention_swept", dry_run=dry_run, cutoff=cutoff.isoformat(), **result.as_dict())
+        # 1. TTL row deletion runs first so redaction never wastes MVCC writes
+        # on rows that are immediately deleted (#894).
+        delete_cutoff: datetime | None = None
+        if delete_days is not None:
+            delete_cutoff = now - timedelta(days=delete_days)
+            if dry_run:
+                result.deleted_jobs, result.deleted_rows = await self._repo.count_deletable_rows(cutoff=delete_cutoff)
+            else:
+                deleted_job_ids: set[str] = set()
+                del_after: tuple[datetime, str] | None = None
+                while True:
+                    del_page = await self._repo.deletable_jobs(cutoff=delete_cutoff, after=del_after, limit=self._batch)
+                    if not del_page:
+                        break
+                    page_job_ids = [j.job_id for j in del_page]
+                    after_id = 0
+                    while True:
+                        rows_deleted, max_id, batch_jobs = await self._repo.delete_job_rows_batch(
+                            page_job_ids,
+                            cutoff=delete_cutoff,
+                            after_id=after_id,
+                            limit=self._delete_batch_rows,
+                        )
+                        if rows_deleted == 0:
+                            break
+                        deleted_job_ids.update(batch_jobs)
+                        result.deleted_rows += rows_deleted
+                        after_id = max_id
+                        await asyncio.sleep(0)
+                        if rows_deleted < self._delete_batch_rows:
+                            break
+                    del_after = (del_page[-1].created_at, del_page[-1].job_id)
+                result.deleted_jobs = len(deleted_job_ids)
+
+        # 2. Code payload redaction for surviving rows older than retention_days.
+        cutoff: datetime | None = None
+        if days is not None:
+            cutoff = now - timedelta(days=days)
+            redacted_at = now.isoformat()
+            tools = sorted(CODE_INPUT_FIELDS)
+            dry_exclude = delete_cutoff if dry_run else None
+            after: tuple[datetime, str] | None = None
+            while True:
+                page = await self._repo.candidate_jobs(
+                    cutoff=cutoff,
+                    after=after,
+                    limit=self._batch,
+                    code_tools=tools,
+                    marker=REDACTED_MARKER,
+                    exclude_before=dry_exclude,
+                )
+                if not page:
+                    break
+                for job in page:
+                    job_exclude = (
+                        dry_exclude
+                        if dry_exclude is not None and (job.ended_at or job.created_at) < dry_exclude
+                        else None
+                    )
+                    rewrites = plan_job(
+                        await self._repo.tool_events(job.job_id),
+                        cutoff=cutoff,
+                        redacted_at=redacted_at,
+                        exclude_before=job_exclude,
+                    )
+                    if not rewrites:
+                        continue
+                    if not dry_run:
+                        await self._repo.rewrite([(r.id, r.text) for r in rewrites])
+                    result.jobs += 1
+                    result.events += len(rewrites)
+                    result.bytes += sum(r.bytes_removed for r in rewrites)
+                after = (page[-1].created_at, page[-1].job_id)
+                await asyncio.sleep(0)  # let other tasks run between batches
+            if self._verification_runs is not None:
+                from embry0.storage.repositories.jobs import TERMINAL_JOB_STATUSES
+
+                result.verification_runs = await self._verification_runs.blank_code(
+                    ended_before=cutoff, ended_jobs=TERMINAL_JOB_STATUSES, dry_run=dry_run
+                )
+        logger.info(
+            "job_log_retention_swept",
+            dry_run=dry_run,
+            cutoff=cutoff.isoformat() if cutoff is not None else None,
+            delete_cutoff=delete_cutoff.isoformat() if delete_cutoff is not None else None,
+            **result.as_dict(),
+        )
         return result
 
     async def start(self) -> None:  # pragma: no cover - the loop is exercised by the app

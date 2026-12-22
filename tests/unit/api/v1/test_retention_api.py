@@ -42,9 +42,10 @@ def _config() -> Embry0Config:
 
 
 class FakeSweep:
-    def __init__(self, result: Any, configured: int | None) -> None:
+    def __init__(self, result: Any, configured: int | None, configured_delete: int | None = None) -> None:
         self.result = result
         self.retention_days = configured
+        self.delete_after_days = configured_delete
         self.calls: list[dict[str, Any]] = []
 
     async def run_once(self, **kwargs: Any) -> Any:
@@ -140,16 +141,21 @@ def test_an_admin_gets_every_dry_run() -> None:
     body = resp.json()
     assert body["job_logs"] == {
         "configured_days": None,
+        "configured_delete_after_days": None,
         "retention_days": 30,
         "jobs": 2,
         "events": 5,
         "bytes": 900,
         # Spec 2026-12-10, section 10: the verification runs whose output the sweep blanks with the events.
         "verification_runs": 0,
+        "delete_after_days": None,
+        "deleted_jobs": 0,
+        "deleted_rows": 0,
     }
     assert body["agent_sessions"] == {"configured_days": 90, "retention_days": 90, "sessions": 1, "bytes": 50}
     assert body["qa_images"]["configured_days"] == 14 and body["qa_images"]["images"] == 0
-    for sweep in ("job_log_retention", "agent_session_retention", "qa_image_retention"):
+    assert app.state.job_log_retention.calls == [{"dry_run": True, "retention_days": None, "delete_after_days": None}]
+    for sweep in ("agent_session_retention", "qa_image_retention"):
         assert getattr(app.state, sweep).calls == [{"dry_run": True, "retention_days": None}], sweep
 
 
@@ -158,12 +164,66 @@ def test_the_query_previews_a_value_before_it_is_set() -> None:
     client = TestClient(app)
     client.cookies.set(SESSION_COOKIE, _cookie("admin"))
 
-    params = {"job_log_days": 30, "agent_session_days": 60, "qa_image_days": 7}
+    params = {"job_log_days": 30, "job_log_delete_days": 90, "agent_session_days": 60, "qa_image_days": 7}
     assert client.get(PATH, params=params).status_code == 200
-    assert app.state.job_log_retention.calls == [{"dry_run": True, "retention_days": 30}]
+    assert app.state.job_log_retention.calls == [{"dry_run": True, "retention_days": 30, "delete_after_days": 90}]
     assert app.state.agent_session_retention.calls == [{"dry_run": True, "retention_days": 60}]
     assert app.state.qa_image_retention.calls == [{"dry_run": True, "retention_days": 7}]
     assert client.get(PATH, params={"job_log_days": 0}).status_code == 422
+    assert client.get(PATH, params={"job_log_delete_days": 0}).status_code == 422
+    assert client.get(PATH, params={"job_log_delete_days": 3651}).status_code == 422
+
+
+def test_configured_delete_after_days_and_limited_key_hiding() -> None:
+    app = _app()
+    app.state.job_log_retention = FakeSweep(
+        JobLogRetentionResult(
+            retention_days=30,
+            jobs=1,
+            events=2,
+            bytes=100,
+            delete_after_days=90,
+            deleted_jobs=3,
+            deleted_rows=15,
+        ),
+        configured=30,
+        configured_delete=90,
+    )
+    resp = TestClient(app).get(PATH, headers={"Authorization": "Bearer master-key"})
+    assert resp.status_code == 200
+    assert resp.json()["job_logs"]["configured_delete_after_days"] == 90
+    assert resp.json()["job_logs"]["delete_after_days"] == 90
+    assert resp.json()["job_logs"]["deleted_rows"] == 15
+
+    # Limited-repo admin key must never call run_once and must see zero deleted counts.
+    limited_row = ApiKeyRow(
+        id="key-lim-123456",
+        user_id=None,
+        name="limited-admin",
+        prefix="emb_lim12345",
+        scope="admin",
+        created_by="op@example.com",
+        created_at=None,
+        expires_at=None,
+        last_used_at=None,
+        revoked_at=None,
+        allowed_repos=("acme/widgets",),
+    )
+    app.state.api_keys_repo.get_by_hash = AsyncMock(
+        side_effect=lambda h: limited_row if h == hash_token("emb_lim12345678") else None
+    )
+    app.state.job_log_retention.calls.clear()
+    lim_resp = TestClient(app).get(
+        PATH,
+        params={"job_log_delete_days": 45},
+        headers={"Authorization": "Bearer emb_lim12345678"},
+    )
+    assert lim_resp.status_code == 200
+    assert app.state.job_log_retention.calls == [], "limited key must not trigger run_once"
+    assert lim_resp.json()["job_logs"]["configured_delete_after_days"] == 90
+    assert lim_resp.json()["job_logs"]["delete_after_days"] == 45
+    assert lim_resp.json()["job_logs"]["deleted_jobs"] == 0
+    assert lim_resp.json()["job_logs"]["deleted_rows"] == 0
 
 
 def test_the_served_route_is_admin_tier() -> None:

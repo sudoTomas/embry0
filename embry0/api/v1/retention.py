@@ -32,6 +32,7 @@ router = APIRouter()
 async def retention_preview(
     request: Request,
     job_log_days: int | None = Query(default=None, gt=0, le=3650),
+    job_log_delete_days: int | None = Query(default=None, gt=0, le=3650),
     agent_session_days: int | None = Query(default=None, gt=0, le=3650),
     qa_image_days: int | None = Query(default=None, gt=0, le=3650),
 ) -> dict[str, Any]:
@@ -44,16 +45,24 @@ async def retention_preview(
     logs: JobLogRetentionResult
     expired: AgentSessionRetentionResult
     images: QAImageRetentionResult
+    configured_delete_days = getattr(job_logs, "delete_after_days", None)
     if deployment_hidden(request):
-        logs = JobLogRetentionResult(_days(job_log_days, job_logs.retention_days))
+        logs = JobLogRetentionResult(
+            _days(job_log_days, job_logs.retention_days),
+            delete_after_days=_days(job_log_delete_days, configured_delete_days),
+        )
         expired = AgentSessionRetentionResult(_days(agent_session_days, sessions.retention_days))
         images = QAImageRetentionResult(_days(qa_image_days, qa_images.retention_days))
     else:
-        logs = await job_logs.run_once(dry_run=True, retention_days=job_log_days)
+        logs = await job_logs.run_once(dry_run=True, retention_days=job_log_days, delete_after_days=job_log_delete_days)
         expired = await sessions.run_once(dry_run=True, retention_days=agent_session_days)
         images = await qa_images.run_once(dry_run=True, retention_days=qa_image_days)
     return {
-        "job_logs": {"configured_days": job_logs.retention_days, **logs.as_dict()},
+        "job_logs": {
+            "configured_days": job_logs.retention_days,
+            "configured_delete_after_days": configured_delete_days,
+            **logs.as_dict(),
+        },
         "agent_sessions": {"configured_days": sessions.retention_days, **expired.as_dict()},
         "qa_images": {"configured_days": qa_images.retention_days, **images.as_dict()},
     }

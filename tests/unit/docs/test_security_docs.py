@@ -409,9 +409,13 @@ def test_docs_say_code_outlives_the_sandbox_and_name_each_store() -> None:
     retention = _security_section(RETENTION)
     for store in ("`job_logs`", "`agent_sessions`", "`qa_image_tags`", "in-stack registry", "backup"):
         assert store in retention, f"SECURITY.md 'Data retention' does not name {store}"
-    settings = [f"`{name.upper()}`" for name in Embry0Config.model_fields if name.endswith("_retention_days")]
+    settings = [
+        f"`{name.upper()}`"
+        for name in Embry0Config.model_fields
+        if name.endswith(("_retention_days", "_delete_after_days"))
+    ]
     code_settings = [s for s in settings if s != "`AUDIT_RETENTION_DAYS`"]
-    assert len(code_settings) >= 3, f"found only {code_settings}; the config scan is no longer reading the settings"
+    assert len(code_settings) >= 4, f"found only {code_settings}; the config scan is no longer reading the settings"
     missing = [s for s in code_settings if s not in retention]
     assert not missing, f"SECURITY.md 'Data retention' does not name {missing}"
     tools = [t for t in sorted(CODE_INPUT_FIELDS) if f"`{t}`" not in retention]
