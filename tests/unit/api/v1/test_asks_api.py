@@ -837,6 +837,31 @@ async def test_a_press_may_not_name_an_embry0_actor(app: Any) -> None:
     assert resp.status_code == 422, f"a press naming an embry0 actor is refused, got {resp.status_code}: {resp.text}"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start", "decline", "later"])
+async def test_a_press_by_a_long_address_answers_as_it(app: Any, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    """A press may name any address a person may have (up to 320 characters); the answer it passes on to the
+    dashboard's path takes the same, so a long one is answered as itself, not refused there."""
+    person = f"{'a' * 300}@example.com"
+    monkeypatch.setitem(
+        FakeUsers.USERS,
+        person,
+        SimpleNamespace(id="usr-long", email=person, name="Long", tier="admin", email_verified=True),
+    )
+    answered: list[tuple[str, str]] = []
+
+    async def answer(proposal_id: str, body: Any, _request: Any) -> dict[str, Any]:
+        answered.append((proposal_id, body.by))
+        app.state.open_decisions.pop(f"offer:{proposal_id}", None)
+        return {"proposal_id": proposal_id, "by": body.by}
+
+    monkeypatch.setattr(proposals_api, "decline_proposal", answer)
+    monkeypatch.setattr(proposals_api, "snooze_proposal", answer)
+    pressed = await call(app, "POST", "/api/v1/asks/answer", json={"code": "ABCD", "action": action, "person": person})
+    assert pressed.status_code == 200, f"{action} by a {len(person)}-character address: {pressed.status_code}"
+    assert (app.state.started + answered) == [("crack:1", person)], f"{action}: {app.state.started + answered}"
+
+
 #: The game layer on (nothing written) and off (``ui.game: false``): a chat's answers read the same either way.
 GAME = {"on": {}, "off": {"ui": {"game": False}}}
 

@@ -384,6 +384,15 @@ class Decision:
     job_id: str | None = None
 
 
+def open_or_held(proposal_id: str, decisions: Mapping[str, Decision], now: datetime) -> bool:
+    """On offer (:func:`still_open`), or held by another start still running: its newest answer a yes that names no job
+    yet (``proposals.LeadYes``). A start that finds such a yes holds its own too, so that one taking its yes back
+    after a failed start never leaves this start's job running while the lead is on offer."""
+    last = decisions.get(proposal_id)
+    held = last is not None and last.decision == "accept" and not last.job_id
+    return held or still_open(proposal_id, decisions, now)
+
+
 def still_open(proposal_id: str, decisions: Mapping[str, Decision], now: datetime) -> bool:
     """Asked until answered: an accept or decline closes it, a snooze until it ends."""
     last = decisions.get(proposal_id)

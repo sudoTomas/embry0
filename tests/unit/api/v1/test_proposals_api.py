@@ -327,6 +327,31 @@ async def test_accept_runs_each_kind_through_its_own_path(app: FastAPI, monkeypa
     assert again.status_code == 404
 
 
+async def test_an_offer_s_finding_starts_with_the_model_and_key_its_answer_chose(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def accept_case_as(
+        case_id: str, request: Any, cases: Any, *, actor: str, run_with: Any = None
+    ) -> dict[str, Any]:
+        seen.append(run_with)
+        return {"job_id": "job-case"}
+
+    async def checked(request: Any, body: Any, repo: Any) -> Any:  # every model and key is fine here
+        return body
+
+    monkeypatch.setattr("embry0.api.v1.cases.accept_case_as", accept_case_as)
+    monkeypatch.setattr(proposals_api, "checked_run_with", checked)
+    monkeypatch.setattr(proposals_api, "get_healing_cases_repo", lambda request: None)
+    async with await _client(app) as client:
+        started = await client.post(
+            "/api/v1/proposals/case:hc-1/accept", json={"by": "octo", "run_with": {"model": "chosen-model"}}
+        )
+    assert started.status_code == 202, started.text[:200]
+    assert [getattr(r, "model", None) for r in seen] == ["chosen-model"], f"the finding started with {seen}"
+
+
 async def test_a_failed_start_records_no_answer(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException
 

@@ -17,8 +17,8 @@ from embry0.api.v1 import leads as leads_api
 from embry0.api.v1 import proposals as proposals_api
 from embry0.execution.pull_requests import PullRequest
 from embry0.services.comment_dispatch import CommentDispatchService
-from embry0.services.proposals import Decision
 from tests.fixtures.leads import MemorySettings
+from tests.fixtures.proposal_answers import ProposalAnswers
 
 T0 = datetime(2026, 10, 25, 12, tzinfo=UTC)
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -71,10 +71,9 @@ class FakeLeads:
         return [r for r in self.rows.values() if kw.get("kind") in (None, r["kind"])]
 
 
-class FakeProposals:
+class FakeProposals(ProposalAnswers):
     def __init__(self) -> None:
-        self.recorded: list[dict[str, Any]] = []
-        self.answers: dict[str, Decision] = {}
+        super().__init__(lambda: T0)
 
     async def cases(self) -> list[Any]:
         return []
@@ -87,13 +86,6 @@ class FakeProposals:
 
     async def owners(self) -> dict[str, list[str]]:
         return {"acme/web": ["octo"]}
-
-    async def decisions(self) -> dict[str, Decision]:
-        return self.answers
-
-    async def record(self, **row: Any) -> None:
-        self.recorded.append(row)
-        self.answers[row["proposal_id"]] = Decision(row["proposal_id"], row["decision"], row["decided_by"], T0)
 
 
 @pytest.fixture
@@ -322,6 +314,88 @@ async def test_a_start_the_gate_refuses_creates_nothing_and_records_no_answer(ap
     app.state.issues_repo.create.assert_not_awaited()
     app.state.jobs_repo.create.assert_not_awaited()
     assert app.state.proposals_repo.recorded == [], "the lead stays open to answer again"
+
+
+async def test_a_lead_s_yes_is_held_before_its_start_and_names_its_job_once_it_starts(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start on a lead records its yes before the job starts, so the lead is never running while still on offer; the
+    yes names the job once it starts, and only then is the answer audited and its hand-off settled."""
+    from embry0.services import handoffs
+    from embry0.services.proposals import still_open
+
+    audits: list[Any] = []
+    settled: list[Any] = []
+    seen: list[Any] = []
+
+    async def audit(db: Any, action: str, **kw: Any) -> None:
+        audits.append((action, kw["details"]["by"], kw["details"]["job_id"]))
+
+    async def settle(state: Any, decision_id: str, outcome: str, actor: str) -> None:
+        settled.append((decision_id, outcome, actor))
+
+    async def execute(issue_id: str, **kw: Any) -> str:
+        answers = app.state.proposals_repo.answers
+        seen.append((still_open("ci:1", answers, datetime.now(UTC)), answers.get("ci:1"), list(audits)))
+        return "job-issue"
+
+    monkeypatch.setattr(proposals_api, "emit_audit", audit)
+    monkeypatch.setattr(handoffs, "settle", settle)
+    app.state.issue_executor.execute = AsyncMock(side_effect=execute)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == 202 and response.json()["job_id"] == "job-issue", response.text
+    [(on_offer, held, audited)] = seen
+    assert not on_offer and (held.decision, held.decided_by, held.job_id) == ("accept", "octo", None), (
+        f"when the job started, the lead's answer was {held} (on offer: {on_offer})"
+    )
+    assert audited == [], "the answer is audited only once its job started"
+    recorded = [(r["decision"], r["decided_by"], r["job_id"]) for r in app.state.proposals_repo.recorded]
+    assert recorded == [("accept", "octo", "job-issue")], f"the lead's answers: {recorded}"
+    assert app.state.proposals_repo.answers["ci:1"].job_id == "job-issue"
+    assert audits == [("proposal.answered", "octo", "job-issue")], f"audit rows: {audits}"
+    assert settled == [("offer:ci:1", "start", "octo")], f"hand-offs settled: {settled}"
+
+
+@pytest.mark.parametrize("failure", ["issue-not-written", "dispatch-failed"])
+async def test_a_lead_s_start_that_fails_takes_its_yes_back(app: FastAPI, failure: str) -> None:
+    """A start that fails after its yes was held, by an HTTP refusal or by anything else, takes the yes back: the
+    lead is on offer again, and the start's own error is the answer."""
+    from embry0.services.proposals import still_open
+
+    if failure == "issue-not-written":
+        app.state.issues_repo.create = AsyncMock(side_effect=RuntimeError("the database went away"))
+    else:
+        app.state.issue_executor.execute = AsyncMock(side_effect=RuntimeError("the executor refused"))
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == (500 if failure == "issue-not-written" else 502), response.text[:200]
+    assert app.state.proposals_repo.recorded == [], f"{failure}: {app.state.proposals_repo.recorded}"
+    assert still_open("ci:1", app.state.proposals_repo.answers, datetime.now(UTC)), f"{failure}: not on offer"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_lead_s_start_on_the_real_table_records_one_yes_naming_its_job_or_none(
+    app: FastAPI, db_with_migrations: Any, refused: bool
+) -> None:
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    app.state.proposals_repo = ProposalsRepository(db_with_migrations)
+    if refused:
+        app.state.issue_executor.dispatch_refusal = AsyncMock(return_value=SimpleNamespace(public_message="spent"))
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    rows = [
+        (r["decision"], r["decided_by"], r["job_id"])
+        for r in await db_with_migrations.fetch(
+            "SELECT decision, decided_by, job_id FROM proposal_decisions WHERE proposal_id = 'ci:1' ORDER BY id"
+        )
+    ]
+    assert response.status_code == (429 if refused else 202), response.text[:200]
+    assert rows == ([] if refused else [("accept", "octo", "job-issue")]), f"refused={refused}: {rows}"
 
 
 async def test_a_yes_to_a_github_ticket_brings_it_in_and_runs_it(app: FastAPI) -> None:

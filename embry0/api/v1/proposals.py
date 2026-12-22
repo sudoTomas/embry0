@@ -64,8 +64,10 @@ class AnswerBody(BaseModel):
     #: Who answered, as the relay's own credential names the person it acts
     #: for: the job's dispatcher and the answer's ``decided_by``. Never an
     #: ``embry0:`` or ``user:`` name. Anyone else answers as themselves,
-    #: whatever it says (``decider``), so the dashboard may send none.
-    by: PersonName = Field(default="", max_length=100)
+    #: whatever it says (``decider``), so the dashboard may send none. As
+    #: long as an address may be, as the chat relay's ``person`` is
+    #: (``asks``), which it passes on here.
+    by: PersonName = Field(default="", max_length=320)
     reason: str = Field(default="", max_length=2000)
 
 
@@ -524,30 +526,39 @@ async def _answered(
 
 @dataclass
 class LeadYes:
-    """A lead's yes given somewhere other than the proposals routes (a knowledge map's send), recorded before its job
-    starts, so that a lead is never left running while still on offer (asked again, and started again by the next
-    yes). :meth:`started` names the job and finishes the answer; :meth:`withdraw` takes the yes back when the start
-    failed, so a refused start leaves the lead on offer, as an offer's own accept does."""
+    """A lead's yes (an offer's Start, a knowledge map's removal), recorded before its job starts, so that a lead is
+    never left running while still on offer (asked again, and started again by the next yes). :meth:`started` names
+    the job and finishes the answer; :meth:`withdraw` takes the yes back when the start failed, so a refused start
+    leaves the lead on offer."""
 
     request: Request
     proposal: Proposal
     by: str
     decision_id: Any
 
-    async def started(self, job_id: str) -> None:
+    async def started(self, job_id: str) -> dict[str, Any]:
         await _state(self.request, "proposals_repo").attach_job(self.decision_id, job_id)
-        await _answered(self.request, self.proposal, "accept", by=self.by, job_id=job_id)
+        return await _answered(self.request, self.proposal, "accept", by=self.by, job_id=job_id)
 
     async def withdraw(self) -> None:
-        try:
-            await _state(self.request, "proposals_repo").withdraw(self.decision_id)
-        except Exception:  # noqa: BLE001 - the start's own error is the one to answer; this one is logged
-            logger.warning("lead_yes_not_withdrawn", proposal_id=self.proposal.id, exc_info=True)
+        import anyio
+
+        # Shielded: a start cancelled mid-way (a server stopping) still takes its yes back, where anyio's cancel scope
+        # would cancel every later await of the request.
+        with anyio.CancelScope(shield=True):
+            try:
+                await _state(self.request, "proposals_repo").withdraw(self.decision_id)
+            except Exception:  # noqa: BLE001 - the start's own error is the one to answer; this one is logged
+                logger.warning("lead_yes_not_withdrawn", proposal_id=self.proposal.id, exc_info=True)
 
 
 async def hold_lead_yes(request: Request, row: dict[str, Any], *, by: str, reason: str) -> LeadYes:
     """Record a lead's yes as ``by``, who acted as the route decided it (``named_actor``), before its job starts."""
-    proposal = lead_proposal(row)
+    return await hold_yes(request, lead_proposal(row), by=by, reason=reason)
+
+
+async def hold_yes(request: Request, proposal: Proposal, *, by: str, reason: str) -> LeadYes:
+    """Record a yes to ``proposal`` as ``by`` before its job starts (:class:`LeadYes`)."""
     decision_id = await _state(request, "proposals_repo").record(
         proposal_id=proposal.id,
         repo=proposal.repo,
@@ -561,7 +572,8 @@ async def hold_lead_yes(request: Request, row: dict[str, Any], *, by: str, reaso
 
 @router.post("/proposals/{proposal_id}/accept", status_code=202)
 async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) -> dict[str, Any]:
-    """Start it, through the path its kind already has; the answer is recorded only once the start worked."""
+    """Start it, through the path its kind already has; the answer is recorded only once the start worked (a lead's
+    before its start, and taken back if the start fails: :class:`LeadYes`)."""
     proposal = await readable_proposal(request, proposal_id, action="accept a proposal")
     # Who answered, before any path starts a job as them: only the relay's credential names someone else.
     body = body.model_copy(update={"by": decider(request, body.by)})
@@ -593,7 +605,15 @@ async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) 
     elif proposal.kind in LEAD_KINDS:
         from embry0.api.v1.leads import start_lead
 
-        job_id = await start_lead(request, proposal.id, by=body.by, run_with=run_with)
+        # The yes first, as a map's removal records it: taken back if the start fails, naming the job once it has
+        # one, so the lead never runs while still on offer.
+        yes = await hold_yes(request, proposal, by=body.by, reason=body.reason)
+        try:
+            job_id = await start_lead(request, proposal.id, by=body.by, run_with=run_with)
+        except BaseException:
+            await yes.withdraw()
+            raise
+        return await yes.started(job_id)
     else:
         job_id = await _start_fix(request, proposal, run_with)
     return await _answer(request, proposal, "accept", by=body.by, reason=body.reason, job_id=job_id)

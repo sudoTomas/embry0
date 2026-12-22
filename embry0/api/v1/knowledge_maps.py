@@ -662,7 +662,7 @@ async def _start_removal(
     lead is never running while still on offer (``proposals.LeadYes``)."""
     from embry0.api.v1.leads import start_lead
     from embry0.api.v1.proposals import hold_lead_yes
-    from embry0.services.proposals import still_open
+    from embry0.services.proposals import open_or_held
 
     now = datetime.now(UTC)
     maps = _maps(request)
@@ -682,7 +682,7 @@ async def _start_removal(
             raise HTTPException(status_code=409, detail=await _held_detail(request, holder))
         raise HTTPException(status_code=409, detail="this part lives in no repository, so no agent can remove it")
     proposals = getattr(request.app.state, "proposals_repo", None)
-    asked = still_open(lid, await proposals.decisions(), now) if proposals is not None else False
+    asked = open_or_held(lid, await proposals.decisions(), now) if proposals is not None else False
     row = await _leads(request).get(lid) if asked else None
     yes = await hold_lead_yes(request, row, by=body.by, reason=body.note) if row is not None else None
     try:
@@ -817,7 +817,7 @@ async def _send_together(
     """
     from embry0.api.v1.leads import _dispatch_issue
     from embry0.api.v1.proposals import LeadYes, hold_lead_yes
-    from embry0.services.proposals import still_open
+    from embry0.services.proposals import open_or_held
     from embry0.storage.repositories.jobs import OrganizationRemoved
 
     maps, now, owner = _maps(request), datetime.now(UTC), part["owner"]
@@ -843,7 +843,7 @@ async def _send_together(
         proposals = getattr(request.app.state, "proposals_repo", None)
         decisions = await proposals.decisions() if proposals is not None and leads else {}
         for lid in leads.values():
-            if still_open(lid, decisions, now) and (row := await _leads(request).get(lid)) is not None:
+            if open_or_held(lid, decisions, now) and (row := await _leads(request).get(lid)) is not None:
                 held.append(await hold_lead_yes(request, row, by=body.by, reason=body.note))
         only = members[0][1]
         title = (

@@ -149,6 +149,36 @@ async def test_an_offer_s_answer_names_someone_else_only_from_the_relay_s_creden
     )
 
 
+@pytest.mark.parametrize(
+    ("caller", "relay"),
+    [("unverified-session", False), ("user-bound-operate-key", False), ("userless-propose-key", True)],
+)
+async def test_a_snooze_is_recorded_as_whoever_answered(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, caller: str, relay: bool
+) -> None:
+    """Later, as Decline: each caller naming the repository's owner is recorded as itself, but the relay's own
+    credential, which names the person it acts for."""
+    from datetime import UTC, datetime, timedelta
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        tokens = await world(app, db)
+        send, recorded = await _caller(app, db, tokens, caller)
+        case = ids(COVERED)["case_id"]
+        until = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+        snoozed = await send("POST", f"/api/v1/proposals/case:{case}/snooze", {"by": OWNER, "until": until})
+        stored = await db.fetchval(
+            "SELECT decided_by FROM proposal_decisions WHERE proposal_id = $1 ORDER BY created_at DESC LIMIT 1",
+            f"case:{case}",
+        )
+    assert (recorded == OWNER) is relay, f"set-up: {caller} is recorded as {recorded!r}"
+    assert snoozed.status_code == 200, f"{caller}: {snoozed.status_code} {snoozed.text[:200]}"
+    assert (snoozed.json()["by"], stored) == (recorded, recorded), (
+        f"{caller} naming {OWNER}: the snooze is recorded as {snoozed.json()['by']!r} (stored {stored!r}), "
+        f"not as {recorded!r}"
+    )
+
+
 @pytest.mark.parametrize("by", ["", "dashboard"])
 async def test_a_session_without_a_verified_address_answers_an_offer_whatever_the_dashboard_sends(
     db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, by: str
@@ -271,4 +301,29 @@ async def test_a_finding_on_offer_is_started_as_whoever_answered(
     assert accepted.status_code == 202, f"{caller}: {accepted.status_code} {accepted.text[:200]}"
     assert (dispatched, stored) == (expected, expected), (
         f"{caller} starting a finding: dispatched by {dispatched!r}, the yes recorded as {stored!r}"
+    )
+
+
+async def test_the_watcher_s_auto_accept_starts_a_finding_as_itself_with_authentication_on(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the watcher's auto-accept calls, with a request no session or key made (``app_request``), outside
+    ``AUTH_DEV_MODE``: the finding's job starts as ``embry0:auto-accept``, which it passes as who acted; nothing on the
+    path asks who the request is."""
+    from embry0.api.v1.cases import accept_case_as
+    from embry0.api.v1.organizations import app_request
+    from embry0.orchestration.dispatch_actors import AUTO_ACCEPT
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        assert not app.state.config.auth_dev_mode, "set-up: authentication is on"
+        app.state.github_issues_client = _OpenDraft()
+        execute = AsyncMock(return_value="job-auto")
+        monkeypatch.setattr(app.state.issue_executor, "execute", execute)
+        case = ids(COVERED)["case_id"]
+        result = await accept_case_as(case, app_request(app), app.state.healing_cases_repo, actor=AUTO_ACCEPT)
+        dispatched = execute.await_args.kwargs.get("dispatched_by") if execute.await_args else None
+    assert (result.get("accepted_by"), result.get("job_id"), dispatched) == (AUTO_ACCEPT, "job-auto", AUTO_ACCEPT), (
+        f"the watcher's auto-accept: {result}; its job dispatched by {dispatched!r}"
     )
