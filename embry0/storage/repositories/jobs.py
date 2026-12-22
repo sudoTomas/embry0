@@ -1035,6 +1035,57 @@ class JobsRepository:
         self._count_finished(row)
         return True
 
+    async def claim_expired_awaiting_input(self, job_id: str) -> bool:
+        """Atomically expire an ``awaiting_input`` job past its TTL (#892).
+
+        CAS ``awaiting_input -> expired`` so a concurrent human answer/resume
+        racing the reaper cannot lose its sandbox. Stamps ``finished_at`` and
+        updates finished-job metrics.
+        """
+        row = await self._db.fetchrow(
+            f"""
+            UPDATE jobs SET status = 'expired', finished_at = COALESCE(finished_at, NOW())
+            WHERE job_id = $1 AND status = 'awaiting_input'
+            RETURNING {_FINISHED_COLUMNS}
+            """,
+            job_id,
+        )
+        if row is None:
+            return False
+        self._count_finished(row)
+        return True
+
+    async def claim_wedged_running(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        error_message: str,
+    ) -> bool:
+        """Atomically fail a wedged ``running`` job past the wall-clock watchdog (#892).
+
+        CAS ``running -> failed`` so a job that legitimately completed right
+        before the watchdog sweep is never overwritten.
+        """
+        row = await self._db.fetchrow(
+            f"""
+            UPDATE jobs
+            SET status = 'failed',
+                error_code = $2,
+                error_message = $3,
+                finished_at = COALESCE(finished_at, NOW())
+            WHERE job_id = $1 AND status = 'running'
+            RETURNING {_FINISHED_COLUMNS}
+            """,
+            job_id,
+            error_code,
+            error_message,
+        )
+        if row is None:
+            return False
+        self._count_finished(row)
+        return True
+
     async def claim_answer_wait(self, job_id: str) -> bool:
         """Take a job waiting for its answers for its resume: ``awaiting_input`` to ``running`` in one statement (#499).
 

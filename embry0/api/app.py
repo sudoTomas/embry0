@@ -1814,6 +1814,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         max_age_hours=24,
         db=db,
         paused_ttl_hours=config.paused_job_ttl_hours,
+        awaiting_input_ttl_hours=config.awaiting_input_ttl_hours,
+        running_max_wall_hours=config.running_job_max_wall_hours,
         jobs_repo=JobsRepository(db, metrics=loop_metrics),
         issues_repo=IssuesRepository(db),
         database_url=config.database_url,
@@ -2178,6 +2180,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # spec 3.5: the reaper was built before the executor existed; it announces
     # each expired job's job_finished through the executor's event path.
     app.state.container_reaper.on_job_finished = app.state.issue_executor._announce_finished
+    app.state.container_reaper.on_cancel_wedged = app.state.issue_executor._cancel_wedged_task
 
     # Seed the log scrubbers with every registry secret before any job runs.
     from embry0.safety.redaction import register_known_secrets, register_redacted_fields

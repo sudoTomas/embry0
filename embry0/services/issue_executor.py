@@ -35,7 +35,14 @@ from embry0.safety.error_codes import ErrorCode
 from embry0.services._cost import resolve_job_total_cost
 from embry0.services._executor_outcomes import _fold_auto_answers_into_context
 from embry0.services.account_waits import CONFIG_KEY as ACCOUNT_WAIT_CONFIG_KEY
-from embry0.services.account_waits import LOCAL_BUSY, REENROLL_RETRY, AccountWait, JobParked, WaitPolicy
+from embry0.services.account_waits import (
+    LOCAL_BUSY,
+    MAX_REENROLL_RETRIES,
+    REENROLL_RETRY,
+    AccountWait,
+    JobParked,
+    WaitPolicy,
+)
 from embry0.services.healing.recorder import record_case_event
 from embry0.services.run_with import RunWith, apply_run_with, models_with
 from embry0.settings.sections.account_wait import ACCOUNT_WAIT
@@ -1356,6 +1363,25 @@ class IssueExecutor:
         logger.info("executor_drained", interrupted=stamped)
         return stamped
 
+    async def _cancel_wedged_task(self, job_id: str) -> None:
+        """Best-effort cancellation of a live task and verification run for a
+        job already failed by the wall-clock watchdog (#892)."""
+        task = self._tasks_by_job.get(job_id)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
+            except Exception:
+                logger.debug("wedged_task_cancel_raised", job_id=job_id, exc_info=True)
+        verification_runs = getattr(self, "_verification_runs", None)
+        if verification_runs is not None:
+            try:
+                verification_runs.cancel_job(job_id)
+            except Exception:
+                logger.warning("wedged_verification_runs_cancel_failed", job_id=job_id, exc_info=True)
+
     async def cancel_job(self, job_id: str, *, actor: str = "system", reason: str | None = None) -> None:
         """Centralised cancellation: cancels the active task, purges the
         sandbox, purges the LangGraph checkpoint, transitions DB status,
@@ -1583,12 +1609,41 @@ class IssueExecutor:
 
         except SandboxReenrollError as exc:
             if account_wait is not None:
+                attempts = account_wait.reenroll_attempts + 1
+                if attempts > MAX_REENROLL_RETRIES:
+                    logger.error(
+                        "account_wait_reenroll_exhausted",
+                        job_id=job_id,
+                        attempts=attempts,
+                        error=str(exc),
+                    )
+                    await self._fail_resume(issue_id, job_id, exc, final_state, streamed_state)
+                    return
                 # Nothing ran; the checkpoint still holds the stopped node.
-                logger.warning("account_wait_reenroll_failed_parked_again", job_id=job_id, error=str(exc))
-                # A wait for the proxies, not for an account: no since, so the job's account_waited_seconds
-                # does not count it (the loop already added the account wait that ended).
-                retry = replace(account_wait, until=datetime.now(UTC) + REENROLL_RETRY, watch=False, since=None)
-                await self._jobs.update(job_id, status="paused", account_wait=retry.record())
+                # Count the retry wait via count_account_wait=True (which stamps
+                # since=NOW() in SQL so the prior wait is not double-counted while
+                # this retry wait advances account_waited_seconds) and bound the
+                # loop with reenroll_attempts (#892).
+                logger.warning(
+                    "account_wait_reenroll_failed_parked_again",
+                    job_id=job_id,
+                    attempt=attempts,
+                    max_attempts=MAX_REENROLL_RETRIES,
+                    error=str(exc),
+                )
+                retry = replace(
+                    account_wait,
+                    until=datetime.now(UTC) + REENROLL_RETRY,
+                    watch=False,
+                    since=None,
+                    reenroll_attempts=attempts,
+                )
+                await self._jobs.update(
+                    job_id,
+                    status="paused",
+                    account_wait=retry.record(),
+                    count_account_wait=True,
+                )
                 return
             if after_restart:
                 # #307: there is no pause to go back to; fail like any other error.

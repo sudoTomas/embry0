@@ -453,8 +453,10 @@ class Embry0Config(BaseSettings):
     # run by tag.
     image_pins_file: str = ""
 
-    # Paused job TTL
+    # Paused / awaiting-input / wedged-running job TTLs (#892)
     paused_job_ttl_hours: int = 48
+    awaiting_input_ttl_hours: int = Field(default=168, ge=0)
+    running_job_max_wall_hours: int = Field(default=12, ge=0)
 
     # DinD volume reaper (#274): startup + periodic sweep of volumes whose
     # owning job is terminal or unknown. dry_run logs

@@ -7,7 +7,7 @@ pre-split module.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import structlog
@@ -30,6 +30,41 @@ from embry0.storage.repositories.repo_setup_proposals import RepoSetupProposalsR
 from embry0.trackers import forge_number_of, github_number_of, linear_identifier_of
 
 logger = structlog.get_logger(__name__)
+
+
+def _graph_reducers(graph: Any) -> dict[str, Callable[[Any, Any], Any]]:
+    """Extract binary reducer callables from a compiled LangGraph's channels (#892)."""
+    channels = getattr(graph, "channels", None)
+    if not isinstance(channels, dict):
+        return {}
+    reducers: dict[str, Callable[[Any, Any], Any]] = {}
+    for key, channel in channels.items():
+        op = getattr(channel, "operator", None)
+        if callable(op):
+            reducers[key] = op
+    return reducers
+
+
+def _merge_node_output(
+    target: dict[str, Any],
+    node_output: dict[str, Any],
+    reducers: dict[str, Callable[[Any, Any], Any]],
+) -> None:
+    """Fold ``node_output`` into ``target`` using the graph's channel reducers (#892).
+
+    Prevents shallow dict merges from clobbering ``operator.add`` lists
+    (``agent_outputs``, ``errors``), ``max_value`` counters, or ``merge_qa_block``
+    dicts within a run, while keeping resume state scoped to post-resume updates
+    so pre-pause outcomes never leak across a pause (#482).
+    """
+    for key, value in node_output.items():
+        if key in target and key in reducers:
+            try:
+                target[key] = reducers[key](target[key], value)
+                continue
+            except Exception:
+                pass
+        target[key] = value
 
 
 async def _process_stream(
@@ -59,6 +94,7 @@ async def _process_stream(
     """
     final_state: dict[str, Any] | None = None
     last_persisted_stage: str | None = None
+    reducers = _graph_reducers(graph)
 
     def _draining() -> bool:
         return stop_on_drain and bool(getattr(self, "draining", False))
@@ -81,9 +117,12 @@ async def _process_stream(
                 if isinstance(data, dict):
                     for _node_name, node_output in data.items():
                         if isinstance(node_output, dict):
-                            final_state = {**(final_state or {}), **node_output}
+                            if final_state is None:
+                                final_state = dict(node_output)
+                            else:
+                                _merge_node_output(final_state, node_output, reducers)
                             if state_sink is not None:
-                                state_sink.update(node_output)
+                                _merge_node_output(state_sink, node_output, reducers)
                             # Persist the workflow stage on the jobs row at each
                             # node transition so pollers (the Console board)
                             # see it without a WS or log fetch. This is the
