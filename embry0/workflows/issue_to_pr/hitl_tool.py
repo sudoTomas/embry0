@@ -11,6 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from embry0.safety.policy import default_tools_for_agent, parse_tool_list
+from embry0.sandbox.ask_user_mcp import HITL_ASK_USER_TOOL
+
 HITL_MCP_SERVER: dict[str, dict[str, Any]] = {
     "embry0_hitl": {
         "type": "stdio",
@@ -18,16 +21,23 @@ HITL_MCP_SERVER: dict[str, dict[str, Any]] = {
         "args": ["-P", "-s", "-m", "embry0.sandbox.ask_user_mcp"],
     }
 }
-HITL_ASK_USER_TOOL = "mcp__embry0_hitl__ask_user"
 
 
-def grant_ask_user_tool(definition: dict[str, Any]) -> dict[str, Any]:
+def grant_ask_user_tool(definition: dict[str, Any], *, agent_type: str | None = None) -> dict[str, Any]:
     """Return a copy of ``definition`` with ``mcp__embry0_hitl__ask_user`` registered.
 
     Appends to the definition's tool list without mutating the stored row.
+    Preserves default tools when ``definition["tools"]`` is ``None`` and
+    handles JSON-encoded tool strings safely.
     """
     merged = dict(definition)
-    tools = list(merged.get("tools") or [])
+    raw_tools = merged.get("tools")
+    if raw_tools is None:
+        resolved_type = agent_type or str(merged.get("agent_type") or merged.get("name") or "")
+        tools = list(default_tools_for_agent(resolved_type)) if resolved_type else []
+    else:
+        parsed = parse_tool_list(raw_tools)
+        tools = list(parsed) if parsed is not None else []
     if HITL_ASK_USER_TOOL not in tools:
         tools.append(HITL_ASK_USER_TOOL)
     merged["tools"] = tools

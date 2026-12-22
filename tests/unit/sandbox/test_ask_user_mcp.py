@@ -199,3 +199,23 @@ def test_stdio_main_round_trip(monkeypatch):
     events = _extract_embedded_ask_user_events(replies[1]["result"]["content"][0]["text"])
     assert len(events) == 1
     assert events[0]["question"] == "Approve rollout?"
+
+
+def test_non_dict_params_returns_invalid_params_error():
+    for bad_params in ([], "bad", 123):
+        reply = ask_user_mcp.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": bad_params})
+        assert reply is not None
+        assert reply["error"]["code"] == -32602
+
+
+def test_recommended_string_false_is_not_coerced_to_true():
+    text, is_error = ask_user_mcp.run_ask_user(
+        {
+            "question": "Pick one?",
+            "options": [{"label": "A", "recommended": "false"}, {"label": "B", "recommended": True}],
+        }
+    )
+    assert is_error is False
+    ev = _extract_embedded_ask_user_events(text)[0]
+    assert ev["structured_options"][0]["recommended"] is False
+    assert ev["structured_options"][1]["recommended"] is True

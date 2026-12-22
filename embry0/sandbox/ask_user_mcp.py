@@ -31,6 +31,9 @@ from embry0.execution.events import agent_ask_user
 _PROTOCOL_VERSION = "2025-06-18"
 _SERVER_INFO = {"name": "embry0_hitl", "version": "1.0.0"}
 
+#: Prefixed tool name exposed by this server (used by _tool_loop to restrict MCP ask_user recovery).
+HITL_ASK_USER_TOOL = "mcp__embry0_hitl__ask_user"
+
 _ALLOWED_CATEGORIES = frozenset({"design", "scope", "credentials", "safety", "ops", "general"})
 _MAX_QUESTION_LEN = 2000
 _MAX_CONTEXT_LEN = 2000
@@ -71,7 +74,7 @@ _TOOL_DEF: dict[str, Any] = {
             "options": {
                 "type": "array",
                 "maxItems": _MAX_OPTIONS,
-                "description": "Up to 5 candidate choices (either plain strings or {label, recommended, tradeoff}).",
+                "description": "Up to 5 candidate choices as {label, recommended?, tradeoff?} objects.",
                 "items": {
                     "type": "object",
                     "required": ["label"],
@@ -123,7 +126,7 @@ def _normalize_options(raw: Any) -> tuple[list[str], list[dict[str, Any]]]:
             tradeoff = raw_tradeoff.strip()[:_MAX_OPTION_TRADEOFF_LEN] if isinstance(raw_tradeoff, str) else ""
             entry = {
                 "label": label,
-                "recommended": bool(item.get("recommended", False)),
+                "recommended": item.get("recommended") is True,
                 "tradeoff": tradeoff,
             }
             labels.append(label)
@@ -194,8 +197,17 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if msg_id is None:
         return None
 
+    raw_params = msg.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32602, "message": "invalid params: expected object"},
+        }
+    params: dict[str, Any] = raw_params or {}
+
     if method == "initialize":
-        requested = (msg.get("params") or {}).get("protocolVersion")
+        requested = params.get("protocolVersion")
         version = requested if isinstance(requested, str) and requested else _PROTOCOL_VERSION
         return {
             "jsonrpc": "2.0",
@@ -211,17 +223,18 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": [_TOOL_DEF]}}
     if method == "tools/call":
-        params = msg.get("params") or {}
         tool_name = params.get("name", "")
         if tool_name != "ask_user":
             text, is_error = f"unknown tool: {tool_name}", True
         else:
             raw_args = params.get("arguments")
-            args = dict(raw_args) if isinstance(raw_args, dict) else {}
-            try:
-                text, is_error = run_ask_user(args)
-            except Exception as exc:  # noqa: BLE001 — the agent must always get a reply
-                text, is_error = f"ask_user failed: {type(exc).__name__}: {exc}", True
+            if raw_args is not None and not isinstance(raw_args, dict):
+                text, is_error = "ask_user requires an object `arguments` payload", True
+            else:
+                try:
+                    text, is_error = run_ask_user(dict(raw_args or {}))
+                except Exception as exc:  # noqa: BLE001 — the agent must always get a reply
+                    text, is_error = f"ask_user failed: {type(exc).__name__}: {exc}", True
         return {
             "jsonrpc": "2.0",
             "id": msg_id,

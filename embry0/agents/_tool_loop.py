@@ -60,6 +60,7 @@ from embry0.execution import events
 from embry0.execution.agent_runner import AgentOutput
 from embry0.safety.error_codes import ErrorCode
 from embry0.safety.policy import gate_tool_call
+from embry0.sandbox.ask_user_mcp import HITL_ASK_USER_TOOL
 
 if TYPE_CHECKING:
     from langchain_core.runnables.config import RunnableConfig
@@ -406,17 +407,20 @@ async def run_tool_loop(
 
             # Execute each requested tool, gating first; collect the results.
             results: list[ToolResult] = []
+            executed_calls: list[ToolCall] = []
             blocking_ask_emitted = False
             for call in turn.tool_calls:
                 name = call.name
                 tool_id = call.id
                 tool_input = call.input
                 if blocking_ask_emitted:
+                    # Pair the wire's tool_use_id without executing the tool or emitting
+                    # an unpaired tool_result event into the job log stream.
                     skipped_msg = "Skipped: turn paused pending blocking ask_user answer."
                     results.append(ToolResult(tool_id, skipped_msg, True))
-                    writer(events.tool_result(tool_id=tool_id, content=skipped_msg, is_error=True, **ids))
                     continue
 
+                executed_calls.append(call)
                 tools_called[name] = tools_called.get(name, 0) + 1
                 writer(
                     events.tool_call(
@@ -471,22 +475,23 @@ async def run_tool_loop(
                         result_text, tool_err = execute_builtin(name, tool_input, cwd=cwd, policy=policy)
                     result_content = result_text
 
-                # Recover structured agent_ask_user events from both native MCP
-                # ask_user (#895) and the legacy Bash helper (EMB-44).
-                if (name == "Bash" or (name.startswith(MCP_TOOL_PREFIX) and not tool_err)) and result_text:
+                # Recover structured agent_ask_user events ONLY from the trusted native
+                # ask_user MCP tool (#895) or a succeeding legacy Bash helper (EMB-44).
+                # Untrusted MCP tools (e.g. logs_query, browser tools) must never be able
+                # to spoof an ask_user event or halt the turn loop.
+                if name in (HITL_ASK_USER_TOOL, "Bash") and not tool_err and result_text:
                     for embedded in _extract_embedded_ask_user_events(result_text):
                         writer({**embedded, **ids})
-                        if embedded.get("importance", "blocking") == "blocking":
+                        if (embedded.get("importance") or "blocking") == "blocking":
                             blocking_ask_emitted = True
 
                 results.append(ToolResult(tool_id, result_content, tool_err))
                 writer(events.tool_result(tool_id=tool_id, content=scrub(result_text), is_error=tool_err, **ids))
 
             # #891: retain compact tool-call evidence in captured messages so max-turns recovery has context.
-            if turn.tool_calls:
-                summaries = "; ".join(
-                    f"{c.name}({_summarize_tool_input(c.name, c.input)})" for c in turn.tool_calls[:8]
-                )
+            # Only record tools that actually executed (never tools skipped after a blocking ask_user).
+            if executed_calls:
+                summaries = "; ".join(f"{c.name}({_summarize_tool_input(c.name, c.input)})" for c in executed_calls[:8])
                 captured.append({"role": "assistant", "content": f"[Tools called: {summaries}]"})
 
             messages.extend(wire.tool_result_messages(results))
