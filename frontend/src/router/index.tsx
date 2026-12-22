@@ -17,6 +17,7 @@ const MergeApprovalPage = lazy(() => import("../pages/MergeApprovalPage").then(m
 const AgentsPage = lazy(() => import("../pages/AgentsPage").then(m => ({ default: m.AgentsPage })));
 const AchievementsPage = lazy(() => import("../pages/AchievementsPage").then(m => ({ default: m.AchievementsPage })));
 const DecisionsPage = lazy(() => import("../pages/DecisionsPage").then(m => ({ default: m.DecisionsPage })));
+const InboxPage = lazy(() => import("../pages/InboxPage").then(m => ({ default: m.InboxPage })));
 // Knowledge maps (spec 2026-10-27): a scanner's maps, marked and sent to agents.
 const MapsPage = lazy(() => import("../pages/MapsPage").then(m => ({ default: m.MapsPage })));
 const MapPage = lazy(() => import("../pages/MapPage").then(m => ({ default: m.MapPage })));
@@ -92,6 +93,7 @@ export const router = createBrowserRouter([
       { path: "hosts", element: <ErrorBoundary inline><Suspense fallback={fallback}><HostsPage /></Suspense></ErrorBoundary> },
       { path: "people", element: <ErrorBoundary inline><Suspense fallback={fallback}><PeoplePage /></Suspense></ErrorBoundary> },
       { path: "pipelines", element: <ErrorBoundary inline><Suspense fallback={fallback}><PipelinesPage /></Suspense></ErrorBoundary> },
+      { path: "inbox", element: <ErrorBoundary inline><Suspense fallback={fallback}><InboxPage /></Suspense></ErrorBoundary> },
       { path: "decisions", element: <ErrorBoundary inline><Suspense fallback={fallback}><DecisionsPage /></Suspense></ErrorBoundary> },
       // Owner proposals became the decisions' quests on offer (spec 2026-10-27); old links keep working.
       { path: "owner-proposals", element: <Navigate to="/decisions?stage=offered" replace /> },

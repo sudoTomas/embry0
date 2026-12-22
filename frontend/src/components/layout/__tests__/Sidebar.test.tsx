@@ -16,6 +16,10 @@ const mockFetchQueue = vi.fn<() => Promise<QueueResponse>>();
 vi.mock("@/api/queue", () => ({
   fetchQueue: () => mockFetchQueue(),
 }));
+const mockFetchInboxCounts = vi.fn();
+vi.mock("@/api/inbox", () => ({
+  fetchInboxCounts: () => mockFetchInboxCounts(),
+}));
 
 import { Sidebar } from "../Sidebar";
 import { UiSettingsContext } from "@/hooks/useUiSettings";
@@ -42,6 +46,12 @@ beforeEach(() => {
     running: 0,
     awaiting_input: 0,
     paused: 0,
+  });
+  mockFetchInboxCounts.mockResolvedValue({
+    unblock_now: 0,
+    ready_to_ship: 0,
+    offered_work: 0,
+    total: 0,
   });
   document.title = "embry0 — Software that is alive";
 });
@@ -88,6 +98,7 @@ describe("Sidebar — unified IA (ticket 011)", () => {
       .parentElement as HTMLElement;
     const links = within(section).getAllByRole("link");
     expect(links.map((a) => a.textContent?.trim())).toEqual([
+      "Inbox",
       "Console",
       "Issues",
       "Decisions",
@@ -96,7 +107,7 @@ describe("Sidebar — unified IA (ticket 011)", () => {
     ]);
   });
 
-  it("Work section contains Console, Issues, Decisions, Maps, Jobs, Merge approvals when maps are enabled", () => {
+  it("Work section contains Inbox, Console, Issues, Decisions, Maps, Jobs, Merge approvals when maps are enabled", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
@@ -111,6 +122,7 @@ describe("Sidebar — unified IA (ticket 011)", () => {
       .parentElement as HTMLElement;
     const links = within(section).getAllByRole("link");
     expect(links.map((a) => a.textContent?.trim())).toEqual([
+      "Inbox",
       "Console",
       "Issues",
       "Decisions",
@@ -118,6 +130,35 @@ describe("Sidebar — unified IA (ticket 011)", () => {
       "Jobs",
       "Merge approvals",
     ]);
+  });
+
+  it("badges the Inbox entry with Tier 0 + Tier 1 attention count without colliding with Console badge", async () => {
+    mockFetchQueue.mockResolvedValue({
+      depth: 2,
+      pending: 0,
+      running: 0,
+      awaiting_input: 2,
+      paused: 0,
+    });
+    mockFetchInboxCounts.mockResolvedValue({
+      unblock_now: 2,
+      ready_to_ship: 3,
+      offered_work: 4,
+      total: 9,
+    });
+    renderSidebar();
+    await waitFor(() => {
+      expect(screen.getByTestId("nav-inbox-badge")).toHaveTextContent("5");
+      expect(screen.getByTestId("nav-awaiting-badge")).toHaveTextContent("2");
+    });
+  });
+
+  it("hides Inbox badge cleanly when /inbox/counts fails", async () => {
+    mockFetchInboxCounts.mockRejectedValue(new Error("404"));
+    renderSidebar();
+    await waitFor(() => {
+      expect(screen.queryByTestId("nav-inbox-badge")).toBeNull();
+    });
   });
 
   it("Infra section contains Sandboxes, Hosts, Agents, Environments, Credentials in that order", () => {

@@ -6,6 +6,7 @@ import { prefersReducedMotion } from "@/hooks/useReducedMotion";
 import { useLayoutStore } from "@/stores/layoutStore";
 import { useIsAdmin } from "@/stores/authStore";
 import { useAwaitingIndicator } from "@/hooks/useAwaitingIndicator";
+import { useInboxCounts } from "@/hooks/useInbox";
 import { useIsNarrow } from "@/hooks/useIsNarrow";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { OrchestratorStatus } from "./OrchestratorStatus";
@@ -17,13 +18,16 @@ function NavItemLink({
   item,
   sidebarOpen,
   badge,
+  badgeTestId = "nav-awaiting",
   onNavigate,
 }: {
   item: NavItem;
   sidebarOpen: boolean;
   /** Attention count rendered as an amber pill (dot when collapsed). Hidden
-   * at zero — used for the Console entry's awaiting-input count. */
+   * at zero — used for Console's awaiting-input count and Inbox's Tier 0 + 1 count. */
   badge?: number;
+  /** Prefix for badge/dot `data-testid` so multiple badged items never collide. */
+  badgeTestId?: string;
   /** Phone drawer: close it once a destination is picked. */
   onNavigate?: () => void;
 }) {
@@ -70,16 +74,16 @@ function NavItemLink({
           {showBadge &&
             (sidebarOpen ? (
               <span
-                data-testid="nav-awaiting-badge"
+                data-testid={`${badgeTestId}-badge`}
                 className="ml-auto rounded bg-amber-dim px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-warning"
               >
                 {badge}
               </span>
             ) : (
               // Collapsed rail: the count has no room, but the amber dot
-              // still says "something is blocked".
+              // still says "something needs attention".
               <span
-                data-testid="nav-awaiting-dot"
+                data-testid={`${badgeTestId}-dot`}
                 className="absolute right-3 top-1.5 h-1.5 w-1.5 rounded-full bg-warning"
               />
             ))}
@@ -192,6 +196,9 @@ export function Sidebar() {
   // and mirrors into document.title ("(2⚠) …") — the sidebar is mounted on
   // every route, so the title stays honest app-wide.
   const awaitingCount = useAwaitingIndicator();
+  const inboxCounts = useInboxCounts({ for: "me" });
+  const inboxAttentionCount =
+    (inboxCounts.data?.unblock_now ?? 0) + (inboxCounts.data?.ready_to_ship ?? 0);
   // The game's entries only while the game is on, and the home page at "/"
   // (the settings document's ui section, issue 177).
   const groups = navGroupsFor(NAV_GROUPS, useUiSettings());
@@ -254,7 +261,14 @@ export function Sidebar() {
                   key={item.path}
                   item={item}
                   sidebarOpen={sidebarOpen}
-                  badge={item.path === "/console" ? awaitingCount : undefined}
+                  badge={
+                    item.path === "/inbox"
+                      ? inboxAttentionCount
+                      : item.path === "/console"
+                        ? awaitingCount
+                        : undefined
+                  }
+                  badgeTestId={item.path === "/inbox" ? "nav-inbox" : "nav-awaiting"}
                   onNavigate={narrow ? closeDrawer : undefined}
                 />
               ))}

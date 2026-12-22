@@ -252,6 +252,35 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
     expect(within(screen.getByTestId("decision-card")).queryByRole("button", { name: "Merge" })).toBeNull();
   });
 
+  it("honors per-decision can_answer for non-admin repo owners and merge approvers (#896)", () => {
+    admin.current = false;
+    const allowed = { ...REVIEW, id: "done:job-allowed", can_answer: true };
+    const denied = { ...REVIEW, id: "done:job-denied", title: "Other repo PR", can_answer: false };
+    mockUseDecisions.mockImplementation((filters: { for?: string }) =>
+      filters.for === "me" ? { data: [allowed] } : { data: [allowed, denied] },
+    );
+    renderPage("/decisions?stage=done");
+    const cards = screen.getAllByTestId("decision-card");
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]).getByRole("button", { name: "Merge" })).toBeInTheDocument();
+    expect(within(cards[1]).queryByRole("button", { name: "Merge" })).toBeNull();
+  });
+
+  it("respects authoritative can_answer=false even for an admin or handoff recipient (#896)", () => {
+    admin.current = true;
+    const blocked = {
+      ...REVIEW,
+      id: "done:job-disabled",
+      can_answer: false,
+      assigned_to: { handoff_id: "ho-1", email: "owner@example.com", name: "Owner", from: "a@x.com", note: "", at: null },
+    };
+    mockUseDecisions.mockImplementation((filters: { for?: string }) =>
+      filters.for === "me" ? { data: [] } : { data: [blocked] },
+    );
+    renderPage("/decisions?stage=done");
+    expect(within(screen.getByTestId("decision-card")).queryByRole("button", { name: "Merge" })).toBeNull();
+  });
+
   it("keeps the game's words while the game layer is on", () => {
     render(
       <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>

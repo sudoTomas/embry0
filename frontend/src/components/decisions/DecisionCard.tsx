@@ -127,8 +127,9 @@ export function DecisionCard({ decision, canAnswer, by, runWith, hide = [], me =
   const giveBack = useReturnHandoff();
   const held = decision.assigned_to;
   const mine = !!held && me.includes(held.email.toLowerCase());
-  // The person a hand-off was sent to decides it, whatever their tier.
-  const mayAnswer = canAnswer || mine;
+  // Honor authoritative server-computed can_answer when present (answer_rule.py);
+  // fall back to caller canAnswer || hand-off recipient when omitted.
+  const mayAnswer = decision.can_answer ?? (canAnswer || mine);
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<DecisionAction | null>(null);
   const [words, setWords] = useState("");

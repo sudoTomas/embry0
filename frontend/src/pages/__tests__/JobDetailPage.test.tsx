@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   verificationOpts: null as unknown,
   attempts: [] as unknown[],
   inputs: [] as unknown[],
+  decision: null as unknown,
   refetch: vi.fn(),
   refetchInputs: vi.fn(),
   refetchVerification: vi.fn(),
@@ -21,6 +22,13 @@ const state = vi.hoisted(() => ({
 vi.mock("@/hooks/useJobs", () => ({
   useUpdateDoneWhen: () => ({ mutateAsync: vi.fn() }),
   useJob: () => ({ data: state.job, isLoading: false, isError: false, refetch: state.refetch }),
+}));
+vi.mock("@/hooks/useDecisions", () => ({
+  useDecision: () => ({ data: state.decision }),
+  useAnswerDecision: () => ({ mutate: vi.fn(), isPending: false }),
+  usePeople: () => ({ data: [] }),
+  useSendDecision: () => ({ mutate: vi.fn(), isPending: false }),
+  useReturnHandoff: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 vi.mock("@/hooks/useJobLogs", () => ({
   useJobLogs: () => {
@@ -100,6 +108,7 @@ beforeEach(() => {
   state.verification = null;
   state.attempts = [];
   state.inputs = [];
+  state.decision = null;
   state.refetch.mockReset();
   state.refetchInputs.mockReset();
   state.refetchVerification.mockReset();
@@ -406,5 +415,37 @@ describe("JobDetailPage", () => {
     const ledger = screen.getByTestId("ledger") as HTMLDetailsElement;
     expect(ledger.open).toBe(false);
     expect(ledger.querySelector("summary")?.textContent).toMatch(/ledger/i);
+  });
+
+  it("renders inline DecisionCard with Merge / Send back / Good / Bad controls on a finished job (#896)", () => {
+    state.job = job({ status: "completed", finished_at: "2026-10-20T13:00:00Z" });
+    state.decision = {
+      id: "done:j1",
+      stage: "done",
+      kind: "default",
+      kind_label: "Job done",
+      verdict: { label: "Ready to merge", tone: "good" },
+      title: "Fix it",
+      repo: "owner/repo",
+      area: null,
+      at: "2026-10-20T13:00:00Z",
+      facts: [],
+      why: "All checks passed.",
+      yes_starts: null,
+      actions: ["merge", "send_back", "good", "bad"],
+      owners: [],
+      held: false,
+      assigned_to: null,
+      can_answer: true,
+      links: { job: "j1", pr: "https://github.com/owner/repo/pull/9", merge_approval: "ma-1" },
+      details: "",
+    };
+    mount();
+    const inline = screen.getByTestId("job-inline-decision");
+    expect(within(inline).getByRole("button", { name: "Merge" })).toBeInTheDocument();
+    expect(within(inline).getByRole("button", { name: "Send back" })).toBeInTheDocument();
+    expect(within(inline).getByRole("button", { name: "Good" })).toBeInTheDocument();
+    expect(within(inline).getByRole("button", { name: "Bad" })).toBeInTheDocument();
+    state.decision = null;
   });
 });

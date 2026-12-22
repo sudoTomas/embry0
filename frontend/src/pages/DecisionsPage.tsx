@@ -60,7 +60,7 @@ function CardList({
   return (
     <div className="space-y-2">
       {asked.map((d) => (
-        <DecisionCard key={d.id} decision={d} canAnswer={canAnswer} by={by} runWith={runWith} me={me} />
+        <DecisionCard key={d.id} decision={d} canAnswer={d.can_answer ?? canAnswer} by={by} runWith={runWith} me={me} />
       ))}
       {held.length > 0 && (
         <details className="rounded-md border border-border p-2" data-testid="decisions-held">
@@ -69,7 +69,7 @@ function CardList({
           </summary>
           <div className="mt-2 space-y-2">
             {held.map((d) => (
-              <DecisionCard key={d.id} decision={d} canAnswer={canAnswer} by={by} runWith={runWith} me={me} />
+              <DecisionCard key={d.id} decision={d} canAnswer={d.can_answer ?? canAnswer} by={by} runWith={runWith} me={me} />
             ))}
           </div>
         </details>

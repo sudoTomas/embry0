@@ -21,6 +21,7 @@ export function useDecision(id: string | null) {
     queryFn: () => fetchDecision(id as string),
     enabled: !!id,
     refetchInterval: 30_000,
+    retry: false,
   });
 }
 
@@ -87,6 +88,8 @@ export function useAnswerDecision() {
     onSuccess: () => {
       // A card's answer changes what every list of quests shows.
       void qc.invalidateQueries({ queryKey: KEY });
+      void qc.invalidateQueries({ queryKey: ["inbox"] });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
       void qc.invalidateQueries({ queryKey: ["world"] });
       void qc.invalidateQueries({ queryKey: ["owner-proposals"] });
       void qc.invalidateQueries({ queryKey: ["issues"] });
@@ -105,6 +108,7 @@ function useDecisionsMutation<TVars, TResult>(fn: (vars: TVars) => Promise<TResu
     mutationFn: fn,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: KEY });
+      void qc.invalidateQueries({ queryKey: ["inbox"] });
       for (const key of also) void qc.invalidateQueries({ queryKey: [key] });
     },
   });
