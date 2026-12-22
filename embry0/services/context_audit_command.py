@@ -80,6 +80,20 @@ command lists exactly those files; run it as written:
 {list_command(rules)}
 ```
 
+### Deterministic pre-check
+
+Before writing any custom script, pipe the file list from the command above \
+into the built-in zero-token pre-checker to mechanically verify relative \
+links, backticked file paths, `package.json` scripts, and `Makefile` targets:
+
+```
+python3 -P -s -m embry0.sandbox.context_audit_check
+```
+
+Pass the listed paths on stdin (or as arguments), verify each candidate \
+finding it reports before including it, and focus your reading budget on \
+semantic `misleads` claims and crafting a clean patch.
+
 ### Severity
 
 - `misleads`: an agent following the line would do the wrong thing or \
