@@ -61,6 +61,7 @@ Need = Literal["tools", "chat"]
 #: The features, in the order the section lists them, and what each needs of its model.
 FEATURES: Final[Mapping[str, frozenset[Need]]] = {
     "watcher": frozenset({"tools"}),
+    "watcher_classifier": frozenset({"chat"}),
     "context_audit": frozenset({"tools"}),
     "scout": frozenset({"tools"}),
     "proposal_brief": frozenset({"chat"}),
@@ -105,6 +106,13 @@ class BackgroundModels(SectionModel):
         description=(
             "The model of your own server the watcher's log analyses prefer: they run on it while a local "
             "slot is free, else on their agents' own models. null: the default; false: no preference."
+        ),
+    )
+    watcher_classifier: ModelId | Literal[False] | None = Field(
+        default=None,
+        description=(
+            "The model the watcher's Stage 1 sandbox-free cluster classifier asks over chat completions; "
+            "a hosted one's calls count against the budget caps. null: the default; false: disabled."
         ),
     )
     context_audit: LocalModelId | Literal[False] | None = Field(

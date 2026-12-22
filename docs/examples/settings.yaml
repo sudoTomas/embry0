@@ -158,6 +158,11 @@ background_models:
   # the default; false: no preference.
   # watcher: null
 
+  # The model the watcher's Stage 1 sandbox-free cluster classifier asks over
+  # chat completions; a hosted one's calls count against the budget caps.
+  # null: the default; false: disabled.
+  # watcher_classifier: null
+
   # The model of your own server scheduled context audits prefer, as the
   # watcher's analyses do. A model chosen with Run with wins. null: the
   # default; false: no preference.
