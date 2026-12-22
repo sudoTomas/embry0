@@ -1907,8 +1907,13 @@ async def test_past_the_bound_a_case_s_templates_are_not_asked_one_by_one(
         await conn.execute("SET LOCAL jit = off")
         [[plan]] = await conn.fetch("EXPLAIN (ANALYZE, FORMAT JSON) " + captured["query"], *captured["args"])
     nodes = _nodes((json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"])
+    # Every scan of the table that looks a row up by template, of whatever kind: once the table has statistics, the
+    # planner reads one this small whole (a sequential scan a template), which no index's name would count.
     loops = sum(
-        int(n.get("Actual Loops", 0)) for n in nodes if n.get("Index Name") == "idx_signature_shapes_repo_shape"
+        int(n.get("Actual Loops", 0))
+        for n in nodes
+        if n.get("Relation Name") == "signature_shapes"
+        and "shape_id = " in " ".join(str(n.get(k, "")) for k in ("Index Cond", "Filter", "Recheck Cond"))
     )
     if bound:
         assert loops >= 8, f"below the bound, the case's 8 templates were asked {loops} times"
@@ -1943,9 +1948,9 @@ async def test_a_window_read_again_keeps_a_late_line_s_frame_on_a_cut_row(db_wit
 @pytest.mark.parametrize("rows", [20, 200])
 async def test_two_writes_of_one_stack_at_once_do_not_deadlock(db_with_migrations: DatabasePool, rows: int) -> None:
     """The fifth review's D1: two windows of one stack written at once (a drained tick and its successor's, or two
-    orchestrators on one database), naming the same rows in opposite orders, as a window's clusters are ranked by
-    count. Each write is one transaction that locks its rows, and the templates beside them lock them again: written
-    in one order (by row, then template), neither waits on the other in a circle."""
+    orchestrators on one database), naming the same rows in opposite orders, and ranked oppositely by count, as a
+    window's clusters are (loudest first). Each write is one transaction that locks its rows, and the templates beside
+    them lock them again: written in one order (by row, then template), neither waits on the other in a circle."""
     import asyncio
 
     db = db_with_migrations
@@ -1968,7 +1973,7 @@ async def test_two_writes_of_one_stack_at_once_do_not_deadlock(db_with_migration
     for attempt in range(10):
         at = datetime.now(UTC) - 30 * HOUR + attempt * HOUR
         ranked = [cluster(sid, rows - n, at) for n, sid in enumerate(ids)]
-        reversed_rank = [cluster(sid, n + 1, at + MINUTE) for n, sid in enumerate(reversed(ids))]
+        reversed_rank = [cluster(sid, rows - n, at + MINUTE) for n, sid in enumerate(reversed(ids))]
         results = await asyncio.gather(
             store.record_window(ranked, repo=REPO, observed_at=at - HOUR),
             store.record_window(reversed_rank, repo=REPO, observed_at=at - HOUR),
@@ -1976,3 +1981,49 @@ async def test_two_writes_of_one_stack_at_once_do_not_deadlock(db_with_migration
         )
         failures += [type(result).__name__ for result in results if isinstance(result, BaseException)]
     assert not failures, f"two writes of one stack at once failed {len(failures)} of 20 times: {sorted(set(failures))}"
+
+
+@pytest.mark.parametrize("rows", [20, 200])
+async def test_two_writes_reading_the_same_older_rows_in_opposite_orders_do_not_deadlock(
+    db_with_migrations: DatabasePool, rows: int
+) -> None:
+    """The sixth review's: two windows of one stack written at once whose fresh rows differ, but which both read late
+    lines of the same older rows, in opposite orders. Their rows do not make them wait on each other; the templates
+    and frames beside the older rows would, were they not written in one order (by row, then key)."""
+    import asyncio
+
+    db = db_with_migrations
+    store = LogSignaturesRepository(db)
+    old = [f"{n:016x}" for n in range(rows)]
+
+    def cluster(sid: str, at: datetime) -> LogCluster:
+        return _cluster(
+            signature_id=sid,
+            template=f"ERROR the store's fixture {sid}",
+            count=1,
+            samples=["ERROR the store's fixture"],
+            first_seen=at - 5 * MINUTE,
+            last_seen=at,
+            shapes={f"{sid[:8]}{n:08x}": at for n in range(3)},
+            frames={f"f{sid[:7]}00000000": at},
+        )
+
+    start = datetime.now(UTC) - 40 * HOUR
+    await store.record_window([cluster(sid, start) for sid in old], repo=REPO, observed_at=start)
+    failures: list[str] = []
+    for attempt in range(10):
+        at = start + (attempt + 1) * HOUR
+        x, y = f"a{attempt:015x}", f"b{attempt:015x}"
+        late, later = [cluster(sid, at) for sid in old], [cluster(sid, at + MINUTE) for sid in old]
+        results = await asyncio.gather(
+            store.record_window([cluster(x, at)], repo=REPO, observed_at=at - HOUR, read=[cluster(x, at), *late]),
+            store.record_window(
+                [cluster(y, at + MINUTE)],
+                repo=REPO,
+                observed_at=at - HOUR,
+                read=[cluster(y, at + MINUTE), *reversed(later)],
+            ),
+            return_exceptions=True,
+        )
+        failures += [type(result).__name__ for result in results if isinstance(result, BaseException)]
+    assert not failures, f"two writes reading the same older rows failed {len(failures)} of 20: {sorted(set(failures))}"
