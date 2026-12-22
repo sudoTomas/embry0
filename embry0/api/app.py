@@ -2818,6 +2818,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             trigger_labels=_lead_triggers,
             # Spec 2026-11-10: the areas embry0 keeps, never a file of the repository.
             areas_for=app.state.areas.areas_for,
+            metrics=getattr(app.state, "loop_metrics", None),
         )
         leads_task = asyncio.create_task(app.state.leads_loop.start())
         app.state.background_tasks.add(leads_task)
