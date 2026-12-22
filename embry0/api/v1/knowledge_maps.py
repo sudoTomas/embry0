@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from embry0.api.actor_visibility import caller_scope
@@ -54,6 +54,7 @@ from embry0.api.schemas.person_name import PersonName
 from embry0.api.served import ServedRoute
 from embry0.api.session import TIER_ADMIN
 from embry0.api.v1.run_with import checked_run_with
+from embry0.api.v1.ui import require_maps
 from embry0.audit.helpers import emit_audit
 from embry0.services.knowledge_maps import (
     MAX_DECODED_BYTES,
@@ -82,7 +83,7 @@ from embry0.services.run_with import apply_run_with
 from embry0.storage.repositories.knowledge_maps import OwnerTaken
 
 logger = structlog.get_logger(__name__)
-router = APIRouter(route_class=ServedRoute)
+router = APIRouter(route_class=ServedRoute, dependencies=[Depends(require_maps)])
 
 _ACTION_SEND = "send a map part"
 _ACTION_OWNER = "give a map an owner"

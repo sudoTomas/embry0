@@ -3,7 +3,7 @@ import { lazy, Suspense } from "react";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { PageError } from "../components/PageError";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
-import { GameRoute, HomeRoute, OwnPathRoute } from "./homeRoutes";
+import { GameRoute, HomeRoute, MapsRoute, OwnPathRoute } from "./homeRoutes";
 
 const DashboardPage = lazy(() => import("../pages/DashboardPage").then(m => ({ default: m.DashboardPage })));
 // The world (spec 2026-10-25) is the home screen: the guild, the quest board, the quests' scrolls,
@@ -95,8 +95,8 @@ export const router = createBrowserRouter([
       { path: "decisions", element: <ErrorBoundary inline><Suspense fallback={fallback}><DecisionsPage /></Suspense></ErrorBoundary> },
       // Owner proposals became the decisions' quests on offer (spec 2026-10-27); old links keep working.
       { path: "owner-proposals", element: <Navigate to="/decisions?stage=offered" replace /> },
-      { path: "maps", element: <ErrorBoundary inline><Suspense fallback={fallback}><MapsPage /></Suspense></ErrorBoundary> },
-      { path: "maps/:slug", element: <ErrorBoundary inline><Suspense fallback={fallback}><MapPage /></Suspense></ErrorBoundary> },
+      { path: "maps", element: <MapsRoute><ErrorBoundary inline><Suspense fallback={fallback}><MapsPage /></Suspense></ErrorBoundary></MapsRoute> },
+      { path: "maps/:slug", element: <MapsRoute><ErrorBoundary inline><Suspense fallback={fallback}><MapPage /></Suspense></ErrorBoundary></MapsRoute> },
       { path: "issues", element: <ErrorBoundary inline><Suspense fallback={fallback}><IssuesPage /></Suspense></ErrorBoundary> },
       { path: "issues/:id", element: <ErrorBoundary inline><Suspense fallback={fallback}><IssueDetailPage /></Suspense></ErrorBoundary> },
       { path: "environments", element: <ErrorBoundary inline><Suspense fallback={fallback}><EnvironmentsPage /></Suspense></ErrorBoundary> },

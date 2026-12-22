@@ -46,6 +46,8 @@ export interface NavItem {
   /** Part of the game layer: left out while the settings document turns
    *  the game off (`ui.game`, #177). */
   game?: boolean;
+  /** Knowledge maps surface: left out while `maps.enabled` is false (#900). */
+  maps?: boolean;
   /** A page the dashboard can open on: at `/` while it is the home
    *  (`ui.home`), at `/<home>` otherwise (lib/uiSettings.ts, navGroupsFor).
    *  `path` is where it is with nothing written, the game on and the guild
@@ -78,7 +80,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       // Decisions (spec 2026-10-27): quests to review and quests on offer, one card each.
       { path: "/decisions", label: "Decisions", icon: Inbox },
       // Knowledge maps (spec 2026-10-27): a scanner's maps; mark parts, send them to agents.
-      { path: "/maps", label: "Maps", icon: Network },
+      { path: "/maps", label: "Maps", icon: Network, maps: true },
       { path: "/jobs", label: "Jobs", icon: Zap },
       { path: "/merge-approvals", label: "Merge approvals", icon: GitMerge },
     ],

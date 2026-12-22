@@ -4,21 +4,27 @@ import { UI_SETTINGS_STORAGE_KEY } from "@/lib/uiSettingsStorage";
 /** A page the dashboard can open on. */
 export type HomePage = "guild" | "overview";
 
-/** The settings document's `ui` section, as `GET /config/ui` answers it (#177). */
+/** The settings document's `ui` section, as `GET /config/ui` answers it (#177, #900). */
 export interface UiSettings {
   /** Whether the game layer shows: the guild, levels, outfits, achievements, the chat box. */
   game: boolean;
   /** The page `/` opens while the game is on. */
   home: HomePage;
+  /** Whether knowledge maps (`/maps`) are enabled (`maps.enabled`, opt-in). */
+  maps?: boolean;
 }
 
-/** What a deployment that never wrote the section reads: the game off, the Overview as its home. */
-export const UI_DEFAULTS: UiSettings = { game: false, home: "overview" };
+/** What a deployment that never wrote the section reads: the game and maps off, the Overview as its home. */
+export const UI_DEFAULTS: UiSettings = { game: false, home: "overview", maps: false };
 
-/** An answer as the dashboard reads it: only `game: true` enables the game, and only "guild" moves the home. */
+/** An answer as the dashboard reads it: only `game: true` enables the game, `maps: true` enables maps, and only "guild" moves the home. */
 export function normalizeUiSettings(raw: unknown): UiSettings {
   const answer = (raw && typeof raw === "object" ? raw : {}) as Partial<Record<keyof UiSettings, unknown>>;
-  return { game: answer.game === true, home: answer.home === "guild" ? "guild" : "overview" };
+  return {
+    game: answer.game === true,
+    home: answer.home === "guild" ? "guild" : "overview",
+    maps: answer.maps === true,
+  };
 }
 
 /** Where a browser keeps the last answer, so its next visit draws at once instead of waiting for the read. */
@@ -72,7 +78,7 @@ export function navGroupsFor(groups: readonly NavGroup[], ui: UiSettings): NavGr
     .map((group) => ({
       ...group,
       items: group.items
-        .filter((item) => ui.game || !item.game)
+        .filter((item) => (ui.game || !item.game) && (ui.maps === true || !item.maps))
         .map((item) => (item.home ? { ...item, path: pagePath(item.home, ui) } : item)),
     }))
     .filter((group) => group.items.length > 0);

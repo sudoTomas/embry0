@@ -1,6 +1,6 @@
 # Knowledge maps: a codebase's parts, marked and sent to agents
 
-A knowledge map is a scanner's picture of a codebase, or of every system an organization runs: its parts (modules, files, scripts, tables, services, jobs, ...), the links between them, and what each part costs to keep. embry0 shows the map on its **Maps** page. People mark parts **bloat**, **keep** or **not sure**, and a part marked bloat can go to an agent that removes it in a pull request. The design is in [the spec](superpowers/specs/2026-10-27-knowledge-maps-design.md).
+A knowledge map is a scanner's picture of a codebase, or of every system an organization runs: its parts (modules, files, scripts, tables, services, jobs, ...), the links between them, and what each part costs to keep. embry0 shows the map on its **Maps** page. People mark parts **bloat**, **keep** or **not sure**, and a part marked bloat can go to an agent that removes it in a pull request. The design is in [the spec](superpowers/specs/2026-10-27-knowledge-maps-design.md). Knowledge maps are off by default (`maps.enabled: false` in the deployment settings document); set `maps.enabled: true` to enable the `/api/v1/maps` routes and the **Maps** page.
 
 embry0 does not scan. A scanner outside it reads the codebase however it likes (the code, git history, production measurements) and uploads the result in the format below. Any tool that writes the format works.
 
