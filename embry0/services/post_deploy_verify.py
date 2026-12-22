@@ -391,13 +391,13 @@ def build_regression_card(
         facts.append(CardFact(label="Environment", value=clean_env))
     if short_sha:
         facts.append(CardFact(label="Commit", value=short_sha))
-    if smoke_result is not None and smoke_result.target_url and _HTTP_URL_RE.match(smoke_result.target_url.strip()):
+    if smoke_result is not None and smoke_result.target_url and _HTTP_URL_RE.fullmatch(smoke_result.target_url.strip()):
         facts.append(CardFact(label="Target", value=smoke_result.target_url.strip()[:200]))
 
     links: list[CardLink] = []
-    if detail_url and _HTTP_URL_RE.match(detail_url.strip()):
+    if detail_url and _HTTP_URL_RE.fullmatch(detail_url.strip()):
         links.append(CardLink(label="View deployment", url=detail_url.strip()))
-    if smoke_result is not None and smoke_result.target_url and _HTTP_URL_RE.match(smoke_result.target_url.strip()):
+    if smoke_result is not None and smoke_result.target_url and _HTTP_URL_RE.fullmatch(smoke_result.target_url.strip()):
         links.append(CardLink(label="Open target", url=smoke_result.target_url.strip()))
 
     body_sections = [result.summary]
