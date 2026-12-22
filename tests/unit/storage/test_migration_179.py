@@ -41,23 +41,36 @@ async def test_a_part_s_decision_is_an_id_or_a_name_or_none(db_with_migrations: 
 
 
 @pytest.mark.requires_postgres
-async def test_a_signature_and_a_quiet_sighting_keep_their_lines_templates_under_the_shape_rule(
+async def test_a_signature_s_lines_templates_under_the_shape_rule_are_kept_beside_it(
     db_with_migrations: DatabasePool,
 ) -> None:
-    """Each signature row and quiet sighting keeps the ids of the templates the shape rule makes of its lines, never
-    null (a row from before the migration has none until it fires again), and the sweep finds rows by one of them."""
+    """Beside each signature row, one row per template the shape rule made of its lines (``signature_shapes``), keyed
+    by row and template, found by template through a btree index, and going with its row; a quiet sighting keeps its
+    own in an array, never null. ``log_signatures`` itself carries none (no array, no GIN index)."""
     db = db_with_migrations
-    for table in ("log_signatures", "watcher_quiet_sightings"):
-        row = await db.fetchrow(
-            "SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = $1 AND column_name = $2",
-            table,
-            "shape_ids",
-        )
-        assert row is not None and (row["data_type"], row["is_nullable"]) == ("ARRAY", "NO"), (
-            f"migration {VERSION} adds {table}.shape_ids, an array never null: {row and dict(row)}"
-        )
-    method = await db.fetchval(
-        "SELECT am.amname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam "
-        "WHERE c.relname = 'idx_log_signatures_shape_ids'"
+    key = await db.fetchval(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'signature_shapes'::regclass "
+        "AND contype = 'p'"
     )
-    assert method == "gin", f"migration {VERSION} indexes log_signatures.shape_ids for containment: {method}"
+    assert key == "PRIMARY KEY (repo, signature_id, shape_id)", f"migration {VERSION} keys signature_shapes: {key}"
+    foreign = await db.fetchval(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'signature_shapes'::regclass "
+        "AND contype = 'f'"
+    )
+    assert foreign and "REFERENCES log_signatures(signature_id, repo) ON DELETE CASCADE" in foreign, (
+        f"migration {VERSION}: a row's templates go with it: {foreign}"
+    )
+    index = await db.fetchval("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_signature_shapes_repo_shape'")
+    assert index and "USING btree (repo, shape_id)" in index, f"migration {VERSION} indexes them by template: {index}"
+    row = await db.fetchrow(
+        "SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = $1 AND column_name = $2",
+        "watcher_quiet_sightings",
+        "shape_ids",
+    )
+    assert row is not None and (row["data_type"], row["is_nullable"]) == ("ARRAY", "NO"), (
+        f"migration {VERSION} adds watcher_quiet_sightings.shape_ids, an array never null: {row and dict(row)}"
+    )
+    left = await db.fetchval(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'log_signatures' AND column_name = 'shape_ids'"
+    )
+    assert left == 0, f"migration {VERSION} keeps no array of templates on log_signatures"

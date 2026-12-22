@@ -337,28 +337,41 @@ def _plain(case: dict[str, Any], today: LineToday | None) -> set[str]:
 
 
 def _main_shapes(
-    case: dict[str, Any], samples: dict[str, list[str]], templates: Sequence[str], masks: SignatureMasks
-) -> list[str]:
-    """The ids of the templates the shape rule alone makes of a case's line, read from its raw samples and its
-    templates, where its stack decided a place of its frame a name (#832); none otherwise.
+    case: dict[str, Any],
+    samples: dict[str, list[str]],
+    templates: Sequence[str],
+    earlier_ids: Sequence[str],
+    masks: SignatureMasks,
+) -> tuple[list[str], list[str]]:
+    """What a case asks for of the templates main would have filed its lines under (#832), where its stack decided a
+    place of its frame a name: the ids of the shape-rule templates of its raw samples and its templates, and its
+    signature ids, every such template of whose lines the store kept (:class:`SimilarAsk`). Nothing otherwise.
 
-    Such a token is kept whole, so another value of it (an instance id that
-    changed at the deploy, a twin name) is another template, held by none of
-    the case's, similar to it by its outline only when the token holds a
-    digit, and on a long line cut elsewhere. Main masks the value and files
-    that line under the case's own template. So a line since the deploy that
-    main would have filed there is read as a similar line, whatever its
-    characters, and twins main keeps apart stay apart."""
+    A name keeps its token whole, so another value of it (an instance id
+    that changed at the deploy, a twin name) is another template, held by
+    none of the case's, similar to it by its outline only when the token
+    holds a digit, and on a long line cut elsewhere. Main masks the value
+    and files that line under the case's own template. So a line since the
+    deploy that main would have filed under a template one of the case's
+    lines had is read as a similar line, whatever its characters, and twins
+    main keeps apart stay apart. Its samples and templates alone would not
+    do: in a frame with a place decided an id, its row's two samples name
+    two of the many templates main kept apart, and its template one main
+    never makes; they are what a row written before the store kept its
+    templates has. A variable decision alone only folds lines main keeps
+    apart, so every line main files under a case is then on its own
+    template: nothing to ask."""
     learned = learned_of(masks)
     if learned is None:
-        return []
+        return [], []
     readings = [
         read_line(line, masks)
         for line in [*(line for sid in _ids_of(case) for line in samples.get(sid, [])), *templates]
     ]
     if not any(learned.names_in(reading.frame) for reading in readings):
-        return []
-    return list(dict.fromkeys(signature_id(reading.shape) for reading in readings))
+        return [], []
+    shapes = list(dict.fromkeys(signature_id(reading.shape) for reading in readings))
+    return shapes, list(dict.fromkeys([*_ids_of(case), *earlier_ids]))
 
 
 def _ids_of(case: dict[str, Any]) -> list[str]:
@@ -639,6 +652,7 @@ class ConfirmHealedSweep:
                     assert deployed_at is not None  # waiting holds only cases with one
                     templates_of, earlier_ids, competing = read.reads(case, deployed_at)
                     plain = _plain(case, read.line_today(case)[0])
+                    shapes, shapes_of = _main_shapes(case, samples, templates_of, earlier_ids, masks)
                     asks.append(
                         SimilarAsk(
                             key=str(case["id"]),
@@ -652,7 +666,8 @@ class ConfirmHealedSweep:
                                 *earlier_ids,
                                 *(each.signature_id for each in competing),
                             ],
-                            shapes=_main_shapes(case, samples, templates_of, masks),
+                            shapes=shapes,
+                            shapes_of=shapes_of,
                         )
                     )
                 similar = await self._signatures.similar_lines(asks, repo=repo or None, ids_kept=_HELD_IDS_KEPT)

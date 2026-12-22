@@ -118,7 +118,8 @@ class QuietSighting:
     template: str
     last_seen_at: datetime
     last_window_count: int = 1
-    #: #832: the shape-rule templates of its lines, as a signature row keeps them (``LogCluster.shape_ids``).
+    #: #832: the templates the shape rule alone makes of its lines where they are not its own (``LogCluster.shapes``),
+    #: every one: a quiet window holds fewer lines than the stack's floor for a tick (``watcher_min_log_lines``).
     shape_ids: tuple[str, ...] = ()
 
 

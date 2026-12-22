@@ -274,7 +274,7 @@ def test_a_line_that_goes_on_as_decisions_move_forward_is_never_healed() -> None
 @pytest.mark.parametrize("decision", ["variable", "name", None], ids=["variable", "name", "undecided"])
 def test_the_sweep_asks_for_main_s_templates_of_a_case_only_where_a_name_is_decided(decision: str | None) -> None:
     """The sweep asks for the lines main would file under a case (by the shape rule's templates of its samples and
-    its templates) only where its frame has a place decided a name. A variable decision only folds lines main keeps
+    its templates, and of every line its ids held) only where its frame has a place decided a name. A variable decision only folds lines main keeps
     apart, so every line main files under a case is already on its own template: asking would cost a key a case on
     every pass and change no verdict."""
     from embry0.services.healing.confirm_sweep import _main_shapes
@@ -284,10 +284,42 @@ def test_the_sweep_asks_for_main_s_templates_of_a_case_only_where_a_name_is_deci
     [(frame, place, _)] = api.observe(line)
     masks = _learned({frame: {place: decision}} if decision else {})
     template = normalize_line(line, masks)
-    asked = _main_shapes({"signature_id": "case"}, {"case": [line]}, [template], masks)
+    asked = _main_shapes({"signature_id": "case"}, {"case": [line]}, [template], ["earlier"], masks)
     if decision == "name":
-        assert asked == [api.signature_id(normalize_line(line))], (
+        assert asked == ([api.signature_id(normalize_line(line))], ["case", "earlier"]), (
             f"a case whose frame has a name decided did not ask for the lines main files under it: {asked}"
         )
     else:
-        assert asked == [], f"a case with no name decided in its frame asked for main's templates: {asked}"
+        assert asked == ([], []), f"a case with no name decided in its frame asked for main's templates: {asked}"
+
+
+def test_a_cluster_keeps_each_of_main_s_templates_at_its_latest_line() -> None:
+    """Where the stack's decisions give lines another template than the shape rule alone does, the cluster keeps
+    each of the shape rule's templates of its lines, at the latest of them (whatever their order; None when none had a
+    time); where they give the shape rule's own, none."""
+    from datetime import UTC, datetime, timedelta
+
+    from embry0.services.log_signatures import LogEntry, cluster_entries, signature_id
+
+    api = _api()
+    line = '{{"level":50,"msg":"tenant sync failed","worker":"tls-qwrtzp-hjkdfx","tenant":"ten-{t}-primary"}}'
+    lines = [line.format(t=t) for t in ("orders", "billing", "orders", "orders", "search")]
+    [(frame, worker, _), (_, tenant, _)] = api.observe(lines[0])
+    masks = _learned({frame: {worker: "name", tenant: "variable"}})
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    times = [
+        at + timedelta(minutes=5),
+        at + timedelta(minutes=3),
+        at + timedelta(minutes=9),
+        at + timedelta(minutes=7),
+        None,
+    ]
+    [cluster] = cluster_entries(
+        [LogEntry(line=each, timestamp=t) for each, t in zip(lines, times, strict=True)], masks=masks
+    )
+    shape = {each: signature_id(normalize_line(each)) for each in lines}
+    assert cluster.shapes == {shape[lines[0]]: times[2], shape[lines[1]]: times[1], shape[lines[4]]: None}, (
+        f"the cluster did not keep each of main's templates at its latest line: {cluster.shapes}"
+    )
+    [plain] = cluster_entries([LogEntry(line=lines[0], timestamp=at)])
+    assert plain.shapes == {}, f"a cluster on main's own template kept it again: {plain.shapes}"

@@ -417,10 +417,11 @@ the same (#832):
   make of it under the stack's masks, cut where that template is cut, with
   each correlation-id token left out. Lines that share a template share a
   frame. For each token, its place in the frame and a hash of its name and
-  parts; never the value (`signature_parts`, migration 179). Each
-  signature row and quiet sighting also keeps the templates the shape rule
-  alone makes of its lines (`shape_ids`, at most 32): what `main` would
-  have filed them under.
+  parts; never the value (`signature_parts`, migration 179). Beside each
+  signature row, every template the shape rule alone made of its lines
+  where the decisions gave them another, each at its latest line
+  (`signature_shapes`, uncapped, going with its row; a quiet sighting keeps
+  its own): what `main` would have filed them under.
 - **What it decides.** A place that shows `learned_ids_min_values` (3)
   distinct values, brought by more than one tick, is an id: its token is
   written `<name>-<id>` whatever its characters. A value from a second
@@ -458,12 +459,20 @@ the same (#832):
   template: the other twin's line, or the same instance id after a deploy
   restarted it, and on a long line one cut elsewhere. `main` masks both
   values and files that line under the case's own template. So for a case
-  whose frame has a place decided a name, confirm-healed reads a line since
-  its deploy that `main` would have filed under the case's template (by the
-  shape-rule templates each signature keeps) as a similar line, whatever
-  its characters: `inconclusive`, where `main` reads `not_healed`. Twins
-  `main` keeps apart (`svc-orders-primary` and `svc-billing-primary`, which
-  the shape rule keeps whole) stay apart, as on `main`.
+  whose frame has a place decided a name, confirm-healed reads a line that
+  `main` would have filed, since the deploy, under a template one of the
+  case's lines had as a similar line, whatever its characters:
+  `inconclusive`, where `main` reads `not_healed`. The templates are the
+  ones kept beside the case's rows, whenever their lines came, and those
+  of its raw samples and templates; a line counts by the time it last made
+  that template. Twins `main` keeps apart (`svc-orders-primary` and
+  `svc-billing-primary`, which the shape rule keeps whole) stay apart, as
+  on `main`. Where a place of the frame is also decided an id, the case's
+  rows hold the lines of every value `main` kept apart, so another
+  value's line under a changed name (tenant 5's, where the case opened on
+  tenant 0's) is similar too: `inconclusive` where `main`, reading only
+  tenant 0's template, says `healed`. As the case itself: its own row
+  firing for tenant 5 reads `not_healed`.
 - **Lines longer than a template** (320 characters) whose token a name
   decision keeps whole are cut elsewhere than the shape rule cuts them, so
   their stored template, read again, does not find its line's decision: a

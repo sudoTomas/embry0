@@ -1493,7 +1493,7 @@ class WatcherService:
             logger.warning("log_clustering_failed", stack=self._repo, exc_info=True)
             return []
         return [
-            QuietSighting(c.signature_id, c.template, c.last_seen or window_end, shape_ids=tuple(c.shape_ids))
+            QuietSighting(c.signature_id, c.template, c.last_seen or window_end, shape_ids=tuple(c.shapes))
             for c in clusters
         ]
 

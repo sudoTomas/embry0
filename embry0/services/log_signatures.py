@@ -571,9 +571,6 @@ _FRAME_TOKEN = re.compile(f"{_CORRELATION_ID.pattern}|{_WRITTEN_ID}")
 FRAME_PLACE = "<?>"
 #: What a part of a frame may be decided to be: an id (its token is written ``<name>-<id>``) or a name (kept whole).
 VARIABLE, NAME = "variable", "name"
-#: How many shape-rule templates a signature keeps for its lines (``LogCluster.shape_ids``): one, unless decisions
-#: give lines that main kept apart one template (an id learned to vary), or one main template two (a long line).
-SHAPES_KEPT = 32
 
 
 @dataclass(frozen=True)
@@ -958,10 +955,12 @@ class LogCluster:
     services: list[str] = field(default_factory=list)
     first_seen: datetime | None = None
     last_seen: datetime | None = None
-    #: #832: the ids of the templates the shape rule alone makes of its lines (:attr:`LineReading.shape`), at most
-    #: :data:`SHAPES_KEPT`, kept with its row: what main would have filed its lines under, which confirm-healed reads
-    #: a case's similar lines by where a decision split them. Its own id alone where no decision changed its lines.
-    shape_ids: list[str] = field(default_factory=list)
+    #: #832: the ids of the templates the shape rule alone makes of its lines (:attr:`LineReading.shape`), where
+    #: that is not its own, each at its latest line in the window (None when no line of it had a time): what main
+    #: would have filed them under. Every one, uncapped: the store keeps them beside the row
+    #: (``signature_shapes``), which confirm-healed reads a case's similar lines by where decisions split or folded
+    #: main's templates. Empty where no decision changed its lines, as on every stack that does not apply them.
+    shapes: dict[str, datetime | None] = field(default_factory=dict)
 
     @property
     def span_seconds(self) -> float:
@@ -1013,9 +1012,12 @@ def cluster_entries(
         if cluster is None:
             cluster = LogCluster(signature_id=sig, template=template, count=0)
             buckets[sig] = cluster
-        shape = sig if template == reading.shape else signature_id(reading.shape)
-        if shape not in cluster.shape_ids and len(cluster.shape_ids) < SHAPES_KEPT:
-            cluster.shape_ids.append(shape)
+        if template != reading.shape:
+            shape = signature_id(reading.shape)
+            seen = cluster.shapes.get(shape)
+            if entry.timestamp is not None and (seen is None or entry.timestamp > seen):
+                seen = entry.timestamp
+            cluster.shapes[shape] = seen
         cluster.count += 1
         if len(cluster.samples) < samples_per_cluster:
             cluster.samples.append(entry.line.strip())

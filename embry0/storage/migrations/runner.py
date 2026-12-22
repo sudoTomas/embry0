@@ -5791,11 +5791,15 @@ deliverable under an "Assumptions" heading.$seed$
         # values, never a value itself. K distinct values, brought by more
         # than one tick, make it an id; enough ticks with fewer, a name. A
         # decision only moves forward (none, name, id). Empty at first, so no
-        # template changes when this lands. Each signature and quiet sighting
-        # also keeps the templates the shape rule alone makes of its lines,
-        # so confirm-healed can read the lines main would have filed under a
-        # case's: a name decision keeps a token whole, and another value of it
-        # is another template the outline may not see (no digit).
+        # template changes when this lands. Beside each signature row,
+        # signature_shapes keeps every template the shape rule alone made of
+        # its lines where the decisions gave them another, each at its latest
+        # line (a quiet sighting keeps its own in shape_ids), so confirm-healed
+        # can read the lines main would have filed under a case's: a name
+        # decision keeps a token whole, and another value of it is another
+        # template the outline may not see (no digit). Uncapped, and going
+        # with its row. Its index leaves last_seen_at out and its pages keep
+        # room, so the update every tick makes is a HOT one.
         """
         CREATE TABLE IF NOT EXISTS signature_parts (
             repo          TEXT NOT NULL DEFAULT '',
@@ -5814,8 +5818,15 @@ deliverable under an "Assumptions" heading.$seed$
         CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_decided
             ON signature_parts (repo, decided_at) WHERE decision IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_last_seen ON signature_parts (repo, last_seen_at);
-        ALTER TABLE log_signatures ADD COLUMN IF NOT EXISTS shape_ids TEXT[] NOT NULL DEFAULT '{}';
-        CREATE INDEX IF NOT EXISTS idx_log_signatures_shape_ids ON log_signatures USING gin (shape_ids);
+        CREATE TABLE IF NOT EXISTS signature_shapes (
+            repo          TEXT NOT NULL DEFAULT '',
+            signature_id  TEXT NOT NULL,
+            shape_id      TEXT NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (repo, signature_id, shape_id),
+            FOREIGN KEY (signature_id, repo) REFERENCES log_signatures (signature_id, repo) ON DELETE CASCADE
+        ) WITH (fillfactor = 80);
+        CREATE INDEX IF NOT EXISTS idx_signature_shapes_repo_shape ON signature_shapes (repo, shape_id);
         ALTER TABLE watcher_quiet_sightings ADD COLUMN IF NOT EXISTS shape_ids TEXT[] NOT NULL DEFAULT '{}';
         """,
     ),

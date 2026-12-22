@@ -477,8 +477,9 @@ class _History:
             own = self.case_line(hour)
             raw = [own] * 2 if own is not None and not (self.fixed and at > DEPLOY) else []
             raw += [*self.other_lines(hour), "ERROR unrelated a", "ERROR unrelated b"]
+        step = min(timedelta(minutes=7), timedelta(minutes=50) / max(len(raw), 1))  # many lines: within the hour
         entries = [
-            LogEntry(line=line, timestamp=start + timedelta(minutes=5 + 7 * n), service="svc")
+            LogEntry(line=line, timestamp=start + timedelta(minutes=5) + n * step, service="svc")
             for n, line in enumerate(raw)
         ]
         self.svc._now = lambda: at  # type: ignore[method-assign]
@@ -803,35 +804,81 @@ async def test_a_frame_of_two_decided_places_is_not_read_again_every_tick(db_wit
     assert reads and None not in reads, f"a watcher read every decision again with nothing deleted: {reads}"
 
 
-async def test_a_row_keeps_the_newest_32_of_its_lines_templates_under_the_shape_rule(
+async def test_a_row_keeps_every_template_main_made_of_its_lines_each_at_its_latest_line(
     db_with_migrations: DatabasePool,
 ) -> None:
-    """A row keeps at most 32 of the templates main makes of its lines, the newest first: a frame of many names main
-    keeps apart, folded into one row by an id decision, does not grow the row without bound, and the line main files
-    anew is the one kept (the one a case fixed since would ask for)."""
+    """A row keeps every template the shape rule made of its lines, uncapped (a frame of many names main keeps apart,
+    folded into one row by an id decision, holds one each), each at its own latest line (the row's last where none had
+    a time): a later window moves it on, a window replayed out of order never moves it back."""
     db = db_with_migrations
-    template = "ERROR the cap's fixture"
-    at = datetime.now(UTC) - HOUR
-    shapes = [f"{n:016x}" for n in range(34)]
-    for n, shape in enumerate(shapes):
-        seen = at + n * timedelta(seconds=1)
+    template = "ERROR the store's fixture <id>"
+    at = datetime.now(UTC) - 10 * HOUR
+    shapes = [f"{n:016x}" for n in range(40)]
+
+    async def write(when: datetime, which: list[str]) -> None:
+        """One window, its row seen last at ``when``; template n's latest line n minutes before, the last one's
+        without a time."""
+        times: dict[str, datetime | None] = {shape: when - timedelta(minutes=n) for n, shape in enumerate(which)}
+        times[which[-1]] = None if len(which) > 2 else times[which[-1]]
         await LogSignaturesRepository(db).record_window(
             [
                 _cluster(
                     signature_id=signature_id(template),
                     template=template,
-                    count=1,
+                    count=len(which),
                     samples=[template],
-                    first_seen=seen,
-                    last_seen=seen,
-                    shape_ids=[shape],
+                    first_seen=when - HOUR,
+                    last_seen=when,
+                    shapes=times,
                 )
             ],
             repo=REPO,
-            observed_at=seen,
+            observed_at=when - HOUR,
         )
-    kept = await db.fetchval("SELECT shape_ids FROM log_signatures WHERE repo = $1 AND template = $2", REPO, template)
-    assert list(kept) == shapes[::-1][:32], f"the row did not keep its newest 32 templates under the shape rule: {kept}"
+
+    await write(at, shapes)
+    await write(at + 5 * HOUR, shapes[:1])
+    await write(at + 2 * HOUR, shapes[:2])
+    kept = {
+        r["shape_id"]: r["last_seen_at"]
+        for r in await db.fetch(
+            "SELECT shape_id, last_seen_at FROM signature_shapes WHERE repo = $1 AND signature_id = $2",
+            REPO,
+            signature_id(template),
+        )
+    }
+    assert sorted(kept) == shapes, (
+        f"the row did not keep every one of its 40 templates under the shape rule: {len(kept)}"
+    )
+    found = (kept[shapes[0]], kept[shapes[1]], kept[shapes[2]], kept[shapes[39]])
+    assert found == (at + 5 * HOUR, at + 2 * HOUR - timedelta(minutes=1), at - timedelta(minutes=2), at), (
+        f"a template's time is not its own latest line's, did not move on, or a replay moved it back: {found}"
+    )
+
+
+async def test_one_write_that_names_a_row_twice_keeps_its_template_s_latest_line(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A write that carries one row twice (two clusters of one id) is one row of the side table, at the later of the
+    two lines: not refused, and not the first one's time."""
+    db = db_with_migrations
+    template = "ERROR the store's fixture <id>"
+    at = datetime.now(UTC) - 10 * HOUR
+    clusters = [
+        _cluster(
+            signature_id=signature_id(template),
+            template=template,
+            count=1,
+            samples=[template],
+            first_seen=at,
+            last_seen=when,
+            shapes={"0" * 16: when},
+        )
+        for when in (at + timedelta(minutes=5), at + timedelta(minutes=30), at + timedelta(minutes=10))
+    ]
+    await LogSignaturesRepository(db).record_window(clusters, repo=REPO, observed_at=at)
+    kept = await db.fetch("SELECT last_seen_at FROM signature_shapes WHERE repo = $1", REPO)
+    assert [r["last_seen_at"] for r in kept] == [at + timedelta(minutes=30)], f"the row's template kept {kept}"
 
 
 async def test_the_sweep_reads_a_case_s_line_with_the_stack_s_masks_and_decisions(
@@ -959,15 +1006,25 @@ async def test_a_silent_case_on_a_template_made_with_a_stack_mask_and_a_decision
 
 
 def _cluster(**fields: Any) -> LogCluster:
-    """A cluster with the shape-rule templates of its lines, where clusters keep them (#832)."""
-    if "shape_ids" not in LogCluster.__dataclass_fields__:
-        fields.pop("shape_ids", None)
+    """A cluster with the shape-rule templates of its lines (``shapes``: id to its latest line), as this tree's
+    clusters keep them (#832): a map, the second round's array of ids, or none."""
+    shapes = fields.pop("shapes", {})
+    kept = LogCluster.__dataclass_fields__
+    if "shapes" in kept:
+        fields["shapes"] = dict(shapes)
+    elif "shape_ids" in kept:
+        fields["shape_ids"] = list(shapes)
     return LogCluster(**fields)
 
 
 def _shape(line: str) -> str:
     """The id of the template main makes of ``line``: the shape rule alone."""
     return signature_id(normalize_line(line))
+
+
+def _shapes(lines: list[str], template: str, at: datetime) -> dict[str, datetime]:
+    """What a cluster of ``lines`` on ``template`` keeps of them at ``at``: main's templates that are not its own."""
+    return {_shape(line): at for line in lines if normalize_line(line) != template}
 
 
 #: A worker's instance id, letters only: the shape rule masks it, a name decision keeps it whole.
@@ -981,10 +1038,18 @@ def _named(line: str, place: int = 0) -> dict[str, dict[int, str]]:
 
 
 async def _kept_case(
-    db: DatabasePool, line: str, decisions: dict[str, dict[int, str]], now: datetime, *, samples: bool = True
+    db: DatabasePool,
+    line: str,
+    decisions: dict[str, dict[int, str]],
+    now: datetime,
+    *,
+    samples: bool = True,
+    shapes: bool = True,
+    first: tuple[str, ...] = (),
 ) -> str:
     """A case on ``line``'s template under ``decisions``, seen hourly for two days up to an hour before its fix,
-    which deployed six hours ago (``samples``: its rows keep the raw line)."""
+    which deployed six hours ago (``samples``: its rows keep the raw line, after ``first``; ``shapes``: the store
+    keeps its lines' templates under the shape rule, as rows written before it did do not)."""
     from embry0.services.log_signatures import LearnedIds, with_learned
 
     template = normalize_line(line, with_learned((), LearnedIds(decisions)))
@@ -1007,10 +1072,10 @@ async def _kept_case(
                     signature_id=signature_id(template),
                     template=template,
                     count=24,
-                    samples=[line] if samples else [],
+                    samples=[*first, line] if samples else [],
                     first_seen=at,
                     last_seen=at + timedelta(minutes=10),
-                    shape_ids=[_shape(line)],
+                    shapes=_shapes([line], template, at + timedelta(minutes=10)) if shapes else {},
                 )
             ],
             repo=REPO,
@@ -1038,7 +1103,7 @@ async def _seen(
                 samples=[line],
                 first_seen=at,
                 last_seen=at,
-                shape_ids=[_shape(line)],
+                shapes=_shapes([line], template, at),
             )
         ],
         repo=repo,
@@ -1111,24 +1176,41 @@ async def test_a_line_main_would_file_under_the_case_s_is_similar_only_since_its
     assert verdict == "healed", f"the other line, {where}, made it {verdict}: {evidence}"
 
 
-async def test_a_row_from_before_the_upgrade_keeps_its_shapes_once_it_fires_again(
-    db_with_migrations: DatabasePool,
+@pytest.mark.parametrize("before", ["from-before-the-upgrade", "kept"], ids=lambda before: before)
+async def test_another_value_seen_before_the_deploy_and_again_since_is_a_similar_line(
+    db_with_migrations: DatabasePool, before: str
 ) -> None:
-    """Rows written before migration 175 keep no shape-rule templates. The other value's row is one of them, and it
-    fires again since the case's fix: the write gives it its lines' templates, so it is a similar line."""
+    """The other value's row fired a day before the case's fix and fires again since. Its main template was kept then
+    (its time moves on with the later line), or not at all, as before migration 176 (the later write keeps it): a
+    similar line either way."""
     db = db_with_migrations
     now = datetime.now(UTC)
     own, other = WORKER.format(token=OWN), WORKER.format(token=OTHER)
     decisions = _named(own)
     case_id = await _kept_case(db, own, decisions, now)
     await _seen(db, other, decisions, now - 30 * HOUR)
-    if "shape_ids" in LogCluster.__dataclass_fields__:
-        await db.execute("UPDATE log_signatures SET shape_ids = '{}' WHERE template LIKE '%' || $1 || '%'", OTHER)
+    if before == "from-before-the-upgrade" and await db.fetchval("SELECT to_regclass('signature_shapes')"):
+        await db.execute("DELETE FROM signature_shapes WHERE repo = $1 AND shape_id = $2", REPO, _shape(other))
     await _seen(db, other, decisions, now - 2 * HOUR)
     verdict, evidence = await _judged(db, case_id, decisions)
     assert verdict == "inconclusive", (
-        f"an older row of the other value, fired since the fix, read {verdict}: {evidence}"
+        f"an older row of the other value ({before}), fired since the fix, read {verdict}: {evidence}"
     )
+
+
+async def test_a_case_from_before_the_upgrade_asks_with_its_samples(db_with_migrations: DatabasePool) -> None:
+    """A case whose rows were written before the store kept their lines' main templates, in a frame with a name place
+    and an id place: its template's own shape is one main never makes (``ten-<id>``), so what it asks with is its raw
+    samples', each of them (the first is another tenant's). The worker's id changed at the deploy and the case's
+    tenant fails on: similar."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    own, other = _tenant_line(W_OLD, TENANTS[0]), _tenant_line(W_NEW, TENANTS[0])
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, own, decisions, now, shapes=False, first=(_tenant_line(W_OLD, TENANTS[1]),))
+    await _seen(db, other, decisions, now - 2 * HOUR)
+    verdict, evidence = await _judged(db, case_id, decisions)
+    assert verdict == "inconclusive", f"a case from before the upgrade, its error going on, read {verdict}: {evidence}"
 
 
 async def test_another_value_of_a_name_kept_whole_seen_in_a_quiet_window_is_a_similar_line(
@@ -1215,3 +1297,214 @@ async def test_twins_main_keeps_apart_are_judged_apart_when_one_is_fixed(db_with
     case_line, others = _twins("svc-orders-primary", "svc-billing-primary")
     verdict, after, evidence = await _History(db_with_migrations, "on", case_line, others, True).verdict()
     assert verdict == "healed", f"a twin main keeps apart, going on, made its fixed twin's case {verdict}: {evidence}"
+
+
+# ---- the third review: a frame with a name place and an id place -----------------------------------------------------
+
+#: Pronounceable tenants, which the shape rule keeps whole (so main files each tenant's line under its own template)
+#: and a stack learns to be an id; and a worker's instance id, letters only, which the shape rule masks and a stack
+#: learns to be a name (one value at a time, or twins).
+TENANTS = [
+    f"ten-{word}-{region}"
+    for word in (
+        "orders", "billing", "payments", "catalog", "shipping", "invoices", "accounts", "ledgers", "search", "pricing",
+        "returns", "refunds", "inventory", "checkout", "customers", "partners", "vendors", "reports", "settings",
+        "profiles",
+    )
+    for region in ("primary", "replica", "eastern", "western", "central")
+]  # fmt: skip
+W_OLD, W_NEW = "tls-qwrtzp-hjkdfx", "tls-bnmcxz-trwplk"
+#: Plain last words for the long line, one template each under the shape rule.
+TAIL_WORDS = [a + b + c for a in ("ko", "mi", "du", "se") for b in ("ra", "lo", "ne") for c in ("ku", "mo", "si", "tu")]
+
+
+def _tenant_line(worker: str, tenant: str) -> str:
+    return '{"level":50,"msg":"tenant sync failed","worker":"' + worker + '","tenant":"' + tenant + '"}'
+
+
+def _tenant_decisions() -> dict[str, dict[int, str]]:
+    """The tenant line's frame with its worker decided a name and its tenant an id."""
+    [(frame, worker, _), (_, tenant, _)] = log_signatures.observe(_tenant_line(W_OLD, TENANTS[0]))
+    return {frame: {worker: log_signatures.NAME, tenant: log_signatures.VARIABLE}}
+
+
+def test_the_third_review_s_fixtures_read_as_its_own() -> None:
+    assert all(normalize_line(f"x {tenant} y") == f"x {tenant} y" for tenant in TENANTS), "main keeps tenants whole"
+    assert normalize_line(_tenant_line(W_OLD, TENANTS[0])) == normalize_line(_tenant_line(W_NEW, TENANTS[0])), (
+        "main masks the worker"
+    )
+    words = TAIL_WORDS[:40]
+    assert len({normalize_line(_long_line("inst-" + SHORT, word)) for word in words}) == 40, "main keeps words apart"
+    assert all(len(normalize_line(_long_line("inst-" + SHORT, word))) <= 320 for word in words)
+
+
+def _cap_rotate(n: int, order: str, seed: int = 0) -> tuple[Any, Any]:
+    """The worker's id changes at the deploy and every one of n tenants fails each hour; the case is tenant 0's.
+    ``order``: ``rev``, the tenants reversed after the deploy; ``rand``, shuffled each hour; ``quiet01``, tenants 0
+    and 1 (its row's samples) fail only in the first hour after it."""
+    import random
+
+    tenants = TENANTS[:n]
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        at = T0 + hour * HOUR
+        if stopped:
+            return []
+        order_now = list(tenants)
+        if order == "rev" and at > DEPLOY:
+            order_now.reverse()
+        elif order == "rand":
+            random.Random(seed * 1000 + hour).shuffle(order_now)
+        elif order == "quiet01" and at > DEPLOY + HOUR:
+            order_now = order_now[2:]
+        return [_tenant_line(W_NEW if at >= DEPLOY else W_OLD, tenant) for tenant in order_now]
+
+    return (lambda hour: _tenant_line(W_OLD, tenants[0])), lines
+
+
+def _cap_twins(n: int) -> tuple[Any, Any]:
+    """Twin workers, A (the case's) and B, each failing for every one of n tenants. A's fix stops A; B goes on, its
+    tenants reversed after the deploy."""
+    tenants = TENANTS[:n]
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        b = list(reversed(tenants)) if T0 + hour * HOUR > DEPLOY else tenants
+        return [*([] if stopped else [_tenant_line(W_OLD, t) for t in tenants]), *(_tenant_line(W_NEW, t) for t in b)]
+
+    return (lambda hour: _tenant_line(W_OLD, tenants[0])), lines
+
+
+def _samp_rotate(n: int) -> tuple[Any, Any]:
+    """n tenants, the case's (0) last in each tick before the deploy, so its row's two samples are tenants 1 and 2.
+    The worker's id changes at the deploy; the fix works for every tenant but the case's."""
+    tenants = TENANTS[:n]
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        if T0 + hour * HOUR < DEPLOY:
+            return [_tenant_line(W_OLD, t) for t in [*tenants[1:], tenants[0]]]
+        return [] if stopped else [_tenant_line(W_NEW, tenants[0])]
+
+    return (lambda hour: _tenant_line(W_OLD, tenants[0])), lines
+
+
+def _rband_tail(n: int) -> tuple[Any, Any]:
+    """The first rband line with its last word one of n plain words (one template each under the shape rule): no id
+    place, one name place. The id comes back longer at the deploy, cut before the words; the words reversed after."""
+    words = TAIL_WORDS[:n]
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        if stopped:
+            return []
+        token, after = ("inst-" + (SHORT if T0 + hour * HOUR < DEPLOY else LONG)), T0 + hour * HOUR > DEPLOY
+        return [_long_line(token, word) for word in (reversed(words) if after else words)]
+
+    return (lambda hour: _long_line("inst-" + SHORT, words[0])), lines
+
+
+@pytest.mark.parametrize(
+    ("scenario", "fixed"),
+    [
+        (_cap_rotate(40, "rev"), False),
+        (_cap_rotate(40, "quiet01"), False),
+        (_cap_rotate(100, "rand", 1), False),
+        (_cap_rotate(100, "rand", 2), False),
+        (_cap_twins(40), True),
+        (_rband_tail(40), False),
+        (_samp_rotate(8), False),
+    ],
+    ids=["cap_rev40", "cap_quiet01_40", "cap_rand100_s1", "cap_rand100_s2", "cap_twins_rev40", "rband_tail40",
+         "samp_rotate8"],
+)  # fmt: skip
+async def test_an_error_that_goes_on_among_more_of_main_s_templates_than_a_window_shows_is_not_healed(
+    db_with_migrations: DatabasePool, scenario: tuple[Any, Any], fixed: bool
+) -> None:
+    """The third review's cap and samp histories: the case's error goes on (cap_twins: its twin's, A fixed), in a row
+    that holds more of main's templates than 32 (a tenant decided an id, or the long line's last word), or that its
+    two samples do not name. Each read healed on the third round's array; main reads not_healed at +1 h."""
+    case_line, lines = scenario
+    verdict, after, evidence = await _History(db_with_migrations, "on", case_line, None, fixed, lines).verdict()
+    assert verdict not in (None, "healed"), f"its error going on read {verdict} at +{after}: {evidence}"
+
+
+async def test_a_template_another_row_showed_only_before_the_deploy_is_not_a_similar_line(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's concern 4: twin workers, A (the case's, failing for tenant 0 only) and B (for 8 tenants).
+    A's fix stops A; B goes on for tenant 5 alone, another template to main. B's row showed tenant 0's template before
+    the deploy only, so it is not a similar line: healed, as on main (it read inconclusive)."""
+    tenants = TENANTS[:8]
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        if T0 + hour * HOUR < DEPLOY:
+            return [_tenant_line(W_OLD, tenants[0]), *(_tenant_line(W_NEW, t) for t in tenants)]
+        return [*([] if stopped else [_tenant_line(W_OLD, tenants[0])]), _tenant_line(W_NEW, tenants[5])]
+
+    history = _History(db_with_migrations, "on", lambda hour: _tenant_line(W_OLD, tenants[0]), None, True, lines)
+    verdict, after, evidence = await history.verdict()
+    assert verdict == "healed", f"a template the twin showed before the deploy made the case {verdict}: {evidence}"
+
+
+async def test_a_line_written_as_main_s_own_template_since_the_fix_is_a_similar_line(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The stack went to ``shadow`` for a while after the fix (an operator's toggle), and the case's tenant failed on
+    under the new worker: written as main writes it, a row whose template is main's own, with nothing kept beside it.
+    Back ``on``, the sweep finds it by its key: similar."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now)
+    await _seen(db, _tenant_line(W_NEW, TENANTS[0]), {}, now - 2 * HOUR)
+    verdict, evidence = await _judged(db, case_id, decisions)
+    assert verdict == "inconclusive", (
+        f"the case's line on main's own template, since the fix, read {verdict}: {evidence}"
+    )
+
+
+async def test_the_templates_another_stack_kept_beside_the_case_s_id_are_not_the_case_s(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Another stack logs the case's template too, for tenant 3, which the case's own stack never showed under it.
+    Since the fix, the case's stack logs tenant 3 under the new worker: another problem to main, as the case's rows
+    never held it, so the case is healed."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now)
+    await _seen(db, _tenant_line(W_OLD, TENANTS[3]), decisions, now - 30 * HOUR, repo="other/repo")
+    await _seen(db, _tenant_line(W_NEW, TENANTS[3]), decisions, now - 2 * HOUR)
+    verdict, evidence = await _judged(db, case_id, decisions)
+    assert verdict == "healed", f"another stack's template of the case's row made the case {verdict}: {evidence}"
+
+
+@pytest.mark.parametrize("when", ["since-the-fix", "before-the-deploy", "on-another-stack"], ids=lambda when: when)
+async def test_a_quiet_window_keeps_every_template_main_made_of_its_lines(
+    db_with_migrations: DatabasePool, when: str
+) -> None:
+    """A quiet window holds the new worker's lines for two tenants, the case's second: its sighting keeps both of
+    main's templates, so since the fix, on the case's stack, the case's line is a similar one. Before the deploy, or on
+    another stack, it is not: healed."""
+    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now)
+    svc, _ = _watcher(db, "on")
+    svc._learned_view = log_signatures.LearnedIds(decisions)
+    quiet = [_tenant_line(W_NEW, TENANTS[3]), _tenant_line(W_NEW, TENANTS[0])]
+    end = now - (7 if when == "before-the-deploy" else 1) * HOUR
+    sightings = await svc._quiet_sightings(_as_entries(quiet, base=end - HOUR), end, await svc._settings_now())
+    await WatcherRunsRepository(db).create(
+        window_start=end - HOUR,
+        window_end=end,
+        action="skipped_quiet",
+        repo="other/repo" if when == "on-another-stack" else REPO,
+        quiet_sightings=sightings,
+    )
+    verdict, evidence = await _judged(db, case_id, decisions)
+    expected = "inconclusive" if when == "since-the-fix" else "healed"
+    assert verdict == expected, f"the case's tenant under the new worker, in a quiet window {when}, read {verdict}"
+    assert [sorted(getattr(each, "shape_ids", ())) for each in sightings] == [sorted(map(_shape, quiet))], (
+        f"the quiet sighting did not keep both of main's templates: {sightings}"
+    )
