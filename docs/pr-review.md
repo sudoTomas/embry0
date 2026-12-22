@@ -2,7 +2,7 @@
 
 embry0 can review pull requests (GitHub) and merge requests (GitLab) on a registered repository and post what it finds on them. It is an **advisory reviewer**: it comments, and it never approves, never requests changes and sets no status check. The author and the human reviewers decide.
 
-Review is **off** for every repository until an operator turns it on (Repositories → the repository → *Pull request review*, or `PUT /api/v1/repos/{repo}/-/preferences` with a `pr_review` object: `enabled`, `depth`, `model`, `ready_authors`).
+Automatic review on pull requests becoming ready is **off** for every repository until an operator turns it on (Repositories → the repository → *Pull request review*, or `PUT /api/v1/repos/{repo}/-/preferences` with a `pr_review` object: `enabled`, `depth`, `model`, `ready_authors`). Explicit `/embry0 review` comments by authors with write access (and `embry0 review` on the CLI) work on any registered repository without turning automatic reviews on.
 
 `ready_authors` says who starts a review by opening or readying a pull request:
 
@@ -36,7 +36,7 @@ This skips the repository's on/off setting and nothing else. The review runs on 
 
 A trigger is refused, with the reason in the orchestrator log (`pr_review_refused`) and nothing posted, when:
 
-1. the repository is not registered, or its review is off (the manual trigger skips the on/off setting only);
+1. the repository is not registered, or for automatic ready events its review is off (explicit `/embry0 review` comments and the manual trigger skip the on/off setting only);
 2. the pull request is closed, or the forge would not return it;
 3. the pull request is embry0's own (a job opened it, or its branch starts with `embry0/`);
 4. a comment's author lacks write access: on GitHub an `author_association` outside `COMMENT_DISPATCH_AUTHOR_ROLES` (default `OWNER,MEMBER,COLLABORATOR`) or a bot; on GitLab a project access level below Developer (30). With `ready_authors: team`, a ready event is held to the same check against the pull request's **author** (on GitLab, `object_attributes.author_id`, not whoever marked it ready; a lookup that fails refuses), with the reason `author_not_on_team`. It is skipped before any key is claimed or budget asked;

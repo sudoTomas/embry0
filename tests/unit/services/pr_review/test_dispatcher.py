@@ -571,6 +571,53 @@ async def test_a_manual_gitlab_review_reads_the_merge_request() -> None:
     assert executor.started[0]["review"]["forge"] == "gitlab"
 
 
+async def test_explicit_review_command_works_without_pr_review_enabled() -> None:
+    """#899: an explicit /embry0 review comment by a trusted maintainer bypasses pr_review.enabled,
+    while unregistered repos and untrusted commenters are still refused without fetching the PR."""
+    github_calls = 0
+
+    class _CountingGitHub(_GitHub):
+        async def get_pull(self, repo: str, number: int) -> dict[str, Any] | None:
+            nonlocal github_calls
+            github_calls += 1
+            return await super().get_pull(repo, number)
+
+    # Disabled repo + trusted commenter -> dispatches cleanly.
+    dispatcher, executor, _ = _dispatcher(prefs={}, github=_CountingGitHub(_pull()))
+    payload = github_issue_comment(body="/embry0 review", repo="acme/widgets", number=7, on_pull_request=True)
+    result = await dispatcher.handle_github_comment(payload)
+    assert result is not None and result.dispatched, f"explicit /embry0 review must bypass enabled=False: {result}"
+    assert github_calls == 1
+
+    # Disabled repo + untrusted commenter -> refused BEFORE fetching PR from GitHub.
+    github_calls = 0
+    untrusted = github_issue_comment(
+        body="/embry0 review", repo="acme/widgets", number=7, association="NONE", on_pull_request=True
+    )
+    res_untrusted = await dispatcher.handle_github_comment(untrusted)
+    assert res_untrusted is not None and not res_untrusted.dispatched
+    assert res_untrusted.reason == "author_association_NONE_not_allowed"
+    assert github_calls == 0, "untrusted commenter must be refused before calling the forge API"
+
+    # Unregistered repo -> still refused.
+    unreg_dispatcher, _, _ = _dispatcher(registered=set(), prefs={}, github=_CountingGitHub(_pull()))
+    res_unreg = await unreg_dispatcher.handle_github_comment(payload)
+    assert res_unreg is not None and (res_unreg.dispatched, res_unreg.reason) == (False, "repo_not_registered")
+
+    # GitLab /embry0 review on a disabled repo: developer (30) dispatches, reporter (20) is refused.
+    gl_untrusted, gl_untrusted_exec, _ = _dispatcher(prefs={}, gitlab=_GitLab(20))
+    res_gl_denied = await gl_untrusted.handle_gitlab_note(gitlab_mr_note())
+    assert res_gl_denied is not None and not res_gl_denied.dispatched
+    assert res_gl_denied.reason == "access_level_20_below_developer"
+    assert gl_untrusted_exec.started == []
+
+    gitlab = _GitLab(30)
+    gl_dispatcher, gl_executor, _ = _dispatcher(prefs={}, gitlab=gitlab)
+    res_gl = await gl_dispatcher.handle_gitlab_note(gitlab_mr_note())
+    assert res_gl is not None and res_gl.dispatched, f"GitLab /embry0 review must bypass enabled=False: {res_gl}"
+    assert len(gl_executor.started) == 1
+
+
 # ---- dedupe against Postgres -----------------------------------------------
 
 
