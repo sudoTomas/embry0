@@ -18,13 +18,16 @@ function NavItemLink({
   item,
   sidebarOpen,
   badge,
+  badgeTestId = "nav-awaiting",
   onNavigate,
 }: {
   item: NavItem;
   sidebarOpen: boolean;
   /** Attention count rendered as an amber pill (dot when collapsed). Hidden
-   * at zero — used for the Console entry's awaiting-input count. */
+   * at zero — used for Console's awaiting-input count and Inbox's Tier 0 + 1 count. */
   badge?: number;
+  /** Prefix for badge/dot `data-testid` so multiple badged items never collide. */
+  badgeTestId?: string;
   /** Phone drawer: close it once a destination is picked. */
   onNavigate?: () => void;
 }) {
@@ -71,16 +74,16 @@ function NavItemLink({
           {showBadge &&
             (sidebarOpen ? (
               <span
-                data-testid="nav-awaiting-badge"
+                data-testid={`${badgeTestId}-badge`}
                 className="ml-auto rounded bg-amber-dim px-1.5 py-0.5 text-2xs font-semibold tabular-nums text-warning"
               >
                 {badge}
               </span>
             ) : (
               // Collapsed rail: the count has no room, but the amber dot
-              // still says "something is blocked".
+              // still says "something needs attention".
               <span
-                data-testid="nav-awaiting-dot"
+                data-testid={`${badgeTestId}-dot`}
                 className="absolute right-3 top-1.5 h-1.5 w-1.5 rounded-full bg-warning"
               />
             ))}
@@ -265,6 +268,7 @@ export function Sidebar() {
                         ? awaitingCount
                         : undefined
                   }
+                  badgeTestId={item.path === "/inbox" ? "nav-inbox" : "nav-awaiting"}
                   onNavigate={narrow ? closeDrawer : undefined}
                 />
               ))}

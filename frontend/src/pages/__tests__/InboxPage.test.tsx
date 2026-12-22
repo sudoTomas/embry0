@@ -123,4 +123,34 @@ describe("InboxPage", () => {
     mount();
     expect(screen.getByText(/All clear/)).toBeInTheDocument();
   });
+
+  it("refuses unsafe internal item.url values and data:/protocol-relative pr_url", () => {
+    mockUseInbox.mockReturnValue({
+      data: {
+        counts: { unblock_now: 1, ready_to_ship: 0, offered_work: 0, total: 1 },
+        items: [
+          {
+            ...SAMPLE.items[0],
+            url: "https://evil.example/phish",
+            pr_url: "//evil.example/pr",
+          },
+        ],
+      },
+      isError: false,
+      refetch: vi.fn(),
+    });
+    mount();
+    const row = screen.getByTestId("inbox-item-unblock_now");
+    expect(within(row).getByText("Fix auth retry")).toBeInTheDocument();
+    expect(within(row).queryAllByRole("link")).toHaveLength(0);
+  });
+
+  it("renders error state with retry action", async () => {
+    const refetch = vi.fn();
+    mockUseInbox.mockReturnValue({ data: undefined, isError: true, refetch });
+    mount();
+    expect(screen.getByText("Inbox did not load")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /retry/i }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
 });

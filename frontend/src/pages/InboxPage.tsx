@@ -52,8 +52,22 @@ function safeExternalHref(raw: string | null): string | null {
   }
 }
 
+function safeInternalPath(raw: string | null | undefined): string | null {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+    return null;
+  }
+  try {
+    const parsed = new URL(raw, "https://embry0.local");
+    return parsed.origin === "https://embry0.local" ? `${parsed.pathname}${parsed.search}${parsed.hash}` : null;
+  } catch {
+    return null;
+  }
+}
+
 function InboxRow({ item, accent }: { item: InboxItem; accent: string }) {
   const prHref = safeExternalHref(item.pr_url);
+  const internalUrl = safeInternalPath(item.url);
+  const questionCount = item.pending_questions?.length ?? 0;
   return (
     <div
       data-testid={`inbox-item-${item.bucket}`}
@@ -61,9 +75,13 @@ function InboxRow({ item, accent }: { item: InboxItem; accent: string }) {
     >
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
-          <Link to={item.url} className="font-medium text-fg hover:underline">
-            {item.title}
-          </Link>
+          {internalUrl ? (
+            <Link to={internalUrl} className="font-medium text-fg hover:underline">
+              {item.title}
+            </Link>
+          ) : (
+            <span className="font-medium text-fg">{item.title}</span>
+          )}
           {item.repo && <Badge tone="neutral">{item.repo}</Badge>}
           {item.can_answer && <Badge tone="info">Actionable</Badge>}
           {item.assigned_to && (
@@ -73,9 +91,7 @@ function InboxRow({ item, accent }: { item: InboxItem; accent: string }) {
         {item.summary && <p className="text-sm text-fg-secondary line-clamp-2">{item.summary}</p>}
         <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
           {item.updated_at && <span>Updated {formatDateTime(item.updated_at)}</span>}
-          {item.pending_questions.length > 1 && (
-            <span>{item.pending_questions.length} blocking questions</span>
-          )}
+          {questionCount > 1 && <span>{questionCount} blocking questions</span>}
         </div>
       </div>
       <div className="flex items-center gap-2">
@@ -86,15 +102,17 @@ function InboxRow({ item, accent }: { item: InboxItem; accent: string }) {
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs text-fg-secondary hover:bg-overlay hover:text-fg"
           >
-            PR <ExternalLink className="h-3 w-3" />
+            PR <ExternalLink className="h-3 w-3" aria-hidden="true" />
           </a>
         )}
-        <Link
-          to={item.url}
-          className="inline-flex items-center rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:opacity-90"
-        >
-          {item.bucket === "unblock_now" ? "Answer" : item.bucket === "ready_to_ship" ? "Review" : "Open"}
-        </Link>
+        {internalUrl && (
+          <Link
+            to={internalUrl}
+            className="inline-flex items-center rounded-md bg-primary px-3 py-1 text-xs font-medium text-primary-foreground hover:opacity-90"
+          >
+            {item.bucket === "unblock_now" ? "Answer" : item.bucket === "ready_to_ship" ? "Review" : "Open"}
+          </Link>
+        )}
       </div>
     </div>
   );
@@ -152,7 +170,9 @@ export function InboxPage() {
         <Skeleton className="h-48 w-full" />
       ) : items.length === 0 ? (
         <div className="rounded-lg border border-border bg-card p-6 text-center text-sm text-muted-foreground">
-          All clear — nothing needs your attention right now.
+          {scope === "me"
+            ? "All clear — nothing needs your attention right now."
+            : "All clear — nothing needs attention right now."}
         </div>
       ) : (
         <div className="space-y-6">
@@ -164,7 +184,7 @@ export function InboxPage() {
             return (
               <section key={tier.bucket} aria-label={tier.title} className="space-y-2.5">
                 <div className="flex items-center gap-2">
-                  <Icon className="h-4 w-4 text-fg-muted" />
+                  <Icon className="h-4 w-4 text-fg-muted" aria-hidden="true" />
                   <h2 className="text-sm font-semibold text-fg">
                     {tier.title} <span className="ml-1 text-xs font-normal text-muted-foreground">({totalForBucket})</span>
                   </h2>

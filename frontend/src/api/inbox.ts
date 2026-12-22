@@ -54,6 +54,6 @@ export async function fetchInbox(params: InboxFilters = {}): Promise<InboxRespon
 }
 
 export async function fetchInboxCounts(params: Omit<InboxFilters, "limit"> = {}): Promise<InboxCounts> {
-  const { data } = await api.get<InboxCounts>("/inbox/counts", { params });
+  const { data } = await api.get<InboxCounts>("/inbox/counts", { params, suppressErrorToast: true });
   return data;
 }

@@ -132,7 +132,14 @@ describe("Sidebar — unified IA (ticket 011)", () => {
     ]);
   });
 
-  it("badges the Inbox entry with Tier 0 + Tier 1 attention count", async () => {
+  it("badges the Inbox entry with Tier 0 + Tier 1 attention count without colliding with Console badge", async () => {
+    mockFetchQueue.mockResolvedValue({
+      depth: 2,
+      pending: 0,
+      running: 0,
+      awaiting_input: 2,
+      paused: 0,
+    });
     mockFetchInboxCounts.mockResolvedValue({
       unblock_now: 2,
       ready_to_ship: 3,
@@ -141,8 +148,16 @@ describe("Sidebar — unified IA (ticket 011)", () => {
     });
     renderSidebar();
     await waitFor(() => {
-      const inboxLink = screen.getByRole("link", { name: /Inbox/ });
-      expect(inboxLink).toHaveTextContent("5");
+      expect(screen.getByTestId("nav-inbox-badge")).toHaveTextContent("5");
+      expect(screen.getByTestId("nav-awaiting-badge")).toHaveTextContent("2");
+    });
+  });
+
+  it("hides Inbox badge cleanly when /inbox/counts fails", async () => {
+    mockFetchInboxCounts.mockRejectedValue(new Error("404"));
+    renderSidebar();
+    await waitFor(() => {
+      expect(screen.queryByTestId("nav-inbox-badge")).toBeNull();
     });
   });
 

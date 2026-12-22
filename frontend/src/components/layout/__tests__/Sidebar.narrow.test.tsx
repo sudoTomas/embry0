@@ -10,6 +10,10 @@ vi.mock("@/api/queue", () => ({
   fetchQueue: () =>
     Promise.resolve({ depth: 0, pending: 0, running: 0, awaiting_input: 0, paused: 0 }),
 }));
+vi.mock("@/api/inbox", () => ({
+  fetchInboxCounts: () =>
+    Promise.resolve({ unblock_now: 0, ready_to_ship: 0, offered_work: 0, total: 0 }),
+}));
 
 import { Sidebar } from "../Sidebar";
 import { TopBar } from "../TopBar";

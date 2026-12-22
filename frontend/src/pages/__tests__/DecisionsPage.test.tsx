@@ -266,6 +266,21 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
     expect(within(cards[1]).queryByRole("button", { name: "Merge" })).toBeNull();
   });
 
+  it("respects authoritative can_answer=false even for an admin or handoff recipient (#896)", () => {
+    admin.current = true;
+    const blocked = {
+      ...REVIEW,
+      id: "done:job-disabled",
+      can_answer: false,
+      assigned_to: { handoff_id: "ho-1", email: "owner@example.com", name: "Owner", from: "a@x.com", note: "", at: null },
+    };
+    mockUseDecisions.mockImplementation((filters: { for?: string }) =>
+      filters.for === "me" ? { data: [] } : { data: [blocked] },
+    );
+    renderPage("/decisions?stage=done");
+    expect(within(screen.getByTestId("decision-card")).queryByRole("button", { name: "Merge" })).toBeNull();
+  });
+
   it("keeps the game's words while the game layer is on", () => {
     render(
       <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>

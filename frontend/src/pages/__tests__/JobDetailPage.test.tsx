@@ -108,6 +108,7 @@ beforeEach(() => {
   state.verification = null;
   state.attempts = [];
   state.inputs = [];
+  state.decision = null;
   state.refetch.mockReset();
   state.refetchInputs.mockReset();
   state.refetchVerification.mockReset();
