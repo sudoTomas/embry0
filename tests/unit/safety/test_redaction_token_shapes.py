@@ -538,6 +538,8 @@ def test_an_assignment_inside_a_json_string_keeps_the_json_valid(line: str, reda
         ("secret='token': " + PASSWORD, f"secret='{REDACTED}'"),  # in single quotes
         ('password="token":' + PASSWORD, f'password="{REDACTED}"'),  # no space after the separator
         ('token=>"password": [a, ' + PASSWORD + "]", f'token=>"{REDACTED}"'),  # a list after it
+        ('token=>"password": [a, ' + PASSWORD + "]]] x", f'token=>"{REDACTED}" x'),  # closers after the list
+        ('password="token":"abc ' + PASSWORD + ' x"', f'password="{REDACTED}"'),  # a quoted string after it
         ('"api_key" => "DB_PASSWORD":(`)' + PASSWORD + ", x", f'"api_key" => "{REDACTED}", x'),  # a word, no tuple
         ('token=>"a_token": "password": ' + PASSWORD, f'token=>"{REDACTED}"'),  # one name after another
         ('{"password": "token"}', f'{{"password": "{REDACTED}"}}'),  # a value that only reads as a name

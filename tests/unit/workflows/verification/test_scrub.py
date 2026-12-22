@@ -524,6 +524,7 @@ def test_a_scalar_after_an_escaped_name_keeps_the_escaped_quotes() -> None:
         ("<Config password=['a', '" + _VALUE + "']>", f"<Config password={REDACTED}"),  # closers go with the list
         ("PASSWORD=[ab]]]]]]", f"PASSWORD={REDACTED}"),  # however many
         ("PASSWORD=[abc],,,,,,", f"PASSWORD={REDACTED}"),
+        (f"PASSWORD=[ab {_VALUE}],,, next", f"PASSWORD={REDACTED} next"),  # separators after a list with a space
         ("PASSWORD=(abc)>>>>>> next", f"PASSWORD={REDACTED} next"),
         ("PASSWORD=[abcdef" + _VALUE, f"PASSWORD={REDACTED}"),  # a word that only starts with a bracket: no list
         ("{'password': ab'" + _VALUE + "'}", f"{{'password': '{REDACTED}'}}"),  # a word that runs into a quote
