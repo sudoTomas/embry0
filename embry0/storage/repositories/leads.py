@@ -259,6 +259,8 @@ class LeadsRepository:
                 SELECT DISTINCT ON (d.proposal_id)
                        d.proposal_id, d.repo, d.kind, d.decision, d.created_at
                 FROM proposal_decisions d
+                WHERE lower(d.repo) = ANY($1::text[])
+                  AND d.created_at >= $2
                 ORDER BY d.proposal_id, d.created_at DESC, d.id DESC
             )
             SELECT lower(latest.repo) AS repo,
@@ -266,9 +268,7 @@ class LeadsRepository:
                    COUNT(*) FILTER (WHERE latest.decision = 'accept')::int AS accepted,
                    COUNT(*) FILTER (WHERE latest.decision = 'decline')::int AS declined
             FROM latest
-            WHERE lower(latest.repo) = ANY($1::text[])
-              AND latest.created_at >= $2
-              AND latest.decision IN ('accept', 'decline')
+            WHERE latest.decision IN ('accept', 'decline')
             GROUP BY lower(latest.repo), latest.kind
             """,
             lowered,

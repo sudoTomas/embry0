@@ -394,7 +394,8 @@ async def list_proposals(
         default=False,
         description=(
             "Also the proposals a chat does not ask: backlog tickets below the readiness floor (leads.ask_min), "
-            "and leads of a severity leads.ask_severities does not ask"
+            "leads of a severity leads.ask_severities does not ask, and finder kinds demoted to digest_only by "
+            "acceptance-rate throttling"
         ),
     ),
 ) -> dict[str, Any]:

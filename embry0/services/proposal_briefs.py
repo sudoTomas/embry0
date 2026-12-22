@@ -273,6 +273,7 @@ class ProposalBriefs:
 
     proposals: Callable[[], Awaitable[list[Proposal]]]
     store: Any
+    throttled: Callable[[], AbstractSet[tuple[str, str]]] | None = None
     feature: str = FEATURE
     id_field: str = "proposal_id"
     schema_name: str = "brief"
@@ -284,7 +285,11 @@ class ProposalBriefs:
         proposals = await self.proposals()
         await self.store.prune({p.id for p in proposals})
         stored = await self.store.all()
-        ordered = sorted(proposals, key=lambda p: (held_by(p, settings.leads), *_order(p)))
+        throttled_set = self.throttled() if self.throttled is not None else frozenset()
+        ordered = sorted(
+            proposals,
+            key=lambda p: (held_by(p, settings.leads, throttled_digest_only=throttled_set), *_order(p)),
+        )
         rows = [stored.get(p.id) or {} for p in ordered]
         return [(p, row.get("input_hash"), row.get("prompt_hash")) for p, row in zip(ordered, rows, strict=True)]
 
@@ -326,13 +331,14 @@ class ProposalBriefWriter(BriefWriter[Proposal, BriefSettings, Brief]):
         settings: Callable[[], Awaitable[BriefSettings]],
         briefs: Any,
         calls: BackgroundCalls,
+        throttled: Callable[[], AbstractSet[tuple[str, str]]] | None = None,
         per_tick: int = PER_TICK,
         interval_seconds: float = INTERVAL_SECONDS,
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(
-            briefs=ProposalBriefs(proposals=proposals, store=briefs),
+            briefs=ProposalBriefs(proposals=proposals, store=briefs, throttled=throttled),
             settings=settings,
             calls=calls,
             per_tick=per_tick,

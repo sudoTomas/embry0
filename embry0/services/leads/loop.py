@@ -170,6 +170,14 @@ class LeadsLoop:
                 combined.update(counts)
         return combined
 
+    def _clear_throttle(self, key: tuple[str, str]) -> None:
+        """Drop a standing throttle entry, reset its gauge to 0, and clear its standing log note."""
+        dec = self._throttled.pop(key, None)
+        if dec is not None:
+            if self.metrics is not None:
+                self.metrics.discovery_throttled(repo=dec.repo, kind=dec.kind, throttled=False)
+            self._note(dec.repo, dec.kind, None, event="leads_finder_throttled")
+
     def _check_throttle(
         self,
         repo: str,
@@ -191,8 +199,11 @@ class LeadsLoop:
         )
         if decision.throttled:
             self._throttled[key] = decision
+            if decision.action != "pause":
+                self._note(repo, kind, None, event="leads_finder_throttled")
         else:
             self._throttled.pop(key, None)
+            self._note(repo, kind, None, event="leads_finder_throttled")
         return decision
 
     def _note(self, repo: str, kind: str, reason: str | None, *, event: str = "leads_finder_skipped") -> None:
@@ -287,6 +298,9 @@ class LeadsLoop:
         for repo in targets:
             policy = policies[repo]
             forge = forges[repo]
+            repo_lower = repo.lower()
+            for key in [k for k in self._throttled if k[0] == repo_lower and k[1] not in policy.finders]:
+                self._clear_throttle(key)
             try:
                 client = await self.client_for(repo)
             except Exception as exc:  # noqa: BLE001 - one repository's credential is its own problem
@@ -375,7 +389,8 @@ class LeadsLoop:
             # A whole pass: a repository that left the leads leaves the status and throttle state too.
             self._status = {repo: entry for repo, entry in self._status.items() if repo in policies}
             active_repos = {repo.lower() for repo in policies}
-            self._throttled = {k: v for k, v in self._throttled.items() if k[0] in active_repos}
+            for key in [k for k in self._throttled if k[0] not in active_repos]:
+                self._clear_throttle(key)
         self._status_at = now
         logger.info("leads_pass", repos=len(targets), backlog=run_backlog)
         return summary
