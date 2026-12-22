@@ -15,6 +15,10 @@ parts of it that are the deployment's:
   allowlist keeps it on where an admin turned it on and may turn it off, but
   turns it on by no route, the PUT, applying a setup proposal or undoing a
   change.
+- a settings layer's ``verification_runs.workflow_repository`` names a verify
+  repository, which nobody may then register nor give a QA config: a key with
+  an allowlist names only a repository its list covers, by no route (the
+  PUT, the PATCH, undoing a change), and keeps one an admin set.
 
 Each is refused with the 403 of every deployment-wide write, naming the
 deployment, and audited. The app and its keys are
@@ -32,7 +36,7 @@ import yaml
 
 from embry0.api.repo_allowlist import DEPLOYMENT
 from embry0.storage.database import DatabasePool
-from tests.fixtures.repository_writes import COVERED, MASTER, call, repository_writes_app
+from tests.fixtures.repository_writes import COVERED, MASTER, UNCOVERED, call, repository_writes_app
 
 pytestmark = pytest.mark.requires_postgres
 
@@ -353,3 +357,105 @@ async def test_an_onboarding_job_knows_a_key_with_an_allowlist_started_it(
     assert acted.status_code == 200, acted.text
     assert started_by == [True, False, True], f"POST /jobs by each key, then the organization's onboard: {started_by}"
     assert again == {"limited": True, "open": False}, f"running it again takes the caller's: {again}"
+
+
+def _layer(verify: str | None, command: str = "make check") -> str:
+    """A repository layer's text: a verification run's command, and ``verify`` as its workflow_repository."""
+    named = f"\n  workflow_repository: {verify}" if verify else ""
+    return f"verification_runs:\n  command: {command}{named}\n"
+
+
+async def test_a_key_names_as_a_verify_repository_only_one_it_covers(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A layer naming a repository as its workflow_repository makes it a verify repository, which nobody may then
+    register nor give a QA config. A key covering one repository names none it does not cover, of another owner or
+    its own, through the PUT, the PATCH or an undo that would write one back; the 403 names the deployment and is
+    audited. Whatever it tried, the master key still stores those repositories' test setups."""
+    db = db_with_migrations
+    layer_url = f"/api/v1/config/settings?repo={COVERED}"
+    async with repository_writes_app(db, monkeypatch) as (app, keys, _values):
+        for target in (UNCOVERED, "acme/api"):
+            stored = await call(app, "PUT", f"/api/v1/repos/{target}/-/qa-config", MASTER, _SETUP)
+            assert stored.status_code == 200, (target, stored.text)
+        refusals = await _refusals(db)
+        tried = {}
+        for target in (UNCOVERED, "acme/api", "Globex/Gizmos"):
+            tried[f"PUT {target}"] = await call(app, "PUT", layer_url, keys.limited, _layer(target))
+            tried[f"PATCH {target}"] = await call(
+                app,
+                "PATCH",
+                f"/api/v1/config/settings/verification_runs?repo={COVERED}",
+                keys.limited,
+                {"workflow_repository": target},
+            )
+        # An admin named one and then took it out: undoing that change would write it back.
+        assert (await call(app, "PUT", layer_url, MASTER, _layer(UNCOVERED))).status_code == 200
+        removed = await call(app, "PUT", layer_url, MASTER, _layer(None))
+        assert removed.status_code == 200, removed.text
+        tried["undo"] = await call(
+            app, "POST", f"/api/v1/config/settings/revisions/{removed.json()['revision_id']}/undo", keys.limited
+        )
+        for what, answer in tried.items():
+            assert _refused(answer), f"{what}: {answer.status_code} {answer.text}"
+        assert await _refusals(db) == refusals + len(tried), "each refusal is audited"
+        for target in (UNCOVERED, "acme/api"):
+            again = await call(app, "PUT", f"/api/v1/repos/{target}/-/qa-config", MASTER, _SETUP)
+            assert again.status_code == 200, f"{target} became a verify repository: {again.text}"
+
+
+async def test_a_key_keeps_the_verify_repository_an_admin_named_and_names_one_it_covers(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = db_with_migrations
+    layer_url = f"/api/v1/config/settings?repo={COVERED}"
+    async with repository_writes_app(db, monkeypatch) as (app, keys, _values):
+        assert (await call(app, "PUT", layer_url, MASTER, _layer("acme/api"))).status_code == 200
+        kept = await call(app, "PUT", layer_url, keys.limited, _layer("Acme/API", command="make test"))
+        assert kept.status_code == 200, f"the key rewrote its layer, the admin's value kept: {kept.text}"
+        dropped = await call(
+            app,
+            "PATCH",
+            f"/api/v1/config/settings/verification_runs?repo={COVERED}",
+            keys.limited,
+            {"workflow_repository": None},
+        )
+        assert dropped.status_code == 200, f"taking it out names nothing: {dropped.text}"
+        covered = await call(app, "PUT", layer_url, keys.limited, _layer(COVERED))
+        assert covered.status_code == 200, f"a repository the key covers: {covered.text}"
+
+
+async def test_a_key_repoints_no_verify_repository_an_admin_named(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The layer holds the verify repository an admin named. The key may keep it, never change it to another
+    repository it does not cover: not by the PUT or the PATCH, as a dry run either, and not by undoing an admin's later
+    change, which would write back one the layer no longer holds. Each is the deployment-wide 403, audited."""
+    db = db_with_migrations
+    layer_url = f"/api/v1/config/settings?repo={COVERED}"
+    patch_url = f"/api/v1/config/settings/verification_runs?repo={COVERED}"
+    async with repository_writes_app(db, monkeypatch) as (app, keys, _values):
+        assert (await call(app, "PUT", layer_url, MASTER, _layer("acme/api"))).status_code == 200
+        refusals = await _refusals(db)
+        tried = {
+            "PUT": await call(app, "PUT", layer_url, keys.limited, _layer("acme/apix")),
+            "PUT dry run": await call(app, "PUT", f"{layer_url}&dry_run=true", keys.limited, _layer("acme/apix")),
+            "PATCH": await call(app, "PATCH", patch_url, keys.limited, {"workflow_repository": "acme/apix"}),
+            "PATCH dry run": await call(
+                app, "PATCH", f"{patch_url}&dry_run=true", keys.limited, {"workflow_repository": "acme/apix"}
+            ),
+        }
+        kept = await call(app, "PUT", layer_url, keys.limited, _layer("acme/api", command="make kept"))
+        assert kept.status_code == 200, f"the key keeps the value the layer holds: {kept.text}"
+        repointed = await call(app, "PUT", layer_url, MASTER, _layer("acme/cli", command="make kept"))
+        assert repointed.status_code == 200, repointed.text
+        tried["undo"] = await call(
+            app, "POST", f"/api/v1/config/settings/revisions/{repointed.json()['revision_id']}/undo", keys.limited
+        )
+        for what, answer in tried.items():
+            assert _refused(answer), (
+                f"{what} repointed the admin's verify repository: {answer.status_code} {answer.text}"
+            )
+        assert await _refusals(db) == refusals + len(tried), "each refusal is audited"
+        stored = await call(app, "GET", layer_url, MASTER)
+        assert "workflow_repository: acme/cli" in stored.json()["yaml_text"], stored.json()["yaml_text"]
