@@ -291,7 +291,7 @@ async def test_a_user_with_no_person_is_none_of_the_group(
         done = await call(app, "PATCH", "/api/v1/config/settings/asks", MASTER, {"unowned_group": "triage"})
         assert done.status_code == 200, done.text
         user = await UsersRepository(db).upsert_login(
-            auth0_sub="sub|bare", email="bare@example.com", name="Bare", tier="operator"
+            auth0_sub="sub|bare", email="bare@example.com", name="Bare", tier="operator", email_verified=True
         )
         _row, bare = await ApiKeysRepository(db).create(name="bare", scope="operate", user_id=user.id, created_by="t")
         from embry0.api.deps import bust_api_key_cache
@@ -326,7 +326,7 @@ async def test_a_starter_embry0_cannot_name_leaves_the_job_to_the_group(
         tokens = await world(app, db)
         await _owner_of(db, "acme/api", "stranger-dev")  # a person of the job's organization
         await UsersRepository(db).upsert_login(
-            auth0_sub="sub|bare", email="bare@example.com", name="Bare", tier="operator"
+            auth0_sub="sub|bare", email="bare@example.com", name="Bare", tier="operator", email_verified=True
         )
         path = await waiting_job(db, "job-unnamed", by)
         without = await call(app, "POST", path, tokens[STRANGER], {"answer": "x"})
@@ -611,7 +611,7 @@ async def test_the_starter_is_found_by_their_address_or_by_the_forge_login_they_
     async with repository_writes_app(db_with_migrations, monkeypatch) as (app, _keys, _values):
         tokens = await world(app, db_with_migrations)
         user = await UsersRepository(db_with_migrations).upsert_login(
-            auth0_sub="sub|solo", email="solo@example.com", name="Solo", tier="operator"
+            auth0_sub="sub|solo", email="solo@example.com", name="Solo", tier="operator", email_verified=True
         )
         _row, solo = await ApiKeysRepository(db_with_migrations).create(
             name="solo", scope="operate", user_id=user.id, created_by="t"

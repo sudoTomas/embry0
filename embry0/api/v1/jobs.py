@@ -21,7 +21,13 @@ from embry0.api.v1.run_with import checked_run_with
 from embry0.audit.helpers import emit_audit
 from embry0.json_text import STORED_DEPTH, nested_deeper_than
 from embry0.safety.redaction import job_secret_values, redact_event
-from embry0.services.answer_recorder import answers_context, ended_job_takes_no_answer, record_answer, start_again_says
+from embry0.services.answer_recorder import (
+    answers_context,
+    ended_issue_takes_no_answer,
+    ended_job_takes_no_answer,
+    record_answer,
+    start_again_says,
+)
 from embry0.services.answer_rule import Answerer
 from embry0.services.run_with import RunWith, apply_run_with
 from embry0.storage.database import StoredValueTooDeep, read_jsonb_text
@@ -635,7 +641,10 @@ async def answer_job_input_as(
     # next resume; only a real human answer is final.
     if inp["status"] == "answered":
         raise HTTPException(status_code=409, detail="Input has already been answered")
-    ended = ended_job_takes_no_answer(job, await trigger_labels_to_name(request))
+    labels = await trigger_labels_to_name(request)
+    ended = ended_job_takes_no_answer(job, labels) or ended_issue_takes_no_answer(
+        job, await _issue_ended(request, job), labels
+    )
     if ended is not None:
         raise HTTPException(status_code=409, detail=ended)
 
@@ -721,7 +730,10 @@ async def skip_job_input_as(
     if not inp or inp["job_id"] != job_id:
         raise missing_input
     await hide_input_unless_covered(request, inp, missing_input, action=action)
-    ended = ended_job_takes_no_answer(job, await trigger_labels_to_name(request))
+    labels = await trigger_labels_to_name(request)
+    ended = ended_job_takes_no_answer(job, labels) or ended_issue_takes_no_answer(
+        job, await _issue_ended(request, job), labels
+    )
     if ended is not None:
         raise HTTPException(status_code=409, detail=ended)
     executor = request.app.state.issue_executor

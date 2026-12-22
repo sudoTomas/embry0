@@ -42,7 +42,12 @@ from embry0.api.v1.audit import AuditEntry, issue_activity
 from embry0.api.v1.run_with import checked_run_with
 from embry0.audit.helpers import emit_audit
 from embry0.safety.error_codes import ErrorCode
-from embry0.services.answer_recorder import answers_context, ended_job_takes_no_answer, record_answer
+from embry0.services.answer_recorder import (
+    answers_context,
+    ended_issue_takes_no_answer,
+    ended_job_takes_no_answer,
+    record_answer,
+)
 from embry0.services.answer_rule import Answerer
 from embry0.services.issue_executor import ENDED_ISSUE_STATUSES, IssueExecutor
 from embry0.services.run_with import RunWith
@@ -330,13 +335,15 @@ async def update_issue(
         await enforce_repo_allowlist(request, updates["repo"], action="move an issue")
     closer = None
     if updates.get("status") in ENDED_ISSUE_STATUSES and existing.get("status") not in ENDED_ISSUE_STATUSES:
-        # Closing or cancelling an issue stops its waiting and paused jobs (#518, #521), which is the job rule's, as
-        # POST /jobs/{id}/cancel is: each must be the caller's to stop, checked before anything is written.
+        # Closing or cancelling an issue stops its jobs (#518, #521): the waiting and paused ones end here, and one
+        # still running can never go on (its answers are refused, ended_issue_takes_no_answer). That is the job
+        # rule's, as POST /jobs/{id}/cancel is, and as DELETE /issues/{id} judges every active job: each must be the
+        # caller's to stop, checked before anything is written.
         from embry0.api.answers import refuse_unless_all_theirs, request_answerer
 
         closer = await request_answerer(request)
-        waiting = await request.app.state.jobs_repo.in_statuses_for_issues([issue_id], ("awaiting_input", "paused"))
-        await refuse_unless_all_theirs(request, closer, waiting)
+        active = await request.app.state.jobs_repo.in_statuses_for_issues([issue_id], _ACTIVE_JOB_STATUSES)
+        await refuse_unless_all_theirs(request, closer, active)
     if updates:
         try:
             await issues.update(issue_id, **updates)
@@ -783,7 +790,10 @@ async def answer_issue_input_as(
     if inp.get("job_id") and jobs_repo is not None:
         from embry0.api.trigger_context import trigger_labels_to_name
 
-        ended = ended_job_takes_no_answer(await jobs_repo.get(inp["job_id"]), await trigger_labels_to_name(request))
+        labels = await trigger_labels_to_name(request)
+        ended = ended_job_takes_no_answer(asked_by, labels) or ended_issue_takes_no_answer(
+            asked_by, str(existing.get("status") or ""), labels
+        )
         if ended is not None:
             raise HTTPException(status_code=409, detail=ended)
 

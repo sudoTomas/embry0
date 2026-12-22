@@ -374,7 +374,8 @@ async def _may_decide(request: Request, decision: dict[str, Any], person: str) -
     from embry0.services.owner_people import directory_of, email_key
 
     users = getattr(request.app.state, "users_repo", None)
-    me = await users.get_by_email(person) if users is not None and email_key(person) else None
+    # The user whose own verified address it is: a row holding it unverified is no one's, and its state not theirs.
+    me = await users.get_verified_by_email(person) if users is not None and email_key(person) else None
     directory = await directory_of(request.app.state, [decision.get("repo")])
     who = directory.claimants(person, me.id if me is not None else None)
     if _disabled(me, who):

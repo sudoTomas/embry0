@@ -942,10 +942,13 @@ comment, is judged by one person rule (`embry0/services/answer_rule.py`):
 
 A key with no user is nobody, and a Telegram reply answers nothing, as nothing ties its sender to a person. A
 sign-in is matched to an existing user by its address only when the identity provider verified that address, and a
-user's address names a person only when it is verified, so whom a session is rests on its subject. Only the relay's own credential names another person; everyone else answers as themselves. A finished job's decision,
-which carries its merge, is handed on only by whoever may decide that merge. The named approvers are not a hard
-boundary for hand-offs: a hand-off may go to anyone, and its person then decides the merge, but only someone allowed
-to decide the merge may hand it on.
+user's address names a person, or counts as theirs anywhere, only when it is verified (an unverified user acts as
+`user:<id>`), so whom a session is rests on its subject. Only the relay's own credential (the master key, or a key
+with no user of the relay's scopes) names another person; everyone else answers as themselves. A job whose issue
+was closed or cancelled takes no answer while it may still go on (409, naming the way out), and a forge close the
+rule keeps sends `job.close_kept` to the job's people. A finished job's decision, which carries its merge, is handed
+on only by whoever may decide that merge. The named approvers are not a hard boundary for hand-offs: a hand-off may
+go to anyone, and its person then decides the merge, but only someone allowed to decide the merge may hand it on.
 
 **Secrets:**
 - The bot credential and the image signing key live in the registry. They are never logged, never in card data, and

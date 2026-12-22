@@ -24,7 +24,7 @@ from embry0.api.webhook_ingress import SignatureScheme, parse_webhook_body, veri
 from embry0.audit.helpers import emit_audit
 from embry0.notifications.inbound_dispatch import apply_inbound_directives
 from embry0.notifications.inbound_parser import parse_answer_directives
-from embry0.services.answer_recorder import record_answer
+from embry0.services.answer_recorder import ended_issue_takes_no_answer, record_answer
 from embry0.services.answer_rule import close_gate
 from embry0.services.organizations import Organization
 from embry0.services.pr_review.triggers import has_review_command
@@ -472,7 +472,10 @@ async def _handle_issue_comment(request: Request, payload: dict[str, Any], actio
 
     async def _refusal(row: dict[str, Any]) -> str | None:
         job = await jobs_repo.get(row["job_id"]) if row.get("job_id") and jobs_repo is not None else None
-        return await job_refusal(request.app.state, answerer, job or {"repo": repo_name})
+        refused = await job_refusal(request.app.state, answerer, job or {"repo": repo_name})
+        # A job whose issue is closed takes no answer while it may still go on: taken, it would end the job.
+        current = await issues_repo.get(issue_id)
+        return refused or ended_issue_takes_no_answer(job, str((current or issue).get("status") or ""))
 
     result = await apply_inbound_directives(
         issue_id=issue_id,

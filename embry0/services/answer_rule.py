@@ -29,6 +29,9 @@ from embry0.storage.repositories.jobs import job_repository
 
 logger = structlog.get_logger(__name__)
 
+#: How a user whose address is not verified is recorded as having acted (``embry0.api.deps.own_actor``).
+USER_ACTOR = "user:"
+
 #: What a refused answer says, for the job rule and the merge rule.
 NOT_THEIR_JOB = "it is not theirs to answer: the person who started the job, an owner of its repository, or an admin"
 NOT_AN_APPROVER = "it is not theirs to decide: one of the repository's named approvers, or an admin"
@@ -51,6 +54,8 @@ class Answerer:
     disabled: bool = False
     #: A person, or a user, embry0 knows: the one condition a job no person started asks of a group's member.
     known: bool = False
+    #: Their users row, when they have one: whose a job started as ``user:<id>`` is.
+    user_id: str = ""
 
     def emails(self) -> set[str]:
         """Their addresses, their own and their people's, as :func:`email_key` compares them; never ""."""
@@ -64,13 +69,13 @@ async def answerer_of(
     """Who answers, by their ``account`` (their users row, or None) and ``email``: the people they are, an admin by
     ``admin`` or their account's tier, and disabled when the account or any of the people is.
 
-    ``email`` names the person with it only when ``address_verified``: the identity provider verified it at the
-    account's last sign-in, or the relay verified it. An address that is not verified names no person, and does
-    not count as the answerer's own where a person holds it, so it reaches nothing addressed to that person. The
-    person an admin linked to the account (its ``user_id``) is theirs either way."""
+    ``email`` is theirs only when ``address_verified``: the identity provider verified it at the account's last
+    sign-in, or the relay verified it. An address that is not verified names no person and is not the answerer's
+    own, so it reaches nothing addressed to it; what they do is theirs as their user (``user:<id>``). The person an
+    admin linked to the account (its ``user_id``) is theirs either way."""
     directory = await directory_of(state, ())
     people = tuple(directory.claimants(email if address_verified else None, getattr(account, "id", None)))
-    own = email_key(email) if address_verified or directory.by_email(email or "") is None else ""
+    own = email_key(email) if address_verified else ""
     disabled = bool(getattr(account, "disabled", False)) or any(p.disabled for p in people)
     admin = admin or (account is not None and getattr(account, "tier", "") == "admin")
     return Answerer(
@@ -80,16 +85,18 @@ async def answerer_of(
         admin=admin and not disabled,
         disabled=disabled,
         known=bool(people) or account is not None,
+        user_id=str(getattr(account, "id", "") or ""),
     )
 
 
 async def person_answerer(state: Any, email: str) -> Answerer:
     """The person an address names (the chat relay's, once it verified who pressed): that person, and their user's
-    tier. An address :func:`email_key` cannot compare (blank, or not ASCII) names no one."""
+    tier. An address :func:`email_key` cannot compare (blank, or not ASCII) names no one, and the user is the one
+    whose own address it is, verified: a row holding it unverified is no one's, and its state is not the person's."""
     if not email_key(email):
         return Answerer(actor=email)
     users = getattr(state, "users_repo", None)
-    user = await users.get_by_email(email_key(email)) if users is not None else None
+    user = await users.get_verified_by_email(email_key(email)) if users is not None else None
     # The relay verified the address it names: it names the person with it.
     return await answerer_of(state, actor=email, email=email, account=user, admin=False, address_verified=True)
 
@@ -106,33 +113,48 @@ async def forge_answerer(state: Any, repo: str | None, forge: str, login: str) -
     disabled = person.disabled or bool(getattr(user, "disabled", False))
     admin = user is not None and getattr(user, "tier", "") == "admin" and not disabled
     return Answerer(
-        actor=actor, people=(person,), email=email_key(person.email), admin=admin, disabled=disabled, known=True
+        actor=actor,
+        people=(person,),
+        email=email_key(person.email),
+        admin=admin,
+        disabled=disabled,
+        known=True,
+        user_id=str(person.user_id or ""),
     )
 
 
 @dataclass(frozen=True)
 class Starter:
-    """Who started a job, as far as embry0 can name them: the people (``people``), and whether anyone is named at
-    all (``named``: a person, or a user with no person, whose address started it)."""
+    """Who started a job, as far as embry0 can name them: the people (``people``), the user (``user_id``) when a
+    user whose address is not verified started it as ``user:<id>``, and whether anyone is named at all (``named``:
+    a person, or a user, whose address or id started it)."""
 
     people: tuple[Any, ...] = ()
     named: bool = False
+    user_id: str = ""
 
 
 async def starter_of(state: Any, directory: Directory, job: Mapping[str, Any]) -> Starter:
     """Who started ``job``, by what it was dispatched by: an address names the person with it, the person standing
-    for the user signed in with it, and that user; a forge login (``<forge>:<login>``, or bare on the job's
+    for the user whose verified address it is, and that user; ``user:<id>`` (a user whose address is not verified)
+    that user and the person standing for them; a forge login (``<forge>:<login>``, or bare on the job's
     repository's forge) the person holding it. A key, the watcher, the scout and every other actor of embry0's
-    start a job as nobody, and so do a login no person holds and an address no person or user has."""
+    start a job as nobody, and so do a login no person holds and an address no person or verified user has."""
     by = str(job.get("dispatched_by") or "").strip()
     if not by:
         return Starter()
+    users = getattr(state, "users_repo", None)
+    if by.startswith(USER_ACTOR):
+        user = await users.get(by.removeprefix(USER_ACTOR)) if users is not None else None
+        if user is None:
+            return Starter()
+        linked = directory.by_user(user.id)
+        return Starter(people=(linked,) if linked is not None else (), named=True, user_id=str(user.id))
     if "@" in by:
         address = email_key(by)
         if not address:
             return Starter()  # not an address embry0 compares (not ASCII): no one's
-        users = getattr(state, "users_repo", None)
-        user = await users.get_by_email(address) if users is not None else None
+        user = await users.get_verified_by_email(address) if users is not None else None
         people = tuple(directory.claimants(address, getattr(user, "id", None)))
         return Starter(people=people, named=bool(people) or user is not None)
     named, colon, _login = by.partition(":")
@@ -219,8 +241,12 @@ async def job_refusal(state: Any, answerer: Answerer, job: Mapping[str, Any]) ->
     mine = {p.id for p in answerer.people if not p.disabled}
     starter = await starter_of(state, directory, job)
     by = str(job.get("dispatched_by") or "").strip()
-    if any(p.id in mine for p in starter.people) or ("@" in by and email_key(by) in answerer.emails()):
-        return None  # whoever started it: their person, or their address when they have no person
+    if (
+        any(p.id in mine for p in starter.people)
+        or (starter.user_id and starter.user_id == answerer.user_id)
+        or ("@" in by and email_key(by) in answerer.emails())
+    ):
+        return None  # whoever started it: their person, their user, or their verified address
     if _owns(directory, answerer.people, repo, await owners_of_job(state, job)):
         return None
     if (
@@ -324,9 +350,23 @@ class CloseGate:
             answerer = await forge_answerer(self.state, job_repository(job), self.forge, self.login)
             refusal = await job_refusal(self.state, answerer, job)
         if refusal is not None:
-            logger.info(
-                "issue_close_wait_kept", job_id=job.get("job_id"), closer=f"{self.forge}:{self.login}", reason=refusal
-            )
+            closer = f"{self.forge}:{self.login}"
+            logger.info("issue_close_wait_kept", job_id=job.get("job_id"), closer=closer, reason=refusal)
+            # The job's people are told: the job keeps waiting, its answers are refused while its issue is closed
+            # (answer_recorder.ended_issue_takes_no_answer), and they stop it or start again.
+            notifier = getattr(self.state, "webhook_notifier", None)
+            if notifier is not None:
+                notifier.emit_soon(
+                    "job.close_kept",
+                    {
+                        "job_id": job.get("job_id"),
+                        "issue_id": job.get("issue_id"),
+                        "repo": job_repository(job),
+                        "closed_by": closer,
+                        # As the other job events carry it: the address the job was started by, else null.
+                        "started_by": by if "@" in (by := str(job.get("dispatched_by") or "")) else None,
+                    },
+                )
         return refusal is None
 
 

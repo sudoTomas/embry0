@@ -524,7 +524,7 @@ class PeopleRepository:
 
     async def suggestions(self) -> dict[str, list[dict[str, Any]]]:
         """Who could be added as a person (D6: embry0 adds nobody by itself): each user who signs in, not disabled,
-        that no person is linked to (``users``); and each owner embry0 keeps (a repository's ``owners`` preference,
+        that no person is linked to (``users``, with whether their address is verified); and each owner embry0 keeps (a repository's ``owners`` preference,
         an area's owners), as stored, with the repository that names it (``owners``, ``{repo, owner}`` each, in no
         order: their reader sorts what it answers). Which
         forge an owner is a login on, and whether a person holds it, is the people's directory's to say
@@ -532,7 +532,9 @@ class PeopleRepository:
         not listed."""
         async with self._db.transaction() as conn:
             users = await conn.fetch(
-                "SELECT u.id, u.email, u.name FROM users u "
+                # email_verified says whether the address names a person (migration 178): which of two rows with
+                # one address is the person's, for an admin linking a user.
+                "SELECT u.id, u.email, u.name, u.email_verified FROM users u "
                 "WHERE NOT u.disabled AND NOT EXISTS (SELECT 1 FROM people p WHERE p.user_id = u.id) "
                 "ORDER BY LOWER(COALESCE(NULLIF(u.name, ''), u.email)), u.id"
             )
@@ -553,6 +555,9 @@ class PeopleRepository:
                 """
             )
         return {
-            "users": [{"user_id": r["id"], "email": r["email"], "name": r["name"]} for r in users],
+            "users": [
+                {"user_id": r["id"], "email": r["email"], "name": r["name"], "email_verified": r["email_verified"]}
+                for r in users
+            ],
             "owners": [{"repo": r["repo"], "owner": r["login"]} for r in owners],
         }

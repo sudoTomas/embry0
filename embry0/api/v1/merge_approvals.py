@@ -10,9 +10,10 @@ only translates.
 
 A ``merge``-scope key — the one the relay holds — may call ``decide`` but no
 other mutation; that restriction is enforced in ``embry0.api.deps``. The
-relay's form in turn is accepted only from that key, the master key or an
-admin: it names the person who answered, so anyone else who could send it
-would be attributing a decision to a name of their choosing.
+relay's form in turn is accepted only from the relay's own credential (that
+key or an admin-scope key with no user, or the master key): it names the
+person who answered, so anyone else who could send it would be attributing a
+decision to a name of their choosing.
 
 Who decided (``decided_by``) is shown as ``GET /audit`` shows actors
 (:mod:`embry0.api.actor_visibility`): an admin sees every name, anyone else
@@ -36,7 +37,7 @@ from pydantic import BaseModel, Field
 from embry0.api.actor_visibility import Shown, actor_shown, with_actors
 from embry0.api.answers import audit_answer, refuse_unless_merge_theirs, request_answerer, request_via
 from embry0.api.case_allowlist import without_hidden_cases
-from embry0.api.deps import TIER_MERGE, ensure_admin, request_actor
+from embry0.api.deps import request_actor
 from embry0.api.repo_allowlist import covered_slugs, hide_unless_covered, key_covers, record_refusal
 from embry0.api.schemas.person_name import PersonName
 from embry0.api.served import ServedRoute
@@ -72,22 +73,14 @@ RELAY_FORM_REFUSED = 'the relay\'s form is for the merge key; decide from the da
 
 
 async def _ensure_relay(request: Request) -> None:
-    """The relay's form is for the merge-scope key, the master key or an admin.
+    """The relay's form names the person who decided, so it is for the relay's own credential alone: the master
+    key, or a merge-scope or admin-scope key with no user (:func:`~embry0.api.answers.relay_credential`). A
+    signed-in user, an admin included, and any key bound to a user decide from the dashboard's form, as themselves.
+    Under AUTH_DEV_MODE a request with no identity is admitted, as every gate admits it."""
+    from embry0.api.answers import MERGE_RELAY_SCOPES, relay_credential
 
-    The merge key is read off the principal the router's auth resolved for
-    this request; every other caller gets the admin gate's answer, with a
-    detail that points at the dashboard's form instead. Under AUTH_DEV_MODE
-    the admin gate admits, as every gate does.
-    """
-    principal = getattr(request.state, "principal", None)
-    if principal is not None and principal.tier == TIER_MERGE:
-        return
-    try:
-        await ensure_admin(request)
-    except HTTPException as refused:
-        if refused.status_code != 403:
-            raise
-        raise HTTPException(status_code=403, detail=RELAY_FORM_REFUSED) from None
+    if not relay_credential(request, MERGE_RELAY_SCOPES):
+        raise HTTPException(status_code=403, detail=RELAY_FORM_REFUSED)
 
 
 def _service(request: Request) -> MergeApprovalService:
@@ -148,8 +141,8 @@ async def decide_merge_approval(approval_id: str, body: DecideBody, request: Req
         answerer = await request_answerer(request)
         via, decided_by, chat_id = "dashboard", answerer.actor, DASHBOARD_CHANNEL
     else:
-        # The relay's form: the relay's key, or an admin standing in for it, for the person it verified, who is
-        # judged by the same rule.
+        # The relay's form: the relay's own credential (_ensure_relay), for the person it verified, who is judged by
+        # the same rule.
         await _ensure_relay(request)
         answerer = await person_answerer(request.app.state, body.decided_by)
         via, decided_by, chat_id = "chat", body.decided_by, body.chat_id

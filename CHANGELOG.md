@@ -65,10 +65,12 @@ The rule takes answers away from some callers who have them today:
   user's person), or use an admin-scope key. The master key and admin-scope
   keys count as an admin.
 - **Only the relay's own credential names another person** on the routes that
-  take a `person` (`/asks/answer`, `/asks/jobs/…`): a propose-scope key with no
-  user, the master key or an admin-scope key. A signed-in user, or any other
-  key bound to a user, answers there only as themselves, and a key with no
-  user of another scope answers nothing there.
+  take a `person` (`/asks/answer`, `/asks/jobs/…`): the master key, or a
+  propose-scope or admin-scope key with no user; and on the merge route's relay
+  form (`decided_by`), the master key or a merge-scope or admin-scope key with
+  no user. A signed-in user, an admin included, and every key bound to a user,
+  of any scope, answer and decide only as themselves; a key with no user of
+  another scope answers nothing there.
 - **The chat relay** still names the person it verified; that person is judged
   by the rule, so its job routes now also let a repository's owners answer.
   They no longer need the person to have a sign-in: a person with no sign-in
@@ -88,14 +90,17 @@ The rule takes answers away from some callers who have them today:
 - **Cancel follows the job rule.** Operators lose Cancel on others' jobs:
   `POST /jobs/{id}/cancel` (the dashboard's Cancel, MCP `job_cancel`),
   deleting an issue with active jobs, and closing or cancelling an issue with
-  waiting or paused jobs are each allowed only when every job they stop is the
-  caller's to stop (its starter, an owner of its repository or an admin).
+  active jobs are each allowed only when every job they stop is the caller's
+  to stop (its starter, an owner of its repository or an admin).
+- **A job whose issue is closed takes no answer** while it may still go on:
+  an answer or skip from any path is refused (409, saying to stop the job or
+  start again), where it used to be taken and then end the job.
 - **A forge close follows the rule.** When GitHub or GitLab closes an issue, a
   waiting or paused job of it ends only if the account that closed the issue
   may stop that job by the rule (its starter, an owner or an admin). A close by
-  any other account leaves the job waiting and logs `issue_close_wait_kept`;
-  the job's own people stop it. Closing an issue through embry0 ends its waits
-  itself, by the same rule.
+  any other account leaves the job waiting, logs `issue_close_wait_kept` and
+  sends the `job.close_kept` event; the job's own people stop it. Closing an
+  issue through embry0 ends its waits itself, by the same rule.
 - **The group for jobs with no named starter is `question_cards.group`**, for
   the deployment or the job's organization, no longer `asks.unowned_group`
   (which still routes asks about decisions nobody owns). Only a person of the
@@ -109,26 +114,43 @@ The rule takes answers away from some callers who have them today:
 - **A sign-in is matched to an existing user by its address only when the
   address is verified.** A sign-in whose subject embry0 has not seen takes over
   the user with its address only when the identity provider marks the address
-  verified (`email_verified: true`); otherwise it becomes a user of its own,
-  with no address while another user holds it. A provider that never sends
-  `email_verified` therefore no longer re-links a user whose subject changed.
+  verified and the user's own address was verified too; otherwise it becomes a
+  user of its own, with no address while another user holds it, or a person
+  who is not theirs. A verified sign-in takes its address from a user that
+  holds it unverified, which keeps its keys and subject with no address. A
+  provider that never sends `email_verified` therefore no longer re-links a
+  user whose subject changed.
   An admin re-links one by pointing their person at the new user
   (`PATCH /api/v1/people/{id}` with `{"user_id": "<the new user's id>"}`; the
   new user is listed in `GET /api/v1/people/suggestions`) and disabling the old
   user (`PUT /api/v1/users/{id}/disabled` with `{"disabled": true}`).
 - **A person is matched by a verified address only.** A user's address names
-  the person with it only when the identity provider verified the address at
-  the user's last sign-in (`users.email_verified`, migration 178). A user whose
-  address is not verified is a user of its own with no person, unless an admin
-  links one to it (`PATCH /api/v1/people/{id}` with `{"user_id": ...}`). Users
-  from before the upgrade are taken as verified and keep the matching they had
-  until their next sign-in, which records what that sign-in's token says: embry0
-  kept no word on how their addresses were obtained. To have a user's flag read
+  the person with it, or counts as theirs anywhere, only when the identity
+  provider verified the address at the user's last sign-in
+  (`users.email_verified`, migration 178). A user whose address is not verified
+  is a user of its own with no person, unless an admin links one to it
+  (`PATCH /api/v1/people/{id}` with `{"user_id": ...}`), and what they do is
+  recorded as `user:<id>`, not as that address. `email_verified` counts when
+  the ID token's claim is `true` or the string `"true"` in any case.
+- **Upgrading (migration 178).** embry0 kept no word on how an existing user's
+  address was obtained. A user whose address a person holds who is not linked
+  to them is left not verified and signed out: an admin reviews these users
+  (`GET /api/v1/users?email_verified=false`) and links each one's person to them
+  if it is theirs. Every other existing user is taken as verified until their
+  next sign-in, which records what that sign-in's token says. **With a provider
+  that never sends `email_verified`, every user loses address matching at
+  their next sign-in**, which for anyone using the dashboard comes within
+  `SSO_SESSION_MAX_AGE_SECONDS` of the upgrade (12 hours by default): link
+  each person to their user (`PATCH /api/v1/people/{id}`) before upgrading or
+  right after. `GET /api/v1/people/suggestions` and
+  `GET /api/v1/users` show each user's `email_verified`, so the right user can
+  be picked where two share an address's history. To have a user's flag read
   again now, an admin signs them out (`POST /api/v1/users/{id}/force-logout`).
 - **Sign-ins and addresses.** Each sign-in whose ID token carries no email now
   has a users row of its own (migration 177). A session is matched to its users
-  row by its subject, and carries the address embry0 recorded for it. Addresses are compared without case only while they are
-  ASCII: one that is not ASCII matches no other.
+  row by its subject, and carries the address embry0 recorded for it only while
+  that address is verified. Addresses are compared without case only while
+  they are ASCII: one that is not ASCII matches no other.
 
 ## [0.1.0] - not yet tagged
 

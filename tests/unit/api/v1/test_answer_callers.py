@@ -491,7 +491,12 @@ async def test_a_hand_off_s_address_names_only_its_own_person(
         tokens = await world(app, db)
         await PeopleRepository(db).create({"name": "Kate", "email": "kate@example.com"}, actor="t")
         await UsersRepository(db).upsert_login(
-            auth0_sub="sub|folded", email=KELVIN_KATE, name="Folded", tier="operator"
+            # verified: an address that only folds to Kate's is still not hers
+            auth0_sub="sub|folded",
+            email=KELVIN_KATE,
+            name="Folded",
+            tier="operator",
+            email_verified=True,
         )
         job = ids(COVERED)["job_id"]
         folded = await call(app, "POST", f"/api/v1/decisions/done:{job}/send-to", tokens[BOSS], {"to": KELVIN_KATE})
@@ -520,7 +525,7 @@ async def test_a_person_whose_address_only_folds_to_a_user_s_is_not_that_user(
     async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
         tokens = await world(app, db)
         await UsersRepository(db).upsert_login(
-            auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="operator"
+            auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="operator", email_verified=True
         )
         await PeopleRepository(db).create({"name": "Folded", "email": KELVIN_KATE}, actor="t")
         listed = await call(app, "GET", "/api/v1/handoffs/people", tokens[BOSS])
@@ -566,7 +571,9 @@ async def test_a_sign_in_names_the_person_with_its_address_only_when_the_address
         claimer = await UsersRepository(db).upsert_login(
             auth0_sub="sub|claimer", email="ann@example.com", name="Claimer", tier="operator", email_verified=verified
         )
-        assert claimer.email == "ann@example.com", f"the claimer's row records {claimer.email!r}"
+        # Ann's address is a person's: a sign-in that does not verify it is recorded with no address at all.
+        recorded = "ann@example.com" if verified else ""
+        assert claimer.email == recorded, f"the claimer's row records {claimer.email!r}"
         _row, token = await ApiKeysRepository(db).create(
             name="claimer", scope="operate", user_id=claimer.id, created_by="t"
         )

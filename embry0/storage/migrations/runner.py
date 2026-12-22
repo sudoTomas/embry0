@@ -5745,14 +5745,37 @@ deliverable under an "Assumptions" heading.$seed$
         "users.email_verified: whether the identity provider verified the address, which alone names a person",
         # Question cards step 3b. A user's address names the person with it
         # only when the identity provider verified it at the user's last
-        # sign-in (UsersRepository.upsert_login writes it each time). A row
-        # from before this migration is taken as verified: embry0 recorded no
-        # word on how its address was obtained, so it keeps matching as it did
-        # until its next sign-in rewrites the flag from that sign-in's token.
-        # A new row is not verified until a sign-in says so.
+        # sign-in (UsersRepository.upsert_login writes it each time). embry0
+        # recorded no word on how a row from before this migration got its
+        # address, so: a row whose address a person holds who is not linked to
+        # it could be anyone's, and is not taken as verified; its sessions end
+        # (session_epoch), so the address its old cookies carry names no one,
+        # and its next sign-in records what that sign-in's token says. Every
+        # other row is taken as verified, keeping the matching it had. A new
+        # row is not verified until a sign-in says so. An admin lists the rows
+        # left unverified with GET /api/v1/users?email_verified=false.
         """
         ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN;
-        UPDATE users SET email_verified = TRUE WHERE email_verified IS NULL;
+        WITH someone_elses AS (
+            SELECT u.id
+              FROM users u
+             WHERE u.email_verified IS NULL
+               AND u.email <> ''
+               AND EXISTS (
+                   SELECT 1
+                     FROM people p
+                    WHERE p.email IS NOT NULL
+                      AND p.email <> ''
+                      AND (p.user_id IS NULL OR p.user_id <> u.id)
+                      AND CASE WHEN octet_length(u.email) = char_length(u.email)
+                               THEN octet_length(p.email) = char_length(p.email) AND LOWER(p.email) = LOWER(u.email)
+                               ELSE p.email = u.email END
+               )
+        )
+        UPDATE users
+           SET email_verified = id NOT IN (SELECT id FROM someone_elses),
+               session_epoch = session_epoch + CASE WHEN id IN (SELECT id FROM someone_elses) THEN 1 ELSE 0 END
+         WHERE email_verified IS NULL;
         ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT FALSE;
         ALTER TABLE users ALTER COLUMN email_verified SET NOT NULL;
         """,

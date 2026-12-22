@@ -176,7 +176,8 @@ class Deployment:
         app, db, env = self.app, self.db, self.monkeypatch
         # A person, who makes every change below with a key of their own.
         await db.execute(
-            "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ('usr-ops', 'auth0|ops', $1, 'Ops', 'admin')",
+            "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) "
+            "VALUES ('usr-ops', 'auth0|ops', $1, 'Ops', 'admin', TRUE)",
             PERSON,
         )
         # A person not linked to the user, who is then a suggestion to add (GET /people/suggestions).

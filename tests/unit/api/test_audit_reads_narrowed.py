@@ -288,8 +288,8 @@ async def test_a_key_does_not_read_what_another_caller_wrote_under_the_same_acto
         keys = ApiKeysRepository(db)
         if shared == "a person's keys":
             await db.execute(
-                "INSERT INTO users (id, auth0_sub, email, name, tier) "
-                "VALUES ('usr-ada', 'auth0|ada', 'ada@example.com', 'ada', 'admin')"
+                "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) "
+                "VALUES ('usr-ada', 'auth0|ada', 'ada@example.com', 'ada', 'admin', TRUE)"
             )
             owner: str | None = "usr-ada"
             names = ("ada-open", "ada-bot")

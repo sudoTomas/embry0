@@ -35,13 +35,16 @@ class DisabledBody(BaseModel):
 
 
 @router.get("/users")
-async def list_users(request: Request, limit: int = 100, offset: int = 0) -> dict[str, Any]:
-    """The people who sign in. To a key with a repository allowlist, as a deployment with none
-    (embry0.api.deployment_reads)."""
+async def list_users(
+    request: Request, limit: int = 100, offset: int = 0, email_verified: bool | None = None
+) -> dict[str, Any]:
+    """The people who sign in, each with ``email_verified`` (whether their address names a person, migration 178);
+    ``?email_verified=false`` lists only those whose address is not verified, for an admin to review. To a key with a
+    repository allowlist, as a deployment with none (embry0.api.deployment_reads)."""
     if deployment_hidden(request):
         return {"users": [], "total": 0}
     repo = request.app.state.users_repo
-    users = await repo.list_users(limit=min(limit, 500), offset=max(offset, 0))
+    users = await repo.list_users(limit=min(limit, 500), offset=max(offset, 0), email_verified=email_verified)
     total = await repo.count()
     return {"users": [_serialize(u) for u in users], "total": total}
 

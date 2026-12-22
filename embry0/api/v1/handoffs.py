@@ -55,13 +55,19 @@ async def people_by_email(request: Request) -> dict[str, dict[str, Any]]:
     users not disabled, and the people not disabled with an email (#179), a person's name over their user's. A user
     whose person is disabled is left out: that person is asked nothing and decides nothing (#704). A person keeps
     their user's ``id`` and ``tier``, one with no sign-in has their own ``id`` and no tier. An address that is not
-    ASCII is no one's here, so no case folding makes another's of it. {} when neither can be read."""
+    ASCII is no one's here, so no case folding makes another's of it, and a user is listed by their address only
+    when it is verified. {} when neither can be read."""
     out: dict[str, dict[str, Any]] = {}
     users = getattr(request.app.state, "users_repo", None)
     people = getattr(request.app.state, "people_repo", None)
     try:
         if users is not None:
-            out = {key: _person(u) for u in await users.people() if (key := email_key(u.email))}
+            # A user is reached by their address only when it is verified: one that is not is no one's.
+            out = {
+                key: _person(u)
+                for u in await users.people()
+                if (key := email_key(u.email)) and getattr(u, "email_verified", False)
+            }
         if people is not None:
             off = await users.disabled_ids() if users is not None else set()
             everyone = await people.all(include_disabled=True)
@@ -190,8 +196,10 @@ async def _close(
         HTTPException(status_code=404, detail="no open hand-off with that id"),
         action=f"{'return' if state == 'returned' else 'cancel'} a hand-off",
     )
-    actor = request_actor(request).lower()
-    if actor not in {str(row.get(k) or "").lower() for k in who}:
+    # The caller is one of ``who`` by an address that is theirs (verified: request_actor records an unverified one as
+    # user:<id>), compared as every address is (email_key); anyone else is an admin or refused.
+    actor = email_key(request_actor(request))
+    if not actor or actor not in {email_key(row.get(k)) or str(row.get(k) or "") for k in who}:
         await ensure_admin(request)
     closed: dict[str, Any] | None = await repo.close(
         handoff_id=handoff_id,

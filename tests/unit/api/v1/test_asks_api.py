@@ -169,15 +169,28 @@ JOB = {
 class FakeUsers:
     """Users who signed in. Ada, Nora and Cy are people too (:class:`FakePeople`), holding their GitHub logins."""
 
+    # Each signed in with an address the identity provider verified.
     USERS = {
-        "ada@example.com": SimpleNamespace(id="usr-ada", email="ada@example.com", name="Ada", tier="operator"),
-        "nora@example.com": SimpleNamespace(id="usr-nora", email="nora@example.com", name="Nora", tier="none"),
-        "cy@example.com": SimpleNamespace(id="usr-cy", email="cy@example.com", name="Cy", tier="operator"),
-        "root@example.com": SimpleNamespace(id="usr-root", email="root@example.com", name="Root", tier="admin"),
+        "ada@example.com": SimpleNamespace(
+            id="usr-ada", email="ada@example.com", name="Ada", tier="operator", email_verified=True
+        ),
+        "nora@example.com": SimpleNamespace(
+            id="usr-nora", email="nora@example.com", name="Nora", tier="none", email_verified=True
+        ),
+        "cy@example.com": SimpleNamespace(
+            id="usr-cy", email="cy@example.com", name="Cy", tier="operator", email_verified=True
+        ),
+        "root@example.com": SimpleNamespace(
+            id="usr-root", email="root@example.com", name="Root", tier="admin", email_verified=True
+        ),
     }
 
     async def get_by_email(self, email: str) -> Any:
         return self.USERS.get(email.lower())
+
+    async def get_verified_by_email(self, email: str) -> Any:
+        found = self.USERS.get(email.lower())
+        return found if found is not None and found.email_verified else None
 
     async def people(self) -> list[Any]:
         return list(self.USERS.values())
@@ -394,6 +407,27 @@ async def test_only_an_owner_the_hand_off_s_person_or_an_admin_may_answer(app: A
             app, "POST", "/api/v1/asks/answer", json={"code": "QQQQ", "action": "start", "person": "x@example.com"}
         )
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("person", "tier", "disabled", "status"),
+    [
+        pytest.param("stranger@example.com", "admin", False, 403, id="an-admin-s-row-makes-no-stranger-an-admin"),
+        pytest.param("ada@example.com", "operator", True, 200, id="a-disabled-row-turns-no-owner-away"),
+    ],
+)
+async def test_a_row_holding_the_named_address_unverified_lends_it_nothing(
+    app: Any, monkeypatch: pytest.MonkeyPatch, person: str, tier: str, disabled: bool, status: int
+) -> None:
+    """The person the relay names is the user whose verified address it is: a row holding the address unverified is
+    not theirs, so its tier makes no stranger an admin, and, disabled, it turns no owner away."""
+    held = SimpleNamespace(id="usr-held", email=person, name="Held", tier=tier, email_verified=False, disabled=disabled)
+    monkeypatch.setitem(FakeUsers.USERS, person, held)
+    answered = await call(
+        app, "POST", "/api/v1/asks/answer", json={"code": "ABCD", "action": "start", "person": person}
+    )
+    assert answered.status_code == status, f"{person} named, a row holding it unverified: {answered.text}"
 
 
 @pytest.mark.asyncio

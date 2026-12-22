@@ -231,8 +231,10 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
         roles = [roles]
     sub = str(claims.get("sub", ""))
     email = str(claims.get("email", ""))
-    # A sign-in is matched to an existing user by its address only when the provider vouches for it.
-    email_verified = claims.get("email_verified") is True
+    # A sign-in is matched to an existing user by its address only when the provider vouches for it: the claim
+    # true, or the string "true" some providers send.
+    vouched = claims.get("email_verified")
+    email_verified = vouched is True or (isinstance(vouched, str) and vouched.strip().lower() == "true")
     name = str(claims.get("name", "") or claims.get("nickname", ""))
     tier = fold_tier([str(r) for r in roles])
 
@@ -242,20 +244,30 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
     # Fail-open when the repo is absent (unit-test stub apps).
     epoch = 0
     session_email = email
+    user_id = ""
     users_repo = getattr(request.app.state, "users_repo", None)
     if users_repo is not None:
         user_row = await users_repo.upsert_login(
             auth0_sub=sub, email=email, name=name, tier=tier, email_verified=email_verified
         )
         epoch = user_row.session_epoch
-        # The session carries the address embry0 recorded: none when another user holds the one claimed.
-        session_email = user_row.email
+        # The session carries the address embry0 recorded as verified, and the row: an address that is not verified
+        # is no one's, so the session's actions are recorded as user:<id> (deps.own_actor), not as that address.
+        session_email = user_row.email if user_row.email_verified else ""
+        user_id = user_row.id
         if user_row.disabled:
             tier = TIER_NONE
         from embry0.api.deps import bust_user_gate_cache
         from embry0.audit.helpers import emit_audit
 
         bust_user_gate_cache(sub)
+        if email_verified:
+            # A verified sign-in may have taken its address from another row (UsersRepository.upsert_login): every
+            # session and key reads its row's address afresh.
+            from embry0.api.deps import bust_api_key_cache
+
+            bust_user_gate_cache()
+            bust_api_key_cache()
         await emit_audit(
             getattr(request.app.state, "db", None),
             "user.login",
@@ -267,6 +279,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
     data = SessionData(
         sub=sub,
         email=session_email,
+        user_id=user_id,
         name=name,
         roles=[str(r) for r in roles],
         tier=tier,

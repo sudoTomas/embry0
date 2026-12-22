@@ -241,6 +241,28 @@ async def test_a_collaborator_the_answer_rule_refuses_answers_and_skips_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("job_status", "taken"), [("awaiting_input", False), ("running", False), ("completed", True)])
+async def test_an_answer_to_a_job_whose_issue_was_closed_is_not_taken_while_the_job_may_go_on(
+    job_status: str, taken: bool
+) -> None:
+    """A comment's answer to a question of a job whose issue was closed is refused while the job may still go on, as
+    the dashboard's is: taken, it would end the job, an answer meant to keep it going. A finished job's question
+    still takes one."""
+    rows = [{**_pending("inp-gh1", 1), "job_id": "job-1"}]
+    app, _, inputs_repo, executor, _ = _make_app(issue={**ISSUE, "status": "closed"}, rendered=rows)
+    job = {"job_id": "job-1", "repo": "owner/repo", "status": job_status}
+    app.state.jobs_repo = MagicMock(get=AsyncMock(return_value=job))
+
+    r = await _post(app, "/answer 1: yes")
+
+    assert r.status_code == 200, r.text
+    applied = r.json().get("applied")
+    assert (applied, inputs_repo.answer.await_count) == ((1, 1) if taken else (0, 0)), (
+        f"an answer to a {job_status} job of a closed issue: {r.json()}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_skip_from_an_untrusted_author_records_nothing():
     """/skip is the same privilege as /answer — it lets the pipeline run on
     without the answer — and goes through the same gate."""

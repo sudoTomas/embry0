@@ -230,7 +230,8 @@ async def _deployment(app: FastAPI, db: DatabasePool) -> dict[str, str]:
     )
     assert source.status_code in (200, 201), source.text
     await db.execute(
-        "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ('usr-bo', 'auth0|bo', 'bo@example.com', 'bo', 'operator')"
+        "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) "
+        "VALUES ('usr-bo', 'auth0|bo', 'bo@example.com', 'bo', 'operator', TRUE)"
     )
     # A credential only the key's own repository uses: the key's to rename or bind, never to rotate.
     credential = await call(

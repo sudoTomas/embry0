@@ -76,7 +76,9 @@ async def test_a_new_subject_takes_an_existing_user_s_row_only_with_a_verified_a
     holds hers, and Kate's row, tier and subject are as they were."""
     _says_whether_verified()
     users = UsersRepository(db_with_migrations)
-    kate = await users.upsert_login(auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="admin")
+    kate = await users.upsert_login(
+        auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="admin", email_verified=True
+    )
     signed = await users.upsert_login(
         auth0_sub="sub|new", email="KATE@example.com", name="New", tier="operator", email_verified=verified
     )
@@ -107,7 +109,9 @@ async def test_an_existing_subject_keeps_its_row_whatever_its_address(db_with_mi
     _says_whether_verified()
     users = UsersRepository(db_with_migrations)
     kate = await users.upsert_login(auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="operator")
-    await users.upsert_login(auth0_sub="sub|ann", email="ann@example.com", name="Ann", tier="operator")
+    await users.upsert_login(
+        auth0_sub="sub|ann", email="ann@example.com", name="Ann", tier="operator", email_verified=True
+    )
     moved = await users.upsert_login(auth0_sub="sub|kate", email="kate@new.example", name="Kate", tier="operator")
     assert (moved.id, moved.email) == (kate.id, "kate@new.example"), f"Kate's own sign-in: {moved}"
     claimed = await users.upsert_login(

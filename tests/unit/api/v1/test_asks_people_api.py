@@ -158,6 +158,12 @@ async def test_waiting_for_me_is_what_my_person_s_identities_own(
 ) -> None:
     _people(app, PAT, acme="gitlab")
     monkeypatch.setattr(decisions_api, "request_actor", lambda _r: "pat@example.com")
+    from embry0.services.answer_rule import person_answerer
+
+    # The decisions page's viewer, as the answer rule finds them: Pat, by the address the relay would name.
+    monkeypatch.setattr(
+        "embry0.api.answers.request_answerer", lambda r: person_answerer(r.app.state, "pat@example.com")
+    )
     shown = [
         {**CRACK, "id": "offer:mine:1", "owners": ["gil"], "assigned_to": None},
         {**CRACK, "id": "offer:not:1", "owners": ["pat"], "assigned_to": None},

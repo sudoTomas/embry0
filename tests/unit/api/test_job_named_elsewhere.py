@@ -65,7 +65,7 @@ async def test_holding_another_repository_s_hand_off_decides_no_merge_for_a_key_
     db = db_with_migrations
     async with job_reads_app(db, monkeypatch) as (app, _keys, _values):
         user = await UsersRepository(db).upsert_login(
-            auth0_sub="auth0|ada", email="ada@example.com", name="Ada", tier="operator"
+            auth0_sub="auth0|ada", email="ada@example.com", name="Ada", tier="operator", email_verified=True
         )
         _row, held = await ApiKeysRepository(db).create(
             name="ada-bot", scope="operate", user_id=user.id, created_by="tests", allowed_repos=[COVERED]

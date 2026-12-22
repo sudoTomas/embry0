@@ -4,7 +4,7 @@ refusal a route answers, and the audit row each answer writes."""
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Final
 
 from fastapi import HTTPException, Request
 
@@ -72,12 +72,19 @@ async def request_answerer(request: Request) -> Answerer:
     return Answerer(actor=actor, admin=getattr(principal, "tier", "") == TIER_ADMIN, known=False)
 
 
-def relay_credential(request: Request) -> bool:
-    """Whether ``request`` carries the relay's own credential, the one that may name the person it verified: a
-    propose-scope key with no user (a chat assistant's), the master key, or an admin-scope key. A signed-in user
-    answers as themselves, whatever their tier, and so does any other key bound to a user; a key with no user of
-    another scope names no one. With no identity at all, only ``AUTH_DEV_MODE`` admits it, as every gate does."""
-    from embry0.api.deps import TIER_PROPOSE, unidentified_caller_tier
+#: The scopes of a key with no user that is the relay's own credential on the routes that take a person (the asks'),
+#: and on the merge route's relay form.
+RELAY_SCOPES: Final = frozenset({"propose", "admin"})
+MERGE_RELAY_SCOPES: Final = frozenset({"merge", "admin"})
+
+
+def relay_credential(request: Request, scopes: frozenset[str] = RELAY_SCOPES) -> bool:
+    """Whether ``request`` carries the relay's own credential, the one that may name the person it verified: the
+    master key, or a key with no user of one of ``scopes`` (a propose-scope key is a chat assistant's, a merge-scope
+    key the approval chat's). A signed-in user answers as themselves, whatever their tier, and so does every key
+    bound to a user, an admin-scope one included; a key with no user of another scope names no one. With no
+    identity at all, only ``AUTH_DEV_MODE`` admits it, as every gate does."""
+    from embry0.api.deps import unidentified_caller_tier
     from embry0.api.session import TIER_ADMIN
 
     if getattr(request.state, "session", None) is not None:
@@ -87,9 +94,9 @@ def relay_credential(request: Request) -> bool:
         return unidentified_caller_tier(request) == TIER_ADMIN
     if principal.kind == "master":
         return True
-    if principal.kind != "key":
+    if principal.kind != "key" or principal.user_id is not None:
         return False
-    return principal.tier == TIER_ADMIN or (principal.tier == TIER_PROPOSE and principal.user_id is None)
+    return principal.tier in scopes
 
 
 async def named_answerer(request: Request, person: str) -> Answerer:

@@ -25,8 +25,8 @@ async def _started_by_ada(db: DatabasePool) -> None:
         NOW - timedelta(minutes=5),
     )
     await db.execute(
-        "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ('usr-ada', 'usr-ada', 'ada@example.com', 'Ada', "
-        "'operator'), ('usr-root', 'usr-root', 'root@example.com', 'Root', 'admin')"
+        "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) VALUES ('usr-ada', 'usr-ada', "
+        "'ada@example.com', 'Ada', 'operator', TRUE), ('usr-root', 'usr-root', 'root@example.com', 'Root', 'admin', TRUE)"
     )
 
 

@@ -88,13 +88,15 @@ def app():
     user.session_epoch = 1
     user.disabled = False
     user.tier = "operator"
+    user.email_verified = True
     # The person the relay names: an admin, whom the merge rule lets decide.
-    alex = MagicMock(id="usr-alex", email="alex@example.test", disabled=False, tier="admin")
+    alex = MagicMock(id="usr-alex", email="alex@example.test", disabled=False, tier="admin", email_verified=True)
     users = {"ops@example.test": user, "alex@example.test": alex}
     app.state.users_repo = MagicMock()
     app.state.users_repo.get_by_sub = AsyncMock(return_value=user)
     app.state.users_repo.get = AsyncMock(return_value=user)
     app.state.users_repo.get_by_email = AsyncMock(side_effect=lambda email: users.get(email.lower()))
+    app.state.users_repo.get_verified_by_email = AsyncMock(side_effect=lambda email: users.get(email.lower()))
     app.state.users_repo.disabled_ids = AsyncMock(return_value=set())
     service = MagicMock()
     service.mode = "dry_run"

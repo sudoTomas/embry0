@@ -307,6 +307,7 @@ async def keyed(db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatc
     feed.state.users_repo = MagicMock(
         get=AsyncMock(return_value=chat),
         get_by_email=AsyncMock(return_value=None),
+        get_verified_by_email=AsyncMock(return_value=None),
         people=AsyncMock(return_value=[]),
         disabled_ids=AsyncMock(return_value=set()),
     )

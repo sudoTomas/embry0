@@ -103,9 +103,12 @@ async def test_the_startup_pass_cancels_a_job_whose_issue_ended_while_it_waited(
 
 
 @pytest.mark.asyncio
-async def test_an_answer_to_a_closed_issues_job_cancels_the_job_and_leaves_the_issue_closed(
+async def test_an_answer_to_a_closed_issues_waiting_job_is_refused_and_leaves_the_job_and_the_issue_as_they_are(
     db_with_migrations: Any,
 ) -> None:
+    """A job of a closed issue never goes on, so an answer to it is not taken (409, saying to stop the job or start
+    again): taken, it would end the job, an answer meant to keep it going. The job waits for its people to stop it,
+    and the issue stays closed."""
     issues, jobs, issue_id, job_id, input_id = await _closed_while_waiting(db_with_migrations)
     executor = _cancelling_executor(issues, jobs, db_with_migrations)
     app = _app(jobs, IssueInputsRepository(db_with_migrations), executor)
@@ -116,10 +119,10 @@ async def test_an_answer_to_a_closed_issues_job_cancels_the_job_and_leaves_the_i
             f"/api/v1/jobs/{job_id}/inputs/{input_id}/answer", json={"answer": "monotonic"}, headers=HEADERS
         )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409 and "cannot go on" in response.json()["detail"], response.text
     assert executor.schedule_resume.call_count == 0, "the job of a closed issue was resumed"  # type: ignore[attr-defined]
     job_status, _reason, issue_status = await _ended(jobs, issues, job_id, issue_id)
-    assert (job_status, issue_status) == ("cancelled", "closed"), (job_status, issue_status)
+    assert (job_status, issue_status) == ("awaiting_input", "closed"), (job_status, issue_status)
 
 
 @pytest.mark.asyncio

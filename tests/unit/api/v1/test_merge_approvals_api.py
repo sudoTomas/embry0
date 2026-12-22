@@ -33,7 +33,7 @@ async def test_decide_relays_an_approval(api_client) -> None:
 
     _, github, row = await _wire(api_client)
     await UsersRepository(api_client.app.state.db).upsert_login(
-        auth0_sub="sub|alex", email="alex@example.com", name="Alex", tier="admin"
+        auth0_sub="sub|alex", email="alex@example.com", name="Alex", tier="admin", email_verified=True
     )
     resp = await api_client.post(
         f"/api/v1/merge-approvals/{row['id']}/decide",

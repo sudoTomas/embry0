@@ -13,6 +13,7 @@ from embry0.api.app import create_app
 from embry0.api.v1 import decisions as decisions_api
 from embry0.api.v1 import handoffs as handoffs_api
 from embry0.config import Embry0Config
+from embry0.services.answer_rule import person_answerer
 from embry0.services.handoffs import settle
 from tests.fixtures.people_directory import person
 
@@ -20,8 +21,9 @@ HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 ME = "ada@example.com"
 
 
-def user(uid: str, email: str, *, name: str = "", tier: str = "operator") -> Any:
-    return SimpleNamespace(id=uid, email=email, name=name, tier=tier, disabled=False)
+def user(uid: str, email: str, *, name: str = "", tier: str = "operator", verified: bool = True) -> Any:
+    """A user who signed in, by default with an address the identity provider verified."""
+    return SimpleNamespace(id=uid, email=email, name=name, tier=tier, disabled=False, email_verified=verified)
 
 
 class FakeUsers:
@@ -41,6 +43,10 @@ class FakeUsers:
 
     async def get_by_email(self, email: str) -> Any:
         return next((u for u in self.rows if u.email.lower() == email.lower()), None)
+
+    async def get_verified_by_email(self, email: str) -> Any:
+        found = await self.get_by_email(email)
+        return found if found is not None and found.email_verified else None
 
 
 class FakePeople:
@@ -250,8 +256,12 @@ async def test_settling_closes_the_open_hand_off_as_decided_and_tells_the_sender
 
 
 @pytest.mark.asyncio
-async def test_waiting_for_me_is_what_was_handed_to_me_and_what_my_login_owns(app: Any) -> None:
+async def test_waiting_for_me_is_what_was_handed_to_me_and_what_my_login_owns(
+    app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await call(app, "POST", "/api/v1/decisions/offer:issue:2/send-to", json={"to": "bo@example.com"})
+    # The decisions page's viewer, as the answer rule finds them: Ada, by her verified address.
+    monkeypatch.setattr("embry0.api.answers.request_answerer", lambda r: person_answerer(r.app.state, ME))
     app.state.handoffs_repo.rows.append(
         {
             "id": "ho-9",
@@ -270,3 +280,29 @@ async def test_waiting_for_me_is_what_was_handed_to_me_and_what_my_login_owns(ap
     assert shown[1]["assigned_to"]["name"] == "Bo"
     mine = await decisions_api.mine(SimpleNamespace(app=app), shown)
     assert [d["id"] for d in mine] == ["offer:crack:1", "done:job-1"], "owned by my login, and handed to me"
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_me_takes_a_hand_off_only_to_my_own_address(
+    app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A decision handed to my address in another ASCII case is mine; one handed to an address that only folds to
+    mine past ASCII (its K the Kelvin sign) is not."""
+    monkeypatch.setattr(decisions_api, "request_actor", lambda _r: "kate@example.com")
+    shown = [
+        {**DECISIONS[0], "id": "folded", "assigned_to": {"email": "Kate@example.com"}},
+        {**DECISIONS[0], "id": "mine", "assigned_to": {"email": "KATE@Example.com"}},
+    ]
+    mine = await decisions_api.mine(SimpleNamespace(app=app), shown)
+    assert [d["id"] for d in mine] == ["mine"], f"waiting for kate@example.com: {[d['id'] for d in mine]}"
+
+
+@pytest.mark.asyncio
+async def test_a_user_whose_address_is_not_verified_is_offered_and_sent_nothing_by_it(app: Any) -> None:
+    """An address the identity provider did not verify names no one, so the user holding it is not listed by it and
+    a decision is not sent to it."""
+    app.state.users_repo.rows.append(user("u9", "eve@example.com", name="Eve", verified=False))
+    people = (await call(app, "GET", "/api/v1/handoffs/people")).json()["people"]
+    assert "eve@example.com" not in [p["email"] for p in people], f"an unverified address is offered: {people}"
+    sent = await call(app, "POST", "/api/v1/decisions/offer:crack:1/send-to", json={"to": "eve@example.com"})
+    assert sent.status_code == 422, f"a decision was sent to an unverified address: {sent.status_code} {sent.text}"

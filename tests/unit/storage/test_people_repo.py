@@ -26,7 +26,9 @@ pytestmark = pytest.mark.requires_postgres
 
 
 async def _user(db: DatabasePool, email: str) -> str:
-    user = await UsersRepository(db).upsert_login(auth0_sub=f"sub|{email}", email=email, name="", tier="none")
+    user = await UsersRepository(db).upsert_login(
+        auth0_sub=f"sub|{email}", email=email, name="", tier="none", email_verified=True
+    )
     return user.id
 
 

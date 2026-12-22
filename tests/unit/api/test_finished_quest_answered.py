@@ -87,8 +87,8 @@ async def test_only_a_finished_quest_s_owner_answers_it_from_a_chat(
 
 async def _admin(db: DatabasePool) -> None:
     await db.execute(
-        "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ('usr-root', 'usr-root', 'root@example.com', "
-        "'Root', 'admin')"
+        "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) VALUES ('usr-root', 'usr-root', "
+        "'root@example.com', 'Root', 'admin', TRUE)"
     )
 
 
