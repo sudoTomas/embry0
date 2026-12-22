@@ -120,7 +120,7 @@ async def test_developer_with_confirmed_scope_gets_the_tool_and_is_told_its_limi
 async def test_developer_with_evidence_but_no_confirmed_scope_gets_no_tool() -> None:
     captured = await _run("developer_node", _state(case_evidence=_EVIDENCE), "...")
     assert CONTEXT_LOGS_TOOL not in captured["agent_definition"]["tools"]
-    assert captured["agent_definition"]["mcp_servers"] == {}
+    assert "context" not in captured["agent_definition"]["mcp_servers"]
     assert "Signature: lead-contacts" in captured["prompt"]
     assert CONTEXT_LOGS_TOOL not in captured["prompt"]
 

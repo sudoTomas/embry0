@@ -303,6 +303,10 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
     # `is None`: an operator's [] is no tools, kept as written.
     if triage_agent_definition.get("tools") is None:
         triage_agent_definition["tools"] = ["Read", "Glob", "Grep"]
+    if triage_agent_definition.get("tools") != []:
+        from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
+
+        triage_agent_definition = grant_ask_user_tool(triage_agent_definition, agent_type="triage")
     # An explicit TRIAGE_MODEL/DEFAULT_MODEL env still wins over the DB row
     # (the env flip is the documented no-deploy model-tier experiment path).
     # Both only set the DEFINITION's model: the provider settings' default

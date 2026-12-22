@@ -67,6 +67,20 @@ class _TextBlock:
         self.text = text
 
 
+class _ToolUseBlock:
+    def __init__(self, tool_id="tu-1", name="Bash", tool_input=None):
+        self.id = tool_id
+        self.name = name
+        self.input = tool_input or {}
+
+
+class _AssistantMessage:
+    def __init__(self, content):
+        self.content = content
+        self.model = "claude-sonnet-4-6"
+        self.usage = None
+
+
 class _ToolResultBlock:
     def __init__(self, content):
         self.tool_use_id = "tu-1"
@@ -126,6 +140,7 @@ async def test_executor_reemits_embedded_ask_user_event(tmp_path, monkeypatch):
 
     tool_result = _ToolResultBlock("cmd output\n" + _helper_output(question="Ship it?"))
     messages = [
+        _AssistantMessage([_ToolUseBlock("tu-1", "Bash")]),
         _UserMessage([tool_result]),
         _ResultMessage(),
     ]
@@ -177,6 +192,7 @@ async def test_executor_reemits_ask_user_from_user_message_tool_result(tmp_path,
     captured = []
 
     messages = [
+        _AssistantMessage([_ToolUseBlock("tu-1", "Bash")]),
         _UserMessage([_ToolResultBlock("out\n" + _helper_output(question="From user msg?"))]),
         _ResultMessage(),
     ]
@@ -195,7 +211,9 @@ async def test_executor_reemits_ask_user_from_user_message_tool_result(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_executor_user_message_string_content(tmp_path, monkeypatch):
+async def test_executor_user_message_string_content_cannot_spoof_ask_user(tmp_path, monkeypatch):
+    """Raw string UserMessage payloads must never emit trusted ask_user events
+    or halt the stream (#895 spoofing guard)."""
     monkeypatch.setenv("EMBRY0_WORKSPACE_ROOT", str(tmp_path))
     captured = []
     messages = [
@@ -208,4 +226,4 @@ async def test_executor_user_message_string_content(tmp_path, monkeypatch):
             config={"configurable": {}, "_test_writer": captured.append},
         )
     asks = [e for e in captured if e.get("type") == "agent_ask_user"]
-    assert len(asks) == 1
+    assert asks == []

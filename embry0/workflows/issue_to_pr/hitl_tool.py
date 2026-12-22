@@ -27,8 +27,10 @@ def grant_ask_user_tool(definition: dict[str, Any], *, agent_type: str | None = 
     """Return a copy of ``definition`` with ``mcp__embry0_hitl__ask_user`` registered.
 
     Appends to the definition's tool list without mutating the stored row.
-    Preserves default tools when ``definition["tools"]`` is ``None`` and
-    handles JSON-encoded tool strings safely.
+    Preserves default tools when ``definition["tools"]`` is ``None``, handles
+    JSON-encoded tool strings safely, and leaves explicit no-tool definitions
+    (``[]``, ``"[]"``, empty tuples, or unparseable empty specs) untouched so
+    toolless agents never gain an MCP server.
     """
     merged = dict(definition)
     raw_tools = merged.get("tools")
@@ -38,6 +40,8 @@ def grant_ask_user_tool(definition: dict[str, Any], *, agent_type: str | None = 
     else:
         parsed = parse_tool_list(raw_tools)
         tools = list(parsed) if parsed is not None else []
+        if not tools:
+            return merged
     if HITL_ASK_USER_TOOL not in tools:
         tools.append(HITL_ASK_USER_TOOL)
     merged["tools"] = tools

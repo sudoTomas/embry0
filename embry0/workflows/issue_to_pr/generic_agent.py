@@ -8,10 +8,10 @@ from its DB ``agent_definitions`` row (system prompt + toolset), so one
 node serves every non-code agent type: it reads the CURRENT route step to
 learn which agent to run, runs it single-pass, and advances the cursor.
 
-Deliberately minimal control flow (v1): no ask-user interrupt (the
-interrupt resume re-enters the asking node, and this node never asks —
-the non-code system prompts direct agents to state assumptions instead
-of asking), no retry loop, no session resume. An agent error fails the job — the
+A generic step supports ``ask_user`` interrupts (pausing without advancing
+``route_cursor`` and re-entering ``generic_agent`` with ``user_answers`` folded
+into the prompt; cap exhaustion routes to ``max_retries``) while keeping no
+built-in retry loop or session resume. An agent error fails the job — the
 executor's final-status pass reads the appended ``errors``.
 """
 
@@ -24,11 +24,24 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.config import get_stream_writer
 
 from embry0.execution import events
-from embry0.orchestration.nodes.agent import agent_attempt, load_agent_definition_or_none, run_agent_node
+from embry0.orchestration.nodes.agent import (
+    _enforce_ask_user_cap,
+    agent_attempt,
+    load_agent_definition_or_none,
+    run_agent_node,
+    with_cap_updates,
+)
 from embry0.services.context_audit_command import with_command
 from embry0.services.job_settings import job_section
 from embry0.settings.sections.context_audit import CONTEXT_AUDIT, file_rules
+from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
 from embry0.workflows.issue_to_pr.log_tool import grant_log_tool
+from embry0.workflows.issue_to_pr.nodes._common import (
+    _extract_ask_user_events,
+    _format_user_answers_block,
+    _is_ask_user_event,
+    _kept_event_forwarder,
+)
 from embry0.workflows.issue_to_pr.route_plan import (
     _step_target,
     advance,
@@ -110,6 +123,9 @@ def _build_generic_prompt(state: dict[str, Any], agent_type: str) -> str:
     reasoning = (state.get("triage_decision") or {}).get("reasoning", "")
     if reasoning:
         parts.append(f"\nTriage Analysis:\n{reasoning}")
+    answers_block = _format_user_answers_block(state.get("user_answers"))
+    if answers_block:
+        parts.append(f"\n{answers_block}")
     parts.append(
         "\nThe job's source material (if any) is staged in /workspace. Your final message is the job's deliverable."
     )
@@ -158,6 +174,8 @@ async def generic_agent_node(state: dict[str, Any], config: RunnableConfig) -> d
             "errors": [f"generic_agent: no agent definition for {agent_type!r}"],
         }
     definition = _with_watcher_log_tool(definition, state, agent_type)
+    if definition.get("tools") != []:
+        definition = grant_ask_user_tool(definition, agent_type=agent_type)
 
     writer = get_stream_writer()
     attempt = agent_attempt(state, agent_type)
@@ -166,6 +184,9 @@ async def generic_agent_node(state: dict[str, Any], config: RunnableConfig) -> d
     configurable = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
     agent_runner = configurable.get("agent_runner")
     credentials = configurable.get("credentials") or {}
+
+    collected_events, _forward_event = _kept_event_forwarder(writer, _is_ask_user_event)
+    had_user_answers = bool(state.get("user_answers"))
 
     result = await run_agent_node(
         state=state,
@@ -176,7 +197,7 @@ async def generic_agent_node(state: dict[str, Any], config: RunnableConfig) -> d
         agent_definition=definition,
         template_config=step_template_config(state, agent_type),
         timeout_seconds=GENERIC_AGENT_TIMEOUT_SECONDS.get(agent_type, DEFAULT_GENERIC_AGENT_TIMEOUT_SECONDS),
-        on_event=writer,
+        on_event=_forward_event,
         credentials=credentials,
         config=config,
     )
@@ -184,6 +205,20 @@ async def generic_agent_node(state: dict[str, Any], config: RunnableConfig) -> d
     writer(events.node_completed(node="generic_agent", agent=agent_type, attempt=attempt))
 
     updates: dict[str, Any] = {**result}
+    if had_user_answers:
+        updates["user_answers"] = None
+
+    pending_questions = _extract_ask_user_events({"events": collected_events}, calling_node="generic_agent")
+    if pending_questions:
+        exhausted, cap_updates = _enforce_ask_user_cap(state, pending_questions, job_id_for_log=state.get("job_id"))
+        updates = with_cap_updates(updates, cap_updates)
+        if exhausted:
+            updates["current_stage"] = "generic_agent_ask_user_cap"
+            return updates
+        if updates.get("pending_agent_questions"):
+            updates["current_stage"] = "generic_agent_asked_user"
+            return updates
+
     if updates.get("current_stage") == f"{agent_type}_complete":
         # Step done — advance so route_after_generic_agent reads the
         # post-step position. Failures keep the cursor (and the *_failed
@@ -193,7 +228,12 @@ async def generic_agent_node(state: dict[str, Any], config: RunnableConfig) -> d
 
 
 def route_after_generic_agent(state: dict[str, Any]) -> str:
-    """Next route key after a generic step: terminal on failure, else the plan."""
-    if str(state.get("current_stage", "")).endswith("_failed"):
+    """Next route key after a generic step: ask_user/max_retries, terminal on failure, else the plan."""
+    stage = str(state.get("current_stage", ""))
+    if stage == "generic_agent_asked_user" and state.get("pending_agent_questions"):
+        return "ask_user"
+    if stage == "generic_agent_ask_user_cap":
+        return "max_retries"
+    if stage.endswith("_failed"):
         return "end"
     return next_route(state)

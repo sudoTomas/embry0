@@ -273,7 +273,7 @@ class IssueToprWorkflow:
         builder.add_node(
             "ask_user_interrupt",
             ask_user_interrupt,  # type: ignore[type-var]
-            destinations=("triage", "developer", "review", END),
+            destinations=("triage", "developer", "review", "generic_agent", END),
         )
 
         # Multi-app QA subpath nodes (Phase 1 C1 fix).
@@ -323,6 +323,8 @@ class IssueToprWorkflow:
                 "qa": "init_orchestrator",
                 "output": "finalize_output",
                 "agent": "generic_agent",
+                "ask_user": "ask_user_interrupt",
+                "max_retries": "max_retries",
                 "end": END,
             },
         )

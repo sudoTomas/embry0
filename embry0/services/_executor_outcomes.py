@@ -1478,6 +1478,7 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
                 "question": q["question"],
                 "importance": importance,
                 "auto_answer": auto_answer,
+                "options": list(q.get("options") or []),
             }
         )
 
@@ -1540,6 +1541,7 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
                         "question": n["question"],
                         "importance": n["importance"],
                         "auto_answer": n["auto_answer"],
+                        "options": n["options"],
                         "input_id": input_id,
                     }
                 )
@@ -1598,6 +1600,9 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
         # Fetched once for the webhook payload, the channel dispatch, and
         # the Linear question comment below. None for issue-less API jobs.
         issue = await self._issues.get(issue_id) if issue_id else None
+        job_row: dict[str, Any] | None = None
+        if self._webhook_notifier is not None or (self._config and issue is None):
+            job_row = await self._jobs.get(job_id)
 
         # RAV-1052: outbound webhook per blocking question — global
         # config-driven (unlike the per-issue channels below), so
@@ -1605,7 +1610,7 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
         if self._webhook_notifier is not None:
             dashboard_base = (getattr(self._config, "dashboard_public_url", "") or "http://localhost:8200").rstrip("/")
             answer_url = f"{dashboard_base}/issues/{issue_id}" if issue_id else f"{dashboard_base}/jobs/{job_id}"
-            started_by = await whom_to_tell(getattr(self, "_db", None), await self._jobs.get(job_id))
+            started_by = await whom_to_tell(getattr(self, "_db", None), job_row)
             for eq in enriched_questions:
                 if eq["importance"] != "blocking":
                     continue
@@ -1616,6 +1621,7 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
                         "issue_id": issue_id,
                         "input_id": eq["input_id"],
                         "question": eq["question"],
+                        "options": list(eq.get("options") or []),
                         "asking_node": asking_node,
                         "answer_url": answer_url,
                         "linear_identifier": linear_identifier_of(issue),
@@ -1629,23 +1635,32 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
                 "question": eq["question"],
                 "asking_node": asking_node,
                 "importance": eq["importance"],
+                "options": list(eq.get("options") or []),
             }
             for eq in enriched_questions
             if eq["importance"] == "blocking"
         ]
 
-        # Best-effort notification dispatch
-        if issue and self._config:
-            # The GitHub-comment channel is injected by the API lifespan
-            # via app.state; the always-on dashboard no-op channel runs
-            # by default.
+        # Best-effort notification dispatch — runs for issue-less jobs too (#895)
+        # using a minimal job-backed context so configured channels (Telegram,
+        # Slack, dashboard) receive blocking questions even when issue_id is None.
+        if self._config and blocking_questions:
+            dispatch_target = issue
+            if dispatch_target is None:
+                job_data = job_row or {}
+                dispatch_target = {
+                    "id": job_id,
+                    "repo": str(job_data.get("repo") or ""),
+                    "title": job_title_from_task(str(job_data.get("task") or "")) or f"Job {job_id}",
+                    "notification_channels": None,
+                }
             await dispatch_questions(
                 blocking_questions,
-                issue,
-                github_comment_channel=self._github_comment_channel,
+                dispatch_target,
+                github_comment_channel=self._github_comment_channel if issue else None,
                 telegram_channel=self._telegram_channel,
                 slack_channel=self._slack_channel,
-                tracker_comment_channels=getattr(self, "_tracker_channels", None),
+                tracker_comment_channels=getattr(self, "_tracker_channels", None) if issue else None,
             )
 
         # RAV-1076: the decision trail starts on the ticket — post the

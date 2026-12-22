@@ -347,8 +347,10 @@ async def test_generic_node_runs_the_specialist_with_its_definition(agent_type):
     with patch("embry0.workflows.issue_to_pr.generic_agent.run_agent_node", run):
         out = await generic_agent_node(state, config)
 
+    from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
+
     assert captured["agent_type"] == agent_type
-    assert captured["agent_definition"] == BUILTIN_SEED[agent_type]
+    assert captured["agent_definition"] == grant_ask_user_tool(BUILTIN_SEED[agent_type], agent_type=agent_type)
     assert captured["timeout_seconds"] == GENERIC_AGENT_TIMEOUT_SECONDS.get(
         agent_type, DEFAULT_GENERIC_AGENT_TIMEOUT_SECONDS
     )
