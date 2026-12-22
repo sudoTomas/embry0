@@ -20,7 +20,7 @@ from embry0.settings.registry import Section
 from embry0.settings.sections import CATALOG
 from tests.fixtures.provider_catalogue import LOCAL_SERVER, enable_providers
 
-FEATURES = ("watcher", "context_audit", "scout", "proposal_brief", "job_brief", "slop_judge")
+FEATURES = ("watcher", "watcher_classifier", "context_audit", "scout", "proposal_brief", "job_brief", "slop_judge")
 
 
 def _section() -> Section[Any]:
@@ -80,6 +80,7 @@ def test_null_runs_a_feature_on_the_default_false_on_none_and_no_feature_falls_b
     values = {"default": "custom/local", "scout": False, "proposal_brief": "gpt-6-luna"}
     assert {feature: _model_of(values, feature) for feature in FEATURES} == {
         "watcher": "custom/local",
+        "watcher_classifier": "custom/local",
         "context_audit": "custom/local",
         "scout": "",
         "proposal_brief": "gpt-6-luna",
