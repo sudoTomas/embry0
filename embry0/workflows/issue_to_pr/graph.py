@@ -323,6 +323,8 @@ class IssueToprWorkflow:
                 "qa": "init_orchestrator",
                 "output": "finalize_output",
                 "agent": "generic_agent",
+                "ask_user": "ask_user_interrupt",
+                "max_retries": "max_retries",
                 "end": END,
             },
         )

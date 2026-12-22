@@ -339,10 +339,12 @@ def _build_developer_full_prompt(
     if dev_checks_block:
         prompt_parts.append(dev_checks_block)
     prompt_parts.append(
-        "\nIf you need information only the user can provide, ask with:\n"
+        "\nIf you need information only the user can provide, call the "
+        "`mcp__embry0_hitl__ask_user` tool with structured options and your "
+        "recommendation (or fall back to:\n"
         "  python -c \"from embry0.sandbox.ask_user import ask_user; ask_user('your question')\"\n"
-        "then finish your turn cleanly (commit work in progress first) — the "
-        "pipeline pauses, collects the answer, and re-invokes you with it. "
+        ") after committing work in progress — the pipeline pauses immediately "
+        "on a blocking question, collects the answer, and re-invokes you with it. "
         "Questions asked as plain response text never reach the user."
     )
     prompt_parts.append(
@@ -399,10 +401,12 @@ def _build_developer_delta_prompt(state: dict[str, Any], branch_name: str) -> st
         "and update the PR (create one if none exists)."
     )
     prompt_parts.append(
-        "\nIf you need information only the user can provide, ask with:\n"
+        "\nIf you need information only the user can provide, call the "
+        "`mcp__embry0_hitl__ask_user` tool with structured options and your "
+        "recommendation (or fall back to:\n"
         "  python -c \"from embry0.sandbox.ask_user import ask_user; ask_user('your question')\"\n"
-        "then finish your turn cleanly (commit work in progress first) — the "
-        "pipeline pauses, collects the answer, and re-invokes you with it. "
+        ") after committing work in progress — the pipeline pauses immediately "
+        "on a blocking question, collects the answer, and re-invokes you with it. "
         "Questions asked as plain response text never reach the user."
     )
     prompt_parts.append(
@@ -436,10 +440,12 @@ def _build_developer_adopted_prompt(state: dict[str, Any], branch_name: str) -> 
         "do NOT create a new branch."
     )
     prompt_parts.append(
-        "\nIf you need information only the user can provide, ask with:\n"
+        "\nIf you need information only the user can provide, call the "
+        "`mcp__embry0_hitl__ask_user` tool with structured options and your "
+        "recommendation (or fall back to:\n"
         "  python -c \"from embry0.sandbox.ask_user import ask_user; ask_user('your question')\"\n"
-        "then finish your turn cleanly (commit work in progress first) — the "
-        "pipeline pauses, collects the answer, and re-invokes you with it. "
+        ") after committing work in progress — the pipeline pauses immediately "
+        "on a blocking question, collects the answer, and re-invokes you with it. "
         "Questions asked as plain response text never reach the user."
     )
     prompt_parts.append(
@@ -1269,6 +1275,10 @@ async def developer_node(state: dict[str, Any], config: RunnableConfig) -> Comma
         logger.info(
             "developer_log_tool_granted", job_id=state.get("job_id"), containers=state.get("case_log_containers")
         )
+    if developer_definition.get("tools") != []:
+        from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
+
+        developer_definition = grant_ask_user_tool(developer_definition, agent_type=coding_agent)
     developer_template_config = step_template_config(state, coding_agent)
     result = await _nodes.run_agent_node(
         state={**state, "done_when": done_when} if done_when else state,

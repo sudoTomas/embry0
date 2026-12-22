@@ -289,9 +289,10 @@ You are reviewing code changes made by the developer agent against the task abov
    and any other docs files. If the code changes affect documented features, APIs, project
    structure, configuration, or architecture, flag the specific docs that need updating.{overlap_step}{failure_step}
 
-If a review decision genuinely requires information only the user can provide, ask with:
+If a review decision genuinely requires information only the user can provide, call the
+`mcp__embry0_hitl__ask_user` tool with structured options and your recommendation (or fall back to:
   python -c "from embry0.sandbox.ask_user import ask_user; ask_user('your question')"
-then finish your turn (still returning the JSON below) — the pipeline pauses for the answer.
+) — the pipeline pauses immediately on a blocking question and resumes with the answer.
 Questions asked as plain response text never reach the user.
 
 Return ONLY a JSON object:
@@ -392,6 +393,10 @@ The JSON object is the last thing you output — nothing after it."""
             "auth_mode": None,
         },
     )
+    if review_definition.get("tools") != []:
+        from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
+
+        review_definition = grant_ask_user_tool(review_definition, agent_type="review")
     result = await _nodes.run_agent_node(
         state=state,
         agent_runner=agent_runner,

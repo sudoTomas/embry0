@@ -9,6 +9,7 @@ from embry0.workflows.issue_to_pr.generic_agent import (
     generic_agent_node,
     route_after_generic_agent,
 )
+from embry0.workflows.issue_to_pr.hitl_tool import grant_ask_user_tool
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +66,7 @@ async def test_success_runs_step_agent_and_advances_cursor():
         out = await generic_agent_node(_state(extra_steps=("output",)), _config())
 
     assert captured["agent_type"] == "research"
-    assert captured["agent_definition"] == BUILTIN_SEED["research"]
+    assert captured["agent_definition"] == grant_ask_user_tool(BUILTIN_SEED["research"], agent_type="research")
     assert "Summarize the staged document" in captured["prompt"]
     assert out["current_stage"] == "research_complete"
     assert out["route_cursor"] == 1
@@ -79,7 +80,7 @@ async def test_each_generic_type_loads_its_own_definition():
         captured: dict = {}
         with patch("embry0.workflows.issue_to_pr.generic_agent.run_agent_node", _stub_run(captured)):
             out = await generic_agent_node(_state(agent_type=agent_type), _config())
-        assert captured["agent_definition"] == BUILTIN_SEED[agent_type]
+        assert captured["agent_definition"] == grant_ask_user_tool(BUILTIN_SEED[agent_type], agent_type=agent_type)
         assert out["current_stage"] == f"{agent_type}_complete"
 
 
@@ -143,7 +144,7 @@ async def test_analysis_on_watcher_job_gets_logs_tool():
         await generic_agent_node(state, _config())
     definition = captured["agent_definition"]
     seed_tools = list(BUILTIN_SEED["analysis"]["tools"])
-    assert definition["tools"] == [*seed_tools, "mcp__context__logs_query"]
+    assert definition["tools"] == [*seed_tools, "mcp__context__logs_query", "mcp__embry0_hitl__ask_user"]
     assert definition["mcp_servers"]["context"]["command"] == "python3"
     args = definition["mcp_servers"]["context"]["args"]
     assert args == ["-P", "-s", "-m", "embry0.sandbox.context_mcp"], f"the server must start with -P -s: {args}"
@@ -156,8 +157,9 @@ async def test_analysis_without_flag_is_untouched():
     with patch("embry0.workflows.issue_to_pr.generic_agent.run_agent_node", _stub_run(captured)):
         await generic_agent_node(state, _config())
     definition = captured["agent_definition"]
-    assert definition["tools"] == list(BUILTIN_SEED["analysis"]["tools"])
-    assert definition["mcp_servers"] == {}
+    assert "mcp__context__logs_query" not in definition["tools"]
+    assert "context" not in definition["mcp_servers"]
+    assert definition == grant_ask_user_tool(BUILTIN_SEED["analysis"], agent_type="analysis")
 
 
 @pytest.mark.asyncio
@@ -170,7 +172,7 @@ async def test_other_agents_never_get_logs_tool(agent_type):
         await generic_agent_node(state, _config())
     definition = captured["agent_definition"]
     assert "mcp__context__logs_query" not in definition["tools"]
-    assert definition["mcp_servers"] == {}
+    assert "context" not in definition["mcp_servers"]
 
 
 def test_analysis_builtin_seed_carries_no_mcp_servers():
@@ -203,7 +205,7 @@ async def test_custom_agent_runs_its_row():
     ):
         out = await generic_agent_node(_state(agent_type="release-bot", extra_steps=("output",)), _config())
     assert captured["agent_type"] == "release-bot"
-    assert captured["agent_definition"] == row
+    assert captured["agent_definition"] == grant_ask_user_tool(row, agent_type="release-bot")
     assert out["current_stage"] == "release-bot_complete"
     assert out["route_cursor"] == 1
 
@@ -231,4 +233,4 @@ async def test_builtin_type_keeps_the_seed_fallback():
         patch("embry0.workflows.issue_to_pr.generic_agent.load_agent_definition_or_none", AsyncMock(return_value=None)),
     ):
         await generic_agent_node(_state(agent_type="research", extra_steps=("output",)), _config())
-    assert captured["agent_definition"] == BUILTIN_SEED["research"]
+    assert captured["agent_definition"] == grant_ask_user_tool(BUILTIN_SEED["research"], agent_type="research")

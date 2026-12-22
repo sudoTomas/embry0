@@ -725,6 +725,7 @@ _RESUME_TARGETS: dict[str, str] = {
     "triage": "triage",
     "developer": "developer",
     "review": "review",
+    "generic_agent": "generic_agent",
 }
 
 

@@ -39,6 +39,7 @@ from embry0.execution.agent_runner import AgentOutput
 from embry0.safety.error_codes import ACCOUNT_FAILURE_CODES, ErrorCode
 from embry0.safety.policy import SafetyPolicy, gate_tool_call, render_settings_json
 from embry0.safety.skill_commands import SkillError, SkillSnapshot
+from embry0.sandbox.ask_user_mcp import HITL_ASK_USER_TOOL
 
 if TYPE_CHECKING:
     from langchain_core.runnables.config import RunnableConfig
@@ -954,6 +955,7 @@ class SdkAgentExecutor:
             # subagent is open from the first message that names it as parent
             # until its own tool_result arrives.
             task_calls: dict[str, str] = {}
+            tool_names_by_id: dict[str, str] = {}
             open_subagents: set[str] = set()
 
             def _scoped_ids(parent: str | None) -> dict[str, Any]:
@@ -987,6 +989,10 @@ class SdkAgentExecutor:
                 # Both AssistantMessage and ResultMessage expose session_id
                 # in the SDK's types.py (see SystemMessage init payload).
                 msg_session_id = getattr(message, "session_id", None)
+                if not msg_session_id:
+                    msg_data = getattr(message, "data", None)
+                    if isinstance(msg_data, dict):
+                        msg_session_id = msg_data.get("session_id")
                 if msg_session_id and not captured_session_id:
                     captured_session_id = str(msg_session_id)
                 if _is_assistant(message):
@@ -1056,8 +1062,11 @@ class SdkAgentExecutor:
                             writer(events.text(text=scrub(block_text), **scoped))
                         elif _is_tool_use_block(block):
                             tn = getattr(block, "name", "") or getattr(block, "tool_name", "")
+                            block_id = str(getattr(block, "id", "") or "")
                             if tn:
                                 tools_called[tn] = tools_called.get(tn, 0) + 1
+                                if block_id:
+                                    tool_names_by_id[block_id] = tn
                             raw_block_input = getattr(block, "input", {})
                             if tn in ("Task", "Agent") and isinstance(raw_block_input, dict):
                                 task_calls[str(getattr(block, "id", ""))] = str(
@@ -1155,17 +1164,27 @@ class SdkAgentExecutor:
                     parent = getattr(message, "parent_tool_use_id", None) or None
                     scoped = _scoped_ids(parent)
                     if isinstance(user_content, str):
+                        blocking_ask_emitted = False
                         for embedded in _extract_embedded_ask_user_events(user_content):
                             writer({**embedded, **scoped})
+                            if embedded.get("blocking", True):
+                                blocking_ask_emitted = True
+                        if blocking_ask_emitted:
+                            return
                     elif isinstance(user_content, list):
+                        blocking_ask_emitted = False
                         for block in user_content:
                             tool_use_id = getattr(block, "tool_use_id", None)
                             if tool_use_id is None:
                                 continue
                             result_text = _render_tool_result(getattr(block, "content", None))
-                            for embedded in _extract_embedded_ask_user_events(result_text):
-                                writer({**embedded, **scoped})
                             is_error_result = bool(getattr(block, "is_error", False))
+                            source_tool = tool_names_by_id.get(str(tool_use_id))
+                            if not is_error_result and source_tool in (None, "Bash", HITL_ASK_USER_TOOL):
+                                for embedded in _extract_embedded_ask_user_events(result_text):
+                                    writer({**embedded, **scoped})
+                                    if embedded.get("blocking", True):
+                                        blocking_ask_emitted = True
                             writer(
                                 events.tool_result(
                                     tool_id=str(tool_use_id),
@@ -1178,6 +1197,8 @@ class SdkAgentExecutor:
                             if str(tool_use_id) in open_subagents:
                                 open_subagents.discard(str(tool_use_id))
                                 writer(events.subagent_end(tool_id=str(tool_use_id), is_error=is_error_result, **ids))
+                        if blocking_ask_emitted:
+                            return
 
         async def execute() -> None:
             stream = query(prompt=prompt, options=options)
