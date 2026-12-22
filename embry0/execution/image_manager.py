@@ -604,6 +604,16 @@ class ContainerReaper:
                     logger.warning("expire_awaiting_input_job_status_race", job_id=job_id)
                     continue
                 logger.info("expiring_awaiting_input_job", job_id=job_id)
+                # Resolve pending inputs on this expired job so count_pending_blocking(issue_id)
+                # cannot deadlock future runs on the reopened issue (#892).
+                try:
+                    await self._db.execute(
+                        "UPDATE issue_inputs SET status = 'skipped', skipped_by = 'system:expired', "
+                        "skipped_at = NOW() WHERE job_id = $1 AND status = 'pending'",
+                        job_id,
+                    )
+                except Exception:
+                    logger.warning("expire_awaiting_input_skip_inputs_failed", job_id=job_id, exc_info=True)
                 if self.on_job_finished is not None:
                     try:
                         await self.on_job_finished(job_id)
@@ -641,15 +651,19 @@ class ContainerReaper:
             return
         from embry0.safety.error_codes import ErrorCode
 
-        quiet_hours = min(self._running_max_wall_hours, 2)
-        error_message = f"Job exceeded running wall-clock limit ({self._running_max_wall_hours}h without progress)"
+        error_message = f"Job exceeded running inactivity limit ({self._running_max_wall_hours}h without progress)"
         try:
+            # Gate on BOTH updated_at (bumped on every resume and stage write)
+            # AND absence of recent job_logs so healthy resumed or long-running
+            # active jobs are never falsely terminated (#892).
             rows = await self._db.fetch(
-                "SELECT job_id FROM jobs WHERE status = 'running' "
-                "AND COALESCE(started_at, created_at) < NOW() - INTERVAL '1 hour' * $1 "
-                "AND updated_at < NOW() - INTERVAL '1 hour' * $2",
+                "SELECT j.job_id FROM jobs j WHERE j.status = 'running' "
+                "AND j.updated_at < NOW() - INTERVAL '1 hour' * $1 "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM job_logs l "
+                "  WHERE l.job_id = j.job_id AND l.created_at >= NOW() - INTERVAL '1 hour' * $1"
+                ")",
                 self._running_max_wall_hours,
-                quiet_hours,
             )
             for row in rows:
                 job_id = row["job_id"]
@@ -660,20 +674,23 @@ class ContainerReaper:
                             job_id,
                             error_code=ErrorCode.AGENT_TIMEOUT.value,
                             error_message=error_message,
+                            max_wall_hours=self._running_max_wall_hours,
                         )
                         if not ok:
-                            raise StatusTransitionConflict(f"job {job_id} no longer running")
+                            raise StatusTransitionConflict(f"job {job_id} no longer running or recently updated")
                     else:
                         claimed = await self._db.fetchrow(
                             "UPDATE jobs SET status = 'failed', error_code = $2, error_message = $3, "
                             "finished_at = COALESCE(finished_at, NOW()) "
-                            "WHERE job_id = $1 AND status = 'running' RETURNING job_id",
+                            "WHERE job_id = $1 AND status = 'running' "
+                            "AND updated_at < NOW() - INTERVAL '1 hour' * $4 RETURNING job_id",
                             job_id,
                             ErrorCode.AGENT_TIMEOUT.value,
                             error_message,
+                            self._running_max_wall_hours,
                         )
                         if claimed is None:
-                            raise StatusTransitionConflict(f"job {job_id} no longer running")
+                            raise StatusTransitionConflict(f"job {job_id} no longer running or recently updated")
                 except (StatusTransitionConflict, ValueError):
                     logger.warning("wedged_running_job_status_race", job_id=job_id)
                     continue

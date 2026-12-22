@@ -68,6 +68,7 @@ VALID_JOB_TRANSITIONS: dict[str, set[str]] = {
         JobStatus.RUNNING,
         JobStatus.CANCELLED,
         JobStatus.FAILED,
+        JobStatus.EXPIRED,
     },
     JobStatus.PAUSED: {
         JobStatus.RUNNING,
@@ -1061,26 +1062,47 @@ class JobsRepository:
         *,
         error_code: str,
         error_message: str,
+        max_wall_hours: int | None = None,
     ) -> bool:
         """Atomically fail a wedged ``running`` job past the wall-clock watchdog (#892).
 
-        CAS ``running -> failed`` so a job that legitimately completed right
-        before the watchdog sweep is never overwritten.
+        CAS ``running -> failed`` (re-checking ``updated_at`` when
+        ``max_wall_hours`` is provided) so a job that legitimately progressed or
+        completed right before the watchdog sweep is never overwritten.
         """
-        row = await self._db.fetchrow(
-            f"""
-            UPDATE jobs
-            SET status = 'failed',
-                error_code = $2,
-                error_message = $3,
-                finished_at = COALESCE(finished_at, NOW())
-            WHERE job_id = $1 AND status = 'running'
-            RETURNING {_FINISHED_COLUMNS}
-            """,
-            job_id,
-            error_code,
-            error_message,
-        )
+        if max_wall_hours is not None:
+            row = await self._db.fetchrow(
+                f"""
+                UPDATE jobs
+                SET status = 'failed',
+                    error_code = $2,
+                    error_message = $3,
+                    finished_at = COALESCE(finished_at, NOW())
+                WHERE job_id = $1
+                  AND status = 'running'
+                  AND updated_at < NOW() - INTERVAL '1 hour' * $4
+                RETURNING {_FINISHED_COLUMNS}
+                """,
+                job_id,
+                error_code,
+                error_message,
+                max_wall_hours,
+            )
+        else:
+            row = await self._db.fetchrow(
+                f"""
+                UPDATE jobs
+                SET status = 'failed',
+                    error_code = $2,
+                    error_message = $3,
+                    finished_at = COALESCE(finished_at, NOW())
+                WHERE job_id = $1 AND status = 'running'
+                RETURNING {_FINISHED_COLUMNS}
+                """,
+                job_id,
+                error_code,
+                error_message,
+            )
         if row is None:
             return False
         self._count_finished(row)
@@ -1113,8 +1135,7 @@ class JobsRepository:
         ``since``, set by the database when it parked the job, :meth:`update`'s
         ``count_account_wait``) to ``account_waited_seconds`` (migration 160),
         which ``account_wait.max_total_wait_seconds`` bounds. A wait with no
-        ``since`` (a park for the proxies, or one from before that release)
-        adds nothing."""
+        ``since`` (for example, one from before that release) adds nothing."""
         row = await self._db.fetchrow(
             """
             UPDATE jobs SET status = 'running', account_wait = NULL,

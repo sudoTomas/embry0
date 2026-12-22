@@ -90,8 +90,7 @@ class AccountWait:
     resume_with: Any = None
     # When the job was parked, by the database's clock (JobsRepository.update's
     # count_account_wait): the account-wait loop adds the time from then to
-    # jobs.account_waited_seconds when it goes on. None for a wait not parked
-    # yet, and for one that does not count (a park for the proxies).
+    # jobs.account_waited_seconds when it goes on. None until stamped on park.
     since: datetime | None = None
     # Number of consecutive SandboxReenrollError re-parks on wake (#892).
     reenroll_attempts: int = 0

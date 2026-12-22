@@ -1156,26 +1156,36 @@ async def _handle_workflow_result(
             (error_message or "the job failed") if final_status == "failed" else None,
         )
 
-        await self._jobs.update(
-            job_id,
-            status=final_status,
-            pr_url=result.get("pr_url"),
-            error_message=error_message,
-            error_code=error_code,
-            # Denormalized convenience copy for list views + completion
-            # comments; the deliverables table (RAV-603) is the real model.
-            result_summary=(result.get("result_summary") if final_status == "completed" else None),
-            # The state total omits QA entirely (its fan-out subgraph never
-            # propagates cost to the parent), so resolve against trace rows.
-            total_cost_usd=await resolve_job_total_cost(
-                getattr(self, "_traces", None), job_id, float(result.get("total_cost_usd", 0.0) or 0.0)
-            ),
-            # #246: `soft` mode records the crossing on state and lets the run
-            # finish, so this is the only place that figure can reach the
-            # column the API already exposes. It stayed 0.0 for every job.
-            budget_overrun_usd=float(result.get("budget_overrun_usd") or 0.0),
-            finished_at=datetime.now(UTC),
-        )
+        update_kwargs: dict[str, Any] = {}
+        if final_status == "failed":
+            from embry0.storage.repositories.jobs import FAILABLE_JOB_STATUSES
+
+            update_kwargs["expected_status"] = FAILABLE_JOB_STATUSES
+        try:
+            await self._jobs.update(
+                job_id,
+                status=final_status,
+                pr_url=result.get("pr_url"),
+                error_message=error_message,
+                error_code=error_code,
+                # Denormalized convenience copy for list views + completion
+                # comments; the deliverables table (RAV-603) is the real model.
+                result_summary=(result.get("result_summary") if final_status == "completed" else None),
+                # The state total omits QA entirely (its fan-out subgraph never
+                # propagates cost to the parent), so resolve against trace rows.
+                total_cost_usd=await resolve_job_total_cost(
+                    getattr(self, "_traces", None), job_id, float(result.get("total_cost_usd", 0.0) or 0.0)
+                ),
+                # #246: `soft` mode records the crossing on state and lets the run
+                # finish, so this is the only place that figure can reach the
+                # column the API already exposes. It stayed 0.0 for every job.
+                budget_overrun_usd=float(result.get("budget_overrun_usd") or 0.0),
+                finished_at=datetime.now(UTC),
+                **update_kwargs,
+            )
+        except StatusTransitionConflict:
+            logger.info("workflow_result_skipped_already_ended", job_id=job_id, requested_status=final_status)
+            return
         await self._finish_credential_uses(job_id, error_code=error_code)
         await self._announce_finished(job_id)
         # Spec §3.6: a rate limit, a spent quota, or a refused token

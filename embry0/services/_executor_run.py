@@ -63,7 +63,9 @@ def _merge_node_output(
                 target[key] = reducers[key](target[key], value)
                 continue
             except Exception:
-                pass
+                logger.debug("stream_reducer_merge_failed", key=key, exc_info=True)
+                if value is None:
+                    continue
         target[key] = value
 
 
@@ -451,15 +453,13 @@ async def _run_onboard_workflow(
             await self._finish_credential_uses(job_id, error_code=None)
             await self._announce_finished(job_id)
         else:
-            await self._jobs.update(
+            await _fail_the_run(
+                self,
                 job_id,
-                status="failed",
                 error_message=failure[:4000],
                 error_code=ErrorCode.ONBOARD_FAILED.value,
                 finished_at=datetime.now(UTC),
             )
-            await self._finish_credential_uses(job_id, error_code=ErrorCode.ONBOARD_FAILED.value)
-            await self._announce_finished(job_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("onboard_workflow_crashed", job_id=job_id, error=str(exc), exc_info=True)
         crash_code = classify_failure(exc=exc, stage="onboard").value
@@ -637,15 +637,13 @@ async def _run_pr_review_workflow(self: IssueExecutor, job_id: str) -> None:
             await self._announce_finished(job_id)
         else:
             code = str(rv.get("error_code") or ErrorCode.PR_REVIEW_NO_VERDICT.value)
-            await self._jobs.update(
+            await _fail_the_run(
+                self,
                 job_id,
-                status="failed",
                 error_message=str(rv.get("failure_summary") or "the pull request review did not complete")[:4000],
                 error_code=code,
                 finished_at=datetime.now(UTC),
             )
-            await self._finish_credential_uses(job_id, error_code=code)
-            await self._announce_finished(job_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("pr_review_workflow_crashed", job_id=job_id, error=str(exc), exc_info=True)
         crash_code = classify_failure(exc=exc, stage="pr-review").value
@@ -2360,18 +2358,30 @@ async def _run_qa_workflow(
         profile_used = {}
         if qa_state.get("sandbox_profile_used"):
             profile_used["sandbox_profile"] = qa_state["sandbox_profile_used"]
-        await self._jobs.update(
-            job_id,
-            status=job_status,
-            error_message=error_message,
-            error_code=error_code,
-            total_cost_usd=total_cost_usd,
-            budget_overrun_usd=float((final_state or {}).get("budget_overrun_usd") or 0.0),
-            finished_at=datetime.now(UTC),
-            **profile_used,
-        )
-        await self._finish_credential_uses(job_id, error_code=error_code)
-        await self._announce_finished(job_id)
+        if job_status == "failed":
+            await _fail_the_run(
+                self,
+                job_id,
+                error_message=error_message,
+                error_code=error_code,
+                total_cost_usd=total_cost_usd,
+                budget_overrun_usd=float((final_state or {}).get("budget_overrun_usd") or 0.0),
+                finished_at=datetime.now(UTC),
+                **profile_used,
+            )
+        else:
+            await self._jobs.update(
+                job_id,
+                status=job_status,
+                error_message=error_message,
+                error_code=error_code,
+                total_cost_usd=total_cost_usd,
+                budget_overrun_usd=float((final_state or {}).get("budget_overrun_usd") or 0.0),
+                finished_at=datetime.now(UTC),
+                **profile_used,
+            )
+            await self._finish_credential_uses(job_id, error_code=error_code)
+            await self._announce_finished(job_id)
 
         # Cleanup: sandbox + checkpoint state.
         await self._cleanup_sandbox(final_state, job_id)
