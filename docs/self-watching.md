@@ -418,12 +418,16 @@ the same (#832):
   each correlation-id token left out. Lines that share a template share a
   frame. For each token, its place in the frame and a hash of its name and
   parts; never the value (`signature_parts`, migration 179). Each
-  signature row and quiet sighting keeps its line's frame too.
+  signature row and quiet sighting also keeps the templates the shape rule
+  alone makes of its lines (`shape_ids`, at most 32): what `main` would
+  have filed them under.
 - **What it decides.** A place that shows `learned_ids_min_values` (3)
   distinct values, brought by more than one tick, is an id: its token is
-  written `<name>-<id>` whatever its characters. One window cannot make
-  one, however many values its lines show (a noisy client, a source that
-  sets the token): a later tick must bring a value too. One seen in
+  written `<name>-<id>` whatever its characters. A value from a second
+  tick is needed, so a frame whose only values came in one window is not an
+  id; but values from one noisy window count toward it, so one ordinary
+  value in a later tick folds it, and one noisy line folds a frame whose
+  earlier ticks already brought values. One seen in
   `learned_ids_min_ticks` (3) ticks with fewer values is a name: kept
   whole. A name that later shows enough values becomes an id; an id stays
   one, also when `learned_ids_min_values` is raised. A token with no
@@ -452,11 +456,14 @@ the same (#832):
   signature memory, so one analysis is paid for it.
 - **A name keeps its token whole**, so another value of it is another
   template: the other twin's line, or the same instance id after a deploy
-  restarted it. Confirm-healed reads a line of the case's frame, since its
-  deploy, as a similar line whatever its characters (the outline sees a
-  renamed token only when it holds a digit), so the case is not read as
-  healed while it fires: `inconclusive`, where `main`, which masks both
-  values, reads `not_healed`.
+  restarted it, and on a long line one cut elsewhere. `main` masks both
+  values and files that line under the case's own template. So for a case
+  whose frame has a place decided a name, confirm-healed reads a line since
+  its deploy that `main` would have filed under the case's template (by the
+  shape-rule templates each signature keeps) as a similar line, whatever
+  its characters: `inconclusive`, where `main` reads `not_healed`. Twins
+  `main` keeps apart (`svc-orders-primary` and `svc-billing-primary`, which
+  the shape rule keeps whole) stay apart, as on `main`.
 - **Lines longer than a template** (320 characters) whose token a name
   decision keeps whole are cut elsewhere than the shape rule cuts them, so
   their stored template, read again, does not find its line's decision: a

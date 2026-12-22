@@ -56,10 +56,11 @@ from embry0.services.log_signatures import (
     LineToday,
     SignatureMasks,
     compile_masks,
-    frame_id,
     learned_of,
     line_today,
+    read_line,
     rules_change_beyond_stored_pods,
+    signature_id,
     with_learned,
 )
 from embry0.services.loop_schedule import seconds_until_next_run
@@ -335,19 +336,29 @@ def _plain(case: dict[str, Any], today: LineToday | None) -> set[str]:
     return {stored} if today is not None and today.reads_as(stored) else set()
 
 
-def _named_frames(
+def _main_shapes(
     case: dict[str, Any], samples: dict[str, list[str]], templates: Sequence[str], masks: SignatureMasks
 ) -> list[str]:
-    """The frames of a case's line, from its raw samples and its templates, in which its stack decided a place a name
-    (#832). Such a token is kept whole, so another value of it (an instance id that changed at the deploy, a twin
-    name) is another template, held by none of the case's and similar to it only when the token holds a digit; a
-    line of one of these frames since the deploy is read as a similar line, whatever its characters."""
+    """The ids of the templates the shape rule alone makes of a case's line, read from its raw samples and its
+    templates, where its stack decided a place of its frame a name (#832); none otherwise.
+
+    Such a token is kept whole, so another value of it (an instance id that
+    changed at the deploy, a twin name) is another template, held by none of
+    the case's, similar to it by its outline only when the token holds a
+    digit, and on a long line cut elsewhere. Main masks the value and files
+    that line under the case's own template. So a line since the deploy that
+    main would have filed there is read as a similar line, whatever its
+    characters, and twins main keeps apart stay apart."""
     learned = learned_of(masks)
     if learned is None:
         return []
-    lines = [line for sid in _ids_of(case) for line in samples.get(sid, [])]
-    frames = dict.fromkeys(frame_id(line, masks) for line in [*lines, *templates])
-    return [frame for frame in frames if learned.names_in(frame)]
+    readings = [
+        read_line(line, masks)
+        for line in [*(line for sid in _ids_of(case) for line in samples.get(sid, [])), *templates]
+    ]
+    if not any(learned.names_in(reading.frame) for reading in readings):
+        return []
+    return list(dict.fromkeys(signature_id(reading.shape) for reading in readings))
 
 
 def _ids_of(case: dict[str, Any]) -> list[str]:
@@ -641,7 +652,7 @@ class ConfirmHealedSweep:
                                 *earlier_ids,
                                 *(each.signature_id for each in competing),
                             ],
-                            frames=_named_frames(case, samples, templates_of, masks),
+                            shapes=_main_shapes(case, samples, templates_of, masks),
                         )
                     )
                 similar = await self._signatures.similar_lines(asks, repo=repo or None, ids_kept=_HELD_IDS_KEPT)

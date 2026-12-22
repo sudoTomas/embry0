@@ -571,6 +571,9 @@ _FRAME_TOKEN = re.compile(f"{_CORRELATION_ID.pattern}|{_WRITTEN_ID}")
 FRAME_PLACE = "<?>"
 #: What a part of a frame may be decided to be: an id (its token is written ``<name>-<id>``) or a name (kept whole).
 VARIABLE, NAME = "variable", "name"
+#: How many shape-rule templates a signature keeps for its lines (``LogCluster.shape_ids``): one, unless decisions
+#: give lines that main kept apart one template (an id learned to vary), or one main template two (a long line).
+SHAPES_KEPT = 32
 
 
 @dataclass(frozen=True)
@@ -691,16 +694,10 @@ def observe(line: str, masks: SignatureMasks = ()) -> list[tuple[str, int, str]]
     return LineReading.of(_pre_correlation(line, masks)).observations()
 
 
-def _mask_learned_ids(text: str, learned: LearnedIds) -> str:
-    """:func:`_mask_correlation_ids`, but each token a decision covers is written as decided: an id as
-    ``<name>-<id>``, as the shape rule writes it, so a decision never reshapes a masked token; a name whole. A token
-    already written stays as it is."""
-    decided = learned.decisions.get(LineReading.of(text).frame)
-    return _written(text, decided) if decided else _mask_correlation_ids(text)
-
-
 def _written(text: str, decided: Mapping[int, str]) -> str:
-    """``text`` with each correlation-id token written as ``decided`` says by its place, or by its shape."""
+    """:func:`_mask_correlation_ids`, but each token ``decided`` covers, by its place, is written as decided: an id as
+    ``<name>-<id>``, as the shape rule writes it, so a decision never reshapes a masked token; a name whole. A token
+    already written stays as it is, and one with no decision is judged by its shape."""
     place = -1
 
     def write(found: re.Match[str]) -> str:
@@ -961,9 +958,10 @@ class LogCluster:
     services: list[str] = field(default_factory=list)
     first_seen: datetime | None = None
     last_seen: datetime | None = None
-    #: #832: its first line's frame (:func:`frame_id`), kept with its row so that confirm-healed can read the lines of
-    #: a case's frame; None for a cluster not made from lines.
-    frame_id: str | None = None
+    #: #832: the ids of the templates the shape rule alone makes of its lines (:attr:`LineReading.shape`), at most
+    #: :data:`SHAPES_KEPT`, kept with its row: what main would have filed its lines under, which confirm-healed reads
+    #: a case's similar lines by where a decision split them. Its own id alone where no decision changed its lines.
+    shape_ids: list[str] = field(default_factory=list)
 
     @property
     def span_seconds(self) -> float:
@@ -1005,7 +1003,7 @@ def cluster_entries(
         entry = LogEntry(line=raw) if isinstance(raw, str) else raw
         if not entry.line or not entry.line.strip():
             continue
-        # Read once: the template (as normalize_line makes it) and the frame (#832) come from the same reading.
+        # Read once: the template (as normalize_line makes it) and the shape rule's own (#832) from one reading.
         reading = read_line(entry.line, masks)
         template = reading.template(learned)
         if not template:
@@ -1013,8 +1011,11 @@ def cluster_entries(
         sig = signature_id(template)
         cluster = buckets.get(sig)
         if cluster is None:
-            cluster = LogCluster(signature_id=sig, template=template, count=0, frame_id=reading.frame)
+            cluster = LogCluster(signature_id=sig, template=template, count=0)
             buckets[sig] = cluster
+        shape = sig if template == reading.shape else signature_id(reading.shape)
+        if shape not in cluster.shape_ids and len(cluster.shape_ids) < SHAPES_KEPT:
+            cluster.shape_ids.append(shape)
         cluster.count += 1
         if len(cluster.samples) < samples_per_cluster:
             cluster.samples.append(entry.line.strip())

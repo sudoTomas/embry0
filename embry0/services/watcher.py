@@ -1493,7 +1493,8 @@ class WatcherService:
             logger.warning("log_clustering_failed", stack=self._repo, exc_info=True)
             return []
         return [
-            QuietSighting(c.signature_id, c.template, c.last_seen or window_end, frame_id=c.frame_id) for c in clusters
+            QuietSighting(c.signature_id, c.template, c.last_seen or window_end, shape_ids=tuple(c.shape_ids))
+            for c in clusters
         ]
 
     async def _forget_kept(self, now: datetime) -> None:

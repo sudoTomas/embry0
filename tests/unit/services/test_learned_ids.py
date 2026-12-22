@@ -219,15 +219,21 @@ RULES_COST = 50.0
         "a-a1b2c3d-" * 20_000,  # parts that each could be an id's, in one token
     ],
 )
-def test_learned_decisions_are_applied_in_time_linear_in_the_line(line: str) -> None:
-    """The frame and the rendering each try the correlation-id pattern only where a token starts: linear in the
-    line, however it is built (the rule they replace is bounded the same way)."""
+@pytest.mark.parametrize("decision", ["variable", "name"])
+def test_learned_decisions_are_applied_in_time_linear_in_the_line(line: str, decision: str) -> None:
+    """Reading a line and rendering it with its own frame decided, as production does (``LineReading``): the frame
+    and the rendering each try the correlation-id pattern only where a token starts, so linear in the line however it
+    is built (the rule they replace is bounded the same way)."""
     api = _api()
-    apply = getattr(log_signatures, "_mask_learned_ids", None)
-    assert apply is not None, "there is no rule that applies learned ids"
-    learned = api.LearnedIds({"0123456789abcdef": {0: "variable"}})
-    measured = cost(same(lambda: apply(line, learned)), [line])
-    assert measured < RULES_COST, f"applying learned ids cost {measured:.1f} passes of re over {len(line):,} characters"
+    reading_of = getattr(log_signatures, "LineReading", None)
+    assert reading_of is not None, "a line is not read once for its learned template"
+    frame = reading_of.of(line).frame
+    learned = api.LearnedIds({frame: dict.fromkeys(range(64), decision)})
+    measured = cost(same(lambda: reading_of.of(line).template(learned)), [line])
+    assert measured < RULES_COST, (
+        f"rendering a line with its own frame decided ({decision}) cost {measured:.1f} passes of re over "
+        f"{len(line):,} characters"
+    )
 
 
 # ---- never healed while the line goes on -----------------------------------------------------------
@@ -263,3 +269,25 @@ def test_a_line_that_goes_on_as_decisions_move_forward_is_never_healed() -> None
         healed_never += 1
         not_healed += verdict == "not_healed"
     assert not_healed > 1500, f"the generator found the firing line only {not_healed} times"
+
+
+@pytest.mark.parametrize("decision", ["variable", "name", None], ids=["variable", "name", "undecided"])
+def test_the_sweep_asks_for_main_s_templates_of_a_case_only_where_a_name_is_decided(decision: str | None) -> None:
+    """The sweep asks for the lines main would file under a case (by the shape rule's templates of its samples and
+    its templates) only where its frame has a place decided a name. A variable decision only folds lines main keeps
+    apart, so every line main files under a case is already on its own template: asking would cost a key a case on
+    every pass and change no verdict."""
+    from embry0.services.healing.confirm_sweep import _main_shapes
+
+    api = _api()
+    line = "disk full on node-c5xlarge-useast1a"
+    [(frame, place, _)] = api.observe(line)
+    masks = _learned({frame: {place: decision}} if decision else {})
+    template = normalize_line(line, masks)
+    asked = _main_shapes({"signature_id": "case"}, {"case": [line]}, [template], masks)
+    if decision == "name":
+        assert asked == [api.signature_id(normalize_line(line))], (
+            f"a case whose frame has a name decided did not ask for the lines main files under it: {asked}"
+        )
+    else:
+        assert asked == [], f"a case with no name decided in its frame asked for main's templates: {asked}"

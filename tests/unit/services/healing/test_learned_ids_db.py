@@ -449,10 +449,14 @@ class _History:
     re-key each tick, a sweep every half hour after the deploy reading the stack's decisions as the app does. The
     case opens at hour 6 on its line's template, and its fix deploys at hour 78; ``fixed``: its error stops then."""
 
-    def __init__(self, db: DatabasePool, mode: str, case_line: Any, other_lines: Any, fixed: bool) -> None:
+    def __init__(
+        self, db: DatabasePool, mode: str, case_line: Any, other_lines: Any, fixed: bool, lines: Any = None
+    ) -> None:
+        """``lines``, when given, is ``(hour, stopped) -> the tick's lines in order``, the case's own among them."""
         from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
 
         self.db, self.mode, self.case_line, self.other_lines, self.fixed = db, mode, case_line, other_lines, fixed
+        self.lines = lines
         self.service = HealingCaseService(HealingCasesRepository(db))
         self.runs = WatcherRunsRepository(db)
         self.svc, _ = _watcher(db, self.mode_at(1))
@@ -467,9 +471,12 @@ class _History:
 
         at = T0 + hour * HOUR
         start = at - HOUR
-        own = self.case_line(hour)
-        raw = [own] * 2 if own is not None and not (self.fixed and at > DEPLOY) else []
-        raw += [*self.other_lines(hour), "ERROR unrelated a", "ERROR unrelated b"]
+        if self.lines is not None:
+            raw = [*self.lines(hour, self.fixed and at > DEPLOY), "ERROR unrelated a", "ERROR unrelated b"]
+        else:
+            own = self.case_line(hour)
+            raw = [own] * 2 if own is not None and not (self.fixed and at > DEPLOY) else []
+            raw += [*self.other_lines(hour), "ERROR unrelated a", "ERROR unrelated b"]
         entries = [
             LogEntry(line=line, timestamp=start + timedelta(minutes=5 + 7 * n), service="svc")
             for n, line in enumerate(raw)
@@ -750,6 +757,83 @@ async def test_a_watcher_forgets_parts_its_stack_no_longer_logs(db_with_migratio
     assert recent in frames, "a part seen 20 days ago was forgotten"
 
 
+async def test_a_running_watcher_forgets_old_parts_again_a_day_later_and_not_before(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A watcher runs for weeks: it forgets the parts its stack no longer logs once a day, not only at its first
+    tick (the table would grow again), and not at every tick (a delete a tick)."""
+    db = db_with_migrations
+    svc, _ = _watcher(db, "shadow")
+    await _tick(svc, [*NOISE, "ERROR unrelated c"])
+    await _observe(db, [TWIN.format(name=TWINS[0])], at=datetime.now(UTC) - 40 * 24 * HOUR)
+    old = _observation(TWIN.format(name=TWINS[0]))[0]
+
+    async def kept() -> bool:
+        return bool(
+            await db.fetchval("SELECT count(*) FROM signature_parts WHERE repo = $1 AND frame_id = $2", REPO, old)
+        )
+
+    await _tick(svc, [*NOISE, "ERROR unrelated c"])
+    assert await kept(), "a watcher forgot parts again within the day: a delete every tick"
+    svc._parts_pruned_at -= timedelta(days=1)
+    await _tick(svc, [*NOISE, "ERROR unrelated c"])
+    assert not await kept(), "a watcher forgot old parts at its first tick only: one that runs for weeks never again"
+
+
+async def test_a_frame_of_two_decided_places_is_not_read_again_every_tick(db_with_migrations: DatabasePool) -> None:
+    """A watcher compares the places it holds decided with the store's count, to find a reset. A frame of two decided
+    places counts two; counted as one frame, the store would always seem to have gone back, and every tick would read
+    every decision again."""
+    db = db_with_migrations
+    pair = "declined payment-intent-{a} for refund-intent-{b}"
+    svc, _ = _watcher(db, "on")
+    for a, b in zip(ESCAPED_IDS[:3], ESCAPED_IDS[2:5], strict=True):
+        await _tick(svc, [pair.format(a=a, b=b), *NOISE])
+    assert await _parts(db).decided(repo=REPO) == 2, "the fixture: both places of the pair are decided"
+    reads: list[Any] = []
+    read = svc._parts.decisions
+
+    async def counted(**kwargs: Any) -> Any:
+        reads.append(kwargs.get("since"))
+        return await read(**kwargs)
+
+    svc._parts.decisions = counted
+    for _ in range(2):
+        await _tick(svc, [pair.format(a=ESCAPED_IDS[0], b=ESCAPED_IDS[1]), *NOISE])
+    assert reads and None not in reads, f"a watcher read every decision again with nothing deleted: {reads}"
+
+
+async def test_a_row_keeps_the_newest_32_of_its_lines_templates_under_the_shape_rule(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A row keeps at most 32 of the templates main makes of its lines, the newest first: a frame of many names main
+    keeps apart, folded into one row by an id decision, does not grow the row without bound, and the line main files
+    anew is the one kept (the one a case fixed since would ask for)."""
+    db = db_with_migrations
+    template = "ERROR the cap's fixture"
+    at = datetime.now(UTC) - HOUR
+    shapes = [f"{n:016x}" for n in range(34)]
+    for n, shape in enumerate(shapes):
+        seen = at + n * timedelta(seconds=1)
+        await LogSignaturesRepository(db).record_window(
+            [
+                _cluster(
+                    signature_id=signature_id(template),
+                    template=template,
+                    count=1,
+                    samples=[template],
+                    first_seen=seen,
+                    last_seen=seen,
+                    shape_ids=[shape],
+                )
+            ],
+            repo=REPO,
+            observed_at=seen,
+        )
+    kept = await db.fetchval("SELECT shape_ids FROM log_signatures WHERE repo = $1 AND template = $2", REPO, template)
+    assert list(kept) == shapes[::-1][:32], f"the row did not keep its newest 32 templates under the shape rule: {kept}"
+
+
 async def test_the_sweep_reads_a_case_s_line_with_the_stack_s_masks_and_decisions(
     db_with_migrations: DatabasePool,
 ) -> None:
@@ -875,10 +959,15 @@ async def test_a_silent_case_on_a_template_made_with_a_stack_mask_and_a_decision
 
 
 def _cluster(**fields: Any) -> LogCluster:
-    """A cluster with its line's frame, where clusters keep one (#832)."""
-    if "frame_id" not in LogCluster.__dataclass_fields__:
-        fields.pop("frame_id", None)
+    """A cluster with the shape-rule templates of its lines, where clusters keep them (#832)."""
+    if "shape_ids" not in LogCluster.__dataclass_fields__:
+        fields.pop("shape_ids", None)
     return LogCluster(**fields)
+
+
+def _shape(line: str) -> str:
+    """The id of the template main makes of ``line``: the shape rule alone."""
+    return signature_id(normalize_line(line))
 
 
 #: A worker's instance id, letters only: the shape rule masks it, a name decision keeps it whole.
@@ -921,7 +1010,7 @@ async def _kept_case(
                     samples=[line] if samples else [],
                     first_seen=at,
                     last_seen=at + timedelta(minutes=10),
-                    frame_id=log_signatures.frame_id(line),
+                    shape_ids=[_shape(line)],
                 )
             ],
             repo=REPO,
@@ -949,7 +1038,7 @@ async def _seen(
                 samples=[line],
                 first_seen=at,
                 last_seen=at,
-                frame_id=log_signatures.frame_id(line),
+                shape_ids=[_shape(line)],
             )
         ],
         repo=repo,
@@ -993,19 +1082,24 @@ async def test_another_value_of_a_name_kept_whole_is_a_similar_line(
 
 
 @pytest.mark.parametrize(
-    "where", ["before-the-deploy", "another-stack", "nothing-decided-a-name"], ids=lambda where: where
+    "where", ["before-the-deploy", "another-stack", "names-main-keeps-apart"], ids=lambda where: where
 )
-async def test_a_line_of_the_case_s_frame_is_similar_only_since_its_deploy_on_its_stack_where_a_name_is_kept(
+async def test_a_line_main_would_file_under_the_case_s_is_similar_only_since_its_deploy_on_its_stack(
     db_with_migrations: DatabasePool, where: str
 ) -> None:
-    """The other value's line, before the case's deploy, or on another stack, or where the stack decided no place of
-    the frame a name (an id elsewhere in it, so the other line differs in a token the shape rule keeps): not a
-    similar line. The case's silence counts: healed, as on main."""
+    """The other value's line, before the case's deploy, or on another stack: not a similar line. Nor twins main keeps
+    apart (``svc-orders-primary`` and ``svc-billing-primary``: the shape rule keeps both whole), decided names too:
+    main files them under two templates, so the other is another problem, as on main. The case's silence counts:
+    healed, as on main."""
     db = db_with_migrations
     now = datetime.now(UTC)
-    line = "upstream refused by svc-{a}-primary for payment-intent-w02707bq"
-    own, other = line.format(a="orders"), line.format(a="billing")
-    decisions = _named(own) if where != "nothing-decided-a-name" else {log_signatures.frame_id(own): {1: "variable"}}
+    if where == "names-main-keeps-apart":
+        line = "upstream refused by svc-{a}-primary"
+        own, other = line.format(a="orders"), line.format(a="billing")
+        assert normalize_line(own) != normalize_line(other), "the fixture: main keeps the twins apart"
+    else:
+        own, other = WORKER.format(token=OWN), WORKER.format(token=OTHER)
+    decisions = _named(own)
     case_id = await _kept_case(db, own, decisions, now)
     if where == "before-the-deploy":
         await _seen(db, other, decisions, now - 8 * HOUR)
@@ -1014,7 +1108,27 @@ async def test_a_line_of_the_case_s_frame_is_similar_only_since_its_deploy_on_it
     else:
         await _seen(db, other, decisions, now - 2 * HOUR)
     verdict, evidence = await _judged(db, case_id, decisions)
-    assert verdict == "healed", f"a line of the case's frame, {where}, made it {verdict}: {evidence}"
+    assert verdict == "healed", f"the other line, {where}, made it {verdict}: {evidence}"
+
+
+async def test_a_row_from_before_the_upgrade_keeps_its_shapes_once_it_fires_again(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Rows written before migration 175 keep no shape-rule templates. The other value's row is one of them, and it
+    fires again since the case's fix: the write gives it its lines' templates, so it is a similar line."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    own, other = WORKER.format(token=OWN), WORKER.format(token=OTHER)
+    decisions = _named(own)
+    case_id = await _kept_case(db, own, decisions, now)
+    await _seen(db, other, decisions, now - 30 * HOUR)
+    if "shape_ids" in LogCluster.__dataclass_fields__:
+        await db.execute("UPDATE log_signatures SET shape_ids = '{}' WHERE template LIKE '%' || $1 || '%'", OTHER)
+    await _seen(db, other, decisions, now - 2 * HOUR)
+    verdict, evidence = await _judged(db, case_id, decisions)
+    assert verdict == "inconclusive", (
+        f"an older row of the other value, fired since the fix, read {verdict}: {evidence}"
+    )
 
 
 async def test_another_value_of_a_name_kept_whole_seen_in_a_quiet_window_is_a_similar_line(
@@ -1041,6 +1155,63 @@ async def test_another_value_of_a_name_kept_whole_seen_in_a_quiet_window_is_a_si
     assert verdict == "inconclusive", (
         f"another value of a name kept whole, in a quiet window, read {verdict}: {evidence}"
     )
-    assert [getattr(each, "frame_id", None) for each in sightings] == [log_signatures.frame_id(other)], (
-        f"the quiet sighting did not keep its line's frame: {sightings}"
+    assert [list(getattr(each, "shape_ids", ())) for each in sightings] == [[_shape(other)]], (
+        f"the quiet sighting did not keep its line's template under the shape rule: {sightings}"
     )
+
+
+SHORT, LONG = "qwrtzp-hjkdfx", "qwrtzpkdbnmcxz-hjkdfxvmtrwplk"
+
+
+def _long_line(token: str, word: str) -> str:
+    """A line whose template under the shape rule is 308 characters: with a short value kept whole by a name decision
+    it is 317, uncut; with a long one, 333, cut at 320 before its last word, where its two spellings part."""
+    return '{"level":50,"msg":"worker stalled","worker":"' + token + '","detail":"' + "w" * 233 + " " + word + '"}'
+
+
+async def test_a_name_kept_whole_that_comes_back_longer_on_a_cut_line_is_not_healed(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The second review's rband: the case's instance id, decided a name, comes back longer at the deploy, and the
+    error goes on in two spellings that part past where the long value's template is cut. Both land on one cut row of
+    two frames, which kept the other spelling's: the case read healed six hours after the fix. The row keeps the
+    templates main would have made of its lines, one of them the case's: similar. Main reads not_healed at +1 h."""
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        token = "inst-" + (SHORT if T0 + hour * HOUR < DEPLOY else LONG)
+        return [] if stopped else [_long_line(token, "omega"), _long_line(token, "alpha"), _long_line(token, "alpha")]
+
+    history = _History(db_with_migrations, "on", lambda hour: _long_line("inst-" + SHORT, "alpha"), None, False, lines)
+    verdict, after, evidence = await history.verdict()
+    assert verdict not in (None, "healed"), f"its error going on as a longer id read {verdict} at +{after}: {evidence}"
+
+
+async def test_a_longer_twin_on_a_cut_line_keeps_its_fixed_twin_s_case_from_healed(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The second review's tband: twins of two lengths, decided names; twin A's fix stops it, and the longer twin B
+    goes on in two spellings on one cut row. It read healed four hours after the fix; main reads not_healed at +1 h."""
+
+    def lines(hour: int, stopped: bool) -> list[str]:
+        b = [_long_line("tls-" + LONG, "omega"), _long_line("tls-" + LONG, "alpha")]
+        a = [
+            _long_line("tls-" + SHORT, "alpha"),
+            _long_line("tls-" + SHORT, "alpha"),
+            _long_line("tls-" + SHORT, "omega"),
+        ]
+        return b if stopped else [*a, *b]
+
+    history = _History(db_with_migrations, "on", lambda hour: _long_line("tls-" + SHORT, "alpha"), None, True, lines)
+    verdict, after, evidence = await history.verdict()
+    assert verdict == "inconclusive", (
+        f"the longer twin going on beside its fixed twin read {verdict} at +{after}: {evidence}"
+    )
+
+
+async def test_twins_main_keeps_apart_are_judged_apart_when_one_is_fixed(db_with_migrations: DatabasePool) -> None:
+    """The second review's t_names: ``svc-orders-primary`` and ``svc-billing-primary``, which the shape rule keeps whole,
+    decided names. A's fix stops it and B goes on: another problem, as main reads it, so A's case is healed (it read
+    inconclusive, as a line of its frame)."""
+    case_line, others = _twins("svc-orders-primary", "svc-billing-primary")
+    verdict, after, evidence = await _History(db_with_migrations, "on", case_line, others, True).verdict()
+    assert verdict == "healed", f"a twin main keeps apart, going on, made its fixed twin's case {verdict}: {evidence}"

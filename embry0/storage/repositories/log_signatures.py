@@ -28,6 +28,7 @@ from embry0.services.log_signatures import (
     CUT_MARK,
     CUT_TOKEN_CHARS,
     RULES_LINE_MAX_CHARS,
+    SHAPES_KEPT,
     WHITESPACE_CHARS,
     LogCluster,
     storable,
@@ -79,13 +80,13 @@ _UPSERT = (
     """
     INSERT INTO log_signatures (
         signature_id, repo, template, first_seen_at, last_seen_at,
-        occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence, frame_id
+        occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence, shape_ids
     )
     -- $6 and $7 are both the cluster's count, passed twice on
     -- purpose: reusing one placeholder for a BIGINT column and an
     -- INTEGER column makes asyncpg refuse to prepare the statement
     -- ("inconsistent types deduced for parameter $6").
-    VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb, INTERVAL '0', $14)
+    VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9::jsonb, INTERVAL '0', $14::text[])
     ON CONFLICT (signature_id, repo) DO UPDATE SET
         template          = EXCLUDED.template,
         -- #838: the silence between the line's last recording and
@@ -132,8 +133,12 @@ _UPSERT = (
             WHEN log_signatures.sample_lines = '[]'::jsonb THEN EXCLUDED.sample_lines
             ELSE log_signatures.sample_lines
         END,
-        -- #832: the frame of the line's latest lines (a stack's masks can move it).
-        frame_id          = COALESCE(EXCLUDED.frame_id, log_signatures.frame_id),
+        -- #832: the shape-rule templates of its lines, this window's first, then those it kept, at most $15. A row
+        -- from before they were kept starts with none and takes this window's.
+        shape_ids         = ARRAY(
+            SELECT u.s FROM unnest(EXCLUDED.shape_ids || log_signatures.shape_ids) WITH ORDINALITY AS u(s, n)
+             GROUP BY u.s ORDER BY min(u.n) LIMIT $15
+        ),
         updated_at        = NOW()
 """
 ).replace("{silence}", _SILENCE)
@@ -196,14 +201,15 @@ class SignatureLine:
 class SimilarAsk:
     """One case's question to :meth:`LogSignaturesRepository.similar_lines` (#833): its ``templates`` under today's
     rules, its deploy (``since``), and the ids it already reads (``known``), which are not similar lines of it.
-    ``frames`` (#832) are its line's frames where the stack decided a place a name: a line of one of them is similar
-    too, whatever its characters."""
+    ``shapes`` (#832) are the ids of the templates the shape rule alone makes of its line, asked for where the stack
+    decided a place of its frame a name: a line main would have filed under one of them is similar too, whatever its
+    characters."""
 
     key: str
     templates: Sequence[str]
     since: datetime
     known: Sequence[str] = ()
-    frames: Sequence[str] = ()
+    shapes: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -291,7 +297,8 @@ class LogSignaturesRepository:
                 _SILENCE_EPOCH,
                 starts,
                 stops,
-                cluster.frame_id,  # $14, #832
+                list(cluster.shape_ids[:SHAPES_KEPT]),  # $14, #832
+                SHAPES_KEPT,
             )
             written += 1
         return written
@@ -436,14 +443,15 @@ class LogSignaturesRepository:
         falls elsewhere because a token before it changed length is not
         similar. The signatures quiet windows fetched and did not write
         (``watcher_quiet_sightings``, #841) are read too, each a line seen
-        once at its time. A line whose frame is one of an ask's ``frames``
-        (#832: the frame each row and sighting keeps) is similar too: where
-        a stack decided a token a name, another value of it is another
-        template, which the outline sees only when the token holds a digit.
+        once at its time. A line whose shape-rule templates include one of an
+        ask's ``shapes`` (#832: each row and sighting keeps its lines') is
+        similar too: where a stack decided a token a name, another value of
+        it is another template, which the outline sees only when the token
+        holds a digit, while main would have filed it under the case's own.
         """
         wanted = [(ask.key, template, ask.since) for ask in asks for template in dict.fromkeys(ask.templates)]
-        framed = [(ask.key, frame, ask.since) for ask in asks for frame in dict.fromkeys(ask.frames)]
-        if not wanted and not framed:
+        shaped = [(ask.key, shape, ask.since) for ask in asks for shape in dict.fromkeys(ask.shapes)]
+        if not wanted and not shaped:
             return {}
         known = [(ask.key, sid) for ask in asks for sid in dict.fromkeys(ask.known)]
         rows = await self._db.fetch(
@@ -451,8 +459,8 @@ class LogSignaturesRepository:
             WITH ask AS (
                 SELECT a.k, embry0_signature_outline(a.t) AS outline, a.since
                   FROM unnest($2::text[], $3::text[], $4::timestamptz[]) AS a(k, t, since)
-            ), frame AS (
-                SELECT f.k, f.frame_id, f.since FROM unnest($8::text[], $9::text[], $10::timestamptz[]) AS f(k, frame_id, since)
+            ), shape AS (
+                SELECT f.k, f.shape, f.since FROM unnest($8::text[], $9::text[], $10::timestamptz[]) AS f(k, shape, since)
             ), hit AS (
                 SELECT a.k, s.signature_id
                   FROM ask a
@@ -464,12 +472,12 @@ class LogSignaturesRepository:
                     ON q.repo = $1 AND q.seen_at > a.since AND embry0_signature_outline(q.template) = a.outline
                 UNION
                 SELECT f.k, s.signature_id
-                  FROM frame f
-                  JOIN log_signatures s ON s.repo = $1 AND s.frame_id = f.frame_id AND s.last_seen_at > f.since
+                  FROM shape f
+                  JOIN log_signatures s ON s.repo = $1 AND s.shape_ids @> ARRAY[f.shape] AND s.last_seen_at > f.since
                 UNION
                 SELECT f.k, q.signature_id
-                  FROM frame f
-                  JOIN watcher_quiet_sightings q ON q.repo = $1 AND q.frame_id = f.frame_id AND q.seen_at > f.since
+                  FROM shape f
+                  JOIN watcher_quiet_sightings q ON q.repo = $1 AND q.shape_ids @> ARRAY[f.shape] AND q.seen_at > f.since
             )
             SELECT h.k, count(*) AS lines, (array_agg(h.signature_id ORDER BY h.signature_id))[1:$7] AS ids
               FROM hit h
@@ -485,9 +493,9 @@ class LogSignaturesRepository:
             [k for k, _ in known],
             [sid for _, sid in known],
             ids_kept,
-            [k for k, _, _ in framed],
-            [frame for _, frame, _ in framed],
-            [since for _, _, since in framed],
+            [k for k, _, _ in shaped],
+            [shape for _, shape, _ in shaped],
+            [since for _, _, since in shaped],
         )
         return {str(r["k"]): SimilarLines(int(r["lines"]), tuple(str(each) for each in r["ids"] or ())) for r in rows}
 
