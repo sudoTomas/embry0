@@ -248,9 +248,19 @@ def test_evaluate_l3_auto_merge_enforces_every_guardrail_and_fails_closed() -> N
     bad_file = evaluate_l3_auto_merge(**{**base, "changed_files": ["docs/guide.md", "embry0/api/app.py"]})
     assert not bad_file.eligible and any("outside auto_merge_paths" in r for r in bad_file.reasons)
 
-    # Trailing `**` must NOT match a top-level file literally named `docs`.
-    top_file = evaluate_l3_auto_merge(**{**base, "changed_files": ["docs"], "auto_merge_paths": ["docs/**"]})
-    assert not top_file.eligible
+    # Trailing `**` must NOT match a top-level file literally named `docs`,
+    # while earlier `**` segments may still match zero directories (`**/docs/**`, `a/**/b/**`).
+    assert not evaluate_l3_auto_merge(**{**base, "changed_files": ["docs"], "auto_merge_paths": ["docs/**"]}).eligible
+    assert not evaluate_l3_auto_merge(
+        **{**base, "changed_files": ["docs"], "auto_merge_paths": ["**/docs/**"]}
+    ).eligible
+    assert evaluate_l3_auto_merge(
+        **{**base, "changed_files": ["docs/a.md"], "auto_merge_paths": ["**/docs/**"]}
+    ).eligible
+    assert evaluate_l3_auto_merge(
+        **{**base, "changed_files": ["pkg/docs/b.md"], "auto_merge_paths": ["**/docs/**"]}
+    ).eligible
+    assert evaluate_l3_auto_merge(**{**base, "changed_files": ["a/b/c.md"], "auto_merge_paths": ["a/**/b/**"]}).eligible
 
     # Whitespace-padded paths, trailing/doubled slashes, backslashes, bare `**`, and `.`/`..` are rejected.
     for bad_path in (

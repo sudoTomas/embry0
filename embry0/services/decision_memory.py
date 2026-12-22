@@ -382,26 +382,23 @@ def _split_clean_posix(value: str, *, allow_glob: bool) -> tuple[str, ...] | Non
 
 
 def _glob_match_parts(path_parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> bool:
-    """O(M * N) DP POSIX glob matcher supporting ``**`` across directories.
+    """Single-pass O(M * N) DP POSIX glob matcher supporting ``**`` across directories.
 
-    A trailing ``**`` (for example ``docs/**``) requires at least one segment
-    under its prefix so ``docs/**`` matches ``docs/a.md`` and ``docs/sub/b.md``
-    but never a top-level file literally named ``docs``.
+    A trailing ``**`` (for example ``docs/**`` or ``**/docs/**``) requires at
+    least one segment under its prefix so it matches ``docs/a.md`` and
+    ``docs/sub/b.md`` but never a top-level file literally named ``docs``.
     """
     m, n = len(path_parts), len(pat_parts)
-    if pat_parts and pat_parts[-1] == "**":
-        # Require the trailing `**` to consume at least one path segment.
-        return any(_glob_match_parts(path_parts[:split], pat_parts[:-1]) for split in range(len(pat_parts) - 1, m))
-
     dp = [[False] * (n + 1) for _ in range(m + 1)]
     dp[m][n] = True
     for j in range(n - 1, -1, -1):
-        if pat_parts[j] == "**":
+        # Trailing `**` (j == n - 1) must consume >= 1 segment, so dp[m][n - 1] stays False.
+        if pat_parts[j] == "**" and j < n - 1:
             dp[m][j] = dp[m][j + 1]
     for i in range(m - 1, -1, -1):
         for j in range(n - 1, -1, -1):
             if pat_parts[j] == "**":
-                dp[i][j] = dp[i][j + 1] or dp[i + 1][j]
+                dp[i][j] = True if j == n - 1 else (dp[i][j + 1] or dp[i + 1][j])
             else:
                 dp[i][j] = fnmatchcase(path_parts[i], pat_parts[j]) and dp[i + 1][j + 1]
     return dp[0][0]
