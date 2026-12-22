@@ -10,7 +10,9 @@ thought of, and each gate's own test runs the gate's loop on a redactor that mus
   reprs, lists, arrows, JSON escaped in a string, shell, dotenv and YAML single quotes, secrets known by value) and
   token-shaped secrets into plain text, runs each redactor and a frozen copy of main's (tests/fixtures/main_redactors)
   over them, and fails on any line of which more characters stay readable here than there. A second corpus of
-  passwords holding a space goes into the same name forms, judged against main alone. Where main is no floor, nothing may stay readable:
+  passwords holding a space goes into the same name forms, and a third writes two or three secrets on one line, in
+  mixed quotes, as a shell command, Docker's -e flags, a YAML flow mapping and a line with a trailing comment; both are
+  judged against main alone. Where main is no floor, nothing may stay readable:
   the scrubber's output on every form but a URL's password and a bare arrow's value (main's scrubber left every
   password in JSON whole), a secret known by value, and a token of a known shape. The token rules alone have no rules
   for names, so only the token forms judge them.
@@ -190,6 +192,61 @@ TOKENS: dict[str, Callable[[str], str]] = {
 }
 
 
+#: Lines that hold two or three secrets, each under a name of its own and written in single quotes, double quotes or
+#: none, as a shell command, Docker's -e flags, a YAML flow mapping and a line with a trailing comment write them.
+SEVERAL_NAMES = ["DB_PASSWORD", "API_TOKEN", "GITHUB_TOKEN", "password", "token", "secret_key", "auth"]
+QUOTE_STYLES = ("single", "double", "none")
+
+
+def _in_shell_double_quotes(text: str) -> str:
+    """``text`` as shell double quotes hold it: a backslash, a quote, a dollar sign and a backtick are escaped."""
+    return "".join("\\" + c if c in '\\"$`' else c for c in text)
+
+
+def _in_yaml_double_quotes(text: str) -> str:
+    return json.dumps(text)[1:-1]
+
+
+def _quote(style: str, password: str, yaml: bool) -> tuple[str, str]:
+    """``password`` written in ``style`` for a shell line or a YAML one: the value, and the password as it writes it."""
+    if style == "single":
+        written = _in_yaml_quotes(password) if yaml else _in_shell_quotes(password)
+        return f"'{written}'", written
+    if style == "double":
+        written = _in_yaml_double_quotes(password) if yaml else _in_shell_double_quotes(password)
+        return f'"{written}"', written
+    return password, password
+
+
+def _several(rng: random.Random, layout: str) -> tuple[str, list[str]]:
+    """A line of ``layout`` holding two or three secrets, and each secret as the line writes it."""
+    names = rng.sample(SEVERAL_NAMES, rng.choice((2, 3)))
+    values, written = [], []
+    for _ in names:
+        password = "".join(rng.choice(SPACED_CHARACTERS) for _ in range(rng.randint(12, 32)))
+        if rng.random() < 0.25:
+            password += "\\"  # a hostile last character
+        value, as_written = _quote(rng.choice(QUOTE_STYLES), password, yaml=layout in ("flow", "comment"))
+        values.append(value)
+        written.append(as_written)
+    pairs = list(zip(names, values, strict=True))
+    if layout == "shell":
+        line = "export " + " ".join(f"{name}={value}" for name, value in pairs)
+    elif layout == "docker":
+        line = "docker run " + " ".join(f"-e {name}={value}" for name, value in pairs) + " image"
+    elif layout == "flow":
+        line = "{" + ", ".join(f"{name}: {value}" for name, value in pairs) + "}"
+    else:
+        line = f"{pairs[0][0]}: {pairs[0][1]}  # " + " ".join(f"{name}: {value}" for name, value in pairs[1:])
+    return line, written
+
+
+SEVERAL_LAYOUTS = ("shell", "docker", "flow", "comment")
+#: The corpora the leak gate runs: passwords of printable characters, the same with a space among them, and lines of
+#: several secrets.
+CORPORA = ("plain", "spaced", "several")
+
+
 def readable(out: str, secret: str) -> int:
     """How many of ``secret``'s characters stand in ``out`` within a run of RUN or more of its characters."""
     out = out.replace(REDACTED, "\0")
@@ -200,10 +257,9 @@ def readable(out: str, secret: str) -> int:
     return sum(seen)
 
 
-def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None) -> list[str]:
-    """Every line of the corpus that a redactor in ``here`` leaves more of readable than its bar allows: main's
+def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None, corpora: Sequence[str] = CORPORA) -> list[str]:
+    """Every line of the ``corpora`` that a redactor in ``here`` leaves more of readable than its bar allows: main's
     redactor of that name, or nothing at all."""
-    rng = random.Random(826)
     worse: list[str] = []
 
     def judge(name: str, form: str, line: str, secret: str, known: Sequence[str], floor: int | None) -> None:
@@ -213,7 +269,8 @@ def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None) -> list[
             allowed = f"main {bar}" if floor is None else "none allowed"
             worse.append(f"{name}, {form}, {line!r}: {got} characters readable, {allowed}")
 
-    for _ in range(PASSWORDS):
+    rng = random.Random(826)
+    for _ in range(PASSWORDS if "plain" in corpora else 0):
         password = "".join(rng.choice(PASSWORD_CHARACTERS) for _ in range(rng.randint(12, 32)))
         token = TOKEN_FORMATS[rng.choice(sorted(TOKEN_FORMATS))](rng)
         for name in here:
@@ -230,13 +287,25 @@ def _leaks(here: Mapping[str, Redactor], stop_after: int | None = None) -> list[
         if stop_after is not None and len(worse) >= stop_after:
             return worse
     # The passwords with a space, under a name, each against main's redactor.
-    for _ in range(PASSWORDS):
+    rng = random.Random(827)
+    for _ in range(PASSWORDS if "spaced" in corpora else 0):
         password = "".join(rng.choice(SPACED_CHARACTERS) for _ in range(rng.randint(12, 32)))
         for name in here:
             if name in NAMING:
                 for form, make in NAMED.items():
                     line, written = make(password)
                     judge(name, f"{form}, spaced", line, written, (), None)
+        if stop_after is not None and len(worse) >= stop_after:
+            return worse
+    # Lines of several secrets, each secret against main's redactor.
+    rng = random.Random(828)
+    for _ in range(PASSWORDS if "several" in corpora else 0):
+        for layout in SEVERAL_LAYOUTS:
+            line, secrets = _several(rng, layout)
+            for name in here:
+                if name in NAMING:
+                    for index, secret in enumerate(secrets):
+                        judge(name, f"{layout}, secret {index + 1} of {len(secrets)}", line, secret, (), None)
         if stop_after is not None and len(worse) >= stop_after:
             return worse
     return worse
@@ -275,6 +344,39 @@ def test_the_leak_gate_tells_round_six_s_quote_led_value(monkeypatch: pytest.Mon
     monkeypatch.setattr(scrub, "_ASSIGNMENT_RE", re.compile(scrub._ASSIGNMENT_RE.pattern.replace(taken, round_six)))
     worse = _leaks({"scrub_output": HERE["scrub_output"]}, stop_after=1)
     assert worse, "the leak gate passes a scrubber that leaves a quote-led password's tail readable"
+
+
+#: The four single-quoted forms of one password, whose passwords with a space hold round eight's regression.
+SINGLE_FORMS = {"export single", "dotenv single", "yaml single", "flag single"}
+
+
+def test_the_leak_gate_tells_round_eight_s_quoted_value_from_its_spaced_single_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round eight's scrubber had no fallback to main's quoted reading after a bare name. The gate's own loop must find
+    that in its passwords with a space, in one of the single-quoted forms."""
+    taken = f"|(?:{scrub._QUOTED_TO_NAME}|{scrub._MAINS_QUOTED})"
+    assert taken in scrub._ASSIGNMENT_RE.pattern
+    pattern = scrub._ASSIGNMENT_RE.pattern.replace(taken, f"|(?:{scrub._QUOTED})")
+    monkeypatch.setattr(scrub, "_ASSIGNMENT_RE", re.compile(pattern))
+    worse = _leaks({"scrub_output": HERE["scrub_output"]}, stop_after=1, corpora=("spaced",))
+    assert worse and worse[0].split(", ")[1] in SINGLE_FORMS, (
+        f"the leak gate's spaced single-quoted forms pass round eight's quoted reading: {worse[:1]}"
+    )
+
+
+def test_the_leak_gate_tells_round_nine_s_quoted_value_from_its_lines_of_several(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round nine's scrubber read a quoted value after a bare name without stopping at the next assignment. The gate's
+    own loop must find that in its lines of several secrets, many times over, so another seed finds it too."""
+    pattern = scrub._ASSIGNMENT_RE.pattern
+    assert scrub._QUOTED_TO_NAME in pattern
+    monkeypatch.setattr(scrub, "_ASSIGNMENT_RE", re.compile(pattern.replace(scrub._QUOTED_TO_NAME, scrub._QUOTED)))
+    worse = _leaks({"scrub_output": HERE["scrub_output"]}, stop_after=20, corpora=("several",))
+    assert len(worse) >= 20, (
+        f"the leak gate's lines of several secrets find round nine's quoted reading {len(worse)} times"
+    )
 
 
 def test_the_leak_gate_holds_the_scrubber_to_nothing_where_main_left_everything(
