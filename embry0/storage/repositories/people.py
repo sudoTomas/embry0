@@ -242,8 +242,14 @@ class PeopleRepository:
         return found[0] if found else None
 
     async def by_email(self, email: str) -> Person | None:
+        """The person with the address ``email``, compared as every address is (``owner_people.email_key``): without
+        case while both are ASCII. An address that is not ASCII names no one: case folding past ASCII makes other
+        addresses of one (Postgres lowers U+212A KELVIN SIGN to "k")."""
+        address = email.strip()
+        if not address or not address.isascii():
+            return None
         async with self._db.transaction() as conn:
-            found = await _read(conn, "LOWER(email) = LOWER($1)", email.strip())
+            found = await _read(conn, "octet_length(email) = char_length(email) AND LOWER(email) = LOWER($1)", address)
         return found[0] if found else None
 
     async def by_identity(self, kind: str, value: str) -> Person | None:
@@ -524,7 +530,7 @@ class PeopleRepository:
 
     async def suggestions(self) -> dict[str, list[dict[str, Any]]]:
         """Who could be added as a person (D6: embry0 adds nobody by itself): each user who signs in, not disabled,
-        that no person is linked to (``users``); and each owner embry0 keeps (a repository's ``owners`` preference,
+        that no person is linked to (``users``, with whether their address is verified); and each owner embry0 keeps (a repository's ``owners`` preference,
         an area's owners), as stored, with the repository that names it (``owners``, ``{repo, owner}`` each, in no
         order: their reader sorts what it answers). Which
         forge an owner is a login on, and whether a person holds it, is the people's directory's to say
@@ -532,7 +538,9 @@ class PeopleRepository:
         not listed."""
         async with self._db.transaction() as conn:
             users = await conn.fetch(
-                "SELECT u.id, u.email, u.name FROM users u "
+                # email_verified says whether the address names a person (migration 178): which of two rows with
+                # one address is the person's, for an admin linking a user.
+                "SELECT u.id, u.email, u.name, u.email_verified FROM users u "
                 "WHERE NOT u.disabled AND NOT EXISTS (SELECT 1 FROM people p WHERE p.user_id = u.id) "
                 "ORDER BY LOWER(COALESCE(NULLIF(u.name, ''), u.email)), u.id"
             )
@@ -553,6 +561,9 @@ class PeopleRepository:
                 """
             )
         return {
-            "users": [{"user_id": r["id"], "email": r["email"], "name": r["name"]} for r in users],
+            "users": [
+                {"user_id": r["id"], "email": r["email"], "name": r["name"], "email_verified": r["email_verified"]}
+                for r in users
+            ],
             "owners": [{"repo": r["repo"], "owner": r["login"]} for r in owners],
         }

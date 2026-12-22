@@ -248,6 +248,7 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
         ),
     ),
     "merge_approvals.decided_by": (_HISTORY, ("/api/v1/merge-approvals", "/api/v1/merge-approvals/{approval_id}")),
+    "merge_approvals.acknowledged_by": (_HISTORY, ("/api/v1/merge-approvals", "/api/v1/merge-approvals/{approval_id}")),
     "repo_config_revisions.actor": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/history",)),
     "repo_qa_configs.updated_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}",)),
     "repo_setup_proposals.created_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/setup/proposal",)),
@@ -331,9 +332,10 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
     "slop_meter_logins.login": (_UNSERVED, _SLOP),
 }
 
-#: A column name that says it holds a person; a time or a counter about one (``last_login_at``) does not.
+#: A column name that says it holds a person; a time, a counter or a flag about one (``last_login_at``,
+#: ``email_verified``) does not.
 PERSON_COLUMN = re.compile(r"(^|_)(actor|by|email|login|author|person|recipient|owner)s?($|_)")
-NOT_A_PERSON = re.compile(r"(_at|_count|_per_hour)$|_per_")
+NOT_A_PERSON = re.compile(r"(_at|_count|_per_hour|_verified)$|_per_")
 
 
 def _app() -> Any:

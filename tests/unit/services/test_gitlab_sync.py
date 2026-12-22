@@ -87,9 +87,14 @@ def _svc(repo_map=None) -> GitLabSyncService:
     return GitLabSyncService(GitLabClient(default_token="glpat-x"), repo_map or {})
 
 
-async def _handle(payload, repo, ex, *, svc=None):
+async def _anyone(job):
+    """A close gate that lets the closer stop every job: what these tests ask is what a close does."""
+    return True
+
+
+async def _handle(payload, repo, ex, *, svc=None, may_end=_anyone):
     return await (svc or _svc()).handle_webhook_event(
-        payload, TriggerContext(issues_repo=repo, issue_executor=ex, trigger_labels=TRIGGERS)
+        payload, TriggerContext(issues_repo=repo, issue_executor=ex, trigger_labels=TRIGGERS, may_end=may_end)
     )
 
 
@@ -258,15 +263,15 @@ async def test_closing_an_issue_ends_its_jobs_answer_waits():
             super().__init__()
             self.ended: list[str] = []
 
-        async def end_waits(self, issue_id: str) -> list[str]:
-            self.ended.append(issue_id)
+        async def end_waits(self, issue_id: str, *, may_end) -> list[str]:
+            self.ended.append((issue_id, may_end))
             return []
 
     repo, ex = FakeIssuesRepo(), Ending()
     issue_id = repo.seed(repo=PROJECT, tracker_key="11", labels=["embry0"], status="awaiting_input")
     result = await _handle(gitlab_issue(action="close", iid=11, labels=["embry0"]), repo, ex)
     assert repo.rows[issue_id]["status"] == "closed"
-    assert ex.ended == [issue_id], f"closing the issue did not end its jobs' answer waits: {ex.ended}"
+    assert ex.ended == [(issue_id, _anyone)], f"closing the issue did not end its jobs' waits by its gate: {ex.ended}"
     assert result == {"status": "accepted", "action": "issue_closed"}, result
 
 

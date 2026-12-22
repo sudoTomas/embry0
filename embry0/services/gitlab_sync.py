@@ -145,7 +145,7 @@ class GitLabSyncService:
             if existing is not None:
                 await self._safe_status(issues_repo, existing["id"], "closed")
                 # #518, #521: a closed issue's job that waits for answers, or is paused, never goes on; it ends here.
-                ended = await end_waits(ctx.issue_executor, existing["id"])
+                ended = await end_waits(ctx.issue_executor, existing["id"], ctx.may_end)
             return {"status": "accepted", "action": "issue_closed", **({"cancelled_jobs": ended} if ended else {})}
 
         if action == "reopen" and existing is not None and existing.get("status") in ("closed", "cancelled"):

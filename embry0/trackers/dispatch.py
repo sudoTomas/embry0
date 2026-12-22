@@ -20,17 +20,24 @@ from embry0.trackers.models import TrackerIssue
 logger = structlog.get_logger(__name__)
 
 
-async def end_waits(executor: Any, issue_id: str) -> list[str]:
+async def end_waits(executor: Any, issue_id: str, may_end: Any) -> list[str]:
     """When a tracker closes an issue, cancel its waiting jobs (#518, #521): nothing will go on with them.
 
-    The jobs that wait for answers and the paused ones. Never raises: the close
-    is recorded either way, and a job left waiting is cancelled when an answer
-    or the startup pass reaches it, and refused by the resume route.
+    The jobs that wait for answers and the paused ones, each only when
+    ``may_end`` (the context's ``may_end``) says the account that closed it may
+    stop that job; with no ``may_end`` none is ended. Never raises: the close
+    is recorded either way. A job left waiting takes no answer or skip while
+    its issue is closed (409, saying how to stop it or start again), and no
+    resume but ``abandon``: its own people stop it, and are told of the close
+    (the ``job.close_kept`` event).
     """
     if executor is None:
         return []
+    if may_end is None:
+        logger.warning("issue_waits_kept_no_gate", issue_id=issue_id)
+        return []
     try:
-        return list(await executor.end_waits(issue_id))
+        return list(await executor.end_waits(issue_id, may_end=may_end))
     except Exception:
         logger.warning("issue_waits_end_failed", issue_id=issue_id, exc_info=True)
         return []

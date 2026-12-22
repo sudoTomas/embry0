@@ -185,3 +185,14 @@ def test_the_wait_before_asking_again_is_the_organization_s_expire_days() -> Non
     assert still_kept_from(expired_pairs, MONDAY_09, policy) == {("none", "ada@example.com")}, (
         "acme's two-day wait is over; the deployment's seven-day one is not"
     )
+
+
+def test_a_hand_off_s_person_is_compared_as_every_address_is() -> None:
+    """Whom a decision was handed to is compared without case only while both addresses are ASCII: one that only
+    folds to it past ASCII (its K the Kelvin sign) is not them."""
+    decisions = [{"id": "d1", "repo": "acme/web", "assigned_to": {"email": "Kate@example.com"}}]
+    policy = AskPolicy(SECTION, decisions)
+    assert policy.handed_to("d1", "kate@EXAMPLE.com")
+    assert not policy.handed_to("d1", "Kate@example.com")
+    folded = AskPolicy(SECTION, [{"id": "d2", "repo": "acme/web", "assigned_to": {"email": "Kate@example.com"}}])
+    assert not folded.handed_to("d2", "kate@example.com"), "a hand-off to an address that is not ASCII is nobody's"

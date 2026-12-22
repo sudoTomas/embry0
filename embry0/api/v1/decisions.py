@@ -264,31 +264,35 @@ async def with_assignees(request: Request, shown: list[dict[str, Any]]) -> list[
 
 async def _me(request: Request, shown: list[dict[str, Any]]) -> tuple[Any, list[Any]]:
     """``(directory, the persons the viewer is)`` over ``shown``'s repositories; ``(None, [])`` when they cannot be
-    read."""
+    read. The viewer is who authenticated, as the answer rule sees them (:func:`embry0.api.answers.request_answerer`:
+    a session by its subject, a key by its user, an address only when it is verified)."""
+    from embry0.api.answers import request_answerer
     from embry0.services.owner_people import directory_of
 
-    users = getattr(request.app.state, "users_repo", None)
-    email = request_actor(request)
     try:
         directory = await directory_of(request.app.state, (d.get("repo") for d in shown))
-        user = await users.get_by_email(email) if users is not None else None
+        viewer = await request_answerer(request)
     except Exception:  # noqa: BLE001 - without the people, owned quests are not known
         logger.warning("decisions_mine_people_unread", exc_info=True)
         return None, []
-    return directory, directory.claimants(email, user.id if user is not None else None)
+    return directory, list(viewer.people)
 
 
 async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What waits for the viewer: handed to them, or on offer, owned by them and handed to nobody. They own a quest
     when one of their person's identities is one of its owners on its repository's forge, as who may answer it from a
     chat is decided (#179)."""
-    me = request_actor(request).lower()
+    from embry0.api.v1.handoffs import their_addresses
+    from embry0.services.owner_people import email_key
+
+    me = email_key(request_actor(request))
+    theirs = await their_addresses(request) | ({me} if me else set())
     directory, persons = await _me(request, shown)
     out = []
     for d in shown:
         to = (d.get("assigned_to") or {}).get("email")
         if to:
-            if to == me:
+            if email_key(to) in theirs:
                 out.append(d)
         elif directory is not None and d.get("stage") == "offered" and any(directory.owns(p, d) for p in persons):
             out.append(d)

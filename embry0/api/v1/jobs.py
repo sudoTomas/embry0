@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from embry0.api.answers import audit_answer, refuse_unless_theirs, request_answerer, request_via
 from embry0.api.deps import get_jobs_repo, request_actor, require_operator
 from embry0.api.issue_allowlist import hide_input_unless_covered, without_hidden_issues
 from embry0.api.job_allowlist import hide_job_unless_covered, job_hidden, stream_scope
@@ -20,7 +21,14 @@ from embry0.api.v1.run_with import checked_run_with
 from embry0.audit.helpers import emit_audit
 from embry0.json_text import STORED_DEPTH, nested_deeper_than
 from embry0.safety.redaction import job_secret_values, redact_event
-from embry0.services.answer_recorder import answers_context, ended_job_takes_no_answer, record_answer, start_again_says
+from embry0.services.answer_recorder import (
+    answers_context,
+    ended_issue_takes_no_answer,
+    ended_job_takes_no_answer,
+    record_answer,
+    start_again_says,
+)
+from embry0.services.answer_rule import Answerer
 from embry0.services.run_with import RunWith, apply_run_with
 from embry0.storage.database import StoredValueTooDeep, read_jsonb_text
 from embry0.storage.repositories.jobs import JobsRepository
@@ -590,7 +598,9 @@ async def answer_job_input(
     Issue-backed inputs should keep using the issues endpoint (its resume
     path also updates the issue row), but this one tolerates them.
     """
-    return await answer_job_input_as(job_id, input_id, req, request, jobs, request_actor(request))
+    return await answer_job_input_as(
+        job_id, input_id, req, request, jobs, await request_answerer(request), via=request_via(request)
+    )
 
 
 async def answer_job_input_as(
@@ -599,9 +609,14 @@ async def answer_job_input_as(
     req: AnswerJobInputRequest,
     request: Request,
     jobs: JobsRepository,
-    actor: str,
+    answerer: Answerer,
+    *,
+    via: str,
+    card_id: str | None = None,
 ) -> dict[str, Any]:
-    """The answer as ``actor``: whoever authenticated, or the person a chat assistant verified."""
+    """The one path an agent's question on a job is answered by (spec D6), as ``answerer``: whoever authenticated,
+    the person a chat assistant verified, or a card's presser. They must be the job's to answer
+    (:func:`~embry0.services.answer_rule.job_refusal`); the answer is audited with ``via`` and ``card_id``."""
     # EMB-43.
     job = await jobs.get(job_id)
     if not job:
@@ -609,6 +624,8 @@ async def answer_job_input_as(
     # An answer resumes the job once no blocking question is left.
     action = "answer a question on a job"
     await hide_job_unless_covered(request, job, _job_not_found(), action=action)
+    await refuse_unless_theirs(request, answerer, job)
+    actor = answerer.actor
 
     inputs_repo = request.app.state.inputs_repo
     inp = await inputs_repo.get(input_id)
@@ -624,7 +641,10 @@ async def answer_job_input_as(
     # next resume; only a real human answer is final.
     if inp["status"] == "answered":
         raise HTTPException(status_code=409, detail="Input has already been answered")
-    ended = ended_job_takes_no_answer(job, await trigger_labels_to_name(request))
+    labels = await trigger_labels_to_name(request)
+    ended = ended_job_takes_no_answer(job, labels) or ended_issue_takes_no_answer(
+        job, await _issue_ended(request, job), labels
+    )
     if ended is not None:
         raise HTTPException(status_code=409, detail=ended)
 
@@ -649,6 +669,9 @@ async def answer_job_input_as(
     if recorded is False:
         # #499: another answer to this question was taken first, between the read above and this write.
         raise HTTPException(status_code=409, detail="Input has already been answered")
+    await audit_answer(
+        request, "job.question.answered", answerer, via=via, card_id=card_id, job_id=job_id, input_id=input_id
+    )
 
     pending = await inputs_repo.count_pending_blocking_for_job(job_id)
     if pending == 0:
@@ -668,6 +691,71 @@ async def answer_job_input_as(
     return dict(updated or {})
 
 
+@router.post("/jobs/{job_id}/inputs/{input_id}/skip")
+async def skip_job_input(
+    job_id: str,
+    input_id: str,
+    request: Request,
+    jobs: JobsRepository = Depends(get_jobs_repo),
+) -> dict[str, Any]:
+    """Skip an agent's question on a job, while it is still pending: the job goes on without its answer once no
+    blocking question is left, as after an answer."""
+    return await skip_job_input_as(
+        job_id, input_id, request, jobs, await request_answerer(request), via=request_via(request)
+    )
+
+
+async def skip_job_input_as(
+    job_id: str,
+    input_id: str,
+    request: Request,
+    jobs: JobsRepository,
+    answerer: Answerer,
+    *,
+    via: str,
+    card_id: str | None = None,
+) -> dict[str, Any]:
+    """The one path an agent's question is skipped by (spec D6), as ``answerer``, under the same rule as an answer
+    (:func:`~embry0.services.answer_rule.job_refusal`). Only a pending question is skipped: one answered, skipped
+    or auto-answered first answers 409. Audited with ``via`` and ``card_id``."""
+    job = await jobs.get(job_id)
+    if not job:
+        raise _job_not_found()
+    action = "skip a question on a job"
+    await hide_job_unless_covered(request, job, _job_not_found(), action=action)
+    await refuse_unless_theirs(request, answerer, job)
+    inputs_repo = request.app.state.inputs_repo
+    inp = await inputs_repo.get(input_id)
+    missing_input = HTTPException(status_code=404, detail="Input not found")
+    if not inp or inp["job_id"] != job_id:
+        raise missing_input
+    await hide_input_unless_covered(request, inp, missing_input, action=action)
+    labels = await trigger_labels_to_name(request)
+    ended = ended_job_takes_no_answer(job, labels) or ended_issue_takes_no_answer(
+        job, await _issue_ended(request, job), labels
+    )
+    if ended is not None:
+        raise HTTPException(status_code=409, detail=ended)
+    executor = request.app.state.issue_executor
+    if executor.draining:
+        raise HTTPException(status_code=503, detail="embry0 is shutting down; skip it again once it is back")
+    if not await inputs_repo.skip_pending(input_id, skipped_by=answerer.actor):
+        raise HTTPException(status_code=409, detail="Input has already been answered or skipped")
+    await audit_answer(
+        request, "job.question.skipped", answerer, via=via, card_id=card_id, job_id=job_id, input_id=input_id
+    )
+    if await inputs_repo.count_pending_blocking_for_job(job_id) == 0:
+        fresh = await jobs.get(job_id)
+        if fresh and fresh["status"] == "awaiting_input":
+            await executor.resume_answered(
+                inp.get("issue_id") or None,
+                job_id,
+                answers_context(await inputs_repo.list_all_answered_for_job(job_id)),
+                kind="resume_via_job_answer",
+            )
+    return dict(await inputs_repo.get(input_id) or {})
+
+
 @router.post("/jobs/{job_id}/resume")
 async def resume_job(
     job_id: str,
@@ -676,17 +764,35 @@ async def resume_job(
     jobs: JobsRepository = Depends(get_jobs_repo),
 ) -> dict[str, Any]:
     """Resume a paused job with optional guidance."""
-    return await resume_job_as(job_id, req, request, jobs, request_actor(request))
+    return await resume_job_as(job_id, req, request, jobs, await request_answerer(request), via=request_via(request))
 
 
 async def resume_job_as(
-    job_id: str, req: JobResumeRequest, request: Request, jobs: JobsRepository, actor: str
+    job_id: str,
+    req: JobResumeRequest,
+    request: Request,
+    jobs: JobsRepository,
+    answerer: Answerer,
+    *,
+    via: str,
+    card_id: str | None = None,
 ) -> dict[str, Any]:
-    """The resume as ``actor``: whoever authenticated, or the person a chat assistant verified."""
+    """The one path a pause is answered by (spec D6), as ``answerer``: whoever authenticated, the person a chat
+    assistant verified, or a card's presser. They must be the job's to answer
+    (:func:`~embry0.services.answer_rule.job_refusal`); the answer is audited with ``via`` and ``card_id``."""
     job = await jobs.get(job_id)
     if not job:
         raise _job_not_found()
     await hide_job_unless_covered(request, job, _job_not_found(), action="resume a job")
+    await refuse_unless_theirs(request, answerer, job)
+    actor = answerer.actor
+
+    async def answered(outcome: dict[str, Any]) -> dict[str, Any]:
+        await audit_answer(
+            request, "job.pause.answered", answerer, via=via, card_id=card_id, job_id=job_id, choice=req.choice
+        )
+        return outcome
+
     if job["status"] != "paused":
         raise HTTPException(status_code=409, detail=f"Job is {job['status']}, not paused")
 
@@ -697,7 +803,7 @@ async def resume_job_as(
         # it may only be stopped, which releases its sandbox.
         if req.choice == "abandon":
             await executor.cancel_job(job_id, actor=actor)
-            return {"job_id": job_id, "status": "cancelled", "choice": "abandon"}
+            return await answered({"job_id": job_id, "status": "cancelled", "choice": "abandon"})
         raise HTTPException(
             status_code=409,
             detail=f"Job {job_id}'s issue is {issue_ended}, so the job cannot go on. Stop it to release its sandbox; "
@@ -709,13 +815,13 @@ async def resume_job_as(
         # One whose account is still spent is parked again by the pre-check.
         if req.choice == "abandon":
             await executor.cancel_job(job_id, actor=actor)
-            return {"job_id": job_id, "status": "cancelled", "choice": "abandon"}
+            return await answered({"job_id": job_id, "status": "cancelled", "choice": "abandon"})
         if executor.draining:
             raise HTTPException(status_code=503, detail="embry0 is shutting down; try again once it is back")
         if not await jobs.claim_account_wait(job_id):
             raise HTTPException(status_code=409, detail="Job is no longer waiting for an account")
         executor.go_on_after_account_wait(job)
-        return {"job_id": job_id, "status": "resuming", "choice": "account_ready"}
+        return await answered({"job_id": job_id, "status": "resuming", "choice": "account_ready"})
 
     summary = await _pause_summary(jobs, job_id)
     offered = _offered_in(summary)
@@ -785,7 +891,7 @@ async def resume_job_as(
     answer: dict[str, Any] = {"job_id": job_id, "status": "resuming", "choice": req.choice}
     if capped is not None:
         answer.update(capped)
-    return answer
+    return await answered(answer)
 
 
 async def _capped_extra(
@@ -893,19 +999,22 @@ async def edit_done_when(
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str, request: Request, jobs: JobsRepository = Depends(get_jobs_repo)) -> dict[str, Any]:
-    return await cancel_job_as(job_id, request, jobs, request_actor(request))
+    return await cancel_job_as(job_id, request, jobs, await request_answerer(request))
 
 
-async def cancel_job_as(job_id: str, request: Request, jobs: JobsRepository, actor: str) -> dict[str, Any]:
-    """The cancel as ``actor``: whoever authenticated, or the person a chat assistant verified."""
+async def cancel_job_as(job_id: str, request: Request, jobs: JobsRepository, answerer: Answerer) -> dict[str, Any]:
+    """The cancel as ``answerer``: whoever authenticated, or the person the relay named. Stopping a job is the job
+    rule's, as answering it is: its starter's, an owner's of its repository, or an admin's (and, for a job whose
+    starter embry0 cannot name, any person's of its organization while it sends such cards to a group)."""
     job = await jobs.get(job_id)
     if not job:
         raise _job_not_found()
     await hide_job_unless_covered(request, job, _job_not_found(), action="cancel a job")
+    await refuse_unless_theirs(request, answerer, job)
     if job["status"] not in ("pending", "running", "awaiting_input", "paused"):
         raise HTTPException(status_code=409, detail=f"Cannot cancel job in {job['status']} state")
 
     executor = request.app.state.issue_executor
-    await executor.cancel_job(job_id, actor=actor)
+    await executor.cancel_job(job_id, actor=answerer.actor)
 
     return {"job_id": job_id, "status": "cancelled"}

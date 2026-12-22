@@ -21,17 +21,13 @@ from embry0.safety.error_codes import ErrorCode
 from embry0.services._cost import resolve_job_total_cost
 from embry0.services.healing.recorder import record_case_event
 from embry0.services.job_events import broadcast_job_event, emit_job_finished
+from embry0.services.job_starters import person_who_started as person_who_started
+from embry0.services.job_starters import whom_to_tell
 from embry0.storage.repositories.jobs import StatusTransitionConflict
 from embry0.trackers import forge_number_of, linear_identifier_of
 from embry0.workflows.issue_to_pr.plan_route import build_notification_summary, job_title_from_task
 
 logger = structlog.get_logger(__name__)
-
-
-def person_who_started(job: Mapping[str, Any] | None) -> str | None:
-    """Whom to tell about a job: the person who started it, when a person did. A key or a trigger is nobody to message."""
-    by = str((job or {}).get("dispatched_by") or "")
-    return by if "@" in by else None
 
 
 def _developer_summary(result: dict[str, Any]) -> str:
@@ -1281,7 +1277,7 @@ async def _handle_workflow_result(
                     "total_cost_usd": result.get("total_cost_usd", 0.0),
                     "error_code": error_code,
                     "error_message": error_message,
-                    "started_by": person_who_started(notify_row),
+                    "started_by": await whom_to_tell(getattr(self, "_db", None), notify_row),
                 },
             )
         # #319 phase 2: a completed job's PR on an enabled repo is asked about
@@ -1609,7 +1605,7 @@ async def _handle_needs_info(self: IssueExecutor, issue_id: str | None, job_id: 
         if self._webhook_notifier is not None:
             dashboard_base = (getattr(self._config, "dashboard_public_url", "") or "http://localhost:8200").rstrip("/")
             answer_url = f"{dashboard_base}/issues/{issue_id}" if issue_id else f"{dashboard_base}/jobs/{job_id}"
-            started_by = person_who_started(await self._jobs.get(job_id))
+            started_by = await whom_to_tell(getattr(self, "_db", None), await self._jobs.get(job_id))
             for eq in enriched_questions:
                 if eq["importance"] != "blocking":
                     continue

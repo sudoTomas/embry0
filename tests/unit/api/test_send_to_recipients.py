@@ -31,10 +31,10 @@ async def test_every_recipient_a_decision_cannot_go_to_answers_alike(
     db = db_with_migrations
     async with repository_writes_app(db, monkeypatch) as (app, keys, values):
         await db.execute(
-            "INSERT INTO users (id, auth0_sub, email, name, tier, disabled) VALUES "
-            "('usr-gone', 'auth0|gone', 'gone@example.com', 'Gone', 'operator', true), "
-            "('usr-visitor', 'auth0|visitor', 'visitor@example.com', 'Visitor', 'none', false), "
-            "('usr-ada', 'auth0|ada', 'ada@example.com', 'Ada', 'operator', false)"
+            "INSERT INTO users (id, auth0_sub, email, name, tier, disabled, email_verified) VALUES "
+            "('usr-gone', 'auth0|gone', 'gone@example.com', 'Gone', 'operator', true, true), "
+            "('usr-visitor', 'auth0|visitor', 'visitor@example.com', 'Visitor', 'none', false, true), "
+            "('usr-ada', 'auth0|ada', 'ada@example.com', 'Ada', 'operator', false, true)"
         )
         url = f"/api/v1/decisions/{values[COVERED]['decision_id']}/send-to"
         before = await db.fetchval("SELECT count(*) FROM audit_log"), await db.fetchval("SELECT count(*) FROM handoffs")

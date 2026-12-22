@@ -23,7 +23,9 @@ from embry0.api.deps import ensure_admin, request_actor
 from embry0.api.repo_allowlist import covered_slugs, hide_unless_covered, key_covers
 from embry0.audit.actions import AuditAction
 from embry0.audit.helpers import emit_audit
+from embry0.services.answer_rule import Answerer
 from embry0.services.handoffs import notify, view
+from embry0.services.owner_people import email_key
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -49,29 +51,49 @@ def _person(u: Any) -> dict[str, Any]:
 
 
 async def people_by_email(request: Request) -> dict[str, dict[str, Any]]:
-    """Everyone a decision can name, by lowercased email: the users not disabled, and the people not disabled with an
-    email (#179), a person's name over their user's. A user whose person is disabled is left out: that person is
-    asked nothing and decides nothing (#704). A person keeps their user's ``id`` and ``tier``, one with no sign-in
-    has their own ``id`` and no tier. {} when neither can be read."""
+    """Everyone a decision can name, by email as :func:`~embry0.services.owner_people.email_key` compares it: the
+    users not disabled, and the people not disabled with an email (#179), a person's name over their user's. A user
+    whose person is disabled is left out: that person is asked nothing and decides nothing (#704). A person keeps
+    their user's ``id`` and ``tier``, one with no sign-in has their own ``id`` and no tier. An address that is not
+    ASCII is no one's here, so no case folding makes another's of it, and a user is listed by their address only
+    when it is verified. {} when neither can be read."""
     out: dict[str, dict[str, Any]] = {}
     users = getattr(request.app.state, "users_repo", None)
     people = getattr(request.app.state, "people_repo", None)
     try:
         if users is not None:
-            out = {u.email.lower(): _person(u) for u in await users.people()}
+            # A user is reached by their address only when it is verified: one that is not is no one's.
+            out = {
+                key: _person(u)
+                for u in await users.people()
+                if (key := email_key(u.email)) and getattr(u, "email_verified", False)
+            }
         if people is not None:
             off = await users.disabled_ids() if users is not None else set()
             everyone = await people.all(include_disabled=True)
             silenced = {p.user_id for p in everyone if p.disabled and p.user_id}
             out = {email: entry for email, entry in out.items() if entry["id"] not in silenced}
             for p in everyone:
-                if p.disabled or not p.email or (p.user_id and p.user_id in off):
+                key = email_key(p.email)
+                if p.disabled or not key or (p.user_id and p.user_id in off):
                     continue
-                entry = out.get(p.email.lower()) or {"id": p.id, "email": p.email, "tier": ""}
-                out[p.email.lower()] = {**entry, "name": p.name or p.email, "person": True}
+                entry = out.get(key) or {"id": p.id, "email": p.email, "tier": ""}
+                out[key] = {**entry, "name": p.name or p.email, "person": True}
     except Exception:  # noqa: BLE001 - a card without its assignee's name still shows the email
         logger.warning("people_unread", exc_info=True)
     return out
+
+
+async def their_addresses(request: Request) -> set[str]:
+    """Every address the answer rule counts as the caller's (``Answerer.emails``: their verified address and their
+    people's), as ``email_key`` gives it; none when who they are cannot be read."""
+    from embry0.api.answers import request_answerer
+
+    try:
+        return (await request_answerer(request)).emails()
+    except Exception:  # noqa: BLE001 - a caller who cannot be read is matched by their actor alone
+        logger.warning("handoffs_caller_unread", exc_info=True)
+        return set()
 
 
 @router.get("/handoffs/people")
@@ -100,22 +122,34 @@ class SendBody(BaseModel):
 @router.post("/decisions/{decision_id}/send-to", status_code=201)
 async def send_decision(decision_id: str, body: SendBody, request: Request) -> dict[str, Any]:
     """Send a decision to a teammate: it is theirs to decide until they answer it or send it back."""
-    return await hand_off(request, decision_id, to=body.to, note=body.note, actor=request_actor(request))
+    from embry0.api.answers import request_answerer
+
+    sender = await request_answerer(request)
+    return await hand_off(request, decision_id, to=body.to, note=body.note, actor=request_actor(request), sender=sender)
 
 
-async def hand_off(request: Request, decision_id: str, *, to: str, note: str, actor: str) -> dict[str, Any]:
+async def hand_off(
+    request: Request, decision_id: str, *, to: str, note: str, actor: str, sender: Answerer
+) -> dict[str, Any]:
     """Open a hand-off of ``decision_id`` from ``actor`` to the person with email ``to``.
 
     The dashboard's Send to, and a chat's (where ``actor`` is the person who
-    pressed the button, not the assistant's key).
+    pressed the button, not the assistant's key). ``sender`` is who sends it
+    as the answer rule sees them: a finished job's decision carries its merge,
+    which its hand-off's person may then decide, so only someone who may decide
+    that merge sends it on (:func:`~embry0.services.answer_rule.handoff_refusal`).
     """
     from embry0.api.v1.decisions import read_decision
+    from embry0.services.answer_rule import handoff_refusal
 
     decision = await read_decision(request, decision_id, action="hand off a decision")
-    person = (await people_by_email(request)).get(to.strip().lower())
+    refusal = await handoff_refusal(request.app.state, sender, decision)
+    if refusal is not None:
+        raise HTTPException(status_code=403, detail=refusal)
+    person = (await people_by_email(request)).get(email_key(to)) if email_key(to) else None
     if person is None or not _can_be_sent(person):
         raise HTTPException(status_code=422, detail="send it to someone who signs in to embry0 or is a person in it")
-    if str(person["email"]).lower() == actor.lower():
+    if email_key(person["email"]) == email_key(actor):
         raise HTTPException(status_code=422, detail="it is yours already: answer it")
     row = await _repo(request, "handoffs_repo").send(
         decision_id=decision["id"],
@@ -145,7 +179,8 @@ async def list_handoffs(
 ) -> dict[str, Any]:
     repo = _repo(request, "handoffs_repo")
     if for_ == "me":
-        rows = await repo.open_to(request_actor(request))
+        actor = email_key(request_actor(request))
+        rows = await repo.open_to_any(await their_addresses(request) | ({actor} if actor else set()))
     else:
         rows = await repo.recent(limit=limit, repos=covered_slugs(request))
     # A hand-off carries its decision's repository and title: a key sees those of the repositories it covers.
@@ -174,8 +209,11 @@ async def _close(
         HTTPException(status_code=404, detail="no open hand-off with that id"),
         action=f"{'return' if state == 'returned' else 'cancel'} a hand-off",
     )
-    actor = request_actor(request).lower()
-    if actor not in {str(row.get(k) or "").lower() for k in who}:
+    # The caller is one of ``who`` by an address that is theirs (verified: request_actor records an unverified one as
+    # user:<id>), compared as every address is (email_key); anyone else is an admin or refused.
+    actor = email_key(request_actor(request))
+    theirs = await their_addresses(request) | ({actor} if actor else set())
+    if not theirs.intersection({email_key(row.get(k)) or str(row.get(k) or "") for k in who}):
         await ensure_admin(request)
     closed: dict[str, Any] | None = await repo.close(
         handoff_id=handoff_id,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from embry0.api.app import create_app
@@ -17,6 +18,7 @@ class _FakeGitLabSync:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.trigger_labels: set[str] | None = None
+        self.may_end = None
 
     @property
     def name(self) -> str:
@@ -25,6 +27,7 @@ class _FakeGitLabSync:
     async def handle_webhook_event(self, payload, ctx):
         self.calls.append(payload)
         self.trigger_labels = ctx.trigger_labels
+        self.may_end = ctx.may_end
         return {"status": "accepted", "dispatched": True}
 
     async def post_issue_comment(self, ref, body) -> bool:
@@ -106,6 +109,22 @@ async def test_resolved_trigger_labels_are_passed_through() -> None:
     async with _client(app) as client:
         await client.post("/api/v1/webhook/gitlab", json=PAYLOAD)
     assert sync.trigger_labels == {"embry0"}
+
+
+async def test_a_delivery_carries_the_gate_of_the_account_that_sent_it() -> None:
+    """A close stops an issue's waiting jobs only for the account the job rule lets stop each one: the route hands
+    the tracker that account's gate, without which a close ends no wait."""
+    try:
+        from embry0.services.answer_rule import CloseGate
+    except ImportError:
+        pytest.fail("a close is told nothing about who closed it: there is no close gate")
+
+    app, sync = _app(secret="", webhook_dev_mode=True)
+    async with _client(app) as client:
+        await client.post("/api/v1/webhook/gitlab", json={**PAYLOAD, "user": {"username": "dana"}})
+    assert sync.may_end == CloseGate(state=app.state, forge="gitlab", login="dana"), (
+        f"the tracker was handed no gate for the account that sent the delivery: {sync.may_end!r}"
+    )
 
 
 async def test_unconfigured_integration_reports_so() -> None:

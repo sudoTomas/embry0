@@ -95,6 +95,25 @@ async def test_a_case_answer_may_not_name_an_embry0_actor(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        ("accept", {"accepted_by": "user:usr-someone"}),
+        ("close", {"closed_by": " USER:usr-someone", "resolution_path": "non_code"}),
+    ],
+)
+async def test_a_case_answer_may_not_name_a_user_as_embry0_records_one(
+    api_client: AsyncClient, wired: dict[str, Any], route: str, body: dict[str, str]
+) -> None:
+    """``user:<id>`` is the form embry0 records a user without a verified address under, and a job's starter reads it
+    back: a name a body gives may not take it, in any case."""
+    case_id = await _tracked_case(wired["cases"])
+    r = await api_client.post(f"/api/v1/cases/{case_id}/{route}", json=body)
+    assert r.status_code == 422, f"{route} naming a user:<id> is refused, got {r.status_code}: {r.text}"
+    wired["app"].state.issue_executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unknown_case_is_404(api_client: AsyncClient, wired: dict[str, Any]) -> None:
     assert (await api_client.post("/api/v1/cases/hc-nope/accept", json={})).status_code == 404
 

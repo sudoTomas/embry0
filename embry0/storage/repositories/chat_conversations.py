@@ -652,13 +652,18 @@ class ChatConversationsRepository:
             )
             if row is not None:
                 return dict(row)
-        if not email:
+        # An address is compared as every address is: without case while both are ASCII. One that is not ASCII names
+        # no account: case folding past ASCII makes other addresses of one (U+212A KELVIN SIGN lowers to "k").
+        email = (email or "").strip()
+        if not email or not email.isascii():
             return None
         rows = await self._db.fetch(
             """
             SELECT * FROM chat_conversations c
              WHERE c.channel = $1 AND c.kind = 'personal' AND c.person_id IS NULL AND c.state = 'active'
-               AND c.account_role = 'user' AND c.entra_object_id IS NOT NULL AND LOWER(c.account_email) = LOWER($2)
+               AND c.account_role = 'user' AND c.entra_object_id IS NOT NULL
+               AND octet_length(c.account_email) = char_length(c.account_email)
+               AND LOWER(c.account_email) = LOWER($2)
                AND NOT EXISTS (
                    SELECT 1 FROM chat_account_declines d
                     WHERE d.channel = c.channel AND d.entra_object_id = LOWER(c.entra_object_id) AND d.person_id = $3

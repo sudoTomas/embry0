@@ -243,6 +243,18 @@ def test_marks_are_counted_per_part_with_the_viewers_own() -> None:
     }
 
 
+def test_a_viewer_s_own_mark_is_found_without_folding_past_ascii() -> None:
+    """A marker is the viewer's in another ASCII case, never one that only folds to theirs past ASCII (its K the
+    Kelvin sign), and a user's ``user:<id>`` is theirs."""
+    rows = [
+        {"node_id": "a", "marked_by": "\u212aate@example.com", "verdict": "bloat"},
+        {"node_id": "b", "marked_by": "user:usr-1", "verdict": "keep"},
+    ]
+    counts = mark_counts(rows, "kate@example.com")
+    assert counts["a"]["mine"] is None, "a mark by an address that only folds to Kate's past ASCII is not hers"
+    assert mark_counts(rows, "user:usr-1")["b"]["mine"] == "keep"
+
+
 def test_only_a_file_in_a_repository_can_be_removed_or_become_a_lead() -> None:
     from embry0.services.knowledge_maps import removable
 

@@ -67,7 +67,7 @@ def _make_app(*, issue: dict | None, rendered: list[dict] | None = None):
     inputs_repo.get = AsyncMock(side_effect=_get)
     inputs_repo.get_by_github_comment_sequence = AsyncMock(side_effect=_get_by_sequence)
     inputs_repo.answer = AsyncMock()
-    inputs_repo.skip = AsyncMock()
+    inputs_repo.skip_pending = AsyncMock(return_value=True)
     inputs_repo.count_pending_blocking = AsyncMock(return_value=0)
 
     executor = MagicMock()
@@ -86,6 +86,21 @@ def _make_app(*, issue: dict | None, rendered: list[dict] | None = None):
     app.state.github_comment_channel = comment_channel
     app.state.jobs_repo = MagicMock()
     return app, issues_repo, inputs_repo, executor, comment_channel
+
+
+@pytest.fixture(autouse=True)
+def _the_commenter_may_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about the comment's directives; the answer rule they pass through is tested on a database
+    (tests/unit/api/v1/test_answer_rule_paths.py). Here the commenter is someone it allows."""
+    try:
+        from embry0.services import answer_rule
+    except ImportError:  # a tree from before the rule, where every collaborator answers
+        return
+
+    async def allowed(state: Any, repo: Any, forge: str, login: str) -> answer_rule.Answerer:
+        return answer_rule.Answerer(actor=f"{forge}:{login}", admin=True, known=True)
+
+    monkeypatch.setattr(answer_rule, "forge_answerer", allowed)
 
 
 async def _post(
@@ -170,7 +185,7 @@ async def test_answer_from_untrusted_author_records_nothing(association):
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True, "applied": 0, "reason": "author not allowed"}
     inputs_repo.answer.assert_not_awaited()
-    inputs_repo.skip.assert_not_awaited()
+    inputs_repo.skip_pending.assert_not_awaited()
     executor.resume_for_issue.assert_not_awaited()
     # Rejected before any lookup, and with no reply that would advertise the
     # pending question to a drive-by commenter.
@@ -192,6 +207,62 @@ async def test_answer_from_trusted_author_records(association):
 
 
 @pytest.mark.asyncio
+async def test_a_collaborator_the_answer_rule_refuses_answers_and_skips_nothing(monkeypatch: pytest.MonkeyPatch):
+    """A collaborator passes the forge's own gate, and the answer rule still judges them, for each question's job:
+    the route hands the dispatcher its refusal, which asks the rule about the commenter and the question's job."""
+    try:
+        from embry0.services import answer_rule
+    except ImportError:
+        pytest.fail("a collaborator's answers are judged by nothing: there is no answer rule")
+
+    judged: list[tuple[str, Any]] = []
+
+    async def refused(state: Any, answerer: answer_rule.Answerer, job: Any) -> str:
+        judged.append((answerer.actor, job))
+        return answer_rule.NOT_THEIR_JOB
+
+    monkeypatch.setattr(answer_rule, "job_refusal", refused)
+    rows = [{**_pending("inp-gh1", 1), "job_id": "job-1"}, {**_pending("inp-gh2", 2), "job_id": "job-1"}]
+    app, _, inputs_repo, executor, _ = _make_app(issue=ISSUE, rendered=rows)
+    inputs_repo.count_pending_blocking = AsyncMock(return_value=2)  # both questions still wait
+    job = {"job_id": "job-1", "repo": "owner/repo", "status": "awaiting_input"}
+    app.state.jobs_repo = MagicMock(get=AsyncMock(return_value=job))
+
+    r = await _post(app, "/answer 1: yes\n/skip 2")
+
+    assert r.status_code == 200, r.text
+    assert (r.json().get("applied"), r.json().get("skipped"), r.json().get("refused")) == (0, 0, 2), (
+        f"a collaborator the rule refuses answered or skipped: {r.json()}"
+    )
+    assert judged == [("github:octocat", job), ("github:octocat", job)], f"what the rule was asked: {judged}"
+    inputs_repo.answer.assert_not_awaited()
+    inputs_repo.skip_pending.assert_not_awaited()
+    executor.resume_for_issue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("job_status", "taken"), [("awaiting_input", False), ("running", False), ("completed", True)])
+async def test_an_answer_to_a_job_whose_issue_was_closed_is_not_taken_while_the_job_may_go_on(
+    job_status: str, taken: bool
+) -> None:
+    """A comment's answer to a question of a job whose issue was closed is refused while the job may still go on, as
+    the dashboard's is: taken, it would end the job, an answer meant to keep it going. A finished job's question
+    still takes one."""
+    rows = [{**_pending("inp-gh1", 1), "job_id": "job-1"}]
+    app, _, inputs_repo, executor, _ = _make_app(issue={**ISSUE, "status": "closed"}, rendered=rows)
+    job = {"job_id": "job-1", "repo": "owner/repo", "status": job_status}
+    app.state.jobs_repo = MagicMock(get=AsyncMock(return_value=job))
+
+    r = await _post(app, "/answer 1: yes")
+
+    assert r.status_code == 200, r.text
+    applied = r.json().get("applied")
+    assert (applied, inputs_repo.answer.await_count) == ((1, 1) if taken else (0, 0)), (
+        f"an answer to a {job_status} job of a closed issue: {r.json()}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_skip_from_an_untrusted_author_records_nothing():
     """/skip is the same privilege as /answer — it lets the pipeline run on
     without the answer — and goes through the same gate."""
@@ -200,7 +271,7 @@ async def test_skip_from_an_untrusted_author_records_nothing():
     r = await _post(app, "/skip 1", association="NONE")
 
     assert r.json() == {"ok": True, "applied": 0, "reason": "author not allowed"}
-    inputs_repo.skip.assert_not_awaited()
+    inputs_repo.skip_pending.assert_not_awaited()
     executor.resume_for_issue.assert_not_awaited()
 
 

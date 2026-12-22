@@ -10,13 +10,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from structlog.testing import capture_logs
 
+from embry0.api.deps import Principal
+from embry0.api.session import SessionData
 from embry0.api.v1 import leads as leads_api
 from embry0.api.v1 import proposals as proposals_api
 from embry0.execution.pull_requests import PullRequest
 from embry0.services.comment_dispatch import CommentDispatchService
-from embry0.services.proposals import Decision
 from tests.fixtures.leads import MemorySettings
+from tests.fixtures.proposal_answers import ProposalAnswers
 
 T0 = datetime(2026, 10, 25, 12, tzinfo=UTC)
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -69,10 +72,9 @@ class FakeLeads:
         return [r for r in self.rows.values() if kw.get("kind") in (None, r["kind"])]
 
 
-class FakeProposals:
+class FakeProposals(ProposalAnswers):
     def __init__(self) -> None:
-        self.recorded: list[dict[str, Any]] = []
-        self.answers: dict[str, Decision] = {}
+        super().__init__(lambda: datetime.now(UTC))
 
     async def cases(self) -> list[Any]:
         return []
@@ -86,13 +88,6 @@ class FakeProposals:
     async def owners(self) -> dict[str, list[str]]:
         return {"acme/web": ["octo"]}
 
-    async def decisions(self) -> dict[str, Decision]:
-        return self.answers
-
-    async def record(self, **row: Any) -> None:
-        self.recorded.append(row)
-        self.answers[row["proposal_id"]] = Decision(row["proposal_id"], row["decision"], row["decided_by"], T0)
-
 
 @pytest.fixture
 def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
@@ -104,7 +99,8 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
         [_row("ci", "ci:1"), _row("review", "review:1"), _row("ticket", "ticket:1"), _row("ci", "ci:2", state="gone")]
     )
     st.proposals_repo = FakeProposals()
-    st.config = SimpleNamespace(audit_log_path=None)
+    # AUTH_DEV_MODE: the routers alone, with no auth dependency, run as the full-access caller it lets in.
+    st.config = SimpleNamespace(audit_log_path=None, auth_dev_mode=True)
     st.db = None
     st.settings = MemorySettings()
     st.issues_repo = MagicMock()
@@ -206,6 +202,72 @@ async def test_a_yes_to_a_review_lead_follows_up_on_the_pull_request_branch(app:
     assert app.state.comment_dispatch._fetch_pr.await_args.args == ("acme/web", 42, "github")
 
 
+#: Who calls, as the auth gate leaves them on the request: a session (the users row's id, and its address only when
+#: verified) or a key's principal.
+CALLERS = {
+    "unverified-session": (
+        SessionData(sub="sub|una", email="", name="Una", roles=[], tier="operator", user_id="usr-una"),
+        None,
+        "user:usr-una",
+    ),
+    "verified-session": (
+        SessionData(sub="sub|ada", email="ada@example.com", name="Ada", roles=[], tier="admin", user_id="usr-ada"),
+        None,
+        "ada@example.com",
+    ),
+    "key-bound-to-a-user": (
+        None,
+        Principal(kind="key", tier="admin", key_name="bo-admin", email="bo@example.com", user_id="usr-bo"),
+        "bo@example.com",
+    ),
+    "the-relay-s-propose-key": (None, Principal(kind="key", tier="propose", key_name="assistant"), "octo"),
+    "the-master-key": (None, Principal(kind="master", tier="admin"), "octo"),
+}
+
+
+def _as(app: FastAPI, caller: str) -> None:
+    session, principal, _ = CALLERS[caller]
+
+    @app.middleware("http")
+    async def authenticated(request: Any, call_next: Any) -> Any:
+        request.state.session = session
+        request.state.principal = principal
+        return await call_next(request)
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+async def test_a_lead_s_job_is_started_as_whoever_answered_and_only_the_relay_names_someone(
+    app: FastAPI, caller: str
+) -> None:
+    """The yes names the job's dispatcher, whom the answer rule takes for its starter: only the relay's own
+    credential names the person it acts for; a signed-in user, an admin included, and a key bound to a user start it
+    as themselves, whatever ``by`` says, and before the job is created."""
+    _as(app, caller)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/review:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == 202, response.text
+    expected = CALLERS[caller][2]
+    started = app.state.jobs_repo.create.await_args.kwargs["dispatched_by"]
+    recorded = app.state.proposals_repo.recorded[-1]["decided_by"]
+    assert (started, recorded, response.json()["by"]) == (expected, expected, expected), (
+        f"{caller} naming octo: the job was started by {started!r} and the answer recorded as {recorded!r}"
+    )
+
+
+@pytest.mark.parametrize("caller", ["unverified-session", "the-relay-s-propose-key"])
+async def test_a_session_may_say_no_one_and_the_relay_must_say_who(app: FastAPI, caller: str) -> None:
+    """The dashboard need not send ``by``: a session answers as itself. The relay's credential names the person it
+    acts for, so one that names no one is refused before anything starts."""
+    _as(app, caller)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/decline", json={"reason": "no"}, headers=HEADERS)
+    if caller == "unverified-session":
+        assert response.status_code == 200 and response.json()["by"] == "user:usr-una", response.text
+    else:
+        assert response.status_code == 422 and "names the person" in response.text, response.text
+        assert app.state.proposals_repo.recorded == [], "a refused answer was recorded"
+
+
 @pytest.mark.parametrize(
     ("read", "reason"),
     [
@@ -253,6 +315,351 @@ async def test_a_start_the_gate_refuses_creates_nothing_and_records_no_answer(ap
     app.state.issues_repo.create.assert_not_awaited()
     app.state.jobs_repo.create.assert_not_awaited()
     assert app.state.proposals_repo.recorded == [], "the lead stays open to answer again"
+
+
+async def test_a_lead_s_yes_is_held_before_its_start_and_names_its_job_once_it_starts(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start on a lead records its yes before the job starts, so the lead is never running while still on offer; the
+    yes names the job once it starts, and only then is the answer audited and its hand-off settled."""
+    from embry0.services import handoffs
+    from embry0.services.proposals import still_open
+
+    audits: list[Any] = []
+    settled: list[Any] = []
+    seen: list[Any] = []
+
+    async def audit(db: Any, action: str, **kw: Any) -> None:
+        audits.append((action, kw["details"]["by"], kw["details"]["job_id"]))
+
+    async def settle(state: Any, decision_id: str, outcome: str, actor: str) -> None:
+        settled.append((decision_id, outcome, actor))
+
+    async def execute(issue_id: str, **kw: Any) -> str:
+        answers = app.state.proposals_repo.answers
+        seen.append((still_open("ci:1", answers, datetime.now(UTC)), answers.get("ci:1"), list(audits)))
+        return "job-issue"
+
+    monkeypatch.setattr(proposals_api, "emit_audit", audit)
+    monkeypatch.setattr(handoffs, "settle", settle)
+    app.state.issue_executor.execute = AsyncMock(side_effect=execute)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == 202 and response.json()["job_id"] == "job-issue", response.text
+    [(on_offer, held, audited)] = seen
+    assert not on_offer and (held.decision, held.decided_by, held.job_id) == ("accept", "octo", None), (
+        f"when the job started, the lead's answer was {held} (on offer: {on_offer})"
+    )
+    assert audited == [], "the answer is audited only once its job started"
+    recorded = [(r["decision"], r["decided_by"], r["job_id"]) for r in app.state.proposals_repo.recorded]
+    assert recorded == [("accept", "octo", "job-issue")], f"the lead's answers: {recorded}"
+    assert app.state.proposals_repo.answers["ci:1"].job_id == "job-issue"
+    assert audits == [("proposal.answered", "octo", "job-issue")], f"audit rows: {audits}"
+    assert settled == [("offer:ci:1", "start", "octo")], f"hand-offs settled: {settled}"
+
+
+@pytest.mark.parametrize("failure", ["issue-not-written", "dispatch-failed"])
+async def test_a_lead_s_start_that_fails_takes_its_yes_back(app: FastAPI, failure: str) -> None:
+    """A start that fails after its yes was held, by an HTTP refusal or by anything else, takes the yes back: the
+    lead is on offer again, and the start's own error is the answer."""
+    from embry0.services.proposals import still_open
+
+    if failure == "issue-not-written":
+        app.state.issues_repo.create = AsyncMock(side_effect=RuntimeError("the database went away"))
+    else:
+        app.state.issue_executor.execute = AsyncMock(side_effect=RuntimeError("the executor refused"))
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+    ) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == (500 if failure == "issue-not-written" else 502), response.text[:200]
+    assert app.state.proposals_repo.recorded == [], f"{failure}: {app.state.proposals_repo.recorded}"
+    assert still_open("ci:1", app.state.proposals_repo.answers, datetime.now(UTC)), f"{failure}: not on offer"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize("refused", [False, True])
+async def test_a_lead_s_start_on_the_real_table_records_one_yes_naming_its_job_or_none(
+    app: FastAPI, db_with_migrations: Any, refused: bool
+) -> None:
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    app.state.proposals_repo = ProposalsRepository(db_with_migrations)
+    if refused:
+        app.state.issue_executor.dispatch_refusal = AsyncMock(return_value=SimpleNamespace(public_message="spent"))
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    rows = [
+        (r["decision"], r["decided_by"], r["job_id"])
+        for r in await db_with_migrations.fetch(
+            "SELECT decision, decided_by, job_id FROM proposal_decisions WHERE proposal_id = 'ci:1' ORDER BY id"
+        )
+    ]
+    assert response.status_code == (429 if refused else 202), response.text[:200]
+    assert rows == ([] if refused else [("accept", "octo", "job-issue")]), f"refused={refused}: {rows}"
+
+
+# -- a lead's Start on the real proposals table: a start that does not finish -----------------------------------------
+
+
+def _tolerant(app: FastAPI) -> AsyncClient:
+    """A client that answers 500 for what the app raised, as the server does."""
+    return AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test")
+
+
+async def _answers_of(db: Any, proposal_id: str) -> list[tuple[str, str, str | None]]:
+    rows = await db.fetch(
+        "SELECT decision, decided_by, job_id FROM proposal_decisions WHERE proposal_id = $1 ORDER BY id", proposal_id
+    )
+    return [(r["decision"], r["decided_by"], r["job_id"]) for r in rows]
+
+
+async def _offered(app: FastAPI) -> list[str]:
+    async with _tolerant(app) as client:
+        listed = await client.get("/api/v1/proposals")
+    assert listed.status_code == 200, listed.text[:200]
+    return [p["id"] for p in listed.json()["proposals"]]
+
+
+def _answered_steps(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[Any]]:
+    """The ``proposal.answered`` audit rows and the hand-off settles a lead's yes writes."""
+    from embry0.services import handoffs
+
+    audits: list[Any] = []
+    settled: list[Any] = []
+
+    async def audit(db: Any, action: str, **kw: Any) -> None:
+        audits.append((action, kw["details"]["by"], kw["details"]["job_id"]))
+
+    async def settle(state: Any, decision_id: str, outcome: str, actor: str) -> None:
+        settled.append((decision_id, outcome, actor))
+
+    monkeypatch.setattr(proposals_api, "emit_audit", audit)
+    monkeypatch.setattr(handoffs, "settle", settle)
+    return audits, settled
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.parametrize("where", ["issue-create", "dispatch"])
+async def test_a_lead_s_start_cancelled_by_its_own_code_takes_its_yes_back(
+    app: FastAPI, db_with_migrations: Any, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """A start that ends in a cancel (``CancelledError``, not an ``Exception``) at the issue's write or its dispatch
+    takes its yes back as any failed start does: no answer, audit row or hand-off settle, and the lead on offer."""
+    import asyncio
+
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    audits, settled = _answered_steps(monkeypatch)
+    app.state.proposals_repo = ProposalsRepository(db_with_migrations)
+    cancel = AsyncMock(side_effect=asyncio.CancelledError())
+    if where == "issue-create":
+        app.state.issues_repo.create = cancel
+    else:
+        app.state.issue_executor.execute = cancel
+    try:
+        async with _tolerant(app) as client:
+            await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    except BaseException:  # noqa: BLE001 - a cancel is not answered by the app
+        pass
+    rows = await _answers_of(db_with_migrations, "ci:1")
+    offered = "ci:1" in await _offered(app)
+    assert (rows, audits, settled, offered) == ([], [], [], True), (
+        f"a start cancelled at {where}: answers {rows}, audit {audits}, settles {settled}, on offer {offered}"
+    )
+
+
+@pytest.mark.requires_postgres
+async def test_a_lead_s_start_whose_request_is_cancelled_mid_start_takes_its_yes_back(
+    app: FastAPI, db_with_migrations: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The request's task is cancelled while the start waits (a server stopping, a task group torn down): the yes is
+    still taken back, and the lead is on offer."""
+    import asyncio
+
+    import anyio
+
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    _answered_steps(monkeypatch)
+    app.state.proposals_repo = ProposalsRepository(db_with_migrations)
+    entered = asyncio.Event()
+
+    async def slow_create(**kw: Any) -> str:
+        entered.set()
+        await asyncio.sleep(30)
+        return "iss-new"
+
+    app.state.issues_repo.create = AsyncMock(side_effect=slow_create)
+    async with _tolerant(app) as client:
+
+        async def start() -> None:
+            await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(start)
+            await entered.wait()
+            tg.cancel_scope.cancel()
+    rows = await _answers_of(db_with_migrations, "ci:1")
+    assert rows == [] and "ci:1" in await _offered(app), f"a Start cancelled mid-start left answers {rows}"
+
+
+@pytest.mark.requires_postgres
+async def test_a_lead_s_failed_start_whose_yes_cannot_be_taken_back_puts_it_on_offer_once_past_the_bound(
+    app: FastAPI, db_with_migrations: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The database goes away mid-start: the issue cannot be written, and the yes held a moment before cannot be taken
+    back either. The yes holds the lead only for ``HELD_YES_FOR``: once that has passed (here, a month), nothing having
+    started, the lead is on offer again."""
+    from embry0.services.proposals import still_open
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    _answered_steps(monkeypatch)
+    repo = ProposalsRepository(db_with_migrations)
+    app.state.proposals_repo = repo
+    app.state.issues_repo.create = AsyncMock(side_effect=RuntimeError("the database went away"))
+
+    async def broken(decision_id: int) -> None:
+        raise RuntimeError("the database went away")
+
+    repo.withdraw = broken  # type: ignore[method-assign]
+    async with _tolerant(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    rows = await _answers_of(db_with_migrations, "ci:1")
+    assert response.status_code == 500, f"set-up: {response.status_code} {response.text[:200]}"
+    held_now = "ci:1" not in await _offered(app)
+    await db_with_migrations.execute("UPDATE proposal_decisions SET created_at = created_at - interval '30 days'")
+    decisions = await repo.decisions()
+    now = datetime.now(UTC)
+    assert held_now, f"while its start could still be running, the yes holds the lead: {rows}"
+    assert "ci:1" in await _offered(app) and still_open("ci:1", decisions, now), (
+        f"a Start that started nothing left the lead off offer for good: its answers {rows}; "
+        f"on offer a month on: {still_open('ci:1', decisions, now)}"
+    )
+
+
+@pytest.mark.requires_postgres
+async def test_a_lead_s_start_whose_job_cannot_be_named_keeps_it_off_offer_and_finishes_nothing(
+    app: FastAPI, db_with_migrations: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job starts but its yes cannot name it: 500, the job runs, and the lead stays held (not asked or started
+    again while a start could be running); its audit row and hand-off follow a named job only, so there are none."""
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    audits, settled = _answered_steps(monkeypatch)
+    repo = ProposalsRepository(db_with_migrations)
+
+    async def broken(decision_id: int, job_id: str) -> None:
+        raise RuntimeError("the database went away")
+
+    repo.attach_job = broken  # type: ignore[method-assign]
+    app.state.proposals_repo = repo
+    async with _tolerant(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    rows = await _answers_of(db_with_migrations, "ci:1")
+    assert response.status_code == 500 and app.state.issue_executor.execute.await_count == 1, response.text[:200]
+    assert (rows, "ci:1" in await _offered(app), audits, settled) == ([("accept", "octo", None)], False, [], []), (
+        f"answers {rows}; audit {audits}; settles {settled}"
+    )
+
+
+@pytest.mark.requires_postgres
+async def test_a_lead_s_yes_keeps_the_reason_its_answer_gave(app: FastAPI, db_with_migrations: Any) -> None:
+    from embry0.storage.repositories.proposals import ProposalsRepository
+
+    app.state.proposals_repo = ProposalsRepository(db_with_migrations)
+    async with await _client(app) as client:
+        response = await client.post(
+            "/api/v1/proposals/ci:1/accept", json={"by": "octo", "reason": "the build is red"}, headers=HEADERS
+        )
+    reasons = [
+        r["reason"]
+        for r in await db_with_migrations.fetch("SELECT reason FROM proposal_decisions WHERE proposal_id = 'ci:1'")
+    ]
+    assert response.status_code == 202 and reasons == ["the build is red"], f"{response.status_code}; {reasons}"
+
+
+async def test_a_yes_that_cannot_be_taken_back_is_logged_as_an_error_naming_its_lead(app: FastAPI) -> None:
+    app.state.issues_repo.create = AsyncMock(side_effect=RuntimeError("the database went away"))
+
+    async def broken(decision_id: int) -> None:
+        raise RuntimeError("the database went away")
+
+    app.state.proposals_repo.withdraw = broken
+    with capture_logs() as logs:
+        async with _tolerant(app) as client:
+            response = await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+    logged = [(e["log_level"], e.get("proposal_id")) for e in logs if e["event"] == "lead_yes_not_withdrawn"]
+    assert response.status_code == 500 and logged == [("error", "ci:1")], f"{response.status_code}; {logged}"
+
+
+def _cancelled_or_failing(how: str, entered: Any) -> Any:
+    """A step that fails (``RuntimeError``) or never returns (it waits, and the request is cancelled)."""
+    import asyncio
+
+    async def step(*args: Any, **kw: Any) -> None:
+        if how == "failing":
+            raise RuntimeError("the database went away")
+        entered.set()
+        await asyncio.sleep(30)
+
+    return step
+
+
+async def _start_and_maybe_cancel(app: FastAPI, how: str, entered: Any) -> None:
+    import anyio
+
+    async with _tolerant(app) as client:
+
+        async def start() -> None:
+            await client.post("/api/v1/proposals/ci:1/accept", json={"by": "octo"}, headers=HEADERS)
+
+        if how == "failing":
+            await start()
+            return
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(start)
+            await entered.wait()
+            tg.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize("how", ["failing", "cancelled"])
+async def test_a_started_job_whose_yes_cannot_name_it_is_logged_as_an_error_naming_lead_and_job(
+    app: FastAPI, how: str
+) -> None:
+    """The job started but its yes names no job (the lead goes back on offer once ``HELD_YES_FOR`` has passed, while
+    the job may still run): logged at error level with the lead and the job, failed or cancelled."""
+    import asyncio
+
+    entered = asyncio.Event()
+    app.state.proposals_repo.attach_job = _cancelled_or_failing(how, entered)
+    with capture_logs() as logs:
+        await _start_and_maybe_cancel(app, how, entered)
+    logged = [
+        (e["log_level"], e.get("proposal_id"), e.get("job_id")) for e in logs if e["event"] == "lead_job_not_named"
+    ]
+    assert logged == [("error", "ci:1", "job-issue")], f"{how}: {logged}"
+
+
+@pytest.mark.parametrize("how", ["failing", "cancelled"])
+async def test_a_started_job_whose_answer_cannot_be_finished_is_logged_as_an_error_naming_lead_and_job(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The yes names its job but the answer's audit row cannot be written: logged at error level with the lead and the
+    job, failed or cancelled."""
+    import asyncio
+
+    entered = asyncio.Event()
+    monkeypatch.setattr(proposals_api, "emit_audit", _cancelled_or_failing(how, entered))
+    with capture_logs() as logs:
+        await _start_and_maybe_cancel(app, how, entered)
+    logged = [
+        (e["log_level"], e.get("proposal_id"), e.get("job_id"))
+        for e in logs
+        if e["event"] == "lead_answer_not_finished"
+    ]
+    assert logged == [("error", "ci:1", "job-issue")], f"{how}: {logged}"
+    assert app.state.proposals_repo.answers["ci:1"].job_id == "job-issue", "the yes names its job"
 
 
 async def test_a_yes_to_a_github_ticket_brings_it_in_and_runs_it(app: FastAPI) -> None:

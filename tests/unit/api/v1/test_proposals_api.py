@@ -89,7 +89,7 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     app.include_router(proposals_api.router, prefix="/api/v1")
     app.state.proposals_repo = FakeRepo()
     app.state.organizations_repo = FakeOrgs()
-    app.state.config = SimpleNamespace(audit_log_path=None)
+    app.state.config = SimpleNamespace(audit_log_path=None, auth_dev_mode=True)
     app.state.db = None
     app.state.settings = MemorySettings()
 
@@ -289,8 +289,10 @@ async def test_the_feed_filters_by_owner_and_kind(app: FastAPI) -> None:
 async def test_accept_runs_each_kind_through_its_own_path(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
 
-    async def accept_case(case_id: str, body: Any, request: Any, cases: Any) -> dict[str, Any]:
-        calls.append(("case", f"{case_id} by {body.accepted_by}"))
+    async def accept_case_as(
+        case_id: str, request: Any, cases: Any, *, actor: str, run_with: Any = None
+    ) -> dict[str, Any]:
+        calls.append(("case", f"{case_id} by {actor}"))
         return {"job_id": "job-case"}
 
     async def triage_issue(issue_id: str, request: Any, issues: Any, executor: Any, body: Any = None) -> Any:
@@ -301,7 +303,7 @@ async def test_accept_runs_each_kind_through_its_own_path(app: FastAPI, monkeypa
         calls.append(("finding", proposal.extra["path"]))
         return "job-fix"
 
-    monkeypatch.setattr("embry0.api.v1.cases.accept_case", accept_case)
+    monkeypatch.setattr("embry0.api.v1.cases.accept_case_as", accept_case_as)
     monkeypatch.setattr("embry0.api.v1.issues.triage_issue", triage_issue)
     monkeypatch.setattr(proposals_api, "_start_fix", start_fix)
     monkeypatch.setattr(proposals_api, "get_healing_cases_repo", lambda request: None)
@@ -323,6 +325,31 @@ async def test_accept_runs_each_kind_through_its_own_path(app: FastAPI, monkeypa
     assert calls == [("case", "hc-1 by octo"), ("issue", "iss-1"), ("finding", "AGENTS.md")]
     assert after["count"] == 0, "an accepted proposal is not asked again"
     assert again.status_code == 404
+
+
+async def test_an_offer_s_finding_starts_with_the_model_and_key_its_answer_chose(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+
+    async def accept_case_as(
+        case_id: str, request: Any, cases: Any, *, actor: str, run_with: Any = None
+    ) -> dict[str, Any]:
+        seen.append(run_with)
+        return {"job_id": "job-case"}
+
+    async def checked(request: Any, body: Any, repo: Any) -> Any:  # every model and key is fine here
+        return body
+
+    monkeypatch.setattr("embry0.api.v1.cases.accept_case_as", accept_case_as)
+    monkeypatch.setattr(proposals_api, "checked_run_with", checked)
+    monkeypatch.setattr(proposals_api, "get_healing_cases_repo", lambda request: None)
+    async with await _client(app) as client:
+        started = await client.post(
+            "/api/v1/proposals/case:hc-1/accept", json={"by": "octo", "run_with": {"model": "chosen-model"}}
+        )
+    assert started.status_code == 202, started.text[:200]
+    assert [getattr(r, "model", None) for r in seen] == ["chosen-model"], f"the finding started with {seen}"
 
 
 async def test_a_failed_start_records_no_answer(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -384,7 +411,7 @@ async def test_a_finding_fix_is_an_audit_job_on_its_one_file_that_opens_a_pull_r
     refusal: list[Any] = [None]
     app.state.issue_executor = SimpleNamespace(dispatch_refusal=lambda actor: _resolved(refusal[0]))
     app.state.jobs_repo = app.state.templates_repo = object()
-    app.state.config = SimpleNamespace(audit_log_path=None)
+    app.state.config = SimpleNamespace(audit_log_path=None, auth_dev_mode=True)
     # The fix job's hard cap is the budget section's fix_job_usd, as the repository's organization reads it.
     app.state.settings = BudgetStore({"fix_job_usd": 1.5, "context_audit_job_usd": 9.0})
 

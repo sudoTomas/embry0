@@ -14,6 +14,7 @@ import { storedAsText } from "@/lib/storedAsText";
 import { useMarkPart, usePart, useSendParts } from "@/hooks/useMaps";
 import { WORK_WORDS, workState } from "@/lib/mapView";
 import { formatDateTime } from "@/lib/utils";
+import { actorOf, useAuthStore } from "@/stores/authStore";
 
 const VERDICTS: { id: Verdict; label: string }[] = [
   { id: "bloat", label: "Bloat" },
@@ -53,7 +54,10 @@ export function PartPanel({ slug, owner, nodeId, by, canSend, onClose }: PartPan
   const part = usePart(slug, nodeId, owner);
   const mark = useMarkPart(slug, owner);
   const send = useSendParts(slug, owner);
-  const mine = part.data?.marks.find((m) => m.by.toLowerCase() === by.toLowerCase());
+  // Marks are recorded as the server records the session (its verified address, else user:<id>), not as `by`; with
+  // no signed-in user (a key), as the `by` the page sends.
+  const me = useAuthStore((s) => (s.user ? actorOf(s.user) : by));
+  const mine = part.data?.marks.find((m) => m.by.toLowerCase() === me.toLowerCase());
   const [note, setNote] = useState("");
   const [kind, setKind] = useState<SendKind>("analysis");
   const [runWith, setRunWith] = useState<RunWith>({});

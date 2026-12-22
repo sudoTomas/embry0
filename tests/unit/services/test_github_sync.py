@@ -1,5 +1,7 @@
 """Label parsing edge cases and inbound webhook event handling."""
 
+from typing import Any
+
 import pytest
 
 from embry0.storage.repositories.issues import VALID_ISSUE_TRANSITIONS
@@ -106,7 +108,14 @@ def _payload(number: int, labels: list[str], *, repo: str = "owner/repo", title:
     }
 
 
-async def _handle(action: str, payload: dict, repo_obj: FakeIssuesRepo, executor: FakeExecutor | None) -> dict:
+async def _anyone(job: Any) -> bool:
+    """A close gate that lets the closer stop every job: what these tests ask is what a close does."""
+    return True
+
+
+async def _handle(
+    action: str, payload: dict, repo_obj: FakeIssuesRepo, executor: FakeExecutor | None, *, may_end: Any = _anyone
+) -> dict:
     from embry0.services.github_sync import GitHubSyncService
     from embry0.trackers import TriggerContext
 
@@ -118,6 +127,7 @@ async def _handle(action: str, payload: dict, repo_obj: FakeIssuesRepo, executor
             trigger_labels=TRIGGERS,
             event_type="issues",
             action=action,
+            may_end=may_end,
         ),
     )
 
@@ -422,8 +432,8 @@ async def test_closing_an_issue_ends_its_jobs_answer_waits():
             super().__init__()
             self.ended: list[str] = []
 
-        async def end_waits(self, issue_id: str) -> list[str]:
-            self.ended.append(issue_id)
+        async def end_waits(self, issue_id: str, *, may_end: Any) -> list[str]:
+            self.ended.append((issue_id, may_end))
             return ["job-waiting"]
 
     repo, ex = FakeIssuesRepo(), Ending()
@@ -432,5 +442,26 @@ async def test_closing_an_issue_ends_its_jobs_answer_waits():
     result = await _handle("closed", _payload(42, []), repo, ex)
 
     assert repo.rows[issue_id]["status"] == "closed"
-    assert ex.ended == [issue_id], f"closing the issue did not end its jobs' answer waits: {ex.ended}"
+    assert ex.ended == [(issue_id, _anyone)], f"closing the issue did not end its jobs' waits by its gate: {ex.ended}"
     assert result == {"status": "accepted", "action": "issue_closed", "cancelled_jobs": ["job-waiting"]}, result
+
+
+async def test_a_close_with_no_gate_ends_no_wait():
+    """A close whose delivery carries no gate (``may_end``) ends no job's wait: who closed it is not known."""
+    import dataclasses
+
+    from embry0.trackers import TriggerContext
+
+    assert "may_end" in {f.name for f in dataclasses.fields(TriggerContext)}, (
+        "a close is told nothing about who closed it"
+    )
+
+    class Ending(FakeExecutor):
+        async def end_waits(self, issue_id: str, *, may_end: Any) -> list[str]:
+            pytest.fail(f"a close with no gate ended {issue_id}'s waits")
+
+    repo, ex = FakeIssuesRepo(), Ending()
+    issue_id = repo.seed(repo="owner/repo", github_number=42, labels=[], status="awaiting_input")
+    result = await _handle("closed", _payload(42, []), repo, ex, may_end=None)
+    assert repo.rows[issue_id]["status"] == "closed", "the close is recorded either way"
+    assert result == {"status": "accepted", "action": "issue_closed"}, result

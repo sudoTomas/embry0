@@ -533,7 +533,8 @@ def test_who_made_a_version_is_shown_as_the_audit_log_shows_actors() -> None:
     app.state.config = cfg
     app.state.db = None
     app.state.progression_packs = PackStore(repo)
-    app.state.users_repo = MagicMock(get_by_sub=AsyncMock(return_value=MagicMock(session_epoch=1, disabled=False)))
+    signed_in = MagicMock(session_epoch=1, disabled=False, id="usr-u", email="u@example.com", email_verified=True)
+    app.state.users_repo = MagicMock(get_by_sub=AsyncMock(return_value=signed_in))
     app.include_router(pack_v1.router, prefix="/api/v1", dependencies=[require_auth])
 
     def cookie(tier: str) -> str:

@@ -18,9 +18,15 @@ logger = structlog.get_logger(__name__)
 
 
 def assignee(row: Mapping[str, Any], people: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """An open hand-off as a decision's ``assigned_to``: who has it, from whom, and the note."""
-    email = str(row.get("to_email") or "").lower()
-    person = people.get(email) or {}
+    """An open hand-off as a decision's ``assigned_to``: who has it, from whom, and the note. Its address as
+    :func:`~embry0.services.owner_people.email_key` compares it (as written when that is not ASCII, which then
+    names no one)."""
+    from embry0.services.owner_people import email_key
+
+    raw = str(row.get("to_email") or "").strip()
+    key = email_key(raw)
+    email = key or raw
+    person = (people.get(key) or {}) if key else {}
     created = row.get("created_at")
     return {
         "handoff_id": row.get("id"),

@@ -41,6 +41,25 @@ def test_who_an_owner_is_asked_as() -> None:
     assert not unknown("ada@example.com", d) and not unknown("group:triage", d)
 
 
+def test_an_address_names_a_person_only_as_every_address_is_compared() -> None:
+    """A recipient's address is compared without case only while it is ASCII, never folded first: one that only folds
+    to an address past ASCII (its K the Kelvin sign) names nobody, and a person whose own address is not ASCII is
+    asked by their login."""
+    kit = person("Kit", email="\u212ait@example.com", identities=[("gitlab", "kit")])
+    kate = person("Kate", email="kate@example.com")
+    d = _directory(ADA, kit, kate)
+    assert d.of_recipient("ADA@example.com") is ADA
+    assert d.of_recipient("\u212aate@example.com") is None, "an address that only folds to Kate's past ASCII"
+    assert d.recipient("acme/web", "kit") == "gitlab:kit", "a person whose address is not ASCII is asked by login"
+
+
+def test_a_recipient_s_forge_login_is_compared_without_case() -> None:
+    """A recipient named by a forge login (``<forge>:<login>``) is found whatever the case of either part."""
+    ada = person("Ada", email="ada@example.com", identities=[("github", "ada")])
+    found = Directory(people=(ada,), forges={}).of_recipient("GitHub:Ada")
+    assert found is ada, f"the recipient GitHub:Ada names {found}"
+
+
 def test_a_person_owns_a_decision_through_an_identity_on_its_forge() -> None:
     d = _directory()
     assert d.owns(ADA, {"repo": "acme/web", "owners": ["@ada"]})
@@ -178,3 +197,41 @@ def test_an_owner_login_nobody_holds_is_suggested_on_its_repository_s_forge() ->
         {"forge": "github", "login": "ada", "repos": ["globex/gizmos"]},
         {"forge": "gitlab", "login": "cy", "repos": ["acme/api", "acme/web"]},
     ]
+
+
+#: "Kate@example.com" with U+212A KELVIN SIGN for its K, which Python's (and Postgres's) lower() folds to "k".
+KELVIN_KATE = "Kate@example.com"
+
+
+def test_an_address_is_compared_without_case_only_while_it_is_ascii() -> None:
+    try:
+        from embry0.services.owner_people import email_key
+    except ImportError:
+        pytest.fail("nothing says how an address is compared")
+
+    assert email_key(" Kate@Example.COM ") == "kate@example.com", "an ASCII address, stripped and folded"
+    assert KELVIN_KATE.lower() == "kate@example.com", "the trap: lower() makes Kate's address of this one"
+    assert (email_key(KELVIN_KATE), email_key(""), email_key(None)) == ("", "", ""), "these name no one"
+
+
+def test_an_address_that_only_folds_to_a_person_s_is_not_theirs() -> None:
+    """The directory finds a person by their address only while both are ASCII: an address another one becomes only
+    by case folding past ASCII is no one's, and a person whose stored address is not ASCII is found by no address."""
+    kate = person("Kate", email="kate@example.com", user_id="usr-kate")
+    folded = person("Folded", email=KELVIN_KATE)
+    directory = Directory(people=(kate, folded))
+    assert directory.claimants("KATE@example.com", None) == [kate], "Kate's own address, in another ASCII case"
+    assert directory.claimants(KELVIN_KATE, None) == [], f"{KELVIN_KATE!r} is not Kate"
+    assert directory.by_email("kate@example.com") == kate, "a stored address that is not ASCII takes no one's"
+
+
+def test_an_answerer_s_addresses_leave_out_one_that_is_not_ascii() -> None:
+    from embry0.services.answer_rule import Answerer
+
+    kate = person("Kate", email="kate@example.com")
+    assert Answerer(actor="x", people=(kate,), email=KELVIN_KATE).emails() == {"kate@example.com"}, (
+        "an answerer's own address that is not ASCII is none of theirs"
+    )
+    assert Answerer(actor="x", people=(person("Folded", email=KELVIN_KATE),)).emails() == set(), (
+        f"a person's stored {KELVIN_KATE!r} became another address of theirs"
+    )

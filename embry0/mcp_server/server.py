@@ -955,8 +955,9 @@ async def proposal_accept(proposal_id: str, by: str, confirm: bool = False) -> d
     "issue" goes to triage, a "finding" gets a fix job that opens a pull request for that one
     claim, a "ticket" runs through its tracker's own path, a "ci", "alert", "flaky", "crack"
     or "weed" lead becomes a fix job, and a "review" lead a follow-up job on the pull
-    request's branch. by: the GitHub login of the owner who said yes. Returns the job_id it
-    started. Requires confirm=true, given only for the owner's own yes."""
+    request's branch. by: the owner who said yes, taken only from the relay's own key (a
+    propose-scope key with no user, or the master key); any other key is recorded as itself.
+    Returns the job_id it started. Requires confirm=true, given only for the owner's own yes."""
     if not confirm:
         return _confirmation_refusal("proposal_accept", f"start proposal {proposal_id}")
     return await _get_client().proposal_answer(proposal_id, "accept", by=by)
@@ -989,7 +990,8 @@ async def proposal_snooze(
 async def case_accept(case_id: str, accepted_by: str, confirm: bool = False) -> dict[str, Any]:
     """Accept a watcher finding ("hc-...") and dispatch the fix pipeline on its draft
     ticket — what adding the trigger label in the tracker does. accepted_by: the name of
-    the person who said yes.
+    the person who said yes, taken only from the relay's own key (a merge- or admin-scope key
+    with no user, or the master key); any other key is recorded as itself.
 
     Works for a GitHub draft and for a Linear draft. For a Linear draft embry0 puts the
     trigger label on the ticket itself and then dispatches it, so the ticket shows the
@@ -1020,7 +1022,8 @@ async def case_close(
 ) -> dict[str, Any]:
     """Close a healing case ("hc-...") a human has decided is settled — the mirror of
     case_accept, for a finding nobody will ship a fix for. closed_by: the name of the
-    person who decided. note: why, for the ledger.
+    person who decided, taken only from an admin-scope key with no user or the master key;
+    any other key is recorded as itself. note: why, for the ledger.
 
     resolution_path says what really happened and is required unless the case already
     carries one: "out_of_band" (fixed outside embry0), "abandoned" (accepted, looked at,

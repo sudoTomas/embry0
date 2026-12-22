@@ -695,7 +695,7 @@ class GitHubSyncService:
         if action == "closed":
             await issues_repo.update(issue_id, status="closed")
             # #518, #521: a closed issue's job that waits for answers, or is paused, never goes on; it ends here.
-            ended = await end_waits(ctx.issue_executor, issue_id)
+            ended = await end_waits(ctx.issue_executor, issue_id, ctx.may_end)
             return {"status": "accepted", "action": "issue_closed", **({"cancelled_jobs": ended} if ended else {})}
         if action == "reopened":
             await issues_repo.update(issue_id, status="open")

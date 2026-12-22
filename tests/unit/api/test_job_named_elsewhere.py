@@ -61,11 +61,11 @@ async def test_holding_another_repository_s_hand_off_decides_no_merge_for_a_key_
 ) -> None:
     """A person may decide the merge of a quest handed to them, admin or not. Through a key whose list does not
     cover the quest's repository the hand-off counts for nothing: the decision answers as for an approval that does
-    not exist, which a key that is no admin is refused."""
+    not exist (404)."""
     db = db_with_migrations
     async with job_reads_app(db, monkeypatch) as (app, _keys, _values):
         user = await UsersRepository(db).upsert_login(
-            auth0_sub="auth0|ada", email="ada@example.com", name="Ada", tier="operator"
+            auth0_sub="auth0|ada", email="ada@example.com", name="Ada", tier="operator", email_verified=True
         )
         _row, held = await ApiKeysRepository(db).create(
             name="ada-bot", scope="operate", user_id=user.id, created_by="tests", allowed_repos=[COVERED]
@@ -80,7 +80,7 @@ async def test_holding_another_repository_s_hand_off_decides_no_merge_for_a_key_
     held_off = await db.fetchval("SELECT to_email FROM handoffs WHERE decision_id = $1", f"done:{JOB[UNCOVERED]}")
     assert held_off == "ada@example.com", "the quest is handed to the key's person"
     differ = same_answer(uncovered, ids(UNCOVERED)["approval_id"], missing, MISSING_APPROVAL)
-    assert differ is None and missing.status_code == 403, (
+    assert differ is None and missing.status_code == 404, (
         f"the hand-off of another repository's quest decides nothing for the key, as for a missing approval: {differ}"
     )
     assert status == "pending", f"the approval is left as it was: {status}"

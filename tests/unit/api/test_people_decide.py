@@ -36,7 +36,10 @@ def _group(name: str) -> Any:
 async def _users(db: Any, *rows: tuple[str, str, str]) -> None:
     for user_id, email, tier in rows:
         await db.execute(
-            "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ($1, $1, $2, $1, $3)", user_id, email, tier
+            "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) VALUES ($1, $1, $2, $1, $3, TRUE)",
+            user_id,
+            email,
+            tier,
         )
 
 

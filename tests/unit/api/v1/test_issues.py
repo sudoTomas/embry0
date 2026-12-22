@@ -308,6 +308,15 @@ async def test_triage_surfaces_a_failed_dispatch(api_client, monkeypatch):
 # ---- DELETE /issues/{id} stops its active jobs through the executor (#449) ----
 
 
+def _an_admin_stops_them(monkeypatch):
+    """The caller is an admin, whom the job rule lets stop every job: what these tests ask is how each is stopped."""
+    from embry0.services.answer_rule import Answerer
+
+    monkeypatch.setattr(
+        "embry0.api.answers.request_answerer", AsyncMock(return_value=Answerer(actor="tester", admin=True, known=True))
+    )
+
+
 def _delete_issue_request(executor):
     request = MagicMock()
     request.app.state.issue_executor = executor
@@ -346,6 +355,7 @@ def _delete_issue_repos(job_rows, order, child_status="open"):
 
 @pytest.mark.asyncio
 async def test_delete_issue_cancels_every_active_job_through_the_executor(monkeypatch):
+    _an_admin_stops_them(monkeypatch)
     import embry0.api.v1.issues as issues_mod
 
     monkeypatch.setattr(issues_mod, "emit_audit", AsyncMock())
@@ -379,6 +389,7 @@ async def test_delete_issue_cancels_every_active_job_through_the_executor(monkey
 async def test_delete_issue_stops_a_running_job_task_and_its_sandbox(monkeypatch):
     """End to end through the real IssueExecutor.cancel_job: the job's live
     workflow task is cancelled and its sandbox destroyed, not just the row."""
+    _an_admin_stops_them(monkeypatch)
     import asyncio
 
     import embry0.api.v1.issues as issues_mod
@@ -428,6 +439,7 @@ async def test_delete_issue_stops_a_running_job_task_and_its_sandbox(monkeypatch
 async def test_delete_refuses_a_status_no_transition_cancels_before_cancelling_any_job(monkeypatch):
     """#550: a child in a status the transitions do not know is refused 409 before any job is cancelled or any issue
     written; on main the jobs were cancelled first, and the delete then failed on that child."""
+    _an_admin_stops_them(monkeypatch)
     from fastapi import HTTPException
 
     import embry0.api.v1.issues as issues_mod
@@ -458,6 +470,7 @@ async def test_delete_refuses_a_status_no_transition_cancels_before_cancelling_a
 @pytest.mark.asyncio
 async def test_a_subtree_past_the_bounds_is_refused_before_any_job_is_cancelled(monkeypatch):
     """#563: past the walk's bounds the delete changes nothing, its jobs included."""
+    _an_admin_stops_them(monkeypatch)
     from fastapi import HTTPException
 
     import embry0.api.v1.issues as issues_mod

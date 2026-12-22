@@ -46,7 +46,9 @@ async def people_app(db_with_migrations: Any, monkeypatch: pytest.MonkeyPatch) -
 
 async def _user(app: Any, user_id: str, email: str) -> None:
     await app.state.db.execute(
-        "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ($1, $1, $2, '', 'operator')", user_id, email
+        "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) VALUES ($1, $1, $2, '', 'operator', TRUE)",
+        user_id,
+        email,
     )
 
 

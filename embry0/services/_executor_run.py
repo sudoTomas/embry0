@@ -1492,7 +1492,7 @@ async def _announce_paused(self: IssueExecutor, issue_id: str | None, job_id: st
     notifier = getattr(self, "_webhook_notifier", None)
     if notifier is None:
         return
-    from embry0.services._executor_outcomes import person_who_started
+    from embry0.services.job_starters import whom_to_tell
 
     job = await self._jobs.get(job_id)
     issue = await self._issues.get(issue_id) if issue_id else None
@@ -1505,7 +1505,7 @@ async def _announce_paused(self: IssueExecutor, issue_id: str | None, job_id: st
             "repo": (job or {}).get("repo"),
             "title": (issue or {}).get("title") or str((job or {}).get("task") or "")[:120],
             "reason": reason,
-            "started_by": person_who_started(job),
+            "started_by": await whom_to_tell(getattr(self, "_db", None), job),
             "url": f"{base}/jobs/{job_id}",
         },
     )

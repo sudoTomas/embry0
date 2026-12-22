@@ -35,6 +35,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from embry0.api.answers import named_actor
 from embry0.api.case_allowlist import hide_case_unless_covered, narrow_detail, without_hidden_links
 from embry0.api.deps import ensure_admin, get_healing_cases_repo, request_actor
 from embry0.api.repo_allowlist import covered_slugs, enforce_reach
@@ -158,10 +159,12 @@ async def get_case(
 class AcceptBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    #: Who said yes. Lands on the job as its dispatcher (the dispatch rate
-    #: limit buckets per human, #246) and in the audit row. Empty: the API
-    #: principal. Never an ``embry0:`` actor: only the watcher's auto-accept
-    #: names one, and it builds the body without validation.
+    #: Who said yes, as the relay's own credential names the person it acts
+    #: for. Lands on the job as its dispatcher (the dispatch rate limit
+    #: buckets per human, #246) and in the audit row. Anyone else, and an
+    #: empty name, is the API principal (``named_actor``). Never an
+    #: ``embry0:`` or ``user:`` name: only the watcher's auto-accept names an
+    #: ``embry0:`` actor, and it builds the body without validation.
     accepted_by: PersonName = Field(default="", max_length=200)
     #: The model and key the job runs with (spec 2026-10-25); none is the usual run.
     run_with: RunWithRequest | None = None
@@ -175,7 +178,8 @@ class CloseBody(BaseModel):
     resolution_path: str | None = Field(default=None)
     #: Free text for the ledger; truncated at the service boundary.
     note: str | None = Field(default=None, max_length=2000)
-    #: Who decided. Empty: the API principal.
+    #: Who decided, as the relay's own credential names the person it acts
+    #: for. Anyone else, and an empty name, is the API principal.
     closed_by: PersonName = Field(default="", max_length=200)
 
 
@@ -254,7 +258,7 @@ async def close_case(
     service = getattr(request.app.state, "healing_cases", None)
     if service is None:
         raise HTTPException(status_code=503, detail="healing ledger not initialized")
-    actor = body.closed_by.strip() or request_actor(request)
+    actor = named_actor(request, body.closed_by)
     # CaseResult IS the case row (a dict subclass) plus how the write landed.
     closed = await service.close(
         case_id,
@@ -534,6 +538,23 @@ async def accept_case(
     that does not exist, and the refusal is logged and audited
     (embry0.api.case_allowlist).
     """
+    # Who said yes: the person the relay's own credential names, else whoever authenticated.
+    return await accept_case_as(
+        case_id, request, cases, actor=named_actor(request, body.accepted_by), run_with=body.run_with
+    )
+
+
+async def accept_case_as(
+    case_id: str,
+    request: Request,
+    cases: HealingCasesRepository,
+    *,
+    actor: str,
+    run_with: RunWithRequest | None = None,
+) -> dict[str, Any]:
+    """Accept a watcher finding as ``actor`` (:func:`accept_case`): who said yes as the server decided it (the route's
+    ``named_actor``, an offer's ``decider``, the watcher's auto-accept), never a name a request gives, so no request
+    body's check applies to it. The job's dispatcher and the audit row's ``accepted_by``."""
     missing = HTTPException(status_code=404, detail="case not found")
     case = await cases.get(case_id)
     if case is None:
@@ -542,7 +563,7 @@ async def accept_case(
     repo = str(case.get("repo") or "")
     tracker = str(case.get("tracker") or "")
     key = str(case.get("tracker_key") or "")
-    run_with = await checked_run_with(request, body.run_with, repo)
+    checked = await checked_run_with(request, run_with, repo)
 
     if str(case.get("origin")) != Origin.WATCHER:
         raise HTTPException(status_code=409, detail=f"not a watcher finding (origin {case.get('origin')})")
@@ -572,8 +593,7 @@ async def accept_case(
     if stack is None or not stack.enabled:
         raise HTTPException(status_code=403, detail=f"{repo} is not a stack this embry0 watches")
 
-    actor = body.accepted_by.strip() or request_actor(request)
-    issue_id, job_id = await acceptor(request, dict(case), actor, run_with)
+    issue_id, job_id = await acceptor(request, dict(case), actor, checked)
 
     config = request.app.state.config
     await emit_audit(

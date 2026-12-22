@@ -3,7 +3,7 @@
 import asyncio
 import hmac
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
@@ -23,8 +23,10 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # safe methods in the auth dependency.
 #
 # `merge` sits off the ladder (#319 phase 2): the key the chat relay holds
-# for the operator's approval chat. It may read, relay a merge decision and
-# answer agent questions — and nothing else, so a leaked copy cannot cancel
+# for the operator's approval chat. It may read, relay a merge decision and,
+# bound to a user, answer agent questions as that user's person (every answer
+# is judged on the person behind it, so the relay's own merge key, which has
+# no user, answers none) — and nothing else, so a leaked copy cannot cancel
 # or create jobs, edit env vars or trigger the watcher.
 TIER_MERGE = "merge"
 # `propose` sits off the ladder too (owner proposals, spec 2026-10-24): the
@@ -89,6 +91,8 @@ class Principal:
     key_id: str | None = None
     key_name: str | None = None
     email: str | None = None
+    # The user a key is bound to (its users row id); None for the master key and a key with no user.
+    user_id: str | None = None
     # Repositories this key may start work on; None = unrestricted. Enforced
     # by embry0.api.repo_allowlist at each route that starts, continues or
     # stops work.
@@ -106,7 +110,8 @@ READS_NOTHING = Principal(kind="token", tier="read", allowed_repos=())
 # (epoch + disabled), cached briefly — single-process deploy, and the
 # mutating endpoints bust entries directly.
 _USER_GATE_TTL_SECONDS = 30.0
-_user_gate_cache: dict[str, tuple[float, int, bool]] = {}  # sub -> (expires, epoch, disabled)
+# sub -> (expires, epoch, disabled, the row's id, the row's address when verified else "")
+_user_gate_cache: dict[str, tuple[float, int, bool, str, str]] = {}
 
 
 def bust_user_gate_cache(auth0_sub: str | None = None) -> None:
@@ -128,18 +133,29 @@ async def validate_session_user(app: Any, session: SessionData) -> bool:
     now = time.monotonic()
     cached = _user_gate_cache.get(session.sub)
     if cached and cached[0] > now:
-        _, epoch, disabled = cached
+        _, epoch, disabled, _user_id, _email = cached
     else:
         row = await users_repo.get_by_sub(session.sub)
         if row is None:
             # No row for this sub: cookie predates the users table (or the
             # row was deleted). Stale by definition — force a fresh login,
             # which JIT-provisions the row.
-            _user_gate_cache[session.sub] = (now + _USER_GATE_TTL_SECONDS, -1, True)
+            _user_gate_cache[session.sub] = (now + _USER_GATE_TTL_SECONDS, -1, True, "", "")
             return False
         epoch, disabled = row.session_epoch, row.disabled
-        _user_gate_cache[session.sub] = (now + _USER_GATE_TTL_SECONDS, epoch, disabled)
+        verified = str(row.email or "") if getattr(row, "email_verified", False) else ""
+        _user_gate_cache[session.sub] = (now + _USER_GATE_TTL_SECONDS, epoch, disabled, str(row.id), verified)
     return (not disabled) and session.epoch == epoch
+
+
+def recorded_session(session: SessionData) -> SessionData:
+    """``session`` as its users row records it now, read by :func:`validate_session_user` (which passed first): the
+    row's id, and its address only while it is verified, "" otherwise, whatever the cookie carried. So who a
+    session acts as rests on its subject's row, an old cookie's address included. As it was with no users repo."""
+    cached = _user_gate_cache.get(session.sub)
+    if cached is None or not cached[3]:
+        return session
+    return replace(session, user_id=cached[3], email=cached[4])
 
 
 # RAV-1056 Phase B: DB-backed API keys. Cache mirrors the user-gate cache:
@@ -226,7 +242,8 @@ async def resolve_bearer_principal(app: Any, token: str) -> Principal | None:
             else:
                 user = await users_repo.get(user_id)
                 disabled = user is None or user.disabled
-                email = user.email if user else ""
+                # Only a verified address is the key's: one that is not names no one (answer_rule.answerer_of).
+                email = user.email if user and getattr(user, "email_verified", False) else ""
                 _key_owner_cache.put(user_id, (disabled, email or ""), now + _KEY_CACHE_TTL_SECONDS)
             if disabled:
                 return None
@@ -241,6 +258,7 @@ async def resolve_bearer_principal(app: Any, token: str) -> Principal | None:
         key_id=key_id,
         key_name=key_name,
         email=email or None,
+        user_id=user_id,
         allowed_repos=allowed_repos,
         service=user_id is None,
     )
@@ -261,7 +279,7 @@ async def _resolve_session_auth(request: Request) -> str | None:
     if session.tier in (TIER_OPERATOR, TIER_ADMIN):
         if not await validate_session_user(request.app, session):
             raise HTTPException(status_code=401, detail="Session no longer valid — sign in again")
-        request.state.session = session
+        request.state.session = recorded_session(session)
         return session.tier
     raise HTTPException(
         status_code=403,
@@ -294,7 +312,10 @@ async def _auth_dependency(
         ):
             raise HTTPException(
                 status_code=403,
-                detail="merge-scope key may only decide merge approvals, accept watcher findings and answer agent questions",
+                detail=(
+                    "merge-scope key may only decide merge approvals, accept watcher findings and, bound to a user,"
+                    " answer that user's agent questions"
+                ),
             )
         if (
             principal.tier == TIER_PROPOSE
@@ -380,18 +401,26 @@ def unidentified_caller_tier(request: Request) -> str:
 def own_actor(request: Request) -> str | None:
     """The actor a request is recorded under when it names someone; None for the master key or no identity.
 
-    Session email > key owner email > key name > key id. The one place an
-    actor string is built from a caller: :func:`request_actor` records it,
-    and :mod:`embry0.api.actor_visibility` matches it, so a caller always
-    sees what it wrote itself.
+    Session email > the session's user > key owner email > the key's user >
+    key name > key id. An address is a session's or a key's only when it was
+    verified (the session carries only such an address, the key's principal
+    only its user's verified one), so a user whose address is not verified
+    is recorded as ``user:<id>``: their own, matching what they did and
+    nobody else's. The one place an actor string is built from a caller:
+    :func:`request_actor` records it, and :mod:`embry0.api.actor_visibility`
+    matches it, so a caller always sees what it wrote itself.
     """
     session = getattr(request.state, "session", None)
     if session is not None and session.email:
         return str(session.email)
+    if session is not None and (user_id := getattr(session, "user_id", None)):
+        return f"{dispatch_actors.USER_PREFIX}{user_id}"
     principal = getattr(request.state, "principal", None)
     if principal is not None and principal.kind == "key":
         if principal.email:
             return str(principal.email)
+        if principal.user_id:
+            return f"{dispatch_actors.USER_PREFIX}{principal.user_id}"
         return f"key:{principal.key_name or principal.key_id}"
     return None
 

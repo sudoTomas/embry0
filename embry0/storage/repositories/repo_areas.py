@@ -54,6 +54,10 @@ class RepoAreasRepository:
         row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM repo_areas WHERE repo = $1", repo)
         return dict(row) if row else None
 
+    async def repos(self) -> list[str]:
+        """Every repository with an areas document, as registered."""
+        return [str(r["repo"]) for r in await self._db.fetch("SELECT repo FROM repo_areas ORDER BY repo")]
+
     async def rows_for(self, slugs: Iterable[str]) -> list[dict[str, Any]]:
         """The rows whose repository is one of ``slugs``, without regard to case. One query."""
         wanted = sorted({s.lower() for s in slugs})

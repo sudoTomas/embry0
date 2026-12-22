@@ -19,7 +19,7 @@ guard. This module owns only the record-and-echo side effects.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import structlog
@@ -46,6 +46,30 @@ def start_again_says(job_id: str, trigger_labels: Sequence[str] = ()) -> str:
     return (
         f"to work on it again, run the job again (Run again on the dashboard, or POST /api/v1/jobs/{job_id}/run-again) "
         f"or remove and re-add {relabel} on its issue, reopened first if it is closed"
+    )
+
+
+#: A job's statuses while it may still go on: an answer to one of its questions would let it go on.
+GOING_ON = frozenset({"pending", "running", "awaiting_input", "paused"})
+
+
+def ended_issue_takes_no_answer(
+    job: Mapping[str, Any] | None, issue_status: str | None, trigger_labels: Sequence[str] = ()
+) -> str | None:
+    """Why an answer or a skip to a question of ``job`` is refused when its issue was closed or cancelled while the
+    job may still go on (#518, #521); None otherwise.
+
+    Taken, the answer would go on to resume the job, which a closed issue's job never does: the job would be ended
+    instead, by an answer meant to keep it going, whoever closed the issue. So the question is not taken, and the
+    job's people are told the way out: stop the job, which releases its sandbox, or start again."""
+    from embry0.services.issue_executor import ENDED_ISSUE_STATUSES
+
+    if job is None or str(job.get("status") or "") not in GOING_ON or issue_status not in ENDED_ISSUE_STATUSES:
+        return None
+    job_id = str(job.get("job_id") or "")
+    return (
+        f"Job {job_id}'s issue is {issue_status}, so the job cannot go on and takes no answer: stop it to release its "
+        f"sandbox (Cancel, or POST /api/v1/jobs/{job_id}/cancel); " + start_again_says(job_id, trigger_labels)
     )
 
 

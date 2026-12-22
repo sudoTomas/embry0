@@ -5,6 +5,7 @@ none, reads and is acted on as an issue that does not exist, and the lists
 leave it out (:mod:`embry0.api.issue_allowlist`).
 """
 
+from collections.abc import Mapping
 from typing import Annotated, Any
 
 import structlog
@@ -41,7 +42,13 @@ from embry0.api.v1.audit import AuditEntry, issue_activity
 from embry0.api.v1.run_with import checked_run_with
 from embry0.audit.helpers import emit_audit
 from embry0.safety.error_codes import ErrorCode
-from embry0.services.answer_recorder import answers_context, ended_job_takes_no_answer, record_answer
+from embry0.services.answer_recorder import (
+    answers_context,
+    ended_issue_takes_no_answer,
+    ended_job_takes_no_answer,
+    record_answer,
+)
+from embry0.services.answer_rule import Answerer
 from embry0.services.issue_executor import ENDED_ISSUE_STATUSES, IssueExecutor
 from embry0.services.run_with import RunWith
 from embry0.storage.repositories.issue_inputs import IssueInputsRepository
@@ -53,6 +60,7 @@ from embry0.storage.repositories.issues import (
 from embry0.storage.repositories.jobs import JobsRepository, OrganizationRemoved, job_repository
 from embry0.storage.repositories.repos import UnregisteredRepoError
 from embry0.trackers import github_number_of
+from embry0.trackers.dispatch import end_waits
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(route_class=ServedRoute)
@@ -325,6 +333,17 @@ async def update_issue(
     await hide_unless_covered(request, existing.get("repo"), _issue_not_found(), action="update an issue")
     if "repo" in updates:
         await enforce_repo_allowlist(request, updates["repo"], action="move an issue")
+    closer = None
+    if updates.get("status") in ENDED_ISSUE_STATUSES and existing.get("status") not in ENDED_ISSUE_STATUSES:
+        # Closing or cancelling an issue stops its jobs (#518, #521): the waiting and paused ones end here, and one
+        # still running can never go on (its answers are refused, ended_issue_takes_no_answer). That is the job
+        # rule's, as POST /jobs/{id}/cancel is, and as DELETE /issues/{id} judges every active job: each must be the
+        # caller's to stop, checked before anything is written.
+        from embry0.api.answers import refuse_unless_all_theirs, request_answerer
+
+        closer = await request_answerer(request)
+        active = await request.app.state.jobs_repo.in_statuses_for_issues([issue_id], _ACTIVE_JOB_STATUSES)
+        await refuse_unless_all_theirs(request, closer, active)
     if updates:
         try:
             await issues.update(issue_id, **updates)
@@ -335,6 +354,16 @@ async def update_issue(
     config = request.app.state.config
     db = request.app.state.db
     actor = _actor(request)
+
+    if closer is not None:
+        # The waits end here, by the same rule, rather than on the tracker's echo of the close, which names
+        # embry0's own forge account.
+        from embry0.services.answer_rule import job_refusal
+
+        async def may_end(job: Mapping[str, Any]) -> bool:
+            return await job_refusal(request.app.state, closer, job) is None
+
+        await end_waits(request.app.state.issue_executor, issue_id, may_end)
 
     if "status" in updates and updates["status"] != existing["status"]:
         await emit_audit(
@@ -435,6 +464,11 @@ async def delete_issue(
                 detail=f"The issue was not deleted: issue {issue['id']} has the status '{status}', which a delete "
                 "cannot cancel. Nothing was changed.",
             )
+    # Stopping a job is the job rule's, as POST /jobs/{id}/cancel is: every active job this stops must be the
+    # caller's to stop, checked before anything is written, so a delete either stops them all or changes nothing.
+    from embry0.api.answers import refuse_unless_all_theirs, request_answerer
+
+    await refuse_unless_all_theirs(request, await request_answerer(request), active)
 
     # #449: stop every active job through the executor, as POST
     # /jobs/{id}/cancel does — it cancels the task, destroys the sandbox and
@@ -690,7 +724,19 @@ async def answer_issue_input(
     inputs: IssueInputsRepository = Depends(get_inputs_repo),
     executor: IssueExecutor = Depends(get_issue_executor),
 ) -> InputResponse:
-    return await answer_issue_input_as(issue_id, input_id, req, request, issues, inputs, executor, _actor(request))
+    from embry0.api.answers import request_answerer, request_via
+
+    return await answer_issue_input_as(
+        issue_id,
+        input_id,
+        req,
+        request,
+        issues,
+        inputs,
+        executor,
+        await request_answerer(request),
+        via=request_via(request),
+    )
 
 
 async def answer_issue_input_as(
@@ -701,9 +747,18 @@ async def answer_issue_input_as(
     issues: IssuesRepository,
     inputs: IssueInputsRepository,
     executor: IssueExecutor,
-    actor: str,
+    answerer: Answerer,
+    *,
+    via: str,
+    card_id: str | None = None,
 ) -> InputResponse:
-    """The answer as ``actor``: whoever authenticated, or the person a chat assistant verified."""
+    """The one path an agent's question on an issue is answered by (spec D6), as ``answerer``: whoever
+    authenticated, the person a chat assistant verified, or a card's presser. They must be the question's job's to
+    answer (:func:`~embry0.services.answer_rule.job_refusal`; a question with no job, its issue's repository's); the
+    answer is audited with ``via`` and ``card_id``."""
+    from embry0.api.answers import audit_answer, refuse_unless_theirs
+
+    actor = answerer.actor
     existing = await issues.get(issue_id)
     if not existing:
         raise _issue_not_found()
@@ -727,13 +782,18 @@ async def answer_issue_input_as(
     # RAV-1059: auto_answered rows stay answerable — a human answer overrides
     # the orchestrator's auto-answer post-hoc (the state.py contract; the
     # job-scoped endpoint carries the same rule).
+    jobs_repo = getattr(request.app.state, "jobs_repo", None)
+    asked_by = await jobs_repo.get(inp["job_id"]) if inp.get("job_id") and jobs_repo is not None else None
+    await refuse_unless_theirs(request, answerer, asked_by or {"repo": existing.get("repo")})
     if inp["status"] == "answered":
         raise HTTPException(status_code=409, detail="Input has already been answered")
-    jobs_repo = getattr(request.app.state, "jobs_repo", None)
     if inp.get("job_id") and jobs_repo is not None:
         from embry0.api.trigger_context import trigger_labels_to_name
 
-        ended = ended_job_takes_no_answer(await jobs_repo.get(inp["job_id"]), await trigger_labels_to_name(request))
+        labels = await trigger_labels_to_name(request)
+        ended = ended_job_takes_no_answer(asked_by, labels) or ended_issue_takes_no_answer(
+            asked_by, str(existing.get("status") or ""), labels
+        )
         if ended is not None:
             raise HTTPException(status_code=409, detail=ended)
 
@@ -755,6 +815,16 @@ async def answer_issue_input_as(
     if recorded is False:
         # #499: another answer to this question was taken first, between the read above and this write.
         raise HTTPException(status_code=409, detail="Input has already been answered")
+    await audit_answer(
+        request,
+        "job.question.answered",
+        answerer,
+        via=via,
+        card_id=card_id,
+        job_id=inp.get("job_id"),
+        issue_id=issue_id,
+        input_id=input_id,
+    )
 
     pending_blocking = await inputs.count_pending_blocking(issue_id)
     if pending_blocking == 0:

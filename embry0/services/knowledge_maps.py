@@ -546,6 +546,12 @@ def batch_task(
     raise BatchTooLarge(f"{n} parts do not fit one job; send them in smaller batches")
 
 
+def _same_marker(a: str, b: str) -> bool:
+    """Whether two markers are one: without case only while both are ASCII, as addresses are compared (folding past
+    ASCII makes other addresses of one)."""
+    return a == b or (a.isascii() and b.isascii() and a.lower() == b.lower())
+
+
 def mark_counts(marks: Iterable[Mapping[str, Any]], me: str | None) -> dict[str, dict[str, Any]]:
     """Per part: how many marked it bloat, keep or not sure, and ``me``'s own verdict."""
     out: dict[str, dict[str, Any]] = {}
@@ -553,6 +559,6 @@ def mark_counts(marks: Iterable[Mapping[str, Any]], me: str | None) -> dict[str,
         c = out.setdefault(str(m["node_id"]), {"bloat": 0, "keep": 0, "unsure": 0, "mine": None})
         if m["verdict"] in VERDICTS:
             c[m["verdict"]] += 1
-        if me is not None and str(m["marked_by"]).lower() == me.lower():
+        if me is not None and _same_marker(str(m["marked_by"]), me):
             c["mine"] = m["verdict"]
     return out

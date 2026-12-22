@@ -9,12 +9,16 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from embry0.api.deps import get_inputs_repo, get_issue_executor
-from embry0.notifications.telegram import edit_message_answered
-from embry0.services.answer_recorder import answer_refused_for_its_job, record_answer
+from embry0.api.deps import get_inputs_repo
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
+
+#: Why a reply to a question message answers nothing.
+TELEGRAM_REFUSED = (
+    "a Telegram reply names no person embry0 knows, so it answers nothing: answer on the dashboard, in a chat, on a "
+    "card or in a forge comment"
+)
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -112,7 +116,6 @@ async def telegram_callback(request: Request) -> Response | dict[str, Any]:
         return Response(status_code=204)
 
     inputs_repo = get_inputs_repo(request)
-    executor = get_issue_executor(request)
 
     # -----------------------------------------------------------------------
     # Handle inline button callback queries
@@ -162,64 +165,13 @@ async def telegram_callback(request: Request) -> Response | dict[str, Any]:
     if not answer_text:
         return {"status": "ignored", "reason": "empty_reply"}
 
-    # Identify the answerer for the audit trail. Telegram replies may come
-    # from a user with a username, without one (in which case we fall back
-    # to the chat id), or from neither (anonymous channel reply — rare).
+    # Nothing ties a Telegram sender to a person embry0 knows, and every answer is judged by the one answer rule
+    # (spec D6: the person who started the job, an owner of its repository, or an admin). So a reply answers
+    # nothing: the question waits for an answer on the dashboard, from a chat, a card or a forge comment.
     sender = message.get("from") or {}
-    username = sender.get("username")
-    if username:
-        answered_by = f"telegram:{username}"
-    elif chat_id is not None:
-        answered_by = f"telegram:{chat_id}"
-    else:
-        answered_by = "telegram"
-
-    # Record the answer via the shared path (RAV-1076: persists + posts the
-    # Q&A on the linked Linear issue; the recorder skips the cross-channel
-    # Telegram edit for channel="telegram" — this route edits its own message
-    # below). The lookup above (``get_by_telegram_message``) does not branch
-    # on ``asking_node``: a reply-to-message routes to whichever input row
-    # owns that ``telegram_message_id`` — triage ``needs_info`` and
-    # developer/review ``agent_ask_user`` rows alike.
-    refused = await answer_refused_for_its_job(inp, getattr(request.app.state, "jobs_repo", None))
-    if refused is not None:
-        # #521: the question's job ended unfinished; nothing would read the answer.
-        logger.info("telegram_reply_job_ended", input_id=inp["id"])
-        return {"status": "job_ended", "input_id": inp["id"], "reason": refused}
-    recorded = await record_answer(
-        inp=inp,
-        answer=answer_text,
-        answered_by=answered_by,
-        channel="telegram",
-        inputs_repo=inputs_repo,
-        issues_repo=getattr(request.app.state, "issues_repo", None),
-        tracker_channels=getattr(request.app.state, "tracker_channels", None),
-        config=config,
+    logger.warning(
+        "telegram_reply_refused",
+        input_id=inp["id"],
+        sender=sender.get("username") or (str(chat_id) if chat_id is not None else None),
     )
-    if recorded is False:
-        # #499: another answer to this question was taken first, between the read above and this write.
-        logger.info("telegram_reply_already_answered", input_id=inp["id"])
-        return {"status": "already_answered"}
-    logger.info("telegram_input_answered", input_id=inp["id"], answered_by=answered_by)
-
-    # Edit the original Telegram message to reflect the answer
-    if config.telegram_bot_token and config.telegram_chat_id:
-        try:
-            await edit_message_answered(
-                bot_token=config.telegram_bot_token,
-                chat_id=config.telegram_chat_id,
-                message_id=replied_message_id,
-                answer=answer_text,
-            )
-        except Exception:
-            logger.warning("telegram_edit_after_answer_failed", input_id=inp["id"], exc_info=True)
-
-    # Resume pipeline if all blocking inputs are now answered. We delegate to
-    # ``executor.resume_for_issue`` — the same entry point used by the GitHub
-    # issue_comment inbound path — so cross-channel races stay consistent and
-    # the idempotency guard lives in one place.
-    pending = await inputs_repo.count_pending_blocking(inp["issue_id"])
-    if pending == 0:
-        await executor.resume_for_issue(inp["issue_id"])
-
-    return {"status": "answered", "input_id": inp["id"]}
+    return {"status": "refused", "input_id": inp["id"], "reason": TELEGRAM_REFUSED}

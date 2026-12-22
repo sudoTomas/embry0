@@ -28,7 +28,7 @@ import {
   xpDrops,
   type NarrationLine,
 } from "@/lib/world";
-import { useAuthStore, useIsAdmin } from "@/stores/authStore";
+import { byOf, useAuthStore, useIsAdmin } from "@/stores/authStore";
 
 /** How long an experience drop floats before it clears. */
 const XP_DROP_MS = 2_600;
@@ -48,7 +48,7 @@ export function WorldPage() {
   const art = useArt();
   const lookup = useIdentityLookup();
   const isAdmin = useIsAdmin();
-  const by = useAuthStore((s) => s.user?.email) ?? "dashboard";
+  const by = useAuthStore((s) => byOf(s.user));
   const [params, setParams] = useSearchParams();
   const previous = useRef<World | null>(null);
   const [lines, setLines] = useState<NarrationLine[]>([]);

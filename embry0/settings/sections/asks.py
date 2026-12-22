@@ -150,7 +150,8 @@ class AsksSettings(SectionModel):
         pattern=r"^[A-Za-z0-9_.-]*$",
         description=(
             "The name of a group to ask about a decision nobody owns; the chat assistant knows how to reach it. "
-            "Anyone embry0 knows may answer those. Empty: they are asked of nobody and stay on the decisions page."
+            "Anyone embry0 knows may answer those. Empty: they are asked of nobody and stay on the decisions page. "
+            "A job's questions and pauses follow question_cards.group instead."
         ),
     )
     lease_minutes: float = Field(

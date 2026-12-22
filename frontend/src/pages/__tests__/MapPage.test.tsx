@@ -42,7 +42,8 @@ vi.mock("@/hooks/useMaps", () => ({
   useSetMapOwner: () => ({ mutate: ownerMutate, isPending: false }),
 }));
 const admin = { current: true };
-vi.mock("@/stores/authStore", () => ({
+vi.mock("@/stores/authStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/stores/authStore")>()),
   useIsAdmin: () => admin.current,
   useAuthStore: (select: (s: { user: { email: string } }) => unknown) => select({ user: { email: "owner@example.com" } }),
 }));

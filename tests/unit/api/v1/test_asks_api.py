@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -168,15 +169,28 @@ JOB = {
 class FakeUsers:
     """Users who signed in. Ada, Nora and Cy are people too (:class:`FakePeople`), holding their GitHub logins."""
 
+    # Each signed in with an address the identity provider verified.
     USERS = {
-        "ada@example.com": SimpleNamespace(id="usr-ada", email="ada@example.com", name="Ada", tier="operator"),
-        "nora@example.com": SimpleNamespace(id="usr-nora", email="nora@example.com", name="Nora", tier="none"),
-        "cy@example.com": SimpleNamespace(id="usr-cy", email="cy@example.com", name="Cy", tier="operator"),
-        "root@example.com": SimpleNamespace(id="usr-root", email="root@example.com", name="Root", tier="admin"),
+        "ada@example.com": SimpleNamespace(
+            id="usr-ada", email="ada@example.com", name="Ada", tier="operator", email_verified=True
+        ),
+        "nora@example.com": SimpleNamespace(
+            id="usr-nora", email="nora@example.com", name="Nora", tier="none", email_verified=True
+        ),
+        "cy@example.com": SimpleNamespace(
+            id="usr-cy", email="cy@example.com", name="Cy", tier="operator", email_verified=True
+        ),
+        "root@example.com": SimpleNamespace(
+            id="usr-root", email="root@example.com", name="Root", tier="admin", email_verified=True
+        ),
     }
 
     async def get_by_email(self, email: str) -> Any:
         return self.USERS.get(email.lower())
+
+    async def get_verified_by_email(self, email: str) -> Any:
+        found = self.USERS.get(email.lower())
+        return found if found is not None and found.email_verified else None
 
     async def people(self) -> list[Any]:
         return list(self.USERS.values())
@@ -393,6 +407,27 @@ async def test_only_an_owner_the_hand_off_s_person_or_an_admin_may_answer(app: A
             app, "POST", "/api/v1/asks/answer", json={"code": "QQQQ", "action": "start", "person": "x@example.com"}
         )
     ).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("person", "tier", "disabled", "status"),
+    [
+        pytest.param("stranger@example.com", "admin", False, 403, id="an-admin-s-row-makes-no-stranger-an-admin"),
+        pytest.param("ada@example.com", "operator", True, 200, id="a-disabled-row-turns-no-owner-away"),
+    ],
+)
+async def test_a_row_holding_the_named_address_unverified_lends_it_nothing(
+    app: Any, monkeypatch: pytest.MonkeyPatch, person: str, tier: str, disabled: bool, status: int
+) -> None:
+    """The person the relay names is the user whose verified address it is: a row holding the address unverified is
+    not theirs, so its tier makes no stranger an admin, and, disabled, it turns no owner away."""
+    held = SimpleNamespace(id="usr-held", email=person, name="Held", tier=tier, email_verified=False, disabled=disabled)
+    monkeypatch.setitem(FakeUsers.USERS, person, held)
+    answered = await call(
+        app, "POST", "/api/v1/asks/answer", json={"code": "ABCD", "action": "start", "person": person}
+    )
+    assert answered.status_code == status, f"{person} named, a row holding it unverified: {answered.text}"
 
 
 @pytest.mark.asyncio
@@ -651,25 +686,38 @@ def steered(app: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     app.state.issue_executor = SimpleNamespace()
     app.state.calls = []
 
-    async def job_answer(job_id: str, input_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("job", job_id, input_id, req.answer, actor))
+    async def job_answer(
+        job_id: str, input_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any
+    ) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("job", job_id, input_id, req.answer, answerer.actor))
         return {"id": input_id, "status": "answered"}
 
     async def issue_answer(
-        issue_id: str, input_id: str, req: Any, request: Any, issues: Any, inputs: Any, executor: Any, actor: str
+        issue_id: str,
+        input_id: str,
+        req: Any,
+        request: Any,
+        issues: Any,
+        inputs: Any,
+        executor: Any,
+        answerer: Any,
+        **how: Any,
     ) -> Any:
-        app.state.calls.append(("issue", issue_id, input_id, req.answer, actor))
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("issue", issue_id, input_id, req.answer, answerer.actor))
         return SimpleNamespace(model_dump=lambda mode: {"id": input_id, "status": "answered"})
 
-    async def resume(job_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("resume", job_id, req.choice, req.guidance, actor))
+    async def resume(job_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("resume", job_id, req.choice, req.guidance, answerer.actor))
         return {"job_id": job_id, "status": "resuming", "choice": req.choice}
 
     monkeypatch.setattr(jobs_api, "answer_job_input_as", job_answer)
     monkeypatch.setattr(issues_api, "answer_issue_input_as", issue_answer)
 
-    async def cancel(job_id: str, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("cancel", job_id, actor))
+    async def cancel(job_id: str, request: Any, jobs: Any, answerer: Any) -> dict[str, Any]:
+        app.state.calls.append(("cancel", job_id, answerer.actor))
         return {"job_id": job_id, "status": "cancelled"}
 
     monkeypatch.setattr(jobs_api, "resume_job_as", resume)
@@ -743,9 +791,22 @@ async def test_a_chat_stops_a_job_as_the_person_whatever_state_it_is_in(steered:
 
 
 @pytest.mark.asyncio
-async def test_a_job_no_person_started_is_anyones_embry0_knows_when_a_group_answers_for_it(steered: Any) -> None:
-    steered.state.settings = FakeSettings({"asks": {"enabled": True, "unowned_group": "triage", **ALWAYS}})
+async def test_a_job_no_person_started_is_its_organization_s_people_s_while_a_group_takes_its_cards(
+    steered: Any,
+) -> None:
+    """The group is the one the cards of such a job go to (``question_cards.group``), and its people are those who
+    own a repository of the job's organization; the asks feed's ``asks.unowned_group`` alone opens nothing."""
     url = "/api/v1/asks/jobs/job-s/stop"
+    # Cy owns another repository of the job's organization: one of its people.
+    steered.state.proposals_repo = SimpleNamespace(owners=AsyncMock(return_value={"acme/api": ["cy"]}))
+    steered.state.settings = FakeSettings({"asks": {"enabled": True, "unowned_group": "triage", **ALWAYS}})
+    assert (await call(steered, "POST", url, json={"person": "cy@example.com"})).status_code == 403, (
+        "the asks feed's group opened a job no person started"
+    )
+    steered.state.settings = FakeSettings({"asks": {"enabled": True, **ALWAYS}, "question_cards": {"group": "triage"}})
+    assert (await call(steered, "POST", url, json={"person": "nora@example.com"})).status_code == 403, (
+        "a person who owns nothing in the job's organization stopped it"
+    )
     assert (await call(steered, "POST", url, json={"person": "cy@example.com"})).status_code == 200
     assert (await call(steered, "POST", url, json={"person": "stranger@example.com"})).status_code == 403
     theirs = await call(steered, "POST", "/api/v1/asks/jobs/job-q/stop", json={"person": "cy@example.com"})
@@ -774,6 +835,31 @@ async def test_a_press_may_not_name_an_embry0_actor(app: Any) -> None:
         app, "POST", "/api/v1/asks/answer", json={"code": "ABCD", "action": "start", "person": "embry0:scout"}
     )
     assert resp.status_code == 422, f"a press naming an embry0 actor is refused, got {resp.status_code}: {resp.text}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start", "decline", "later"])
+async def test_a_press_by_a_long_address_answers_as_it(app: Any, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    """A press may name any address a person may have (up to 320 characters); the answer it passes on to the
+    dashboard's path takes the same, so a long one is answered as itself, not refused there."""
+    person = f"{'a' * 300}@example.com"
+    monkeypatch.setitem(
+        FakeUsers.USERS,
+        person,
+        SimpleNamespace(id="usr-long", email=person, name="Long", tier="admin", email_verified=True),
+    )
+    answered: list[tuple[str, str]] = []
+
+    async def answer(proposal_id: str, body: Any, _request: Any) -> dict[str, Any]:
+        answered.append((proposal_id, body.by))
+        app.state.open_decisions.pop(f"offer:{proposal_id}", None)
+        return {"proposal_id": proposal_id, "by": body.by}
+
+    monkeypatch.setattr(proposals_api, "decline_proposal", answer)
+    monkeypatch.setattr(proposals_api, "snooze_proposal", answer)
+    pressed = await call(app, "POST", "/api/v1/asks/answer", json={"code": "ABCD", "action": action, "person": person})
+    assert pressed.status_code == 200, f"{action} by a {len(person)}-character address: {pressed.status_code}"
+    assert (app.state.started + answered) == [("crack:1", person)], f"{action}: {app.state.started + answered}"
 
 
 #: The game layer on (nothing written) and off (``ui.game: false``): a chat's answers read the same either way.

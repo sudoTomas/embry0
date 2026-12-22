@@ -75,7 +75,9 @@ async def stored_person(
     admin makes one on the People page since ``users.github_login`` was retired (#179). Idempotent. The person's id."""
     person_id = f"per-{user_id}"
     await db.execute(
-        "INSERT INTO users (id, auth0_sub, email, name, tier) VALUES ($1, $1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        # Signed in with an address the identity provider verified: the address names the person with it.
+        "INSERT INTO users (id, auth0_sub, email, name, tier, email_verified) VALUES ($1, $1, $2, $3, $4, TRUE) "
+        "ON CONFLICT DO NOTHING",
         user_id,
         email,
         name,

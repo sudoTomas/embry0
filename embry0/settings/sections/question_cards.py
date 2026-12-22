@@ -32,6 +32,7 @@ name an admin gave a chat the bot was added to), never a platform's own id.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
@@ -50,6 +51,12 @@ TIERS: Final[tuple[Tier, ...]] = get_args(Tier)
 GROUP_NAME_PATTERN: Final = r"^[A-Za-z0-9_.-]*$"
 #: The longest a chat's name may be.
 GROUP_NAME_MAX: Final = 64
+#: The most named approvers one repository has.
+MERGE_APPROVERS_MAX: Final = 50
+#: A person's id, as the people repository makes it.
+PERSON_ID: Final = re.compile(r"per-[0-9a-f]{12}")
+#: An address: something, an @, a domain with a dot; no blanks. Who it is, is read from the people at decision time.
+EMAIL: Final = re.compile(r"[^@\s]{1,200}@[^@\s.]+(\.[^@\s.]+)+")
 #: Why reading a tier's field is refused.
 _TIER_READ: Final = "question_cards.{name} is read with tier_on({name!r}), under the master switch"
 #: The longest an hours key may be: a year.
@@ -89,7 +96,10 @@ class QuestionCardsSettings(SectionModel):
         pattern=GROUP_NAME_PATTERN,
         description=(
             "The name of the chat that takes the blocking cards of a job with no known starter (the watcher's, "
-            "the scout's, a webhook's). Empty: those cards are sent to nobody and wait on the dashboard."
+            "the scout's, a key's, or one a forge login or an address nobody has started). While it is set, any "
+            "person of the organization (one who owns a repository of it, by its owners preference or an area) "
+            "may also answer or stop such a job, besides its owners and an admin. Empty: those cards are sent to "
+            "nobody and wait on the dashboard."
         ),
     )
     approval_group: str = Field(
@@ -99,6 +109,15 @@ class QuestionCardsSettings(SectionModel):
         description=(
             "The name of the chat merge approvals go to, where the repository's named approvers answer them. "
             "Empty: each goes as a direct card to the pull request's owner."
+        ),
+    )
+    merge_approvers: tuple[str, ...] = Field(
+        default=(),
+        max_length=MERGE_APPROVERS_MAX,
+        description=(
+            "The people who decide this repository's merge approvals, each by person id (per-…) or email. Empty: "
+            "an owner of the repository decides. An admin, and the person a merge's decision is handed to, decide "
+            "either way."
         ),
     )
     send_blocking_outside_hours: bool = Field(
@@ -134,6 +153,17 @@ class QuestionCardsSettings(SectionModel):
             "The most cards one person is sent in any hour, across every tier. Offers wait before blocking cards do."
         ),
     )
+
+    @field_validator("merge_approvers")
+    @classmethod
+    def _merge_approvers(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(v.strip() for v in value)
+        for entry in cleaned:
+            if not (PERSON_ID.fullmatch(entry) or EMAIL.fullmatch(entry)):
+                raise ValueError(f"name each approver by person id (per-…) or email, not {entry[:80]!r}")
+        if len({v.lower() for v in cleaned}) != len(cleaned):
+            raise ValueError("name each approver once")
+        return cleaned
 
     @field_validator("channels")
     @classmethod
@@ -191,6 +221,14 @@ QUESTION_CARDS = Section(
         }
     ),
     repo_keys=frozenset(
-        {"agent_questions", "pauses", "merge_approvals", "send_blocking_outside_hours", "remind_hours", "images"}
+        {
+            "agent_questions",
+            "pauses",
+            "merge_approvals",
+            "merge_approvers",
+            "send_blocking_outside_hours",
+            "remind_hours",
+            "images",
+        }
     ),
 )

@@ -44,6 +44,14 @@ CHAT_KINDS = ("telegram", "slack", "teams", "discord")
 GROUP = "group:"
 
 
+def email_key(value: Any) -> str:
+    """An address as it is compared: stripped and lowercased while it is ASCII, else "" (it names no one). Case
+    folding past ASCII makes other addresses of one (U+212A KELVIN SIGN lowers to "k"), so an address that is not
+    ASCII matches nobody, as a person is given an identity by their email only when both are ASCII."""
+    text = str(value or "").strip()
+    return text.lower() if text and text.isascii() else ""
+
+
 def login_of(owner: Any) -> str:
     """An owner's login as stored, without its forge and its ``@``, lowercase: how it is compared."""
     return split_owner(owner)[1]
@@ -65,8 +73,8 @@ class Directory:
         for person in self.people:
             for identity in person.identities:
                 self._by_identity[(identity.kind, identity.value.lower())] = person
-            if person.email:
-                self._by_email[person.email.lower()] = person
+            if key := email_key(person.email):
+                self._by_email[key] = person
             if person.user_id:
                 self._by_user[person.user_id] = person
 
@@ -86,31 +94,34 @@ class Directory:
         return self._by_identity.get(self.handle(repo, owner))
 
     def recipient(self, repo: str | None, owner: Any) -> str | None:
-        """Who ``owner`` of a decision in ``repo`` is asked as: their person's email, else ``<forge>:<login>``,
-        a login no person holds included; None for a disabled person, who is not asked."""
+        """Who ``owner`` of a decision in ``repo`` is asked as: their person's email (as :func:`email_key` gives it),
+        else ``<forge>:<login>``, a login no person holds included; None for a disabled person, who is not asked."""
         person = self.holder(repo, owner)
         if person is not None and person.disabled:
             return None
-        if person is not None and person.email:
-            return person.email.lower()
+        if person is not None and (key := email_key(person.email)):
+            return key
         forge, login = self.handle(repo, owner)
         return f"{forge}:{login}"
 
     def by_email(self, email: str) -> Person | None:
-        return self._by_email.get(email.strip().lower())
+        """The person with the address ``email``, compared as :func:`email_key` does: an address that is not
+        ASCII names no one."""
+        key = email_key(email)
+        return self._by_email.get(key) if key else None
 
     def by_user(self, user_id: str | None) -> Person | None:
         return self._by_user.get(user_id) if user_id else None
 
     def of_recipient(self, key: str) -> Person | None:
-        """The person a recipient key names: by email, or by a ``<forge>:<login>`` identity; None for a group or a
-        login no person holds."""
-        key = key.strip().lower()
-        if key.startswith(GROUP):
+        """The person a recipient key names: by email (compared as :func:`email_key` does, never folded past ASCII
+        first), or by a ``<forge>:<login>`` identity; None for a group or a login no person holds."""
+        key = key.strip()
+        if key.lower().startswith(GROUP):
             return None
         if "@" in key:
             return self.by_email(key)
-        kind, _, value = key.partition(":")
+        kind, _, value = key.lower().partition(":")
         return self._by_identity.get((kind, value)) if value else None
 
     def live_owners(self, decision: Mapping[str, Any]) -> list[str]:

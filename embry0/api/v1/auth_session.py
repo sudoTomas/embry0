@@ -36,6 +36,7 @@ from embry0.api.session import (
     fold_tier,
     request_session,
 )
+from embry0.orchestration.dispatch_actors import USER_PREFIX
 
 logger = structlog.get_logger(__name__)
 
@@ -231,24 +232,43 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
         roles = [roles]
     sub = str(claims.get("sub", ""))
     email = str(claims.get("email", ""))
+    # A sign-in is matched to an existing user by its address only when the provider vouches for it: the claim
+    # true, or the string "true" some providers send.
+    vouched = claims.get("email_verified")
+    email_verified = vouched is True or (isinstance(vouched, str) and vouched.strip().lower() == "true")
     name = str(claims.get("name", "") or claims.get("nickname", ""))
     tier = fold_tier([str(r) for r in roles])
 
     # RAV-1056 Phase A: JIT-mirror the identity into the users table. The
     # session cookie is minted under the row's current epoch; a disabled
     # user gets tier forced to none (lands on the access-denied screen).
-    # Fail-open when the repo is absent (unit-test stub apps).
+    # With no users repository (unit-test stub apps) the session carries the claimed address only when it is verified.
     epoch = 0
+    session_email = email if email_verified else ""
+    user_id = ""
     users_repo = getattr(request.app.state, "users_repo", None)
     if users_repo is not None:
-        user_row = await users_repo.upsert_login(auth0_sub=sub, email=email, name=name, tier=tier)
+        user_row = await users_repo.upsert_login(
+            auth0_sub=sub, email=email, name=name, tier=tier, email_verified=email_verified
+        )
         epoch = user_row.session_epoch
+        # The session carries the address embry0 recorded as verified, and the row: an address that is not verified
+        # is no one's, so the session's actions are recorded as user:<id> (deps.own_actor), not as that address.
+        session_email = user_row.email if user_row.email_verified else ""
+        user_id = user_row.id
         if user_row.disabled:
             tier = TIER_NONE
         from embry0.api.deps import bust_user_gate_cache
         from embry0.audit.helpers import emit_audit
 
         bust_user_gate_cache(sub)
+        if email_verified:
+            # A verified sign-in may have taken its address from another row (UsersRepository.upsert_login): every
+            # session and key reads its row's address afresh.
+            from embry0.api.deps import bust_api_key_cache
+
+            bust_user_gate_cache()
+            bust_api_key_cache()
         await emit_audit(
             getattr(request.app.state, "db", None),
             "user.login",
@@ -259,7 +279,8 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
 
     data = SessionData(
         sub=sub,
-        email=email,
+        email=session_email,
+        user_id=user_id,
         name=name,
         roles=[str(r) for r in roles],
         tier=tier,
@@ -280,13 +301,49 @@ async def me(request: Request) -> dict[str, Any]:
     session = request_session(request)
     if session is None:
         raise HTTPException(status_code=401, detail="No active session")
+    email, actor, addresses = await _who_the_session_is(request, session)
     return {
-        "email": session.email,
+        "email": email,
+        "actor": actor,
+        "addresses": addresses,
         "name": session.name,
         "roles": session.roles,
         "tier": session.tier,
         "access": session.tier != TIER_NONE,
     }
+
+
+async def _who_the_session_is(request: Request, session: Any) -> tuple[str, str, list[str]]:
+    """``(email, actor, addresses)`` for ``/auth/me``, from the users row the session's subject names, as every route
+    reads it (``deps.recorded_session``): its address while verified ("" otherwise), the actor its actions are
+    recorded as (``deps.own_actor``: that address, else ``user:<id>``), and every address the answer rule counts as
+    theirs (``Answerer.emails``: that address and their people's), so the dashboard reads its own marks and offers what
+    was handed to any of them. From the cookie when the row cannot be read. Display only: every route judges its
+    caller itself."""
+    from embry0.services.answer_rule import answerer_of
+    from embry0.services.owner_people import email_key
+
+    user_id = getattr(session, "user_id", "") or ""
+    actor = session.email or (f"{USER_PREFIX}{user_id}" if user_id else "")
+    own = [key] if (key := email_key(session.email)) else []
+    users = getattr(request.app.state, "users_repo", None)
+    if users is None or not session.sub:
+        return session.email, actor, own
+    try:
+        user = await users.get_by_sub(session.sub)
+        # A cookie its row no longer honours (disabled, or signed out since) reads nothing live, as every route
+        # refuses it: what the cookie itself carries will do.
+        if user is None or user.disabled or user.session_epoch != session.epoch:
+            return session.email, actor, own
+        verified = bool(getattr(user, "email_verified", False))
+        answerer = await answerer_of(
+            request.app.state, actor="", email=user.email, account=user, admin=False, address_verified=verified
+        )
+    except Exception:  # noqa: BLE001 - who the session is, for display: the cookie will do
+        logger.warning("auth_me_row_unread", exc_info=True)
+        return session.email, actor, own
+    address = str(user.email) if verified and user.email else ""
+    return address, address or f"{USER_PREFIX}{user.id}", sorted(answerer.emails())
 
 
 @router.post("/logout")

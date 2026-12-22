@@ -58,9 +58,9 @@ def test_each_layer_sets_the_keys_the_spec_gives_it() -> None:
         "an organization sets its tiers, its chats and its pacing; the switch, the channels and the ceilings are "
         "the deployment's"
     )
-    assert section.repo_keys == blocking | {"images"}, (
-        "a repository sets its blocking tiers, its pacing and whether its screenshots are shown; offers are paced "
-        "by organization"
+    assert section.repo_keys == blocking | {"images", "merge_approvers"}, (
+        "a repository sets its blocking tiers, its pacing, whether its screenshots are shown and who approves its "
+        "merges; offers are paced by organization"
     )
 
 
@@ -140,3 +140,19 @@ def test_a_chat_name_reads_as_the_conversations_table_holds_it() -> None:
     assert _stored({"group": "ops-room", "approval_group": "Merge.Approvers_1"}) == {
         "question_cards": {"group": "ops-room", "approval_group": "Merge.Approvers_1"}
     }
+
+
+def test_a_repository_names_its_merge_approvers_by_person_id_or_email_each_once() -> None:
+    from embry0.settings.sections.question_cards import QuestionCardsSettings
+
+    assert "merge_approvers" in QuestionCardsSettings.model_fields, "a repository names no merge approvers"
+    named = QuestionCardsSettings(merge_approvers=(" per-0123456789ab ", "Ann@Example.com"))
+    assert named.merge_approvers == ("per-0123456789ab", "Ann@Example.com"), "kept as given, without blanks"
+    for bad, why in (
+        (("ann",), "neither a person id nor an email"),
+        (("per-XYZ",), "not a person id"),
+        (("ann@example.com", "ANN@example.com"), "the same address twice"),
+    ):
+        with pytest.raises(ValueError):
+            QuestionCardsSettings(merge_approvers=bad)
+            pytest.fail(f"accepted {bad}: {why}")

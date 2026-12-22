@@ -43,6 +43,10 @@ class SessionData:
     # minted before Phase A decode as epoch 0 and fail the gate once —
     # a single forced re-login on upgrade.
     epoch: int = 0
+    # The users row the sign-in was recorded on: who the session is when it
+    # carries no address (``email`` is the address embry0 recorded as
+    # verified, "" otherwise). "" in a cookie minted before it was carried.
+    user_id: str = ""
 
 
 def fold_tier(roles: list[str]) -> str:
@@ -79,6 +83,7 @@ def decode_session(secret: str, value: str, max_age: int) -> SessionData | None:
             roles=[str(r) for r in raw.get("roles", [])],
             tier=str(raw.get("tier", TIER_NONE)),
             epoch=int(raw.get("epoch", 0)),
+            user_id=str(raw.get("user_id", "") or ""),
         )
     except (KeyError, TypeError):
         return None

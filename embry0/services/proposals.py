@@ -25,7 +25,7 @@ import hashlib
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from embry0.forge_logins import parse_owner, split_owner
@@ -384,14 +384,33 @@ class Decision:
     job_id: str | None = None
 
 
+#: How long a yes recorded before its start (``proposals.LeadYes``) holds its proposal while it names no job: far
+#: longer than any start takes. An older one names a start that never finished (its process died, or its yes could not
+#: be taken back after it failed), so the proposal is on offer again, as a failed start leaves it.
+HELD_YES_FOR = timedelta(minutes=15)
+
+
+def held_yes(last: Decision | None, now: datetime) -> bool:
+    """A yes recorded before its start that names no job yet, its start still within :data:`HELD_YES_FOR`."""
+    return last is not None and last.decision == "accept" and not last.job_id and now - last.created_at < HELD_YES_FOR
+
+
+def open_or_held(proposal_id: str, decisions: Mapping[str, Decision], now: datetime) -> bool:
+    """On offer (:func:`still_open`), or held by another start still running (:func:`held_yes`). A start that finds
+    such a yes holds its own too, so that one taking its yes back after a failed start never leaves this start's job
+    running while the lead is on offer."""
+    return held_yes(decisions.get(proposal_id), now) or still_open(proposal_id, decisions, now)
+
+
 def still_open(proposal_id: str, decisions: Mapping[str, Decision], now: datetime) -> bool:
-    """Asked until answered: an accept or decline closes it, a snooze until it ends."""
+    """Asked until answered: an accept or decline closes it, a snooze until it ends, and a yes that names no job once
+    its start is past :data:`HELD_YES_FOR` (:func:`held_yes`) leaves it open."""
     last = decisions.get(proposal_id)
     if last is None:
         return True
     if last.decision == "snooze":
         return last.until is not None and last.until <= now
-    return False
+    return last.decision == "accept" and not last.job_id and not held_yes(last, now)
 
 
 def with_owners(

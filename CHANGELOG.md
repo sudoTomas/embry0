@@ -7,7 +7,171 @@ numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) as
 
 ## [Unreleased]
 
-Nothing yet. Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
+Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
+
+### Changed
+
+- **One rule for who may answer, for every caller** (question cards step 3b).
+  The dashboard, an API key, the chat relay, a forge comment and Telegram are
+  all judged on the person behind them:
+  - an agent's question, a pause, or stopping the job: the person who started
+    the job, an owner of its repository, or an admin. A job whose starter
+    embry0 cannot name (the watcher's, the scout's, a key's, or one a forge
+    login or an address nobody has started) is also any person's of the job's
+    organization, one who owns a repository of it (by its `owners` preference
+    or an area's owners), while the organization sends such cards to a group
+    (`question_cards.group`, for the deployment or the organization);
+  - a merge approval: the repository's named approvers
+    (`question_cards.merge_approvers`, new) when it names any, else an owner;
+    an admin, and the person its decision was handed to, either way.
+
+  Each answer writes an audit row with how it came (`via`): `job.question.answered`,
+  `job.question.skipped`, `job.pause.answered`, `merge.acknowledged`.
+
+### Added
+
+- `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
+  that is still pending, under the same rule as an answer.
+- `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a
+  pending merge approval. It decides nothing, and spares the next reminder of
+  every live ask about it.
+- `question_cards.merge_approvers`, a repository setting naming the people who
+  decide its merge approvals, by person id or email.
+
+### Upgrade notes
+
+The rule takes answers away from some callers who have them today:
+
+- **Signed-in users who are not the job's starter, an owner of its repository
+  or an admin** can no longer answer its agent questions or pauses on the
+  dashboard (403, saying why). Before, any operator could.
+- **Merge approvals** on the dashboard were an admin's or the hand-off's
+  person's. Now an owner of the repository decides them too, and where the
+  repository names approvers, only those approvers (and an admin, and the
+  hand-off's person) do: an admin who is not one of them keeps deciding.
+- **Telegram replies answer nothing.** Nothing ties a Telegram sender to a
+  person, so a reply to a question message is refused and logged
+  (`telegram_reply_refused`); answer on the dashboard, in a chat or a forge
+  comment instead.
+- **A forge comment's `/answer` or `/skip`** is applied only for the person
+  holding the commenter's login, by the same rule. Others are refused and
+  logged (`inbound_directive_refused`), as an untrusted author is; no reply is
+  posted.
+- **A key with no user can no longer answer** a question, a pause or a merge,
+  by any route: it is no person. That holds for an operate-scope key, and for
+  a merge-scope key, which loses `POST /jobs/{id}/inputs/{id}/answer` and
+  `POST /issues/{id}/inputs/{id}/answer` (the relay's merge key keeps deciding
+  merges through its own form). Bind the key to a user (it then acts as that
+  user's person), or use an admin-scope key. The master key and admin-scope
+  keys count as an admin.
+- **Only the relay's own credential names another person** on the routes that
+  take a `person` (`/asks/answer`, `/asks/jobs/…`): the master key, or a
+  propose-scope or admin-scope key with no user; and on the merge route's relay
+  form (`decided_by`), the master key or a merge-scope or admin-scope key with
+  no user. A signed-in user, an admin included, and every key bound to a user,
+  of any scope, answer and decide only as themselves; a key with no user of
+  another scope answers nothing there.
+- **The same holds for every route whose body names who acted**: an offer's
+  answer (`by` on `/proposals/{id}/accept|decline|snooze`, which also starts a
+  lead's job as that person), a finding's accept and close (`accepted_by`,
+  `closed_by` on `/cases/{id}/…`), and a knowledge map's marks and sends (`by`,
+  also the sends' jobs' dispatcher and the per-author dispatch limit's actor).
+  Only the master key, or a propose-, merge- or admin-scope key with no user, is
+  taken at its word, and it must name someone where `by` was required. **A key
+  that names people there loses that**: a key bound to a user, of any scope, an
+  admin-scope one included, is recorded as that user, and an operate-scope key
+  with no user as itself (`key:<name>`), whatever it names. A script or chat
+  that names the person it acts for uses a key with no user of one of those
+  scopes. `by` is optional for everyone else, and a name may no longer take the
+  form `user:<id>`, which embry0 records a user without a verified address
+  under.
+- **A user without a verified address** is matched by the people an admin
+  linked to them: hand-offs to that person are listed for them
+  (`GET /handoffs?for=me`, `GET /decisions?for=me`) and theirs to return, and
+  the jobs they start, recorded as `user:<id>`, tell that person
+  (`started_by` of `agent.question`, `job.paused` and `job.<status>`), read
+  when each event is sent, so linking a person reaches jobs already started.
+  Their sessions are rate-limited each on its own.
+- **The chat relay** still names the person it verified; that person is judged
+  by the rule, so its job routes now also let a repository's owners answer.
+  They no longer need the person to have a sign-in: a person with no sign-in
+  who started a job, or owns its repository, can answer it through the relay.
+- **Sending a finished job's decision to someone** (Send to, on the dashboard
+  or in a chat) is open only to whoever may decide its merge, since the person
+  it is handed to then decides that merge.
+- **Running a merge ask's verification again**
+  (`POST /merge-approvals/{id}/verification-run`) moves from an admin or the
+  hand-off's person to the merge rule, so owners and named approvers gain it.
+- **A Hold** (`POST /merge-approvals/{id}/acknowledge`) spares the next
+  reminder of every live ask about that merge, each recipient's, not only the
+  acknowledger's: an ask is reminded at most once, so none of them is
+  reminded.
+- A forge `/skip` now skips only a question still pending; one answered first
+  is left as it is.
+- **Cancel follows the job rule.** Operators lose Cancel on others' jobs:
+  `POST /jobs/{id}/cancel` (the dashboard's Cancel, MCP `job_cancel`),
+  deleting an issue with active jobs, and closing or cancelling an issue with
+  active jobs are each allowed only when every job they stop is the caller's
+  to stop (its starter, an owner of its repository or an admin).
+- **A job whose issue is closed takes no answer** while it may still go on:
+  an answer or skip from any path is refused (409, saying to stop the job or
+  start again), where it used to be taken and then end the job.
+- **A forge close follows the rule.** When GitHub or GitLab closes an issue, a
+  waiting or paused job of it ends only if the account that closed the issue
+  may stop that job by the rule (its starter, an owner or an admin). A close by
+  any other account leaves the job waiting, logs `issue_close_wait_kept` and
+  sends the `job.close_kept` event; the job's own people stop it. Closing an
+  issue through embry0 ends its waits itself, by the same rule.
+- **The group for jobs with no named starter is `question_cards.group`**, for
+  the deployment or the job's organization, no longer `asks.unowned_group`
+  (which still routes asks about decisions nobody owns). Only a person of the
+  job's organization counts as one of the group: one who owns a repository of
+  it, by its `owners` preference or an area's owners. A person who owns
+  nothing there, and a signed-in user with no person, do not.
+  A job started by a forge login or an address no person or user has counts
+  as one with no named starter.
+- **Hand-offs** are matched to people by address the same way as everything
+  else (ASCII only).
+- **A sign-in is matched to an existing user by its address only when the
+  address is verified.** A sign-in whose subject embry0 has not seen takes over
+  the user with its address only when the identity provider marks the address
+  verified and the user's own address was verified too; otherwise it becomes a
+  user of its own, with no address while another user holds it, or a person
+  who is not theirs. A verified sign-in takes its address from a user that
+  holds it unverified, which keeps its keys and subject with no address. A
+  provider that never sends `email_verified` therefore no longer re-links a
+  user whose subject changed.
+  An admin re-links one by pointing their person at the new user
+  (`PATCH /api/v1/people/{id}` with `{"user_id": "<the new user's id>"}`; the
+  new user is listed in `GET /api/v1/people/suggestions`) and disabling the old
+  user (`PUT /api/v1/users/{id}/disabled` with `{"disabled": true}`).
+- **A person is matched by a verified address only.** A user's address names
+  the person with it, or counts as theirs anywhere, only when the identity
+  provider verified the address at the user's last sign-in
+  (`users.email_verified`, migration 178). A user whose address is not verified
+  is a user of its own with no person, unless an admin links one to it
+  (`PATCH /api/v1/people/{id}` with `{"user_id": ...}`), and what they do is
+  recorded as `user:<id>`, not as that address. `email_verified` counts when
+  the ID token's claim is `true` or the string `"true"` in any case.
+- **Upgrading (migration 178).** embry0 kept no word on how an existing user's
+  address was obtained. A user whose address a person holds who is not linked
+  to them is left not verified and signed out: an admin reviews these users
+  (`GET /api/v1/users?email_verified=false`) and links each one's person to them
+  if it is theirs. Every other existing user is taken as verified until their
+  next sign-in, which records what that sign-in's token says. **With a provider
+  that never sends `email_verified`, every user loses address matching at
+  their next sign-in**, which for anyone using the dashboard comes within
+  `SSO_SESSION_MAX_AGE_SECONDS` of the upgrade (12 hours by default): link
+  each person to their user (`PATCH /api/v1/people/{id}`) before upgrading or
+  right after. `GET /api/v1/people/suggestions` and
+  `GET /api/v1/users` show each user's `email_verified`, so the right user can
+  be picked where two share an address's history. To have a user's flag read
+  again now, an admin signs them out (`POST /api/v1/users/{id}/force-logout`).
+- **Sign-ins and addresses.** Each sign-in whose ID token carries no email now
+  has a users row of its own (migration 177). A session is matched to its users
+  row by its subject, and carries the address embry0 recorded for it only while
+  that address is verified. Addresses are compared without case only while
+  they are ASCII: one that is not ASCII matches no other.
 
 ## [0.1.0] - not yet tagged
 

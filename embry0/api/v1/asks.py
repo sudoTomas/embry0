@@ -14,7 +14,9 @@
 - ``GET /asks/decision/{code}``: one decision by its code, as much as there is to say about it.
 - ``POST /asks/jobs/{job_id}/answer`` and ``/resume``: a job's question or pause, passed on for whoever started it.
 
-A ``propose`` key does all of these: no model sits between a press and its answer.
+A ``propose`` key with no user does all of these: no model sits between a press and its answer. It, the master key
+and an admin-scope key name the person who answers; anyone else answers as themselves
+(:func:`embry0.api.answers.named_answerer`).
 """
 
 from __future__ import annotations
@@ -29,10 +31,12 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from embry0.api.answers import named_answerer, named_via
 from embry0.api.issue_allowlist import hidden_issue_ids, hide_input_unless_covered
 from embry0.api.repo_allowlist import covered_slugs, hide_unless_covered, key_covers, restricted_key_name
 from embry0.api.schemas.person_name import PersonName
 from embry0.api.session import TIER_ADMIN, TIER_OPERATOR
+from embry0.services.answer_rule import Answerer
 from embry0.services.asks import AskPolicy, AskSettings, ask_settings, asked_order, release, working
 from embry0.services.owner_people import Directory
 from embry0.settings.sections.asks import ASKS, AsksSettings
@@ -127,7 +131,8 @@ async def _person(
 
     users = getattr(request.app.state, "users_repo", None)
     key = who.lower()
-    person = directory.of_recipient(key) if directory is not None else None
+    # The person by the recipient as given: of_recipient compares an address as every address is, never folded first.
+    person = directory.of_recipient(who) if directory is not None else None
     if key.startswith("group:"):
         name = key.removeprefix("group:")
         out: dict[str, Any] = {"key": key, "group": name, "email": None, "name": name}
@@ -367,10 +372,11 @@ async def _may_decide(request: Request, decision: dict[str, Any], person: str) -
     whose owners could not be read (``owners_unread``) is not one nobody owns:
     only an admin, or its hand-off's person, answers it.
     """
-    from embry0.services.owner_people import directory_of
+    from embry0.services.owner_people import directory_of, email_key
 
     users = getattr(request.app.state, "users_repo", None)
-    me = await users.get_by_email(person) if users is not None else None
+    # The user whose own verified address it is: a row holding it unverified is no one's, and its state not theirs.
+    me = await users.get_verified_by_email(person) if users is not None and email_key(person) else None
     directory = await directory_of(request.app.state, [decision.get("repo")])
     who = directory.claimants(person, me.id if me is not None else None)
     if _disabled(me, who):
@@ -378,7 +384,7 @@ async def _may_decide(request: Request, decision: dict[str, Any], person: str) -
     admin = me is not None and me.tier == "admin"
     held = (decision.get("assigned_to") or {}).get("email")
     if held:
-        return held == person.lower() or admin
+        return (email_key(held) != "" and email_key(held) == email_key(person)) or admin
     if decision.get("owners_unread"):
         return admin
     if not directory.live_owners(decision) and (await ask_policy(request)).deployment().unowned_group:
@@ -386,22 +392,32 @@ async def _may_decide(request: Request, decision: dict[str, Any], person: str) -
     return admin or any(directory.owns(p, decision) for p in who)
 
 
-async def _do(request: Request, decision: dict[str, Any], body: AnswerBody) -> dict[str, Any]:
-    """Take the action through the path the dashboard uses, as ``body.person``."""
+async def _do(request: Request, decision: dict[str, Any], body: AnswerBody, answerer: Answerer) -> dict[str, Any]:
+    """Take the action through the path the dashboard uses, as ``body.person`` (``answerer``, as the rule sees
+    them: :func:`~embry0.api.answers.named_answerer`)."""
     from embry0.api.v1 import proposals
 
     links = decision.get("links") or {}
     if body.action == "send_to":
         from embry0.api.v1.handoffs import hand_off
 
-        return await hand_off(request, str(decision["id"]), to=body.to, note=body.note, actor=body.person)
+        return await hand_off(
+            request, str(decision["id"]), to=body.to, note=body.note, actor=body.person, sender=answerer
+        )
     if body.action == "merge":
+        from embry0.api.answers import refuse_unless_merge_theirs
         from embry0.services.handoffs import settle
         from embry0.services.merge_approvals import DecisionRefused
 
         service = _repo(request, "merge_approvals")
+        approval = await service.get(str(links["merge_approval"]))
+        if approval is None:
+            raise HTTPException(status_code=404, detail="no merge approval for this decision")
+        # The ask's own gate (_may_decide) came first; a merge is decided by the merge rule too, so this path and
+        # the merge route agree: the repository's named approvers when it names any, an owner, the person it was
+        # handed to, or an admin.
+        await refuse_unless_merge_theirs(request, answerer, approval)
         try:
-            # The gate above stood in for the dashboard's admin gate: an owner, the hand-off's person, or an admin.
             result = await service.decide(
                 str(links["merge_approval"]),
                 decision="approve",
@@ -450,15 +466,13 @@ async def answer_ask(body: AnswerBody, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="that decision was answered or moved on elsewhere") from None
     if body.action not in chat_actions(decision):
         raise HTTPException(status_code=409, detail=f"{body.action} is not open on that decision from a chat")
-    session = getattr(request.state, "session", None)
-    if session is not None and str(getattr(session, "email", "") or "").lower() != body.person.strip().lower():
-        # A key names whom the assistant verified; a dashboard session answers as itself.
-        raise HTTPException(status_code=403, detail="a dashboard session answers as the person signed in")
+    # The relay's own credential names whom the assistant verified; anyone else answers as themselves.
+    answerer = await named_answerer(request, body.person)
     if not await _may_decide(request, decision, body.person):
         raise HTTPException(
             status_code=403, detail="it is not theirs to decide: an owner, the person it was sent to, or an admin"
         )
-    result = await _do(request, decision, body)
+    result = await _do(request, decision, body, answerer)
     closed = await asks.answered(decision_id, answer=body.action, by=body.person.lower(), now=datetime.now(UTC))
     shown = [{"id": a["id"], "recipient": a["recipient"], "message_ref": a.get("message_ref")} for a in closed]
     left = Counter(str(a["recipient"]).lower() for a in await asks.live())
@@ -626,12 +640,13 @@ async def _their_waiting_jobs(request: Request, who: str) -> dict[str, list[dict
     return {"questions": questions, "paused": paused}
 
 
-async def _their_job(request: Request, job_id: str, person: str, *, action: str) -> dict[str, Any]:
-    """The job, when ``person`` may steer it: whoever started it, or an admin. A job no person started, whose question
-    goes to the group chat (``asks.unowned_group``), is anyone's embry0 knows. A disabled user or person steers
-    nothing, as any of those. One the caller's key does not cover answers as one that does not exist."""
-    from embry0.services._executor_outcomes import person_who_started
-    from embry0.services.owner_people import directory_of
+async def _their_job(request: Request, job_id: str, answerer: Answerer, *, action: str) -> dict[str, Any]:
+    """The job, when ``answerer`` (the person the relay's own credential named, or the caller as themselves:
+    :func:`~embry0.api.answers.named_answerer`) may steer it, by the one rule every caller of
+    a job's question or pause is judged by (:func:`~embry0.services.answer_rule.job_refusal`): whoever started it,
+    an owner of its repository, or an admin; a job no person started is anyone's embry0 knows while such decisions
+    go to a group. One the caller's key does not cover answers as one that does not exist."""
+    from embry0.api.answers import refuse_unless_theirs
 
     none = HTTPException(status_code=404, detail="no job has that id")
     job = await _repo(request, "jobs_repo").get(job_id)
@@ -640,20 +655,7 @@ async def _their_job(request: Request, job_id: str, person: str, *, action: str)
     if restricted_key_name(request) is not None:
         # The job's repository: its repo, else its git context's (a job posted with a context alone stores none).
         await hide_unless_covered(request, job_repository(job), none, action=action)
-    users = getattr(request.app.state, "users_repo", None)
-    me = await users.get_by_email(person) if users is not None else None
-    started_by = person_who_started(job)
-    who = [] if me is None else (await directory_of(request.app.state, ())).claimants(person, me.id)
-    if (
-        me is None
-        or _disabled(me, who)
-        or not (
-            me.tier == "admin"
-            or (started_by or "").lower() == person.lower()
-            or (started_by is None and (await ask_policy(request)).deployment().unowned_group)
-        )
-    ):
-        raise HTTPException(status_code=403, detail="it is not theirs to steer: whoever started the job, or an admin")
+    await refuse_unless_theirs(request, answerer, job)
     return dict(job)
 
 
@@ -673,7 +675,9 @@ async def answer_job_question(job_id: str, body: JobAnswerBody, request: Request
     from embry0.api.v1.issues import answer_issue_input_as
     from embry0.api.v1.jobs import AnswerJobInputRequest, answer_job_input_as
 
-    await _their_job(request, job_id, body.person, action="answer a question on a job")
+    answerer = await named_answerer(request, body.person)
+    via = named_via(request)
+    await _their_job(request, job_id, answerer, action="answer a question on a job")
     inputs = _repo(request, "inputs_repo")
     question = await inputs.get(body.input_id)
     none = HTTPException(status_code=404, detail="that job has no such question")
@@ -690,7 +694,8 @@ async def answer_job_question(job_id: str, body: JobAnswerBody, request: Request
             _repo(request, "issues_repo"),
             inputs,
             _repo(request, "issue_executor"),
-            body.person,
+            answerer,
+            via=via,
         )
         return answered.model_dump(mode="json")
     return await answer_job_input_as(
@@ -699,7 +704,8 @@ async def answer_job_question(job_id: str, body: JobAnswerBody, request: Request
         AnswerJobInputRequest(answer=body.answer),
         request,
         _repo(request, "jobs_repo"),
-        body.person,
+        answerer,
+        via=via,
     )
 
 
@@ -719,13 +725,16 @@ async def resume_their_job(job_id: str, body: JobResumeBody, request: Request) -
     from embry0.api.schemas.jobs import JobResumeRequest
     from embry0.api.v1.jobs import resume_job_as
 
-    await _their_job(request, job_id, body.person, action="resume a job")
+    answerer = await named_answerer(request, body.person)
+    via = named_via(request)
+    await _their_job(request, job_id, answerer, action="resume a job")
     return await resume_job_as(
         job_id,
         JobResumeRequest(choice=body.choice, guidance=body.guidance),
         request,
         _repo(request, "jobs_repo"),
-        body.person,
+        answerer,
+        via=via,
     )
 
 
@@ -743,11 +752,13 @@ async def stop_their_job(job_id: str, body: JobStopBody, request: Request) -> di
     from embry0.api.schemas.jobs import JobResumeRequest
     from embry0.api.v1.jobs import cancel_job_as, resume_job_as
 
-    job = await _their_job(request, job_id, body.person, action="stop a job")
+    answerer = await named_answerer(request, body.person)
+    via = named_via(request)
+    job = await _their_job(request, job_id, answerer, action="stop a job")
     jobs = _repo(request, "jobs_repo")
     if job.get("status") == "paused":
-        return await resume_job_as(job_id, JobResumeRequest(choice="abandon"), request, jobs, body.person)
-    return await cancel_job_as(job_id, request, jobs, body.person)
+        return await resume_job_as(job_id, JobResumeRequest(choice="abandon"), request, jobs, answerer, via=via)
+    return await cancel_job_as(job_id, request, jobs, answerer)
 
 
 @router.get("/asks/decision/{code}")

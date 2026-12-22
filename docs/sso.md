@@ -49,9 +49,19 @@ to 30 seconds, and both routes clear that entry.
 - `require_auth` accepts API-key bearer OR operator+ session; `require_admin`
   additionally gates the admin-tier routes. SSE streams and the jobs
   WebSocket accept the session cookie directly.
-- Audit rows use the SSO email as actor. A request made with an API key is
-  recorded under the key owner's email or `key:<name>`, one made with the
-  master key under `embry0:master-key`, never under a client address.
+- **Verified addresses.** A sign-in's address counts only when the identity
+  provider marks it verified: the ID token's `email_verified` claim `true`, or
+  the string `"true"` in any case (some providers send it so). Anything else,
+  the claim absent included, is not verified. A sign-in whose subject embry0
+  has not seen is matched to an existing user by its address only when both
+  are verified; a user's address names the person with it only when it is
+  verified (`users.email_verified`, written at each sign-in; `GET
+  /api/v1/users?email_verified=false` lists the users whose address is not).
+- Audit rows use the SSO email as actor when it is verified, else
+  `user:<id>` (the users row). A request made with an API key is recorded under
+  the key owner's verified email, `user:<id>` for an owner whose address is not
+  verified, or `key:<name>` for a key with no user; one made with the master
+  key under `embry0:master-key`, never under a client address.
 
 Config: `AUTH0_ISSUER`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`,
 `SESSION_SECRET`, `SSO_PUBLIC_ORIGIN`, `SSO_ROLES_CLAIM` (the ID-token claim

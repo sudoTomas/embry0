@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from embry0.orchestration.dispatch_actors import is_reserved
+from embry0.orchestration.dispatch_actors import names_an_actor_form
 
 
 @dataclass(frozen=True)
@@ -174,8 +174,10 @@ def actor_of(payload: Mapping[str, Any] | None, tracker: str) -> str:
         if isinstance(value, str) and value:
             # #281: `embry0:` is the service-actor namespace; some of those
             # actors skip the per-author rate limit. A display name must not
-            # be able to claim one — treat it as "nobody identifiable".
-            return "" if is_reserved(value) else value
+            # be able to claim one — treat it as "nobody identifiable". Nor
+            # may it read as `user:<id>`, the form embry0 records a user
+            # without a verified address under, which names a job's starter.
+            return "" if names_an_actor_form(value) else value
     return ""
 
 

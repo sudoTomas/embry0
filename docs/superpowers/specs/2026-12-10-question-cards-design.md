@@ -96,7 +96,10 @@ Non-goals:
    is configured. Otherwise they go as a direct card to the PR's owner: the job's starter when embry0 knows them as a
    person, else the repository's owners.
 4. **D4. A blocking card for a job without a known starter** (the watcher, the scout, a webhook) goes to the
-   configured group only.
+   configured group only: `question_cards.group`, for the deployment or the job's organization. A starter is
+   unknown when embry0 cannot name them, an unknown forge login and an unknown address alike, and such a job is
+   then any person's of the job's organization to answer or stop (one who owns a repository of it, by its `owners`
+   preference or an area's owners), besides its owners and an admin (section 15).
 5. **D5. One tenant, one app registration.** The operator registers a single-tenant Microsoft Entra app and an Azure
    Bot resource in their own tenant.
    - The app id, tenant id and app catalog id are integration configuration.
@@ -107,6 +110,10 @@ Non-goals:
      handler both call. This covers the asks answer mapping and `_may_decide` (`embry0/api/v1/asks.py:357`), the
      resume choices (`embry0/api/v1/jobs.py`) and merge decide.
    - A test pins that both call the same function.
+   - Step 3b built it: each subject's answer is one function the dashboard's route, a key, the chat relay and (from
+     3c) the card handler share (`answer_job_input_as`, `answer_issue_input_as`, `skip_job_input_as`,
+     `resume_job_as`, merge `record_decision`/`carry_out`, `acknowledge_merge_as`), each judged by one person rule
+     (`embry0/services/answer_rule.py`, section 15) and audited with `via` and the card id.
 7. **D7. The presser is the actor.** The platform says who pressed (for Teams, the Entra object id). embry0 maps that
    to a person and applies its own authorization. An answer from someone it cannot map, or who may not decide, is
    refused in the card, with the reason.
@@ -245,6 +252,10 @@ Non-goals:
 - **Where:** the merge sweep's `_emit` (`embry0/services/merge_approvals.py:818`).
 - **To:** as D3 says.
 - **Buttons:** Merge (recommended when the recommendation is `merge`), Hold, Reject (destructive).
+- **Hold means acknowledged** (plan decision 4): it records who saw the pending ask and when
+  (`merge_approvals.acknowledged_by`, `acknowledged_at`), spares the next reminder of every live ask about the
+  merge (each recipient's, not only the acknowledger's), and decides nothing. Its
+  answer path is `POST /merge-approvals/{id}/acknowledge` (step 3b); the card's button is step 3c's.
 - **Facts:** CI, review verdict, diffstat, denylisted paths, head sha.
 - **Images:** the QA run's final screenshots, when the repository opts in.
 - **In a group:** the base card shows the summary and "Waiting for an approver" to everyone. The approvers alone see
@@ -329,6 +340,7 @@ replace them by uploading theirs to the dashboard's Teams panel, which stores th
 | `offers` | false | deployment, organization | Card due asks. |
 | `group` | empty | deployment, organization | The chat that takes blocking cards for jobs with no known starter (D4). |
 | `approval_group` | empty | deployment, organization | The chat for merge approvals (D3). When empty, merge approvals go as direct cards. |
+| `merge_approvers` | empty | deployment, repository | The repository's named approvers (D3), by person id or email: who decides its merges (section 15). When empty, an owner of the repository does. |
 | `send_blocking_outside_hours` | true | all | When false, blocking cards wait for the recipient's working hours. |
 | `remind_hours` | 24 | all | One reminder after this many pending hours, sent in working hours. |
 | `images` | false | repository | Attach QA screenshots for this repository. |
@@ -916,9 +928,27 @@ A press can merge code. Four independent checks stand between a card and a state
 4. embry0's authorization for that person on that subject, the same as the dashboard's. A card never grants more
    than the dashboard would.
 
-**Answer routes become consistent.** The dashboard and API answer routes do not all apply the same "may this person
-decide" rule today. This build moves each into the shared functions of D6 and applies one rule to every caller:
-card, dashboard and key. The details are tracked privately.
+**Answer routes are consistent** (step 3b). Every caller of an answer, card, dashboard, key, chat relay and forge
+comment, is judged by one person rule (`embry0/services/answer_rule.py`):
+- an agent's question, its skip, a pause, or stopping the job (cancel, abandon, deleting or closing its issue,
+  and a forge close, judged on the account that closed it): the job's starter, an owner of its repository, or an
+  admin. A job whose starter embry0 cannot name (an embry0 actor, or a forge login or an address no person or user
+  has) is also any person's of the job's organization, one who owns a repository of it (its `owners` preference or
+  an area's owners), while the organization sends such cards to a group (`question_cards.group`,
+  deployment or organization, D4); a signed-in user with no person is not one;
+- a merge: the repository's named approvers (`question_cards.merge_approvers`) when it names any, else an owner; an
+  admin; and the person its decision was handed to;
+- asks and digest rows: `_may_decide`, unchanged.
+
+A key with no user is nobody, and a Telegram reply answers nothing, as nothing ties its sender to a person. A
+sign-in is matched to an existing user by its address only when the identity provider verified that address, and a
+user's address names a person, or counts as theirs anywhere, only when it is verified (an unverified user acts as
+`user:<id>`), so whom a session is rests on its subject. Only the relay's own credential (the master key, or a key
+with no user of the relay's scopes) names another person; everyone else answers as themselves. A job whose issue
+was closed or cancelled takes no answer while it may still go on (409, naming the way out), and a forge close the
+rule keeps sends `job.close_kept` to the job's people. A finished job's decision, which carries its merge, is handed
+on only by whoever may decide that merge. The named approvers are not a hard boundary for hand-offs: a hand-off may
+go to anyone, and its person then decides the merge, but only someone allowed to decide the merge may hand it on.
 
 **Secrets:**
 - The bot credential and the image signing key live in the registry. They are never logged, never in card data, and

@@ -13,7 +13,7 @@ import structlog
 from embry0.execution import events
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Mapping
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping
 
     from embry0.api.events.bus import EventBus
     from embry0.metrics import LoopMetrics
@@ -785,18 +785,27 @@ class IssueExecutor:
             raise
         return True
 
-    async def end_waits(self, issue_id: str) -> list[str]:
+    async def end_waits(self, issue_id: str, *, may_end: Callable[[Mapping[str, Any]], Awaitable[bool]]) -> list[str]:
         """Cancel the waiting jobs of a closed or cancelled issue (#518, #521): nothing will go on with them.
 
-        The jobs that wait for answers and the paused ones. Called when a
-        tracker closes the issue. Returns the jobs cancelled.
+        The jobs that wait for answers and the paused ones, each only when
+        ``may_end`` says whoever closed the issue may stop it (the job rule,
+        ``embry0.services.answer_rule``); one it may not is left to its own
+        people. Called when a tracker, or a person through embry0, closes the
+        issue. Returns the jobs cancelled.
         """
         issue = await self._issues.get(issue_id)
         status = str((issue or {}).get("status") or "")
         if status not in ENDED_ISSUE_STATUSES:
             return []
         jobs_list, _ = await self._jobs.list_all(issue_id=issue_id, limit=10, offset=0)
-        return [str(job["job_id"]) for job in jobs_list if await self._end_wait(job, status)]
+        ended = []
+        for job in jobs_list:
+            if str(job.get("status") or "") not in ("awaiting_input", "paused"):
+                continue
+            if await may_end(job) and await self._end_wait(job, status):
+                ended.append(str(job["job_id"]))
+        return ended
 
     async def _issue_back_to_open(self, issue_id: str | None) -> None:
         """Put a job's issue back to ``open`` once the job ended, unless the issue is closed or cancelled (#518)."""

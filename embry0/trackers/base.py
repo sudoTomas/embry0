@@ -57,6 +57,10 @@ class TriggerContext:
     #: The model and key a person chose when accepting a draft
     #: (``embry0.services.run_with.RunWith``); None for a webhook delivery.
     run_with: Any = None
+    #: Whether the account a delivery names may stop each waiting job of an
+    #: issue it closed (``embry0.services.answer_rule.close_gate``):
+    #: ``async (job) -> bool``. None ends no wait.
+    may_end: Any = None
 
 
 @runtime_checkable

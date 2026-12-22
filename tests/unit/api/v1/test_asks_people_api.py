@@ -158,6 +158,12 @@ async def test_waiting_for_me_is_what_my_person_s_identities_own(
 ) -> None:
     _people(app, PAT, acme="gitlab")
     monkeypatch.setattr(decisions_api, "request_actor", lambda _r: "pat@example.com")
+    from embry0.services.answer_rule import person_answerer
+
+    # The decisions page's viewer, as the answer rule finds them: Pat, by the address the relay would name.
+    monkeypatch.setattr(
+        "embry0.api.answers.request_answerer", lambda r: person_answerer(r.app.state, "pat@example.com")
+    )
     shown = [
         {**CRACK, "id": "offer:mine:1", "owners": ["gil"], "assigned_to": None},
         {**CRACK, "id": "offer:not:1", "owners": ["pat"], "assigned_to": None},
@@ -237,7 +243,7 @@ async def test_a_dashboard_session_answers_only_as_the_person_signed_in(
         )
     bust_api_key_cache()
     bust_user_gate_cache()
-    assert as_other.status_code == 403 and "signed in" in as_other.json()["detail"], (
+    assert as_other.status_code == 403 and "a signed-in user" in as_other.json()["detail"], (
         f"a session answered as an admin it is not: {as_other.status_code} {as_other.text}"
     )
     assert as_self.status_code == 200, f"Ada, signed in, could not answer her own quest: {as_self.text}"

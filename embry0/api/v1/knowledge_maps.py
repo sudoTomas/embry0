@@ -38,6 +38,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from embry0.api.actor_visibility import caller_scope
+from embry0.api.answers import named_actor
 from embry0.api.deps import request_actor, require_admin
 from embry0.api.repo_allowlist import (
     covered_slugs,
@@ -594,25 +595,28 @@ class MarkBody(BaseModel):
     node_id: str = Field(min_length=1, max_length=300)
     verdict: Literal["bloat", "keep", "unsure", "clear"]
     note: str = Field(default="", max_length=500)
-    #: Who marked it: the signed-in person, or whom a scanner's key acts for.
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Whom the relay's own credential marks it for; anyone else marks it as themselves, whatever it says
+    #: (:func:`~embry0.api.answers.named_actor`), so the dashboard may send none.
+    by: PersonName = Field(default="", max_length=100)
 
 
 @router.get("/maps/{slug}/marks")
 async def list_marks(
     slug: str,
     request: Request,
-    by: str | None = Query(default=None, description="Whose verdict is 'mine'"),
+    by: str | None = Query(default=None, description="Whose verdict is 'mine': the relay's credential's person"),
     owner: OwnerParam = None,
 ) -> dict[str, Any]:
     target = await _map_owner(request, slug, owner)
     rows = await _maps(request).marks(slug, owner=target)
-    return {"marks": mark_counts(rows, by)}
+    # 'Mine' is the caller's own marks: only the relay's credential reads them as someone else's.
+    return {"marks": mark_counts(rows, named_actor(request, by))}
 
 
 @router.post("/maps/{slug}/marks")
 async def post_mark(slug: str, body: MarkBody, request: Request, owner: OwnerParam = None) -> dict[str, Any]:
     """Mark a part, or take a mark back; the part's weed lead follows the bloat marks."""
+    body = body.model_copy(update={"by": named_actor(request, body.by, required=True)})
     target = await _map_owner(request, slug, owner, action="mark a map part")
     part = await _parts(request, slug, target)
     node = part["nodes"].get(body.node_id)
@@ -643,7 +647,9 @@ class SendBody(BaseModel):
     kind: Literal["remove", "fix", "analysis"] | None = None
     run_with: RunWithRequest | None = None
     note: str = Field(default="", max_length=1000)
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Whom the relay's own credential sends them for: the jobs' dispatcher (and the per-author dispatch limit's
+    #: actor) and the marks' author. Anyone else sends as themselves, whatever it says (``named_actor``).
+    by: PersonName = Field(default="", max_length=100)
     #: One job for all the parts of each repository and kind (one pull request), instead of one job per part.
     together: bool = False
 
@@ -651,10 +657,12 @@ class SendBody(BaseModel):
 async def _start_removal(
     request: Request, slug: str, part: dict[str, Any], node: dict[str, Any], body: SendBody, run_with: Any
 ) -> tuple[str, str]:
-    """Accept the part's weed lead: the sender's bloat mark first, then the lead's own start."""
+    """Accept the part's weed lead: the sender's bloat mark first, then the lead's own start. A lead still on offer
+    has its yes recorded before the start, taken back if the start fails and naming its job once it has one, so the
+    lead is never running while still on offer (``proposals.LeadYes``)."""
     from embry0.api.v1.leads import start_lead
-    from embry0.api.v1.proposals import record_lead_accept
-    from embry0.services.proposals import still_open
+    from embry0.api.v1.proposals import hold_lead_yes
+    from embry0.services.proposals import open_or_held
 
     now = datetime.now(UTC)
     maps = _maps(request)
@@ -674,11 +682,17 @@ async def _start_removal(
             raise HTTPException(status_code=409, detail=await _held_detail(request, holder))
         raise HTTPException(status_code=409, detail="this part lives in no repository, so no agent can remove it")
     proposals = getattr(request.app.state, "proposals_repo", None)
-    asked = still_open(lid, await proposals.decisions(), now) if proposals is not None else False
-    job_id = await start_lead(request, lid, by=body.by, run_with=run_with)
-    if asked:
-        row = await _leads(request).get(lid)
-        await record_lead_accept(request, row, by=body.by, reason=body.note, job_id=job_id)
+    asked = open_or_held(lid, await proposals.decisions(), now) if proposals is not None else False
+    row = await _leads(request).get(lid) if asked else None
+    yes = await hold_lead_yes(request, row, by=body.by, reason=body.note) if row is not None else None
+    try:
+        job_id = await start_lead(request, lid, by=body.by, run_with=run_with)
+    except BaseException:
+        if yes is not None:
+            await yes.withdraw()
+        raise
+    if yes is not None:
+        await yes.started(job_id)
     return lid, job_id
 
 
@@ -802,13 +816,15 @@ async def _send_together(
     Returns the job's summary and each part's lead id (removals only).
     """
     from embry0.api.v1.leads import _dispatch_issue
-    from embry0.api.v1.proposals import record_lead_accept
-    from embry0.services.proposals import still_open
+    from embry0.api.v1.proposals import LeadYes, hold_lead_yes
+    from embry0.services.proposals import open_or_held
     from embry0.storage.repositories.jobs import OrganizationRemoved
 
     maps, now, owner = _maps(request), datetime.now(UTC), part["owner"]
     leads: dict[str, str] = {}
     job: dict[str, Any] = {"repo": repo, "kind": kind, "parts": len(members), "job_id": None, "error": None}
+    # The yes of each lead still on offer, recorded before the one job starts and taken back if it does not.
+    held: list[LeadYes] = []
     try:
         if kind == "remove":
             mine = {str(m["node_id"]): m for m in await maps.marks(slug, owner=owner) if m["marked_by"] == body.by}
@@ -824,6 +840,11 @@ async def _send_together(
             task = batch_task(kind, repo=repo, parts=parts, map_title=part["title"], note=body.note.strip(), by=body.by)
         except BatchTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
+        proposals = getattr(request.app.state, "proposals_repo", None)
+        decisions = await proposals.decisions() if proposals is not None and leads else {}
+        for lid in leads.values():
+            if open_or_held(lid, decisions, now) and (row := await _leads(request).get(lid)) is not None:
+                held.append(await hold_lead_yes(request, row, by=body.by, reason=body.note))
         only = members[0][1]
         title = (
             f"{_VERB[kind]} {only.get('label') or only['id']}"
@@ -838,17 +859,18 @@ async def _send_together(
                 title=title, body=task, labels=labels, repo=repo, created_by="map-send"
             )
             job["job_id"] = await _dispatch_issue(request, issue_id, "open", tracker="", by=body.by, run_with=run_with)
-        proposals = getattr(request.app.state, "proposals_repo", None)
-        decisions = await proposals.decisions() if proposals is not None and leads else {}
-        for lid in leads.values():
-            if still_open(lid, decisions, now):
-                row = await _leads(request).get(lid)
-                if row is not None:
-                    await record_lead_accept(request, row, by=body.by, reason=body.note, job_id=job["job_id"])
-    except HTTPException as exc:
-        job["error"] = str(exc.detail)
-    except OrganizationRemoved as exc:  # removed after send_parts looked: the job store refused it
-        job["error"] = str(exc)
+    except BaseException as exc:
+        for yes in held:
+            await yes.withdraw()
+        if isinstance(exc, HTTPException):
+            job["error"] = str(exc.detail)
+        elif isinstance(exc, OrganizationRemoved):  # removed after send_parts looked: the job store refused it
+            job["error"] = str(exc)
+        else:
+            raise
+        return job, leads
+    for yes in held:
+        await yes.started(job["job_id"])
     return job, leads
 
 
@@ -862,6 +884,8 @@ async def send_parts(slug: str, body: SendBody, request: Request, owner: OwnerPa
     from embry0.api.v1.organizations import refuse_removed_repository
     from embry0.storage.repositories.jobs import OrganizationRemoved
 
+    # Who sends, before any mark, lead or job is written as them: only the relay's credential names someone else.
+    body = body.model_copy(update={"by": named_actor(request, body.by, required=True)})
     target = await _map_owner(request, slug, owner, action=_ACTION_SEND)
     part = await _parts(request, slug, target)
     maps = _maps(request)

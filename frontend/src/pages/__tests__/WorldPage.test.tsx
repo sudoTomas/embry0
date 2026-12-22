@@ -125,7 +125,8 @@ vi.mock("@/hooks/useModels", () => ({
     isLoading: false,
   }),
 }));
-vi.mock("@/stores/authStore", () => ({
+vi.mock("@/stores/authStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/stores/authStore")>()),
   useIsAdmin: () => true,
   useAuthStore: (select: (s: { user: { email: string } }) => unknown) =>
     select({ user: { email: "player@example.com" } }),

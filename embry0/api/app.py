@@ -777,7 +777,7 @@ def _watcher_auto_acceptor(app: FastAPI) -> Any:
         import dataclasses
         from datetime import UTC, datetime, timedelta
 
-        from embry0.api.v1.cases import AcceptBody, accept_case
+        from embry0.api.v1.cases import accept_case_as
         from embry0.api.v1.organizations import app_request
         from embry0.audit.helpers import emit_audit
         from embry0.orchestration.dispatch_actors import AUTO_ACCEPT
@@ -799,10 +799,8 @@ def _watcher_auto_acceptor(app: FastAPI) -> Any:
         request = app_request(app)
 
         async def accept(case_id: str) -> str:
-            # model_construct: the body's rule refuses an embry0: name from a
-            # request; this one is embry0's own, given by embry0.
-            body = AcceptBody.model_construct(accepted_by=AUTO_ACCEPT)
-            result = await accept_case(case_id, body, request, cases)
+            # Who said yes is embry0's own actor, given as itself: no request body, and no name a request gives.
+            result = await accept_case_as(case_id, request, cases, actor=AUTO_ACCEPT)
             job_id = str(result.get("job_id") or "")
             await emit_audit(
                 state.db,

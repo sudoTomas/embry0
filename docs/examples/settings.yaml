@@ -103,7 +103,8 @@ asks:
 
   # The name of a group to ask about a decision nobody owns; the chat
   # assistant knows how to reach it. Anyone embry0 knows may answer those.
-  # Empty: they are asked of nobody and stay on the decisions page.
+  # Empty: they are asked of nobody and stay on the decisions page. A job's
+  # questions and pauses follow question_cards.group instead.
   # unowned_group: ''
 
   # Minutes an ask handed out by `GET /asks/due` stays with the poll that took
@@ -698,14 +699,22 @@ question_cards:
   # offers: false
 
   # The name of the chat that takes the blocking cards of a job with no known
-  # starter (the watcher's, the scout's, a webhook's). Empty: those cards are
-  # sent to nobody and wait on the dashboard.
+  # starter (the watcher's, the scout's, a key's, or one a forge login or an
+  # address nobody has started). While it is set, any person of the
+  # organization (one who owns a repository of it, by its owners preference or
+  # an area) may also answer or stop such a job, besides its owners and an
+  # admin. Empty: those cards are sent to nobody and wait on the dashboard.
   # group: ''
 
   # The name of the chat merge approvals go to, where the repository's named
   # approvers answer them. Empty: each goes as a direct card to the pull
   # request's owner.
   # approval_group: ''
+
+  # The people who decide this repository's merge approvals, each by person id
+  # (per-…) or email. Empty: an owner of the repository decides. An admin, and
+  # the person a merge's decision is handed to, decide either way.
+  # merge_approvers: []
 
   # Send a blocking card (an agent's question, a pause, a merge approval) at
   # once, whatever the hour. False: it waits for its recipient's working

@@ -248,6 +248,20 @@ describe("AuthGate (SSO — RAV-1069)", () => {
     expect(mockGet).not.toHaveBeenCalledWith("/queue");
   });
 
+  it("keeps the actor the server records a session without a verified address as", async () => {
+    routeGet({
+      "/auth/check": () =>
+        Promise.resolve({ data: { sso_enabled: true, authenticated: true, tier: "operator" } }),
+      "/auth/me": () =>
+        Promise.resolve({ data: { email: "", actor: "user:usr-1", name: "Una", tier: "operator" } }),
+    });
+    renderGate();
+    expect(await screen.findByTestId("app-content")).toBeInTheDocument();
+    expect(useAuthStore.getState().user?.actor, "the dashboard says who acted by the session's actor").toBe(
+      "user:usr-1",
+    );
+  });
+
   it("shows access-denied for a session with no embry0 role (default-deny)", async () => {
     routeGet({
       "/auth/check": () =>

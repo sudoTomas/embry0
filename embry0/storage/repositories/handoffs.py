@@ -39,7 +39,9 @@ class HandoffsRepository:
                 repo,
                 title[:300],
                 from_actor,
-                to_email.lower(),
+                # Lowercased only while ASCII: folding past ASCII makes another address of one (U+212A KELVIN SIGN
+                # lowers to "k"), and an address is compared as owner_people.email_key compares it.
+                to_email.lower() if to_email.isascii() else to_email,
                 note[:2000],
                 now,
             )
@@ -59,12 +61,15 @@ class HandoffsRepository:
         )
         return {str(r["decision_id"]): dict(r) for r in rows}
 
-    async def open_to(self, email: str) -> list[dict[str, Any]]:
-        rows = await self._db.fetch(
-            "SELECT * FROM handoffs WHERE state = 'open' AND LOWER(to_email) = LOWER($1) ORDER BY created_at DESC, id DESC",
-            email,
-        )
-        return [dict(r) for r in rows]
+    async def open_to_any(self, addresses: set[str]) -> list[dict[str, Any]]:
+        """The open hand-offs to any of ``addresses`` (each as ``email_key`` gives it), compared by ``email_key``: an
+        address that is not ASCII names no one, as everywhere else."""
+        from embry0.services.owner_people import email_key
+
+        if not addresses:
+            return []
+        rows = await self._db.fetch("SELECT * FROM handoffs WHERE state = 'open' ORDER BY created_at DESC, id DESC")
+        return [dict(r) for r in rows if email_key(r["to_email"]) in addresses]
 
     async def recent(self, *, limit: int = 100, repos: Sequence[str] | None = None) -> list[dict[str, Any]]:
         """The newest hand-offs; ``repos`` (lower-cased slugs) narrows them to those repositories."""

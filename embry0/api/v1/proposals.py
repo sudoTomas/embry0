@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -60,9 +61,13 @@ _CODEOWNERS_READS = 8
 class AnswerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    #: The GitHub login of the person who answered: the job's dispatcher and
-    #: the answer's ``decided_by``. Never an ``embry0:`` actor's name.
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Who answered, as the relay's own credential names the person it acts
+    #: for: the job's dispatcher and the answer's ``decided_by``. Never an
+    #: ``embry0:`` or ``user:`` name. Anyone else answers as themselves,
+    #: whatever it says (``decider``), so the dashboard may send none. As
+    #: long as an address may be, as the chat relay's ``person`` is
+    #: (``asks``), which it passes on here.
+    by: PersonName = Field(default="", max_length=320)
     reason: str = Field(default="", max_length=2000)
 
 
@@ -447,35 +452,51 @@ _OUTCOMES = {"accept": "start", "decline": "decline", "snooze": "later"}
 
 
 def decider(request: Request, said: str) -> str:
-    """Who answered: the signed-in person the server knows, else the person a key names (a chat assistant)."""
-    from embry0.api.session import request_session
+    """Who answered: the person the relay's own credential names (a chat assistant's key), else whoever
+    authenticated, a signed-in user or a key bound to a user as themselves (:func:`~embry0.api.answers.named_actor`).
+    The relay must say who."""
+    from embry0.api.answers import named_actor
 
-    session = request_session(request)
-    return str(session.email) if session is not None and session.email else said
+    return named_actor(request, said, required=True)
 
 
 async def _answer(
     request: Request,
     proposal: Proposal,
     decision: str,
-    body: AnswerBody,
     *,
+    by: str,
+    reason: str,
     until: datetime | None = None,
     job_id: str | None = None,
 ) -> dict[str, Any]:
-    from embry0.services.handoffs import settle
-
-    body = body.model_copy(update={"by": decider(request, body.by)})
+    """Record ``decision`` on ``proposal`` as ``by``, who answered as the route decided it (:func:`decider`), and
+    finish it (:func:`_answered`)."""
     await _state(request, "proposals_repo").record(
         proposal_id=proposal.id,
         repo=proposal.repo,
         kind=proposal.kind,
         decision=decision,
-        decided_by=body.by,
-        reason=body.reason,
+        decided_by=by,
+        reason=reason,
         until=until,
         job_id=job_id,
     )
+    return await _answered(request, proposal, decision, by=by, until=until, job_id=job_id)
+
+
+async def _answered(
+    request: Request,
+    proposal: Proposal,
+    decision: str,
+    *,
+    by: str,
+    until: datetime | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """What follows a recorded answer: its audit row, and its hand-off decided."""
+    from embry0.services.handoffs import settle
+
     config = request.app.state.config
     await emit_audit(
         getattr(request.app.state, "db", None),
@@ -486,32 +507,92 @@ async def _answer(
             "repo": proposal.repo,
             "kind": proposal.kind,
             "decision": decision,
-            "by": body.by,
+            "by": by,
             "job_id": job_id,
         },
         audit_log_path=getattr(config, "audit_log_path", None),
     )
-    logger.info("proposal_answered", proposal_id=proposal.id, decision=decision, by=body.by, job_id=job_id)
+    logger.info("proposal_answered", proposal_id=proposal.id, decision=decision, by=by, job_id=job_id)
     # Whoever answers, a hand-off of this decision is decided (spec 2026-10-27).
-    await settle(request.app.state, f"offer:{proposal.id}", _OUTCOMES.get(decision, decision), body.by)
+    await settle(request.app.state, f"offer:{proposal.id}", _OUTCOMES.get(decision, decision), by)
     return {
         "proposal_id": proposal.id,
         "decision": decision,
-        "by": body.by,
+        "by": by,
         "job_id": job_id,
         "until": until.isoformat() if until else None,
     }
 
 
-async def record_lead_accept(request: Request, row: dict[str, Any], *, by: str, reason: str, job_id: str) -> None:
-    """Record a lead's yes given somewhere other than the proposals routes (a knowledge map's send)."""
-    await _answer(request, lead_proposal(row), "accept", AnswerBody(by=by, reason=reason[:2000]), job_id=job_id)
+@dataclass
+class LeadYes:
+    """A lead's yes (an offer's Start, a knowledge map's removal), recorded before its job starts, so that a lead is
+    never left running while still on offer (asked again, and started again by the next yes). :meth:`started` names
+    the job and finishes the answer; :meth:`withdraw` takes the yes back when the start failed, so a refused start
+    leaves the lead on offer.
+
+    A yes that names no job holds its lead for ``HELD_YES_FOR`` only (:func:`~embry0.services.proposals.held_yes`):
+    one its start left behind (a take-back that failed, a job that could not be named, a process that died) puts the
+    lead on offer again after that. Each such failure is logged as an error naming the lead, and its job when it has
+    one."""
+
+    request: Request
+    proposal: Proposal
+    by: str
+    decision_id: Any
+
+    async def started(self, job_id: str) -> dict[str, Any]:
+        try:
+            await _state(self.request, "proposals_repo").attach_job(self.decision_id, job_id)
+        except BaseException:
+            # The job runs, but its yes names no job: the lead is on offer again once HELD_YES_FOR has passed.
+            logger.error("lead_job_not_named", proposal_id=self.proposal.id, job_id=job_id, exc_info=True)
+            raise
+        try:
+            return await _answered(self.request, self.proposal, "accept", by=self.by, job_id=job_id)
+        except BaseException:
+            # The yes names its job; its audit row or its hand-off's settle is missing.
+            logger.error("lead_answer_not_finished", proposal_id=self.proposal.id, job_id=job_id, exc_info=True)
+            raise
+
+    async def withdraw(self) -> None:
+        import anyio
+
+        # Shielded: a start cancelled mid-way (a server stopping) still takes its yes back, where anyio's cancel scope
+        # would cancel every later await of the request.
+        with anyio.CancelScope(shield=True):
+            try:
+                await _state(self.request, "proposals_repo").withdraw(self.decision_id)
+            except Exception:  # noqa: BLE001 - the start's own error is the one to answer; this one is logged
+                # Nothing started, but the lead reads as answered until HELD_YES_FOR has passed.
+                logger.error("lead_yes_not_withdrawn", proposal_id=self.proposal.id, exc_info=True)
+
+
+async def hold_lead_yes(request: Request, row: dict[str, Any], *, by: str, reason: str) -> LeadYes:
+    """Record a lead's yes as ``by``, who acted as the route decided it (``named_actor``), before its job starts."""
+    return await hold_yes(request, lead_proposal(row), by=by, reason=reason)
+
+
+async def hold_yes(request: Request, proposal: Proposal, *, by: str, reason: str) -> LeadYes:
+    """Record a yes to ``proposal`` as ``by`` before its job starts (:class:`LeadYes`)."""
+    decision_id = await _state(request, "proposals_repo").record(
+        proposal_id=proposal.id,
+        repo=proposal.repo,
+        kind=proposal.kind,
+        decision="accept",
+        decided_by=by,
+        reason=reason[:2000],
+    )
+    return LeadYes(request, proposal, by, decision_id)
 
 
 @router.post("/proposals/{proposal_id}/accept", status_code=202)
 async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) -> dict[str, Any]:
-    """Start it, through the path its kind already has; the answer is recorded only once the start worked."""
+    """Start it, through the path its kind already has; the answer is recorded only once the start worked (a lead's
+    before its start, and taken back if the start fails: :class:`LeadYes`)."""
     proposal = await readable_proposal(request, proposal_id, action="accept a proposal")
+    # Who answered, before any path starts a job as them: only the relay's credential names someone else.
+    body = body.model_copy(update={"by": decider(request, body.by)})
     from embry0.api.v1.organizations import refuse_removed_repository
 
     # #721: before any path writes its issue or its answer, so a refused start leaves nothing behind.
@@ -520,14 +601,10 @@ async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) 
     run_with = await checked_run_with(request, body.run_with, proposal.repo)
     native = proposal.id.split(":", 1)[1]
     if proposal.kind == "case":
-        from embry0.api.v1.cases import AcceptBody as CaseAcceptBody
-        from embry0.api.v1.cases import accept_case
+        from embry0.api.v1.cases import accept_case_as
 
-        result = await accept_case(
-            native,
-            CaseAcceptBody(accepted_by=body.by, run_with=body.run_with),
-            request,
-            get_healing_cases_repo(request),
+        result = await accept_case_as(
+            native, request, get_healing_cases_repo(request), actor=body.by, run_with=body.run_with
         )
         job_id = result.get("job_id")
     elif proposal.kind == "issue":
@@ -544,17 +621,25 @@ async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) 
     elif proposal.kind in LEAD_KINDS:
         from embry0.api.v1.leads import start_lead
 
-        job_id = await start_lead(request, proposal.id, by=body.by, run_with=run_with)
+        # The yes first, as a map's removal records it: taken back if the start fails, naming the job once it has
+        # one, so the lead never runs while still on offer.
+        yes = await hold_yes(request, proposal, by=body.by, reason=body.reason)
+        try:
+            job_id = await start_lead(request, proposal.id, by=body.by, run_with=run_with)
+        except BaseException:
+            await yes.withdraw()
+            raise
+        return await yes.started(job_id)
     else:
         job_id = await _start_fix(request, proposal, run_with)
-    return await _answer(request, proposal, "accept", body, job_id=job_id)
+    return await _answer(request, proposal, "accept", by=body.by, reason=body.reason, job_id=job_id)
 
 
 @router.post("/proposals/{proposal_id}/decline")
 async def decline_proposal(proposal_id: str, body: AnswerBody, request: Request) -> dict[str, Any]:
     """Not this: recorded with the reason, and not asked again."""
     proposal = await readable_proposal(request, proposal_id, action="decline a proposal")
-    return await _answer(request, proposal, "decline", body)
+    return await _answer(request, proposal, "decline", by=decider(request, body.by), reason=body.reason)
 
 
 @router.post("/proposals/{proposal_id}/snooze")
@@ -564,4 +649,4 @@ async def snooze_proposal(proposal_id: str, body: SnoozeBody, request: Request) 
     if until <= datetime.now(UTC):
         raise HTTPException(status_code=422, detail="until must be in the future")
     proposal = await readable_proposal(request, proposal_id, action="snooze a proposal")
-    return await _answer(request, proposal, "snooze", body, until=until)
+    return await _answer(request, proposal, "snooze", by=decider(request, body.by), reason=body.reason, until=until)

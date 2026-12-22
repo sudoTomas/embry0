@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
 import pytest
@@ -260,6 +261,46 @@ async def test_owners_and_the_newest_answer(db_with_migrations) -> None:
     )
     decision = (await repo.decisions())["issue:i-1"]
     assert decision.decision == "accept" and decision.job_id == "job-9" and decision.decided_by == "octo"
+
+
+async def _answers(db, proposal_id: str) -> list[tuple[str, str, str | None]]:
+    rows = await db.fetch(
+        "SELECT decision, decided_by, job_id FROM proposal_decisions WHERE proposal_id = $1 ORDER BY id", proposal_id
+    )
+    return [(r["decision"], r["decided_by"], r["job_id"]) for r in rows]
+
+
+async def test_a_yes_held_before_its_start_is_named_and_withdrawn_by_its_own_row_only(db_with_migrations) -> None:
+    """A lead's yes recorded before its start (``proposals.LeadYes``) is its own row: the job is attached to that
+    row alone, and a withdraw takes back that row alone, only while it names no job, so neither touches another
+    request's yes or an older answer."""
+    db = db_with_migrations
+    repo = ProposalsRepository(db)
+    lead = "weed:held"
+    kw = {"proposal_id": lead, "repo": "acme/shop", "kind": "weed"}
+    await repo.record(**kw, decision="snooze", decided_by="ann", until=datetime.now(UTC) - timedelta(days=1))
+    ann = await repo.record(**kw, decision="accept", decided_by="ann")
+    bob = await repo.record(**kw, decision="accept", decided_by="bob")
+    other = await repo.record(
+        proposal_id="weed:other", repo="acme/shop", kind="weed", decision="accept", decided_by="cy"
+    )
+    assert all(isinstance(i, int) and i > 0 for i in (ann, bob, other)) and len({ann, bob, other}) == 3, (
+        f"each answer's own row id: {(ann, bob, other)}"
+    )
+    await repo.attach_job(ann, "job-ann")
+    assert await _answers(db, lead) == [
+        ("snooze", "ann", None),
+        ("accept", "ann", "job-ann"),
+        ("accept", "bob", None),
+    ], "the job is attached to its own yes only"
+    await repo.withdraw(ann)  # it names its job: it stays
+    await repo.withdraw(bob)  # held with no job: it goes, and nothing else does
+    assert await _answers(db, lead) == [("snooze", "ann", None), ("accept", "ann", "job-ann")]
+    assert await _answers(db, "weed:other") == [("accept", "cy", None)], "another proposal's held yes stays"
+    dee = await repo.record(**kw, decision="accept", decided_by="dee")
+    await repo.withdraw(dee)
+    newest = (await repo.decisions())[lead]
+    assert (newest.decided_by, newest.job_id) == ("ann", "job-ann"), "after a withdraw, the answer before it is newest"
 
 
 _AUDIT_REPORT = """Stale: 2

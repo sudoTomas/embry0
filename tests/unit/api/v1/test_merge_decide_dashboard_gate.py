@@ -1,8 +1,10 @@
-"""The dashboard form of POST /merge-approvals/{id}/decide is admin-tier (spec 3.8).
+"""The dashboard form of POST /merge-approvals/{id}/decide is for whoever the merge rule lets decide (question cards
+step 3b): the repository's named approvers when it names any, else an owner; the person it was handed to; an admin.
 
 The relay's form (decision, decided_by, chat_id) keeps working for the merge
-key the chat client holds; the dashboard's form (decision alone) is for an
-admin, and the route names the actor from who authenticated. Sessions are
+key the chat client holds, for a person the rule lets decide; the dashboard's
+form (decision alone) names the actor from who authenticated. A key with no
+user is nobody, and decides nothing. Sessions are
 posed the way tests/unit/api/v1/test_audit_api.py poses them: a signed cookie
 and a users row that passes the session gate.
 """
@@ -25,6 +27,9 @@ from embry0.storage.repositories.api_keys import ApiKeyRow, hash_token
 pytestmark = pytest.mark.asyncio
 
 SECRET = "s" * 40
+#: The merge rule's refusal to someone who is no owner, no hand-off holder and no admin, word for word
+#: (embry0.services.answer_rule).
+NOT_THEIR_MERGE = "it is not theirs to decide: an owner of the repository, the person it was handed to, or an admin"
 KEYS = {"emb_read": "read", "emb_merge": "merge", "emb_operate": "operate", "emb_admin": "admin"}
 RESULT = {
     "approval_id": "mrg-1",
@@ -82,9 +87,17 @@ def app():
     user.email = "ops@example.test"
     user.session_epoch = 1
     user.disabled = False
+    user.tier = "operator"
+    user.email_verified = True
+    # The person the relay names: an admin, whom the merge rule lets decide.
+    alex = MagicMock(id="usr-alex", email="alex@example.test", disabled=False, tier="admin", email_verified=True)
+    users = {"ops@example.test": user, "alex@example.test": alex}
     app.state.users_repo = MagicMock()
     app.state.users_repo.get_by_sub = AsyncMock(return_value=user)
     app.state.users_repo.get = AsyncMock(return_value=user)
+    app.state.users_repo.get_by_email = AsyncMock(side_effect=lambda email: users.get(email.lower()))
+    app.state.users_repo.get_verified_by_email = AsyncMock(side_effect=lambda email: users.get(email.lower()))
+    app.state.users_repo.disabled_ids = AsyncMock(return_value=set())
     service = MagicMock()
     service.mode = "dry_run"
     service.get = AsyncMock(return_value={"id": "mrg-1", "repo": "acme/widgets", "status": "pending"})
@@ -126,9 +139,10 @@ async def _decide_as_session(app, tier: str, body: dict):
 
 
 # A read key never reaches the route: the router's own auth refuses every
-# mutation to it. A merge or operate key gets in and is stopped by the admin gate.
+# mutation to it. A merge or operate key with no user gets in and is nobody to the merge rule.
 @pytest.mark.parametrize(
-    "token, refused_for", [("emb_read", "mutations"), ("emb_merge", "admin"), ("emb_operate", "admin")]
+    "token, refused_for",
+    [("emb_read", "mutations"), ("emb_merge", "nobody embry0 knows"), ("emb_operate", "nobody embry0 knows")],
 )
 async def test_a_key_below_admin_cannot_decide_from_the_dashboard(app, token, refused_for):
     resp = await _decide(app, token, {"decision": "approve"})
@@ -158,14 +172,14 @@ async def test_an_admin_session_decides_as_its_email(app):
     assert resp.json()["decided_by"] == "ops@example.test"
 
 
-async def test_an_operator_session_cannot_decide_from_the_dashboard(app):
+async def test_an_operator_session_who_is_no_owner_cannot_decide_from_the_dashboard(app):
     resp = await _decide_as_session(app, "operator", {"decision": "approve"})
     assert resp.status_code == 403, f"an operator session decided from the dashboard: {resp.status_code} {resp.text}"
-    assert resp.json()["detail"] == "embry0-admin role required"
+    assert resp.json()["detail"] == NOT_THEIR_MERGE, f"refused for another reason: {resp.text}"
     app.state.merge_approvals.decide.assert_not_awaited()
 
 
-RELAY_BODY = {"decision": "approve", "decided_by": "Alex", "chat_id": "19:chat@thread.v2"}
+RELAY_BODY = {"decision": "approve", "decided_by": "alex@example.test", "chat_id": "19:chat@thread.v2"}
 RELAY_REFUSED = 'the relay\'s form is for the merge key; decide from the dashboard with {"decision"} instead'
 
 
@@ -178,7 +192,20 @@ async def test_the_relay_form_still_works_for_the_merge_key_and_an_admin(app, to
     resp = await _decide(app, token, RELAY_BODY)
     assert resp.status_code == 200, resp.text
     kwargs = app.state.merge_approvals.decide.await_args.kwargs
-    assert (kwargs["via"], kwargs["decided_by"], kwargs["chat_id"]) == ("chat", "Alex", "19:chat@thread.v2")
+    assert (kwargs["via"], kwargs["decided_by"], kwargs["chat_id"]) == (
+        "chat",
+        "alex@example.test",
+        "19:chat@thread.v2",
+    )
+
+
+async def test_the_relay_form_decides_nothing_for_a_person_the_rule_refuses(app):
+    """The relay names the person it verified, who is judged by the merge rule like anyone: one who is no owner, no
+    approver and no admin decides nothing."""
+    resp = await _decide(app, "emb_merge", {**RELAY_BODY, "decided_by": "ops@example.test"})
+    assert resp.status_code == 403, f"the relay decided for an operator who is no owner: {resp.text}"
+    assert resp.json()["detail"] == NOT_THEIR_MERGE, f"refused for another reason: {resp.text}"
+    app.state.merge_approvals.decide.assert_not_awaited()
 
 
 async def test_an_operator_session_cannot_use_the_relay_form(app):
