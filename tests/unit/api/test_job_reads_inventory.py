@@ -88,6 +88,7 @@ JOB_ROUTES: dict[str, str] = {
     "/api/v1/world/characters/{agent_type}": "lists a character's quests in the repositories the key covers (#297)",
     "/api/v1/decisions": "lists the quests to review in the repositories the key covers, since #297",
     "/api/v1/decisions/{decision_id:path}": "reads a finished job of another repository as a missing one (#297)",
+    "/api/v1/inbox": "lists blocked jobs and finished work only for the repositories the key covers (#896)",
     "/api/v1/merge-approvals": "lists the approvals of the repositories the key covers, narrowed before the limit",
     "/api/v1/merge-approvals/{approval_id}": "reads another repository's approval as a missing one (404)",
     "/api/v1/watcher/runs": "lists the ticks of the stacks the key covers, narrowed before the limit",

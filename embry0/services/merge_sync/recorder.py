@@ -112,10 +112,20 @@ class RecordResult:
 
 
 class DeliveryRecorder:
-    def __init__(self, delivery_repo: JobDeliveryRepository, issues_repo: _Issues, healing: Any | None = None) -> None:
+    def __init__(
+        self,
+        delivery_repo: JobDeliveryRepository,
+        issues_repo: _Issues,
+        healing: Any | None = None,
+        *,
+        handoffs_repo: Any | None = None,
+        webhook_notifier: Any | None = None,
+    ) -> None:
         self._delivery = delivery_repo
         self._issues = issues_repo
         self._healing = healing
+        self._handoffs = handoffs_repo
+        self._webhook_notifier = webhook_notifier
 
     # ------------------------------------------------------------- matching
 
@@ -261,6 +271,8 @@ class DeliveryRecorder:
             for issue_id in newly_merged_issues:
                 if await self._close_issue(issue_id):
                     result.issues_closed.append(issue_id)
+            if self._handoffs is not None:
+                await self._settle_handoffs(result.changes, source=source)
             # The jobs' ordering rule already judged this fact: when none of
             # them ends up in the fact's state it was a stale redelivery, and
             # the ledger must not hear it either.
@@ -277,6 +289,24 @@ class DeliveryRecorder:
                 issues_closed=result.issues_closed,
             )
         return result
+
+    async def _settle_handoffs(self, changes: list[JobChange], *, source: str) -> None:
+        """Close open ``done:<job_id>`` hand-offs when a PR merges or closes externally (#896)."""
+        from types import SimpleNamespace
+
+        from embry0.services.handoffs import settle
+
+        state = SimpleNamespace(handoffs_repo=self._handoffs, webhook_notifier=self._webhook_notifier)
+        for change in changes:
+            if change.delivery_to == change.delivery_from:
+                continue
+            if change.delivery_to == DeliveryState.MERGED.value:
+                outcome = "pr_merged"
+            elif change.delivery_to == DeliveryState.CLOSED.value:
+                outcome = "pr_closed"
+            else:
+                continue
+            await settle(state, f"done:{change.job_id}", outcome, f"merge_sync:{source}")
 
     async def _close_issue(self, issue_id: str) -> bool:
         """Close the embry0 issue of a merged PR. A status the issue cannot

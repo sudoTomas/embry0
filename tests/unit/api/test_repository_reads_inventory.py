@@ -165,6 +165,7 @@ READ_ROUTES: dict[str, str] = {
     "/api/v1/run-with/keys": "refuses another repository (403), since #309",
     "/api/v1/decisions": "lists the decisions of the repositories the key covers, since #297",
     "/api/v1/decisions/{decision_id:path}": "reads another repository's decision as a missing one, since #297",
+    "/api/v1/inbox": "lists blocked jobs and decisions only for the repositories the key covers (#896)",
     "/api/v1/proposals": "lists the proposals of the repositories the key covers, since #297",
     "/api/v1/leads": "lists the leads of the repositories the key covers, and refuses another's ?repo=, since #297",
     "/api/v1/world": "shows the repositories the key covers, since #297",

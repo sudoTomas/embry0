@@ -13,7 +13,7 @@ The watcher's own analysis jobs are counted separately from real work. They are
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from embry0.storage.database import DatabasePool
@@ -146,6 +146,28 @@ class DigestRepository:
         pending_questions = await self._db.fetchval(
             "SELECT count(*) FROM issue_inputs WHERE status = 'pending' AND importance = 'blocking'"
         )
+        awaiting_input_jobs = await self._db.fetchval("SELECT count(*) FROM jobs WHERE status = 'awaiting_input'")
+        paused_jobs = await self._db.fetchval(
+            "SELECT count(*) FROM jobs WHERE status = 'paused' AND account_wait IS NULL"
+        )
+        pending_merge_approvals = await self._db.fetchval(
+            "SELECT count(*) FROM merge_approvals WHERE status = 'pending'"
+        )
+        open_handoffs = await self._db.fetchval("SELECT count(*) FROM handoffs WHERE state = 'open'")
+        asks_unleased = await self._db.fetchval(
+            "SELECT count(*) FROM asks WHERE state = 'queued' AND due_at < $1",
+            until - timedelta(hours=1),
+        )
+        asks_expired = await self._db.fetchval(
+            "SELECT count(*) FROM asks WHERE state = 'expired' AND closed_at >= $1 AND closed_at < $2",
+            since,
+            until,
+        )
+        asks_answered = await self._db.fetchval(
+            "SELECT count(*) FROM asks WHERE state = 'answered' AND answered_at >= $1 AND answered_at < $2",
+            since,
+            until,
+        )
 
         return {
             "since": since.isoformat(),
@@ -173,6 +195,18 @@ class DigestRepository:
             "verdicts": {r["verdict"]: int(r["n"]) for r in verdicts},
             "cases_open_by_stage": {r["stage"]: int(r["n"]) for r in open_cases},
             "pending_questions": int(pending_questions or 0),
+            "attention_backlog": {
+                "pending_questions": int(pending_questions or 0),
+                "awaiting_input_jobs": int(awaiting_input_jobs or 0),
+                "paused_jobs": int(paused_jobs or 0),
+                "pending_merge_approvals": int(pending_merge_approvals or 0),
+                "open_handoffs": int(open_handoffs or 0),
+            },
+            "delivery_health": {
+                "asks_queued_unleased": int(asks_unleased or 0),
+                "asks_expired": int(asks_expired or 0),
+                "asks_answered": int(asks_answered or 0),
+            },
         }
 
 

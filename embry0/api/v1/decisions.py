@@ -278,24 +278,79 @@ async def _me(request: Request, shown: list[dict[str, Any]]) -> tuple[Any, list[
     return directory, list(viewer.people)
 
 
+async def with_can_answer(
+    request: Request,
+    shown: list[dict[str, Any]],
+    *,
+    viewer: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Annotate each decision with ``can_answer: bool`` under the shared person rule (#896)."""
+    if not shown:
+        return []
+    from embry0.api.answers import request_answerer
+    from embry0.services.answer_rule import merge_of_decision, merge_refusal
+    from embry0.services.owner_people import directory_of, email_key
+
+    try:
+        resolved_viewer = viewer if viewer is not None else await request_answerer(request)
+        directory = await directory_of(request.app.state, (d.get("repo") for d in shown))
+    except Exception:  # noqa: BLE001 - fail closed when identity cannot be resolved
+        logger.warning("decisions_can_answer_unread", exc_info=True)
+        return [{**d, "can_answer": False} for d in shown]
+
+    viewer_emails = resolved_viewer.emails()
+    persons = list(resolved_viewer.people)
+    out: list[dict[str, Any]] = []
+    for d in shown:
+        if resolved_viewer.disabled:
+            can = False
+        elif resolved_viewer.admin:
+            can = True
+        elif d.get("stage") == "done":
+            merge = merge_of_decision(d)
+            can = merge is not None and (await merge_refusal(request.app.state, resolved_viewer, merge)) is None
+        else:
+            to = (d.get("assigned_to") or {}).get("email")
+            if to:
+                can = email_key(to) in viewer_emails
+            else:
+                can = directory is not None and any(directory.owns(p, d) for p in persons)
+        out.append({**d, "can_answer": can})
+    return out
+
+
 async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What waits for the viewer: handed to them, or on offer, owned by them and handed to nobody. They own a quest
-    when one of their person's identities is one of its owners on its repository's forge, as who may answer it from a
-    chat is decided (#179)."""
+    """What waits for the viewer: handed to them, or un-handed and owned/approvable by them
+    (covering both ``offered`` proposals and ``done`` reviews, #896)."""
+    from embry0.api.answers import request_answerer
     from embry0.api.v1.handoffs import their_addresses
+    from embry0.services.answer_rule import merge_of_decision, merge_refusal
     from embry0.services.owner_people import email_key
 
     me = email_key(request_actor(request))
     theirs = await their_addresses(request) | ({me} if me else set())
     directory, persons = await _me(request, shown)
+    try:
+        viewer = await request_answerer(request)
+    except Exception:  # noqa: BLE001
+        viewer = None
     out = []
     for d in shown:
         to = (d.get("assigned_to") or {}).get("email")
         if to:
             if email_key(to) in theirs:
                 out.append(d)
-        elif directory is not None and d.get("stage") == "offered" and any(directory.owns(p, d) for p in persons):
-            out.append(d)
+        elif d.get("stage") == "offered":
+            if directory is not None and any(directory.owns(p, d) for p in persons):
+                out.append(d)
+        elif d.get("stage") == "done":
+            owned = directory is not None and any(directory.owns(p, d) for p in persons)
+            if owned:
+                out.append(d)
+            elif viewer is not None and not viewer.admin and not viewer.disabled:
+                merge = merge_of_decision(d)
+                if merge is not None and (await merge_refusal(request.app.state, viewer, merge)) is None:
+                    out.append(d)
     return out
 
 
@@ -345,7 +400,7 @@ async def list_decisions(
     shown = await waiting(request, stage=stage, owner=owner, repo=repo, include_held=include_held)
     if for_ == "me":
         shown = await mine(request, shown)
-    shown = shown[:limit]
+    shown = await with_can_answer(request, shown[:limit])
     return {"decisions": shown, "count": len(shown)}
 
 
@@ -353,7 +408,8 @@ async def list_decisions(
 async def get_decision(decision_id: str, request: Request) -> dict[str, Any]:
     """One decision by its id: ``offer:<proposal id>`` or ``done:<job id>``. One in a repository the caller's key
     does not cover answers as one that does not exist."""
-    return await read_decision(request, decision_id)
+    decision = await read_decision(request, decision_id)
+    return (await with_can_answer(request, [decision]))[0]
 
 
 async def read_decision(request: Request, decision_id: str, *, action: str | None = None) -> dict[str, Any]:
