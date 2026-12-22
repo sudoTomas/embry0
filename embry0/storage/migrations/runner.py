@@ -5841,6 +5841,21 @@ deliverable under an "Assumptions" heading.$seed$
         ALTER TABLE watcher_quiet_sightings ADD COLUMN IF NOT EXISTS shape_ids TEXT[] NOT NULL DEFAULT '{}';
         """,
     ),
+    (
+        180,
+        "pipeline_templates: set fixed_route=true on analysis-default (#885)",
+        # #885: analysis-default is pinned directly by watcher and map jobs;
+        # marking it fixed_route skips a wasted triage LLM call that cannot
+        # legitimately reroute it. Seeded rows on fresh DBs already carry
+        # fixed_route=true (pipeline_templates_builtin.py); this updates
+        # existing deployments in place without touching offered_to_triage.
+        """
+        UPDATE pipeline_templates
+           SET fixed_route = true
+         WHERE name = 'analysis-default'
+           AND fixed_route IS DISTINCT FROM true;
+        """,
+    ),
 ]
 
 

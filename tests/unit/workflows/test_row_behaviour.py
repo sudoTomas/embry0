@@ -229,3 +229,31 @@ def test_the_coding_agents_are_the_ones_both_lists_named() -> None:
     """The built-in agents seeded with the coder role (#395) are the ones the lists named."""
     assert rb.builtin_coders() == before.CODING_AGENTS
     assert rb.builtin_agent("my-own-agent") is None and rb.builtin_template("my-own-template") is None
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_migration_180_sets_fixed_route_on_existing_analysis_default_row(
+    db_with_migrations: object,
+) -> None:
+    """#885: migration 180 backfills fixed_route=true on pre-existing analysis-default rows."""
+    from embry0.storage.database import DatabasePool
+    from embry0.storage.migrations.runner import MIGRATIONS
+
+    assert isinstance(db_with_migrations, DatabasePool)
+    db = db_with_migrations
+    await db.execute(
+        """
+        INSERT INTO pipeline_templates (id, name, graph_definition, is_builtin, fixed_route, offered_to_triage)
+        VALUES ('pt-analysis-default', 'analysis-default', '{}'::jsonb, true, false, true)
+        ON CONFLICT (name) DO UPDATE SET fixed_route = false, offered_to_triage = true
+        """
+    )
+    sql_180 = next(sql for version, _desc, sql in MIGRATIONS if version == 180)
+    await db.execute(sql_180)
+    row = await db.fetchrow(
+        "SELECT fixed_route, offered_to_triage FROM pipeline_templates WHERE name = 'analysis-default'"
+    )
+    assert row is not None
+    assert row["fixed_route"] is True, "migration 180 must set fixed_route=true on analysis-default"
+    assert row["offered_to_triage"] is True, "migration 180 must preserve offered_to_triage"
