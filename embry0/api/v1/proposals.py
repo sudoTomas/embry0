@@ -60,9 +60,11 @@ _CODEOWNERS_READS = 8
 class AnswerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    #: The GitHub login of the person who answered: the job's dispatcher and
-    #: the answer's ``decided_by``. Never an ``embry0:`` actor's name.
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Who answered, as the relay's own credential names the person it acts
+    #: for: the job's dispatcher and the answer's ``decided_by``. Never an
+    #: ``embry0:`` or ``user:`` name. Anyone else answers as themselves,
+    #: whatever it says (``decider``), so the dashboard may send none.
+    by: PersonName = Field(default="", max_length=100)
     reason: str = Field(default="", max_length=2000)
 
 
@@ -447,11 +449,12 @@ _OUTCOMES = {"accept": "start", "decline": "decline", "snooze": "later"}
 
 
 def decider(request: Request, said: str) -> str:
-    """Who answered: the signed-in person the server knows, else the person a key names (a chat assistant)."""
-    from embry0.api.session import request_session
+    """Who answered: the person the relay's own credential names (a chat assistant's key), else whoever
+    authenticated, a signed-in user or a key bound to a user as themselves (:func:`~embry0.api.answers.named_actor`).
+    The relay must say who."""
+    from embry0.api.answers import named_actor
 
-    session = request_session(request)
-    return str(session.email) if session is not None and session.email else said
+    return named_actor(request, said, required=True)
 
 
 async def _answer(
@@ -512,6 +515,8 @@ async def record_lead_accept(request: Request, row: dict[str, Any], *, by: str, 
 async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) -> dict[str, Any]:
     """Start it, through the path its kind already has; the answer is recorded only once the start worked."""
     proposal = await readable_proposal(request, proposal_id, action="accept a proposal")
+    # Who answered, before any path starts a job as them: only the relay's credential names someone else.
+    body = body.model_copy(update={"by": decider(request, body.by)})
     from embry0.api.v1.organizations import refuse_removed_repository
 
     # #721: before any path writes its issue or its answer, so a refused start leaves nothing behind.

@@ -71,6 +71,27 @@ The rule takes answers away from some callers who have them today:
   no user. A signed-in user, an admin included, and every key bound to a user,
   of any scope, answer and decide only as themselves; a key with no user of
   another scope answers nothing there.
+- **The same holds for every route whose body names who acted**: an offer's
+  answer (`by` on `/proposals/{id}/accept|decline|snooze`, which also starts a
+  lead's job as that person), a finding's accept and close (`accepted_by`,
+  `closed_by` on `/cases/{id}/…`), and a knowledge map's marks and sends (`by`,
+  also the sends' jobs' dispatcher and the per-author dispatch limit's actor).
+  Only the master key, or a propose-, merge- or admin-scope key with no user, is
+  taken at its word, and it must name someone where `by` was required. **A key
+  that names people there loses that**: a key bound to a user, of any scope, an
+  admin-scope one included, is recorded as that user, and an operate-scope key
+  with no user as itself (`key:<name>`), whatever it names. A script or chat
+  that names the person it acts for uses a key with no user of one of those
+  scopes. `by` is optional for everyone else, and a name may no longer take the
+  form `user:<id>`, which embry0 records a user without a verified address
+  under.
+- **A user without a verified address** is matched by the people an admin
+  linked to them: hand-offs to that person are listed for them
+  (`GET /handoffs?for=me`, `GET /decisions?for=me`) and theirs to return, and
+  the jobs they start, recorded as `user:<id>`, tell that person
+  (`started_by` of `agent.question`, `job.paused` and `job.<status>`), read
+  when each event is sent, so linking a person reaches jobs already started.
+  Their sessions are rate-limited each on its own.
 - **The chat relay** still names the person it verified; that person is judged
   by the rule, so its job routes now also let a repository's owners answer.
   They no longer need the person to have a sign-in: a person with no sign-in

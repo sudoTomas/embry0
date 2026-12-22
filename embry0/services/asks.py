@@ -123,7 +123,8 @@ class AskPolicy:
         self.deployment = ask_settings(section.deployment())
         known = list(decisions)
         self._repos = {str(d["id"]): str(d.get("repo") or "") for d in known}
-        self._handed_to = {str(d["id"]): str((d.get("assigned_to") or {}).get("email") or "").lower() for d in known}
+        # As given: handed_to compares them as every address is, never folded past ASCII here first.
+        self._handed_to = {str(d["id"]): str((d.get("assigned_to") or {}).get("email") or "") for d in known}
         self._by_repo: dict[str, tuple[str, AskSettings]] = {}
 
     def _of(self, decision_id: str) -> tuple[str, AskSettings]:
@@ -158,8 +159,12 @@ class AskPolicy:
         return self._of(decision_id)[0]
 
     def handed_to(self, decision_id: str, person: str) -> bool:
-        """Whether an open hand-off gave ``decision_id`` to ``person``."""
-        return bool(person) and self._handed_to.get(decision_id) == person.lower()
+        """Whether an open hand-off gave ``decision_id`` to ``person``, their addresses compared as every address is
+        (``email_key``: an address that is not ASCII names no one)."""
+        from embry0.services.owner_people import email_key
+
+        key = email_key(person)
+        return bool(key) and email_key(self._handed_to.get(decision_id)) == key
 
 
 def next_working_time(now: datetime, s: AskSettings) -> datetime:

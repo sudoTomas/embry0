@@ -75,6 +75,30 @@ def test_a_person_cannot_claim_a_service_actor(payload, tracker):
     assert actor_of(payload, tracker) == ""
 
 
+@pytest.mark.parametrize(
+    ("payload", "tracker"),
+    [
+        ({"actor": {"name": "user:usr-1a2b3c4d5e6f"}}, "linear"),
+        ({"actor": {"name": " User:usr-1a2b3c4d5e6f"}}, "linear"),
+        ({"actor": {"email": "USER:usr-1a2b3c4d5e6f"}}, "linear"),
+    ],
+)
+def test_a_tracker_s_name_cannot_take_the_form_a_user_is_recorded_under(payload, tracker):
+    """``user:<id>`` is how embry0 records a user without a verified address, and a job's starter reads it back: a
+    display name taking that form would make a tracker's sender that user."""
+    assert actor_of(payload, tracker) == ""
+
+
+def test_a_body_s_name_for_a_person_cannot_take_an_actor_s_form():
+    from embry0.api.schemas.person_name import validate_person_name
+
+    for name in ("user:usr-1", " USER:usr-1", "embry0:watcher", "Embry0:x"):
+        with pytest.raises(ValueError):
+            validate_person_name(name)
+    assert validate_person_name("ann@example.com") == "ann@example.com"
+    assert validate_person_name("username:x") == "username:x", "only the user: form is embry0's, not every word"
+
+
 def test_ordinary_actors_pass_through():
     assert actor_of({"sender": {"login": "alex"}}, "github") == "alex"
     assert actor_of({"actor": {"email": "t@example.com", "name": "T"}}, "linear") == "t@example.com"

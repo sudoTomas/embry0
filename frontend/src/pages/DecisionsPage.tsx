@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import type { Decision } from "@/api/decisions";
 import type { RunWith } from "@/api/runWith";
@@ -11,7 +11,7 @@ import { Skeleton } from "@/components/ui/PageSkeleton";
 import { useDecisions } from "@/hooks/useDecisions";
 import { useLeadKinds } from "@/hooks/useLeadKinds";
 import { useUiSettings } from "@/hooks/useUiSettings";
-import { useAuthStore, useIsAdmin } from "@/stores/authStore";
+import { addressesOf, byOf, useAuthStore, useIsAdmin } from "@/stores/authStore";
 
 type Stage = "mine" | "done" | "offered";
 
@@ -53,7 +53,7 @@ function CardList({
   canAnswer: boolean;
   by: string;
   runWith: RunWith;
-  me: string;
+  me: readonly string[];
 }) {
   const asked = decisions.filter((d) => !d.held);
   const held = decisions.filter((d) => d.held);
@@ -97,8 +97,10 @@ export function DecisionsPage() {
   // The kinds filter names kinds as the quest board's does: the catalogue's plural (GET /lead-kinds, #166).
   const kindNames = useLeadKinds();
   const isAdmin = useIsAdmin();
-  const by = useAuthStore((s) => s.user?.email) ?? "dashboard";
-  const me = (useAuthStore((s) => s.user?.email) ?? "").toLowerCase();
+  const by = useAuthStore((s) => byOf(s.user));
+  const user = useAuthStore((s) => s.user);
+  // Every address the server counts as this session's: a decision handed to any of them is the viewer's to answer.
+  const me = useMemo(() => addressesOf(user), [user]);
   const [runWith, setRunWith] = useState<RunWith>({});
   const setParam = (key: string, value: string) => {
     const next = new URLSearchParams(params);

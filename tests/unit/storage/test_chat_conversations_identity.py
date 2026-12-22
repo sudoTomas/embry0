@@ -162,6 +162,21 @@ async def test_an_account_is_found_by_the_person_s_teams_identity_or_one_email(
     )
 
 
+async def test_an_account_s_email_is_compared_as_every_address_is(db_with_migrations: DatabasePool) -> None:
+    """Without case only while both are ASCII: an account whose email only folds to a person's past ASCII (its K the
+    Kelvin sign, which Postgres lowers to "k") is not that person's, and neither is any account for an address that
+    is not ASCII."""
+    repo = _repo(db_with_migrations)
+    await _install(repo, "a:1Kelvin", entra_object_id=OID_2, account_email="\u212aate@example.com")
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="kate@example.com") is None, (
+        "an account whose email only folds to Kate's past ASCII was taken for hers"
+    )
+    await _install(repo, "a:1Kate", entra_object_id=OID_3, account_email="kate@example.com")
+    assert await repo.unlinked_matching(channel="teams", entra_object_ids=[], email="\u212aate@example.com") is None, (
+        "a person's address that only folds to an account's past ASCII took that account"
+    )
+
+
 async def test_an_admin_links_an_account_and_the_waiting_row_goes(db_with_migrations: DatabasePool) -> None:
     repo = _repo(db_with_migrations)
     await _people(db_with_migrations, "pat")

@@ -282,15 +282,17 @@ async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, 
     """What waits for the viewer: handed to them, or on offer, owned by them and handed to nobody. They own a quest
     when one of their person's identities is one of its owners on its repository's forge, as who may answer it from a
     chat is decided (#179)."""
+    from embry0.api.v1.handoffs import their_addresses
     from embry0.services.owner_people import email_key
 
     me = email_key(request_actor(request))
+    theirs = await their_addresses(request) | ({me} if me else set())
     directory, persons = await _me(request, shown)
     out = []
     for d in shown:
         to = (d.get("assigned_to") or {}).get("email")
         if to:
-            if me and email_key(to) == me:
+            if email_key(to) in theirs:
                 out.append(d)
         elif directory is not None and d.get("stage") == "offered" and any(directory.owns(p, d) for p in persons):
             out.append(d)

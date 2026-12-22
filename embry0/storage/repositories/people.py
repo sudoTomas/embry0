@@ -242,8 +242,14 @@ class PeopleRepository:
         return found[0] if found else None
 
     async def by_email(self, email: str) -> Person | None:
+        """The person with the address ``email``, compared as every address is (``owner_people.email_key``): without
+        case while both are ASCII. An address that is not ASCII names no one: case folding past ASCII makes other
+        addresses of one (Postgres lowers U+212A KELVIN SIGN to "k")."""
+        address = email.strip()
+        if not address or not address.isascii():
+            return None
         async with self._db.transaction() as conn:
-            found = await _read(conn, "LOWER(email) = LOWER($1)", email.strip())
+            found = await _read(conn, "octet_length(email) = char_length(email) AND LOWER(email) = LOWER($1)", address)
         return found[0] if found else None
 
     async def by_identity(self, kind: str, value: str) -> Person | None:

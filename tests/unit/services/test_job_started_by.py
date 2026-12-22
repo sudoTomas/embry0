@@ -57,3 +57,65 @@ async def test_a_job_with_no_issue_names_its_task_and_no_notifier_is_no_announce
     quiet = _executor()
     quiet._webhook_notifier = None
     await _announce_paused(quiet, None, "job-1", "max_retries")
+
+
+async def _told(db: Any, job: dict[str, Any]) -> Any:
+    """Whom ``job.paused`` names as the job's starter, the event built now over ``db``."""
+    executor = _executor(_db=db)
+    executor._jobs.get = AsyncMock(return_value=job)
+    await _announce_paused(executor, "iss-1", "job-1", "max_retries")
+    return executor._webhook_notifier.emit_soon.call_args.args[1]["started_by"]
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_a_job_a_user_without_a_verified_address_started_tells_the_person_linked_to_them(
+    db_with_migrations: Any,
+) -> None:
+    """Such a job is recorded as started by ``user:<id>``, which names no address to tell. Its events tell the person
+    an admin links to that user, read when each event is built, so the link reaches the jobs already started; a
+    disabled person is told nothing."""
+    from embry0.storage.repositories.people import PeopleRepository
+    from embry0.storage.repositories.users import UsersRepository
+
+    db = db_with_migrations
+    users, people = UsersRepository(db), PeopleRepository(db)
+    una = await users.upsert_login(
+        auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+    )
+    job = {"repo": "acme/web", "task": "Do it", "dispatched_by": f"user:{una.id}"}
+    unlinked = await _told(db, job)
+    pat = await people.create({"name": "pat", "email": "pat@example.com"}, actor="t")
+    await people.update(pat.id, {"user_id": una.id}, actor="admin")
+    linked = await _told(db, job)
+    await people.update(pat.id, {"disabled": True}, actor="admin")
+    person_disabled = await _told(db, job)
+    assert (unlinked, linked, person_disabled) == (None, "pat@example.com", None), (
+        f"job.paused told: unlinked {unlinked!r}, once linked {linked!r}, the person disabled {person_disabled!r}"
+    )
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_a_user_with_no_person_is_told_at_their_address_once_it_is_verified(db_with_migrations: Any) -> None:
+    from embry0.storage.repositories.users import UsersRepository
+
+    db = db_with_migrations
+    users = UsersRepository(db)
+    vic = await users.upsert_login(
+        auth0_sub="sub|vic", email="vic@example.com", name="Vic", tier="operator", email_verified=False
+    )
+    job = {"repo": "acme/web", "task": "Do it", "dispatched_by": f"user:{vic.id}"}
+    before = await _told(db, job)
+    await users.upsert_login(
+        auth0_sub="sub|vic", email="vic@example.com", name="Vic", tier="operator", email_verified=True
+    )
+    verified = await _told(db, job)
+    await users.set_disabled(vic.id, True)
+    disabled = await _told(db, job)
+    nobody = await _told(db, {**job, "dispatched_by": "user:usr-nobody"})
+    address = await _told(db, {**job, "dispatched_by": "ada@example.com"})
+    assert (before, verified, disabled, nobody, address) == (None, "vic@example.com", None, None, "ada@example.com"), (
+        f"job.paused told: unverified {before!r}, verified {verified!r}, disabled {disabled!r}, no such user "
+        f"{nobody!r}, an address {address!r}"
+    )

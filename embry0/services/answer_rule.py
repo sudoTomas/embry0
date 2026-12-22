@@ -24,13 +24,15 @@ from typing import Any
 import structlog
 
 from embry0.forge_logins import LOGIN_PATTERNS
+from embry0.orchestration.dispatch_actors import USER_PREFIX
+from embry0.services.job_starters import whom_to_tell
 from embry0.services.owner_people import Directory, directory_of, email_key
 from embry0.storage.repositories.jobs import job_repository
 
 logger = structlog.get_logger(__name__)
 
 #: How a user whose address is not verified is recorded as having acted (``embry0.api.deps.own_actor``).
-USER_ACTOR = "user:"
+USER_ACTOR = USER_PREFIX
 
 #: What a refused answer says, for the job rule and the merge rule.
 NOT_THEIR_JOB = "it is not theirs to answer: the person who started the job, an owner of its repository, or an admin"
@@ -350,7 +352,7 @@ class CloseGate:
             answerer = await forge_answerer(self.state, job_repository(job), self.forge, self.login)
             refusal = await job_refusal(self.state, answerer, job)
         if refusal is not None:
-            closer = f"{self.forge}:{self.login}"
+            closer = f"{self.forge}:{self.login}" if self.login else None  # a close that names no account
             logger.info("issue_close_wait_kept", job_id=job.get("job_id"), closer=closer, reason=refusal)
             # The job's people are told: the job keeps waiting, its answers are refused while its issue is closed
             # (answer_recorder.ended_issue_takes_no_answer), and they stop it or start again.
@@ -364,7 +366,7 @@ class CloseGate:
                         "repo": job_repository(job),
                         "closed_by": closer,
                         # As the other job events carry it: the address the job was started by, else null.
-                        "started_by": by if "@" in (by := str(job.get("dispatched_by") or "")) else None,
+                        "started_by": await whom_to_tell(getattr(self.state, "db", None), job),
                     },
                 )
         return refusal is None

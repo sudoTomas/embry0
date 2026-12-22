@@ -131,7 +131,8 @@ async def _person(
 
     users = getattr(request.app.state, "users_repo", None)
     key = who.lower()
-    person = directory.of_recipient(key) if directory is not None else None
+    # The person by the recipient as given: of_recipient compares an address as every address is, never folded first.
+    person = directory.of_recipient(who) if directory is not None else None
     if key.startswith("group:"):
         name = key.removeprefix("group:")
         out: dict[str, Any] = {"key": key, "group": name, "email": None, "name": name}

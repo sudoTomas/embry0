@@ -275,3 +275,12 @@ async def test_an_identity_given_to_the_person_holding_it_is_theirs_and_writes_n
     assert again is not None and [(i.kind, i.value) for i in again.identities] == [("teams", OID)]
     assert again.updated_at == pat.updated_at, "the person is unchanged"
     assert await _audits(db_with_migrations) == before, "nothing is written or audited"
+
+
+async def test_a_person_is_found_by_email_as_every_address_is_compared(db_with_migrations: DatabasePool) -> None:
+    """Without case only while both are ASCII: an address that only folds to Kit's past ASCII (its K the Kelvin sign,
+    which Postgres lowers to "k") is not Kit's, and an address that is not ASCII names no one."""
+    people = PeopleRepository(db_with_migrations)
+    kit = await people.create({"name": "Kit", "email": "kit@example.com"}, actor="t")
+    assert await people.by_email("KIT@example.com") == kit
+    assert await people.by_email("\u212ait@example.com") is None, "an address that only folds to Kit's past ASCII"

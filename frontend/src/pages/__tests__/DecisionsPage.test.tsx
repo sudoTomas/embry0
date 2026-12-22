@@ -19,9 +19,12 @@ vi.mock("@/hooks/useDecisions", () => ({
   useReturnHandoff: () => ({ mutate: giveBack, isPending: false }),
 }));
 const admin = { current: true };
-vi.mock("@/stores/authStore", () => ({
+/** The signed-in user as /auth/me gave them (AuthGate). */
+const signedIn = { current: { email: "owner@example.com" } as { email: string; actor?: string; addresses?: string[] } };
+vi.mock("@/stores/authStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/stores/authStore")>()),
   useIsAdmin: () => admin.current,
-  useAuthStore: (select: (s: { user: { email: string } }) => unknown) => select({ user: { email: "owner@example.com" } }),
+  useAuthStore: (select: (s: { user: unknown }) => unknown) => select({ user: signedIn.current }),
 }));
 vi.mock("@/hooks/useRunWith", () => ({ useRunWithKeys: () => ({ data: [] }) }));
 /** GET /lead-kinds as read (hooks/useLeadKinds): empty until a test loads the backend's catalogue. */
@@ -85,6 +88,7 @@ beforeEach(() => {
   mutate.mockReset();
   send.mockReset();
   admin.current = true;
+  signedIn.current = { email: "owner@example.com" };
   catalogue.current = new Map();
   people.current = [
     { email: "owner@example.com", name: "Owner" },
@@ -159,6 +163,32 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
     expect(card.getByRole("button", { name: "Merge" })).toBeInTheDocument();
     await userEvent.click(card.getByRole("button", { name: "Not mine" }));
     expect(giveBack).toHaveBeenCalledWith({ handoffId: "ho-1", note: "" }, expect.anything());
+  });
+
+  it("offers a quest sent to the viewer's person, whose address is not their own verified one, and never sends an empty by", async () => {
+    // A user whose identity provider does not verify addresses, linked by an admin to Pat: /auth/me gives no address,
+    // the actor the server records them as, and the addresses the answer rule counts as theirs.
+    admin.current = false;
+    signedIn.current = { email: "", actor: "user:usr-1", addresses: ["pat@example.com"] };
+    const sent = {
+      ...REVIEW,
+      assigned_to: { handoff_id: "ho-2", email: "pat@example.com", name: "Pat", from: "bo@example.com", note: "", at: "2026-10-27T12:00:00+00:00" },
+    };
+    mockUseDecisions.mockImplementation((filters: { for?: string }) =>
+      filters.for === "me" ? { data: [sent] } : { data: [CRACK, REVIEW, WEED] },
+    );
+    renderPage();
+    const card = within(screen.getByTestId("decision-card"));
+    expect(card.getByTestId("decision-assigned"), "a hand-off to the viewer's person is theirs").toHaveTextContent(
+      "Sent to you by bo@example.com",
+    );
+    await userEvent.click(card.getByRole("button", { name: "Merge" }));
+    expect(mutate, "by is never the empty address the routes refuse").toHaveBeenCalledWith(
+      expect.objectContaining({ action: "merge", by: "dashboard" }),
+      expect.anything(),
+    );
+    await userEvent.click(card.getByRole("button", { name: "Not mine" }));
+    expect(giveBack).toHaveBeenCalledWith({ handoffId: "ho-2", note: "" }, expect.anything());
   });
 
   it("asks nobody for their own login: an admin names a person's logins on the People page (#179)", () => {

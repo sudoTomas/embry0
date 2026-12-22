@@ -147,3 +147,23 @@ async def test_a_sign_in_records_whether_its_address_is_verified(db_with_migrati
     )
     new = await users.upsert_login(auth0_sub="sub|new", email="ann@example.com", name="New", tier="none")
     assert (new.email, new.email_verified) == ("", False), f"a new user claiming Ann's address: {new}"
+
+
+async def test_a_row_holding_a_person_s_address_unverified_gives_it_up_at_its_next_unverified_sign_in(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A row that already holds a person's address unverified (one migration 178 left unverified, or one that took the
+    address before the person was added) does not keep it at its next sign-in that is not verified: an address a
+    person holds is never an unverified sign-in's."""
+    from embry0.storage.repositories.people import PeopleRepository
+
+    users = UsersRepository(db_with_migrations)
+    row = await users.upsert_login(
+        auth0_sub="sub|early", email="pat@example.com", name="Early", tier="operator", email_verified=False
+    )
+    assert row.email == "pat@example.com", f"set-up: no person holds it yet: {row}"
+    await PeopleRepository(db_with_migrations).create({"name": "pat", "email": "pat@example.com"}, actor="t")
+    again = await users.upsert_login(
+        auth0_sub="sub|early", email="pat@example.com", name="Early", tier="operator", email_verified=False
+    )
+    assert (again.email, again.email_verified) == ("", False), f"the row kept Pat's address unverified: {again}"

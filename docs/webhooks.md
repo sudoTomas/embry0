@@ -217,10 +217,14 @@ embry0 can POST its own events to a receiver you run: `job.completed`,
 `agent.question`, `job.paused` and `job.close_kept`. `job.close_kept` says that a
 forge closed a job's issue and the job kept waiting, since the account that
 closed it may not stop the job: `{job_id, issue_id, repo, closed_by,
-started_by}`. Until its own people stop it, the job takes no answer while its
-issue is closed. `agent.question`, `job.paused` and the
-`job.<status>` events carry `started_by`, the email of the person who started the
-job, or null when a key or a trigger did, so a receiver can tell them. Set the receiver's URL and a shared secret in the
+started_by}` (`closed_by` is null when the close names no account). Until its
+own people stop it, the job takes no answer while its issue is closed.
+`agent.question`, `job.paused`, `job.close_kept` and the `job.<status>` events
+carry `started_by`, the email of the person who started the job, or null when a
+key or a trigger did, so a receiver can tell them. For a job a user started
+whose address is not verified, it is the email of the person an admin linked to
+that user, else the user's own once verified, read when the event is sent: a
+person linked later is told about the jobs already started. Set the receiver's URL and a shared secret in the
 dashboard's integration settings, or with `WEBHOOK_NOTIFY_URL` and
 `WEBHOOK_NOTIFY_SECRET` (the environment is the fallback until a value is
 saved there). Delivery is best effort: each attempt is logged, and a failed

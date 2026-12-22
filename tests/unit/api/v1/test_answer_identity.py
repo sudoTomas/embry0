@@ -443,6 +443,34 @@ async def test_a_hand_off_is_returned_only_by_whose_address_it_is(
     )
 
 
+async def test_a_hand_off_to_an_address_that_only_folds_to_the_caller_s_is_not_theirs_to_return(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-off's address is compared as every address is, on its side too: one that only folds to Kate's past
+    ASCII (its K the Kelvin sign) is not listed for her nor hers to return, whatever the hand-off was written with."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        handoff = await app.state.handoffs_repo.send(
+            decision_id=f"done:{ids(COVERED)['job_id']}",
+            repo=COVERED,
+            title="t",
+            from_actor=BOSS,
+            to_email="\u212aate@example.com",
+            note="",
+            now=datetime.now(UTC),
+        )
+        kate = await UsersRepository(db).upsert_login(
+            auth0_sub="sub|kate", email="kate@example.com", name="Kate", tier="operator", email_verified=True
+        )
+        key = await _key(db, kate.id, name="kate")
+        listed = await call(app, "GET", "/api/v1/handoffs?for=me", key)
+        returned = await call(app, "POST", f"/api/v1/handoffs/{handoff['id']}/return", key)
+    seen = [h["id"] for h in listed.json().get("handoffs", [])]
+    assert handoff["id"] not in seen, f"a hand-off to a folded address is listed for Kate: {seen}"
+    assert returned.status_code == 403, f"Kate returned a hand-off to a folded address: {returned.status_code}"
+
+
 async def test_a_row_holding_a_person_s_address_unverified_does_not_lock_the_person_out_of_the_relay(
     db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -546,3 +574,186 @@ async def test_users_are_listed_with_whether_their_address_is_verified(
     assert listed == [(claimer.id, False)], f"the users whose address is not verified: {listed}"
     flags = {u["email"]: u["email_verified"] for u in suggested.json()["users"]}
     assert (flags.get(TRACKER_ACTOR), flags.get(BOSS)) == (False, True), f"the suggestions' flags: {flags}"
+
+
+# -- a hand-off to the caller's own person is theirs on every route ----------------------------------------------------
+
+
+async def _linked_unverified_user(db: DatabasePool) -> tuple[Any, str]:
+    """Pat, a person, linked by an admin to Una, a user whose provider does not verify addresses (the upgrade note's
+    remedy for such a provider), and Una's operate key."""
+    users, people = UsersRepository(db), PeopleRepository(db)
+    pat = await people.create({"name": "pat", "email": PAT}, actor="t")
+    una = await users.upsert_login(auth0_sub="sub|una", email=PAT, name="Una", tier="operator", email_verified=False)
+    await people.update(pat.id, {"user_id": una.id}, actor="admin")
+    una = await users.upsert_login(auth0_sub="sub|una", email=PAT, name="Una", tier="operator", email_verified=False)
+    return una, await _key(db, una.id, name="una")
+
+
+async def test_a_hand_off_to_the_caller_s_linked_person_is_listed_waiting_and_theirs_to_return(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rule counts a linked person's address as the user's (they decide what was handed to it), so the hand-off
+    routes do too: it is listed for them, waits for them on the decisions page, and they may give it back."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        _una, key = await _linked_unverified_user(db)
+        decision = f"done:{ids(COVERED)['job_id']}"
+        handoff = await app.state.handoffs_repo.send(
+            decision_id=decision,
+            repo=COVERED,
+            title="t",
+            from_actor=BOSS,
+            to_email=PAT,
+            note="",
+            now=datetime.now(UTC),
+        )
+        listed = await call(app, "GET", "/api/v1/handoffs?for=me", key)
+        mine = await call(app, "GET", "/api/v1/decisions?for=me", key)
+        returned = await call(app, "POST", f"/api/v1/handoffs/{handoff['id']}/return", key)
+    seen = [h["id"] for h in listed.json().get("handoffs", [])]
+    waiting = [d.get("id") for d in mine.json().get("decisions", [])]
+    assert handoff["id"] in seen, f"the hand-off to Una's person is not listed for her: {seen}"
+    assert decision in waiting, f"the decision handed to Una's person does not wait for her: {waiting}"
+    assert returned.status_code == 200, f"Una could not give back what was handed to her person: {returned.text}"
+
+
+async def test_a_hand_off_list_compares_addresses_as_the_rule_does(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified address that only folds to Kate's past ASCII (its K the Kelvin sign) lists none of her hand-offs."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        await PeopleRepository(db).create({"name": "kate", "email": "kate@example.com"}, actor="t")
+        handoff = await app.state.handoffs_repo.send(
+            decision_id=f"done:{JOB}",
+            repo=COVERED,
+            title="t",
+            from_actor=BOSS,
+            to_email="kate@example.com",
+            note="for Kate",
+            now=datetime.now(UTC),
+        )
+        kelvin = await UsersRepository(db).upsert_login(
+            auth0_sub="sub|kelvin", email="Kate@example.com", name="K", tier="operator", email_verified=True
+        )
+        listed = await call(app, "GET", "/api/v1/handoffs?for=me", await _key(db, kelvin.id, name="kelvin"))
+    seen = [h["id"] for h in listed.json().get("handoffs", [])]
+    assert listed.status_code == 200 and handoff["id"] not in seen, (
+        f"Kate's hand-off listed for a folded address: {seen}"
+    )
+
+
+# -- the session is its users row's, whatever an old cookie carries ---------------------------------------------------
+
+
+async def test_an_old_cookie_s_address_is_not_the_session_s_once_its_row_no_longer_verifies_it(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cookie minted while its row's address was verified, used after a later sign-in of the same subject left the
+    address unverified: what the session does is recorded as its user, not as the address the cookie carries
+    (``deps.recorded_session`` takes the row's verified address, and the gate caches only that)."""
+    from embry0.api.deps import bust_user_gate_cache
+    from embry0.api.session import SESSION_COOKIE, SessionData, encode_session
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        users = UsersRepository(db)
+        una = await users.upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=True
+        )
+        _sign_in_works(app)
+        cookie = encode_session(
+            SECRET,
+            SessionData(
+                sub="sub|una",
+                email="una@example.com",
+                user_id=una.id,
+                name="Una",
+                roles=["embry0-operator"],
+                tier="operator",
+                epoch=una.session_epoch,
+            ),
+        )
+        una = await users.upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+        )
+        await waiting_job(db, "job-una", f"user:{una.id}")
+        bust_user_gate_cache()
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            cookies={SESSION_COOKIE: cookie},
+        ) as client:
+            answered = await client.post("/api/v1/jobs/job-una/inputs/inp-job-una-0/answer", json={"answer": "x"})
+        by = await db.fetchval("SELECT answered_by FROM issue_inputs WHERE id = 'inp-job-una-0'")
+    assert answered.status_code == 200, f"set-up: Una answers the job she started: {answered.text}"
+    assert by == f"user:{una.id}", f"the old cookie's answer is recorded as {by!r}, not as Una's user"
+
+
+async def test_a_person_with_no_sign_in_is_no_job_s_starter_by_user(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A person with no sign-in, named by the relay, has no user: a job someone else started is not theirs, since
+    the rule compares a starter's user only when the starter has one (two users never match on no user at all)."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        await PeopleRepository(db).create({"name": "pat", "email": PAT}, actor="t")
+        relayed = await call(
+            app,
+            "POST",
+            f"/api/v1/asks/jobs/{JOB}/answer",
+            MASTER,
+            {"person": PAT, "input_id": f"inp-{JOB}-0", "answer": "x"},
+        )
+    assert relayed.status_code == 403 and relayed.json() == {"detail": NOT_THEIR_JOB}, (
+        f"a person with no sign-in answered the starter's job: {relayed.status_code} {relayed.text[:160]}"
+    )
+
+
+async def test_auth_me_says_what_the_session_is_recorded_as_and_every_address_that_is_theirs(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard reads its own marks by the session's actor, and offers what was handed to any of its addresses:
+    Una, whose own address is not verified and to whom an admin linked Pat, is ``user:<id>`` with Pat's address and
+    none of her own, from the cookie the sign-in mints now (no address) and from one minted before (hers)."""
+    from embry0.api.deps import bust_user_gate_cache
+    from embry0.api.session import SESSION_COOKIE, SessionData, encode_session
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        una = await UsersRepository(db).upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+        )
+        await PeopleRepository(db).create({"name": "pat", "email": PAT, "user_id": una.id}, actor="t")
+        _sign_in_works(app)
+        old_cookie = (await _as(app, db, "sub|una", "GET", "/api/v1/auth/me")).json()
+        cookie = encode_session(
+            SECRET,
+            SessionData(
+                sub="sub|una",
+                email="",
+                user_id=una.id,
+                name="Una",
+                roles=["embry0-operator"],
+                tier="operator",
+                epoch=una.session_epoch,
+            ),
+        )
+        bust_user_gate_cache()
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+            cookies={SESSION_COOKIE: cookie},
+        ) as client:
+            fresh = (await client.get("/api/v1/auth/me")).json()
+    for minted, body in (("now", fresh), ("before", old_cookie)):
+        assert (body.get("email"), body.get("actor"), body.get("addresses")) == ("", f"user:{una.id}", [PAT]), (
+            f"/auth/me for a cookie minted {minted}, Una's own address unverified and Pat linked to her: {body}"
+        )

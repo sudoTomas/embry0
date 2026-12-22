@@ -59,8 +59,16 @@ async function fetchKeyTier(candidate: string): Promise<string | null | undefine
 
 async function fetchSsoUser(): Promise<SsoUser | null> {
   try {
-    const me = await api.get<{ email: string; name: string; tier: string }>("/auth/me");
-    return { email: me.data.email, name: me.data.name, tier: me.data.tier };
+    const me = await api.get<{ email: string; actor?: string; addresses?: string[]; name: string; tier: string }>(
+      "/auth/me",
+    );
+    return {
+      email: me.data.email,
+      actor: me.data.actor ?? "",
+      addresses: me.data.addresses ?? [],
+      name: me.data.name,
+      tier: me.data.tier,
+    };
   } catch {
     return null;
   }

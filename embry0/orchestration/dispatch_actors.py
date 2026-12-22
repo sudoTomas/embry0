@@ -106,3 +106,17 @@ def is_rate_limit_exempt(actor: str | None) -> bool:
 def is_reserved(actor: str | None) -> bool:
     """True when ``actor`` uses the service-actor namespace."""
     return bool(actor) and str(actor).startswith(RESERVED_PREFIX)
+
+
+#: How a user whose address is not verified is recorded as having acted: ``user:<their users row's id>``
+#: (``embry0.api.deps.own_actor``), the job they start included, whose starter the answer rule reads back from it.
+#: Like ``embry0:``, a name a person gives may not take this form (:mod:`embry0.api.schemas.person_name`,
+#: ``trackers.models.actor_of``): only embry0 records it, for whoever authenticated.
+USER_PREFIX = "user:"
+
+
+def names_an_actor_form(name: str | None) -> bool:
+    """True when ``name``, as a person or a tracker gives it (any case, any leading space), takes a form embry0
+    records its own actors under: ``embry0:`` or ``user:``."""
+    folded = str(name or "").strip().lower()
+    return folded.startswith(RESERVED_PREFIX) or folded.startswith(USER_PREFIX)

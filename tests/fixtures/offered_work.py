@@ -168,7 +168,7 @@ class FakeHandoffs:
             rows = [r for r in rows if r["repo"].lower() in repos]
         return rows[:limit]
 
-    async def open_to(self, email: str) -> list[dict[str, Any]]:
+    async def open_to_any(self, addresses: Any) -> list[dict[str, Any]]:
         return [handoff_row(COVERED), handoff_row(UNCOVERED)]
 
     async def open_for(self, decision_ids: Any) -> dict[str, Any]:

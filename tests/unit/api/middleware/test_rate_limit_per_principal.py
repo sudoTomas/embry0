@@ -156,7 +156,7 @@ async def test_invalid_bearer_shares_ip_bucket():
 
 
 @pytest.mark.asyncio
-async def test_session_cookie_buckets_by_email():
+async def test_session_cookie_buckets_by_its_subject():
     app = _app(rpm=2)
     cookie = encode_session(
         SECRET,
@@ -171,6 +171,27 @@ async def test_session_cookie_buckets_by_email():
         async with _client(app, "10.0.0.3") as c3:
             c3.cookies.set(SESSION_COOKIE, cookie)
             assert (await c3.get("/api/v1/ping")).status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_sessions_without_a_verified_address_have_buckets_of_their_own():
+    """A session whose address the identity provider did not verify carries none: it is bucketed by its subject, not
+    with every caller the tunnel's one address stands for, anonymous ones included."""
+    app = _app(rpm=2)
+    cookies = [
+        encode_session(
+            SECRET,
+            SessionData(sub=sub, email="", user_id=f"usr-{sub}", name="U", roles=[], tier="operator", epoch=1),
+        )
+        for sub in ("auth0|a", "auth0|b")
+    ]
+    async with _client(app, "10.0.0.9") as a, _client(app, "10.0.0.9") as b, _client(app, "10.0.0.9") as anon:
+        a.cookies.set(SESSION_COOKIE, cookies[0])
+        b.cookies.set(SESSION_COOKIE, cookies[1])
+        assert [(await a.get("/api/v1/ping")).status_code for _ in range(2)] == [200, 200]
+        assert (await b.get("/api/v1/ping")).status_code == 200, "another user's session shared the first one's bucket"
+        assert (await anon.get("/api/v1/ping")).status_code == 200, "an anonymous caller shared a session's bucket"
+        assert (await a.get("/api/v1/ping")).status_code == 429
 
 
 @pytest.mark.asyncio

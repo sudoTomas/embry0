@@ -84,6 +84,18 @@ async def people_by_email(request: Request) -> dict[str, dict[str, Any]]:
     return out
 
 
+async def their_addresses(request: Request) -> set[str]:
+    """Every address the answer rule counts as the caller's (``Answerer.emails``: their verified address and their
+    people's), as ``email_key`` gives it; none when who they are cannot be read."""
+    from embry0.api.answers import request_answerer
+
+    try:
+        return (await request_answerer(request)).emails()
+    except Exception:  # noqa: BLE001 - a caller who cannot be read is matched by their actor alone
+        logger.warning("handoffs_caller_unread", exc_info=True)
+        return set()
+
+
 @router.get("/handoffs/people")
 async def list_people(request: Request) -> dict[str, Any]:
     """The people a decision can be sent to: everyone who signs in to the dashboard, and every person with an email
@@ -167,7 +179,8 @@ async def list_handoffs(
 ) -> dict[str, Any]:
     repo = _repo(request, "handoffs_repo")
     if for_ == "me":
-        rows = await repo.open_to(request_actor(request))
+        actor = email_key(request_actor(request))
+        rows = await repo.open_to_any(await their_addresses(request) | ({actor} if actor else set()))
     else:
         rows = await repo.recent(limit=limit, repos=covered_slugs(request))
     # A hand-off carries its decision's repository and title: a key sees those of the repositories it covers.
@@ -199,7 +212,8 @@ async def _close(
     # The caller is one of ``who`` by an address that is theirs (verified: request_actor records an unverified one as
     # user:<id>), compared as every address is (email_key); anyone else is an admin or refused.
     actor = email_key(request_actor(request))
-    if not actor or actor not in {email_key(row.get(k)) or str(row.get(k) or "") for k in who}:
+    theirs = await their_addresses(request) | ({actor} if actor else set())
+    if not theirs.intersection({email_key(row.get(k)) or str(row.get(k) or "") for k in who}):
         await ensure_admin(request)
     closed: dict[str, Any] | None = await repo.close(
         handoff_id=handoff_id,

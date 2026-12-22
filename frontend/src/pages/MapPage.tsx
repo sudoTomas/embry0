@@ -14,7 +14,7 @@ import { Select } from "@/components/ui/Select";
 import { useMap, useMapMarks, useMapWork } from "@/hooks/useMaps";
 import { type ColorBy, canRemove, ownerWords, search, unsentBloat, workState } from "@/lib/mapView";
 import { formatDateTime } from "@/lib/utils";
-import { useAuthStore, useIsAdmin } from "@/stores/authStore";
+import { byOf, useAuthStore, useIsAdmin } from "@/stores/authStore";
 
 const COLOR_BY: { id: ColorBy; label: string }[] = [
   { id: "bloat", label: "Bloat score" },
@@ -37,7 +37,7 @@ export function MapPage() {
   const { slug = "" } = useParams();
   const [params, setParams] = useSearchParams();
   const owner: MapOwner = params.get("owner") ?? undefined;
-  const by = useAuthStore((s) => s.user?.email) ?? "dashboard";
+  const by = useAuthStore((s) => byOf(s.user));
   const isAdmin = useIsAdmin();
   const map = useMap(slug, owner);
   const marks = useMapMarks(slug, by, owner);

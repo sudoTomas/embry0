@@ -231,3 +231,24 @@ def test_a_session_carries_its_address_only_when_verified_and_its_user_either_wa
     assert session is not None and (session.email, getattr(session, "user_id", None)) == (carried, "usr-signed"), (
         f"the session carries {getattr(session, 'email', None)!r} for {getattr(session, 'user_id', None)!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("claims", "carried"),
+    [
+        pytest.param({"email_verified": False}, "", id="not-verified"),
+        pytest.param({}, "", id="no-claim"),
+        pytest.param({"email_verified": True}, "kate@example.com", id="verified"),
+    ],
+)
+def test_with_no_users_repository_a_session_carries_only_a_verified_address(monkeypatch, claims, carried):
+    """With no users table to record the sign-in on, the session carries the claimed address only when the identity
+    provider verified it: it fails closed, as with one."""
+    from embry0.api.session import SESSION_COOKIE, decode_session
+
+    resp = _callback(monkeypatch, _Idp(_id_token(email="kate@example.com", **claims), _jwks(KEY)), users=None)
+    assert resp.status_code == 303, resp.text
+    session = decode_session(SECRET, resp.cookies.get(SESSION_COOKIE), max_age=3600)
+    assert session is not None and session.email == carried, (
+        f"with no users repository the session for {claims} carries {session.email!r}"
+    )

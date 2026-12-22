@@ -94,13 +94,13 @@ class Directory:
         return self._by_identity.get(self.handle(repo, owner))
 
     def recipient(self, repo: str | None, owner: Any) -> str | None:
-        """Who ``owner`` of a decision in ``repo`` is asked as: their person's email, else ``<forge>:<login>``,
-        a login no person holds included; None for a disabled person, who is not asked."""
+        """Who ``owner`` of a decision in ``repo`` is asked as: their person's email (as :func:`email_key` gives it),
+        else ``<forge>:<login>``, a login no person holds included; None for a disabled person, who is not asked."""
         person = self.holder(repo, owner)
         if person is not None and person.disabled:
             return None
-        if person is not None and person.email:
-            return person.email.lower()
+        if person is not None and (key := email_key(person.email)):
+            return key
         forge, login = self.handle(repo, owner)
         return f"{forge}:{login}"
 
@@ -114,14 +114,14 @@ class Directory:
         return self._by_user.get(user_id) if user_id else None
 
     def of_recipient(self, key: str) -> Person | None:
-        """The person a recipient key names: by email, or by a ``<forge>:<login>`` identity; None for a group or a
-        login no person holds."""
-        key = key.strip().lower()
-        if key.startswith(GROUP):
+        """The person a recipient key names: by email (compared as :func:`email_key` does, never folded past ASCII
+        first), or by a ``<forge>:<login>`` identity; None for a group or a login no person holds."""
+        key = key.strip()
+        if key.lower().startswith(GROUP):
             return None
         if "@" in key:
             return self.by_email(key)
-        kind, _, value = key.partition(":")
+        kind, _, value = key.lower().partition(":")
         return self._by_identity.get((kind, value)) if value else None
 
     def live_owners(self, decision: Mapping[str, Any]) -> list[str]:

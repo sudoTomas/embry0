@@ -53,18 +53,21 @@ export interface DecisionCardProps {
   runWith?: RunWith;
   /** Actions this screen does not offer yet. */
   hide?: readonly DecisionAction[];
-  /** The viewer's email: the person a hand-off is sent to may answer it whatever their tier. */
-  me?: string;
+  /** The viewer's addresses, lowercase (their own and their people's, as the server counts them): the person a
+   *  hand-off is sent to may answer it whatever their tier. */
+  me?: readonly string[];
 }
 
+const NOBODY: readonly string[] = [];
+
 /** Send to…: pick a teammate who signs in, add a note; the decision is theirs (spec 2026-10-27). */
-function SendTo({ decision, me, onDone }: { decision: Decision; me: string; onDone: () => void }) {
+function SendTo({ decision, me, onDone }: { decision: Decision; me: readonly string[]; onDone: () => void }) {
   const people = usePeople();
   const send = useSendDecision();
   const [to, setTo] = useState("");
   const [note, setNote] = useState("");
   const choices = (people.data ?? []).filter(
-    (p) => p.email.toLowerCase() !== me.toLowerCase() && p.email.toLowerCase() !== decision.assigned_to?.email,
+    (p) => !me.includes(p.email.toLowerCase()) && p.email.toLowerCase() !== decision.assigned_to?.email,
   );
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -119,11 +122,11 @@ function SendTo({ decision, me, onDone }: { decision: Decision; me: string; onDo
  * yes starts, and the answers. The report or evidence folds underneath. The
  * first action is the likely answer.
  */
-export function DecisionCard({ decision, canAnswer, by, runWith, hide = [], me = "" }: DecisionCardProps) {
+export function DecisionCard({ decision, canAnswer, by, runWith, hide = [], me = NOBODY }: DecisionCardProps) {
   const answer = useAnswerDecision();
   const giveBack = useReturnHandoff();
   const held = decision.assigned_to;
-  const mine = !!held && !!me && held.email === me.toLowerCase();
+  const mine = !!held && me.includes(held.email.toLowerCase());
   // The person a hand-off was sent to decides it, whatever their tier.
   const mayAnswer = canAnswer || mine;
   const [open, setOpen] = useState(false);

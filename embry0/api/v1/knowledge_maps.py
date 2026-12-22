@@ -38,6 +38,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from embry0.api.actor_visibility import caller_scope
+from embry0.api.answers import named_actor
 from embry0.api.deps import request_actor, require_admin
 from embry0.api.repo_allowlist import (
     covered_slugs,
@@ -594,25 +595,28 @@ class MarkBody(BaseModel):
     node_id: str = Field(min_length=1, max_length=300)
     verdict: Literal["bloat", "keep", "unsure", "clear"]
     note: str = Field(default="", max_length=500)
-    #: Who marked it: the signed-in person, or whom a scanner's key acts for.
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Whom the relay's own credential marks it for; anyone else marks it as themselves, whatever it says
+    #: (:func:`~embry0.api.answers.named_actor`), so the dashboard may send none.
+    by: PersonName = Field(default="", max_length=100)
 
 
 @router.get("/maps/{slug}/marks")
 async def list_marks(
     slug: str,
     request: Request,
-    by: str | None = Query(default=None, description="Whose verdict is 'mine'"),
+    by: str | None = Query(default=None, description="Whose verdict is 'mine': the relay's credential's person"),
     owner: OwnerParam = None,
 ) -> dict[str, Any]:
     target = await _map_owner(request, slug, owner)
     rows = await _maps(request).marks(slug, owner=target)
-    return {"marks": mark_counts(rows, by)}
+    # 'Mine' is the caller's own marks: only the relay's credential reads them as someone else's.
+    return {"marks": mark_counts(rows, named_actor(request, by))}
 
 
 @router.post("/maps/{slug}/marks")
 async def post_mark(slug: str, body: MarkBody, request: Request, owner: OwnerParam = None) -> dict[str, Any]:
     """Mark a part, or take a mark back; the part's weed lead follows the bloat marks."""
+    body = body.model_copy(update={"by": named_actor(request, body.by, required=True)})
     target = await _map_owner(request, slug, owner, action="mark a map part")
     part = await _parts(request, slug, target)
     node = part["nodes"].get(body.node_id)
@@ -643,7 +647,9 @@ class SendBody(BaseModel):
     kind: Literal["remove", "fix", "analysis"] | None = None
     run_with: RunWithRequest | None = None
     note: str = Field(default="", max_length=1000)
-    by: PersonName = Field(min_length=1, max_length=100)
+    #: Whom the relay's own credential sends them for: the jobs' dispatcher (and the per-author dispatch limit's
+    #: actor) and the marks' author. Anyone else sends as themselves, whatever it says (``named_actor``).
+    by: PersonName = Field(default="", max_length=100)
     #: One job for all the parts of each repository and kind (one pull request), instead of one job per part.
     together: bool = False
 
@@ -862,6 +868,8 @@ async def send_parts(slug: str, body: SendBody, request: Request, owner: OwnerPa
     from embry0.api.v1.organizations import refuse_removed_repository
     from embry0.storage.repositories.jobs import OrganizationRemoved
 
+    # Who sends, before any mark, lead or job is written as them: only the relay's credential names someone else.
+    body = body.model_copy(update={"by": named_actor(request, body.by, required=True)})
     target = await _map_owner(request, slug, owner, action=_ACTION_SEND)
     part = await _parts(request, slug, target)
     maps = _maps(request)

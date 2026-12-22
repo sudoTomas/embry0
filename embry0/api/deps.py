@@ -414,13 +414,13 @@ def own_actor(request: Request) -> str | None:
     if session is not None and session.email:
         return str(session.email)
     if session is not None and (user_id := getattr(session, "user_id", None)):
-        return f"user:{user_id}"
+        return f"{dispatch_actors.USER_PREFIX}{user_id}"
     principal = getattr(request.state, "principal", None)
     if principal is not None and principal.kind == "key":
         if principal.email:
             return str(principal.email)
         if principal.user_id:
-            return f"user:{principal.user_id}"
+            return f"{dispatch_actors.USER_PREFIX}{principal.user_id}"
         return f"key:{principal.key_name or principal.key_id}"
     return None
 

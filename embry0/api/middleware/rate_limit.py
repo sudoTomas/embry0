@@ -91,8 +91,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             session = request_session(request)
         except Exception:
             session = None
-        if session is not None and session.email:
-            return f"user:{session.email.lower()}"
+        if session is not None and session.sub:
+            return f"user:{session.sub}"
         return f"ip:{request.client.host if request.client else 'unknown'}"
 
     def _over_limit(self, key: str, max_rpm: int) -> bool:

@@ -15,6 +15,7 @@ from embry0.api.v1 import handoffs as handoffs_api
 from embry0.config import Embry0Config
 from embry0.services.answer_rule import person_answerer
 from embry0.services.handoffs import settle
+from embry0.services.owner_people import email_key
 from tests.fixtures.people_directory import person
 
 HEADERS = {"X-Requested-With": "XMLHttpRequest"}
@@ -82,8 +83,8 @@ class FakeHandoffs:
         wanted = set(ids)
         return {r["decision_id"]: dict(r) for r in self.rows if r["state"] == "open" and r["decision_id"] in wanted}
 
-    async def open_to(self, email: str) -> list[dict[str, Any]]:
-        return [dict(r) for r in self.rows if r["state"] == "open" and r["to_email"] == email.lower()]
+    async def open_to_any(self, addresses: Any) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.rows if r["state"] == "open" and email_key(r["to_email"]) in addresses]
 
     async def recent(self, *, limit: int = 100) -> list[dict[str, Any]]:
         return [dict(r) for r in self.rows][:limit]

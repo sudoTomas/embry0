@@ -41,6 +41,18 @@ def test_who_an_owner_is_asked_as() -> None:
     assert not unknown("ada@example.com", d) and not unknown("group:triage", d)
 
 
+def test_an_address_names_a_person_only_as_every_address_is_compared() -> None:
+    """A recipient's address is compared without case only while it is ASCII, never folded first: one that only folds
+    to an address past ASCII (its K the Kelvin sign) names nobody, and a person whose own address is not ASCII is
+    asked by their login."""
+    kit = person("Kit", email="\u212ait@example.com", identities=[("gitlab", "kit")])
+    kate = person("Kate", email="kate@example.com")
+    d = _directory(ADA, kit, kate)
+    assert d.of_recipient("ADA@example.com") is ADA
+    assert d.of_recipient("\u212aate@example.com") is None, "an address that only folds to Kate's past ASCII"
+    assert d.recipient("acme/web", "kit") == "gitlab:kit", "a person whose address is not ASCII is asked by login"
+
+
 def test_a_person_owns_a_decision_through_an_identity_on_its_forge() -> None:
     d = _directory()
     assert d.owns(ADA, {"repo": "acme/web", "owners": ["@ada"]})

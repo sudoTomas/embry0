@@ -22,9 +22,37 @@ export type AuthStatus = "checking" | "authenticated" | "prompt" | "denied";
 export type AuthMode = "key" | "session";
 
 export interface SsoUser {
+  /** The address the identity provider verified; "" when it did not. */
   email: string;
+  /** What the server records this session's actions as: the verified address, else `user:<id>`. Absent from an
+   *  older backend. */
+  actor?: string;
+  /** Every address the answer rule counts as this session's: its verified address and its people's. Absent from an
+   *  older backend. */
+  addresses?: string[];
   name: string;
   tier: string;
+}
+
+/**
+ * The `by` the dashboard sends with an answer, a mark or a send: the address, else "dashboard" (a session without a
+ * verified address, or no SSO user: a key or auth off). The server records a signed-in user as themselves whatever
+ * `by` says, so it names nobody else; it is never empty, which the routes that take it refuse, and never a `user:`
+ * name, which is embry0's own form.
+ */
+export function byOf(user: SsoUser | null | undefined): string {
+  return user?.email || "dashboard";
+}
+
+/** Whose marks and answers are "mine": what the server records the session as, else what it sends as `by`. */
+export function actorOf(user: SsoUser | null | undefined): string {
+  return user?.actor || byOf(user);
+}
+
+/** The addresses a decision handed to one of is "mine": the session's own and its people's. */
+export function addressesOf(user: SsoUser | null | undefined): string[] {
+  const listed = user?.addresses?.length ? user.addresses : user?.email ? [user.email] : [];
+  return listed.map((a) => a.toLowerCase());
 }
 
 interface AuthState {

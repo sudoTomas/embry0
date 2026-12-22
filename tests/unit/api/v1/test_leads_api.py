@@ -11,6 +11,8 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from embry0.api.deps import Principal
+from embry0.api.session import SessionData
 from embry0.api.v1 import leads as leads_api
 from embry0.api.v1 import proposals as proposals_api
 from embry0.execution.pull_requests import PullRequest
@@ -204,6 +206,72 @@ async def test_a_yes_to_a_review_lead_follows_up_on_the_pull_request_branch(app:
     app.state.jobs_repo.update.assert_awaited_once_with("job-review", pr_url="https://github.com/acme/web/pull/42")
     assert app.state.issue_executor.submit_job.call_args.kwargs["kind"] == "lead"
     assert app.state.comment_dispatch._fetch_pr.await_args.args == ("acme/web", 42, "github")
+
+
+#: Who calls, as the auth gate leaves them on the request: a session (the users row's id, and its address only when
+#: verified) or a key's principal.
+CALLERS = {
+    "unverified-session": (
+        SessionData(sub="sub|una", email="", name="Una", roles=[], tier="operator", user_id="usr-una"),
+        None,
+        "user:usr-una",
+    ),
+    "verified-session": (
+        SessionData(sub="sub|ada", email="ada@example.com", name="Ada", roles=[], tier="admin", user_id="usr-ada"),
+        None,
+        "ada@example.com",
+    ),
+    "key-bound-to-a-user": (
+        None,
+        Principal(kind="key", tier="admin", key_name="bo-admin", email="bo@example.com", user_id="usr-bo"),
+        "bo@example.com",
+    ),
+    "the-relay-s-propose-key": (None, Principal(kind="key", tier="propose", key_name="assistant"), "octo"),
+    "the-master-key": (None, Principal(kind="master", tier="admin"), "octo"),
+}
+
+
+def _as(app: FastAPI, caller: str) -> None:
+    session, principal, _ = CALLERS[caller]
+
+    @app.middleware("http")
+    async def authenticated(request: Any, call_next: Any) -> Any:
+        request.state.session = session
+        request.state.principal = principal
+        return await call_next(request)
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+async def test_a_lead_s_job_is_started_as_whoever_answered_and_only_the_relay_names_someone(
+    app: FastAPI, caller: str
+) -> None:
+    """The yes names the job's dispatcher, whom the answer rule takes for its starter: only the relay's own
+    credential names the person it acts for; a signed-in user, an admin included, and a key bound to a user start it
+    as themselves, whatever ``by`` says, and before the job is created."""
+    _as(app, caller)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/review:1/accept", json={"by": "octo"}, headers=HEADERS)
+    assert response.status_code == 202, response.text
+    expected = CALLERS[caller][2]
+    started = app.state.jobs_repo.create.await_args.kwargs["dispatched_by"]
+    recorded = app.state.proposals_repo.recorded[-1]["decided_by"]
+    assert (started, recorded, response.json()["by"]) == (expected, expected, expected), (
+        f"{caller} naming octo: the job was started by {started!r} and the answer recorded as {recorded!r}"
+    )
+
+
+@pytest.mark.parametrize("caller", ["unverified-session", "the-relay-s-propose-key"])
+async def test_a_session_may_say_no_one_and_the_relay_must_say_who(app: FastAPI, caller: str) -> None:
+    """The dashboard need not send ``by``: a session answers as itself. The relay's credential names the person it
+    acts for, so one that names no one is refused before anything starts."""
+    _as(app, caller)
+    async with await _client(app) as client:
+        response = await client.post("/api/v1/proposals/ci:1/decline", json={"reason": "no"}, headers=HEADERS)
+    if caller == "unverified-session":
+        assert response.status_code == 200 and response.json()["by"] == "user:usr-una", response.text
+    else:
+        assert response.status_code == 422 and "names the person" in response.text, response.text
+        assert app.state.proposals_repo.recorded == [], "a refused answer was recorded"
 
 
 @pytest.mark.parametrize(

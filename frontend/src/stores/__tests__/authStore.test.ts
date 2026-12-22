@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { renderHook } from "@testing-library/react";
 
-import { useAuthStore, useIsAdmin } from "../authStore";
+import { actorOf, addressesOf, byOf, useAuthStore, useIsAdmin } from "../authStore";
 
 /**
  * useIsAdmin decides whether the admin-only controls are offered. A key
@@ -82,5 +82,41 @@ describe("useIsAdmin", () => {
     useAuthStore.setState({ authMode: "key", keyTier: "operator" });
     useAuthStore.getState().requirePrompt();
     expect(useAuthStore.getState().keyTier).toBeUndefined();
+  });
+});
+
+/**
+ * byOf is the `by` every answer, mark and send of the dashboard carries. A session whose address the identity
+ * provider did not verify has email "" (`/auth/me`), and `?? "dashboard"` kept that empty string, which the routes
+ * that take `by` refuse (422). The server records a session as itself whatever `by` says; actorOf is what it records
+ * it as (`user:<id>` for such a user), which the dashboard reads its own marks by.
+ */
+describe("byOf and actorOf", () => {
+  it("sends 'dashboard', never the empty address, for a session without a verified address", () => {
+    const una = { email: "", actor: "user:usr-1", name: "Una", tier: "operator" };
+    expect(byOf(una), "an empty address must not be sent as by").toBe("dashboard");
+    expect(actorOf(una)).toBe("user:usr-1");
+  });
+
+  it("sends and reads a verified address", () => {
+    const ada = { email: "ada@example.com", actor: "ada@example.com", name: "Ada", tier: "operator" };
+    expect([byOf(ada), actorOf(ada)]).toEqual(["ada@example.com", "ada@example.com"]);
+  });
+
+  it("falls back to the address on an older backend, and to 'dashboard' when nothing names anyone", () => {
+    expect(actorOf({ email: "ada@example.com", name: "Ada", tier: "operator" })).toBe("ada@example.com");
+    expect(actorOf({ email: "", actor: "", name: "Una", tier: "operator" })).toBe("dashboard");
+    expect([byOf(null), actorOf(null)]).toEqual(["dashboard", "dashboard"]);
+  });
+});
+
+describe("addressesOf", () => {
+  it("is every address the server counts as the session's, else its own, lowercase", () => {
+    expect(addressesOf({ email: "", actor: "user:usr-1", addresses: ["pat@example.com"], name: "U", tier: "operator" })).toEqual([
+      "pat@example.com",
+    ]);
+    expect(addressesOf({ email: "Ada@Example.com", name: "A", tier: "operator" })).toEqual(["ada@example.com"]);
+    expect(addressesOf({ email: "", name: "U", tier: "operator" })).toEqual([]);
+    expect(addressesOf(null)).toEqual([]);
   });
 });

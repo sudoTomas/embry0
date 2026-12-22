@@ -13,6 +13,8 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from embry0.api.deps import Principal
+from embry0.api.session import SessionData
 from embry0.api.v1 import knowledge_maps as maps_api
 from embry0.api.v1 import proposals as proposals_api
 from embry0.services.knowledge_maps import FORMAT, source_key
@@ -441,6 +443,87 @@ async def test_a_mark_or_a_send_may_not_name_an_embry0_actor(app: FastAPI) -> No
     )
     assert app.state.knowledge_maps_repo.marks_ == {}, "no mark is stored under an embry0 actor's name"
     app.state.jobs_repo.create.assert_not_awaited()
+
+
+#: Who calls, as the auth gate leaves them on the request, and whom the mark and the job are recorded as.
+CALLERS = {
+    "unverified-session": (
+        SessionData(sub="sub|una", email="", name="Una", roles=[], tier="admin", user_id="usr-una"),
+        None,
+        "user:usr-una",
+    ),
+    "key-bound-to-a-user": (
+        None,
+        Principal(kind="key", tier="admin", key_name="bo-admin", email="bo@example.com", user_id="usr-bo"),
+        "bo@example.com",
+    ),
+    "a-key-with-no-user": (None, Principal(kind="key", tier="admin", key_name="scanner"), "ann"),
+    "an-operate-key-with-no-user": (None, Principal(kind="key", tier="operator", key_name="cron"), "key:cron"),
+    "the-master-key": (None, Principal(kind="master", tier="admin"), "ann"),
+}
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+async def test_a_mark_and_a_send_name_someone_else_only_from_the_relay_s_credential(app: FastAPI, caller: str) -> None:
+    """Every caller names ann: the mark's author, the analysis job's dispatcher and the dispatch limit's actor are
+    ann only for the relay's own credential (the master key, or an admin-scope key with no user); a session, an
+    admin's whose address is not verified included, and a key bound to a user act as themselves, and another key with
+    no user as itself. 'Mine' is the caller's own mark."""
+    session, principal, expected = CALLERS[caller]
+    acting = {"now": False}
+
+    @app.middleware("http")
+    async def authenticated(request: Any, call_next: Any) -> Any:
+        if acting["now"]:
+            request.state.session = session
+            request.state.principal = principal
+        return await call_next(request)
+
+    async with await _client(app) as client:
+        await _upload(client)
+        acting["now"] = True
+        marked = await client.post(
+            "/api/v1/maps/shop/marks", json={"node_id": PROBE, "verdict": "keep", "by": "ann"}, headers=HEADERS
+        )
+        mine = (await client.get("/api/v1/maps/shop/marks", params={"by": "ann"})).json()["marks"][PROBE]["mine"]
+        sent = await client.post(
+            "/api/v1/maps/shop/send",
+            json={"node_ids": ["script:util.mjs"], "kind": "analysis", "by": "ann"},
+            headers=HEADERS,
+        )
+    assert marked.status_code == 200 and sent.status_code == 202, f"{marked.text} {sent.text}"
+    authors = [key[3] for key in app.state.knowledge_maps_repo.marks_]
+    dispatched = app.state.jobs_repo.create.await_args.kwargs["dispatched_by"]
+    limited = app.state.issue_executor.dispatch_refusal.await_args.kwargs["actor"]
+    assert (authors, dispatched, limited, mine) == ([expected], expected, expected, "keep"), (
+        f"{caller} naming ann: marked by {authors}, analysis dispatched by {dispatched!r}, limited as {limited!r}, "
+        f"mine {mine!r}"
+    )
+
+
+async def test_a_session_sends_no_by_and_the_relay_must_say_who(app: FastAPI) -> None:
+    session, principal = CALLERS["unverified-session"][0], CALLERS["a-key-with-no-user"][1]
+    who = {"caller": session}
+
+    @app.middleware("http")
+    async def authenticated(request: Any, call_next: Any) -> Any:
+        request.state.session = who["caller"] if who["caller"] is session else None
+        request.state.principal = who["caller"] if who["caller"] is principal else None
+        return await call_next(request)
+
+    async with await _client(app) as client:
+        who["caller"] = None
+        await _upload(client)
+        who["caller"] = session
+        by_session = await client.post(
+            "/api/v1/maps/shop/marks", json={"node_id": PROBE, "verdict": "keep"}, headers=HEADERS
+        )
+        who["caller"] = principal
+        by_relay = await client.post(
+            "/api/v1/maps/shop/marks", json={"node_id": PROBE, "verdict": "bloat"}, headers=HEADERS
+        )
+    assert by_session.status_code == 200, f"the dashboard need not say who marks: {by_session.text}"
+    assert by_relay.status_code == 422 and "names the person" in by_relay.text, by_relay.text
 
 
 async def test_a_fix_opens_an_issue_labelled_for_the_map_and_runs_it(app: FastAPI) -> None:
