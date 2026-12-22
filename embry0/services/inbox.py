@@ -8,7 +8,8 @@ Consolidates the three tiers of actionable work waiting on a human:
 - Tier 2 (``offered_work``): non-held proposals waiting for a human to start
   or dismiss (``stage == "offered"`` decisions).
 
-Every item is repo-allowlist filtered and carries ``can_answer`` computed by
+Every item is repo-allowlist filtered (including crossing ``issue_id`` and
+``issue_inputs``) and carries ``can_answer`` computed under
 :mod:`embry0.services.answer_rule`.
 """
 
@@ -22,7 +23,8 @@ import structlog
 from fastapi import Request
 
 from embry0.api.answers import request_answerer
-from embry0.api.repo_allowlist import key_covers
+from embry0.api.issue_allowlist import without_hidden_issues
+from embry0.api.repo_allowlist import covered_slugs, key_covers
 from embry0.services.answer_rule import Answerer, job_refusal
 from embry0.services.world import quest_title
 from embry0.storage.repositories.jobs import job_repository
@@ -49,10 +51,25 @@ async def _tier0_blocked_jobs(
     if jobs_repo is None:
         return []
     inputs_repo = getattr(state, "inputs_repo", None)
+    allowed_repos = covered_slugs(request)
 
     awaiting_rows, paused_rows = await asyncio.gather(
-        jobs_repo.list_all(status="awaiting_input", limit=_BLOCKED_SCAN_LIMIT, offset=0),
-        jobs_repo.list_all(status="paused", limit=_BLOCKED_SCAN_LIMIT, offset=0),
+        jobs_repo.list_all(
+            status="awaiting_input",
+            repo=repo,
+            repos=allowed_repos,
+            for_display=True,
+            limit=_BLOCKED_SCAN_LIMIT,
+            offset=0,
+        ),
+        jobs_repo.list_all(
+            status="paused",
+            repo=repo,
+            repos=allowed_repos,
+            for_display=True,
+            limit=_BLOCKED_SCAN_LIMIT,
+            offset=0,
+        ),
     )
     candidates: list[dict[str, Any]] = [
         *[dict(r) for r in awaiting_rows[0]],
@@ -70,20 +87,29 @@ async def _tier0_blocked_jobs(
             continue
         filtered.append(job)
 
+    # Null out any crossing issue_id belonging to an uncovered repository (#896).
+    if filtered:
+        await without_hidden_issues(request, filtered)
+
     async def _build_one(job: dict[str, Any]) -> dict[str, Any] | None:
         job_id = str(job["job_id"])
-        try:
-            can_answer = (await job_refusal(state, viewer, job)) is None
-        except Exception:
-            logger.warning("inbox_tier0_answer_rule_failed", job_id=job_id, exc_info=True)
+        if viewer.disabled:
             can_answer = False
+        elif viewer.admin:
+            can_answer = True
+        else:
+            try:
+                can_answer = (await job_refusal(state, viewer, job)) is None
+            except Exception:
+                logger.warning("inbox_tier0_answer_rule_failed", job_id=job_id, exc_info=True)
+                can_answer = False
         if for_me and not can_answer:
             return None
 
         pending_questions: list[dict[str, Any]] = []
         if job.get("status") == "awaiting_input" and inputs_repo is not None:
             try:
-                raw_inputs = await inputs_repo.list_for_job(job_id)
+                raw_inputs = await inputs_repo.list_by_job(job_id, repos=allowed_repos)
                 pending_questions = [
                     {
                         "id": str(inp.get("id") or ""),
@@ -153,7 +179,7 @@ def _decision_to_inbox_item(decision: dict[str, Any], *, tier: int, bucket: str)
         "approval_id": approval_id,
         "repo": decision.get("repo"),
         "title": decision.get("title") or decision_id,
-        "summary": decision.get("summary") or "",
+        "summary": decision.get("why") or decision.get("summary") or "",
         "pr_url": pr_url,
         "assigned_to": decision.get("assigned_to"),
         "can_answer": bool(decision.get("can_answer", False)),
@@ -179,8 +205,22 @@ async def collect_inbox(
 
     tier0, raw_done, raw_offers = await asyncio.gather(
         _tier0_blocked_jobs(request, viewer, repo=repo, for_me=for_me),
-        decisions_api.waiting(request, stage="done", repo=repo, include_held=True, report_chars=0),
-        decisions_api.waiting(request, stage="offered", repo=repo, include_held=False, report_chars=0),
+        decisions_api.waiting(
+            request,
+            stage="done",
+            repo=repo,
+            include_held=True,
+            report_chars=0,
+            include_pr_stats=False,
+        ),
+        decisions_api.waiting(
+            request,
+            stage="offered",
+            repo=repo,
+            include_held=False,
+            report_chars=0,
+            include_pr_stats=False,
+        ),
     )
 
     if for_me:

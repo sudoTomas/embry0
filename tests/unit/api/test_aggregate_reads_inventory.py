@@ -60,6 +60,9 @@ TOTALS: dict[str, str] = {
         "counts the jobs, their costs and outcomes, the agents' runs and tokens, the issues, the background "
         "features' model calls and the pre-built QA images of the repositories the key covers, in each query"
     ),
+    "/api/v1/inbox/counts": (
+        "counts only the blocked jobs, reviews, and offered proposals of the repositories the key covers (#896)"
+    ),
     "/api/v1/traces": "lists and counts the runs of the jobs the key reads, narrowed before the page",
     "/api/v1/world": (
         "the account, the characters' experience, levels and quest totals, and the recent entries, from the key's "

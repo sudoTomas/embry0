@@ -154,20 +154,27 @@ class DigestRepository:
             "SELECT count(*) FROM merge_approvals WHERE status = 'pending'"
         )
         open_handoffs = await self._db.fetchval("SELECT count(*) FROM handoffs WHERE state = 'open'")
-        asks_unleased = await self._db.fetchval(
-            "SELECT count(*) FROM asks WHERE state = 'queued' AND due_at < $1",
+        asks_health = await self._db.fetchrow(
+            """
+            SELECT
+                count(*) FILTER (
+                    WHERE state = 'queued' AND due_at < $3 AND (lease_until IS NULL OR lease_until < $2)
+                ) AS unleased,
+                count(*) FILTER (
+                    WHERE state = 'expired' AND closed_at >= $1 AND closed_at < $2
+                ) AS expired,
+                count(*) FILTER (
+                    WHERE state = 'answered' AND answered_at >= $1 AND answered_at < $2
+                ) AS answered
+            FROM asks
+            """,
+            since,
+            until,
             until - timedelta(hours=1),
         )
-        asks_expired = await self._db.fetchval(
-            "SELECT count(*) FROM asks WHERE state = 'expired' AND closed_at >= $1 AND closed_at < $2",
-            since,
-            until,
-        )
-        asks_answered = await self._db.fetchval(
-            "SELECT count(*) FROM asks WHERE state = 'answered' AND answered_at >= $1 AND answered_at < $2",
-            since,
-            until,
-        )
+        asks_unleased = int(asks_health["unleased"] or 0) if asks_health else 0
+        asks_expired = int(asks_health["expired"] or 0) if asks_health else 0
+        asks_answered = int(asks_health["answered"] or 0) if asks_health else 0
 
         return {
             "since": since.isoformat(),

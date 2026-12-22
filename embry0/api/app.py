@@ -1170,7 +1170,7 @@ async def _init_app_state(
         app.state.issues_repo,
         app.state.healing_cases,
         handoffs_repo=getattr(app.state, "handoffs_repo", None),
-        webhook_notifier=getattr(app.state, "webhook_notifier", None),
+        webhook_notifier=webhook_notifier,
     )
     app.state.inputs_repo = IssueInputsRepository(db)
     app.state.agent_sessions_repo = AgentSessionsRepository(db)

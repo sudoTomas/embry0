@@ -48,6 +48,7 @@ from tests.fixtures.routes import app_routes
 OFFERED_WORK_ROUTES: dict[str, str] = {
     "/api/v1/decisions": "lists the quests on offer and to review in the repositories the key covers",
     "/api/v1/decisions/{decision_id:path}": "reads one quest on offer the key does not cover as a missing one (404)",
+    "/api/v1/inbox": "lists offered work, blocked jobs and reviews only in the repositories the key covers (#896)",
     "/api/v1/proposals": "lists the proposals in the repositories the key covers",
     "/api/v1/proposals/{proposal_id}": "reads a proposal the key does not cover as a missing one (404)",
     "/api/v1/asks/due": "hands out the asks about decisions in the repositories the key covers",

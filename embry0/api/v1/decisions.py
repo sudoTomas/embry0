@@ -88,7 +88,11 @@ def listed_to(request: Request, decision: Mapping[str, Any]) -> bool:
 
 
 async def done_inputs(
-    request: Request, rows: Sequence[dict[str, Any]], *, report_chars: int = REPORT_CHARS
+    request: Request,
+    rows: Sequence[dict[str, Any]],
+    *,
+    report_chars: int = REPORT_CHARS,
+    include_pr_stats: bool = True,
 ) -> list[dict[str, Any]]:
     """Each finished job row with what the card needs: its pull request, checks, done-when and brief.
 
@@ -123,6 +127,8 @@ async def done_inputs(
             return await _pr_stats(request, row.get("pr_url"), job_repository(row))
 
     async def prs_of() -> list[dict[str, Any] | None]:
+        if not include_pr_stats:
+            return []
         return list(await asyncio.gather(*(pr_of(r) for r in rows[:_PR_STATS_ROWS])))
 
     job_rows, approvals, verified, briefs, prs = await asyncio.gather(
@@ -221,7 +227,9 @@ def _with_owners(quest: dict[str, Any], owners: dict[str, Any] | None) -> dict[s
     return {**quest, "owners": list(found.logins), **({"owners_unread": True} if unread else {})}
 
 
-async def _reviews(request: Request, *, repo: str | None, report_chars: int) -> list[Decision]:
+async def _reviews(
+    request: Request, *, repo: str | None, report_chars: int, include_pr_stats: bool = True
+) -> list[Decision]:
     from embry0.services.world import INBOX_DAYS, PLAYER_ACTORS
 
     world = getattr(request.app.state, "world_repo", None)
@@ -238,7 +246,8 @@ async def _reviews(request: Request, *, repo: str | None, report_chars: int) -> 
     # The feed's own rule (listed_to), so what the list shows and what the feed hands out cannot drift apart.
     rows = [r for r in rows if listed_to(request, r)]
     inputs, owners = await asyncio.gather(
-        done_inputs(request, rows, report_chars=report_chars), owners_of(request, rows)
+        done_inputs(request, rows, report_chars=report_chars, include_pr_stats=include_pr_stats),
+        owners_of(request, rows),
     )
     # Owners that could not be read leave the cards without them, and say so: still shown, and answered from a
     # chat only by an admin or the person it was handed to.
@@ -278,6 +287,88 @@ async def _me(request: Request, shown: list[dict[str, Any]]) -> tuple[Any, list[
     return directory, list(viewer.people)
 
 
+async def _preload_done_rule_context(
+    state: Any, shown: Sequence[dict[str, Any]]
+) -> tuple[Any | None, dict[str, list[str]], dict[str, list[Any]]]:
+    """Batch-load settings snapshot, repository owners, and areas once per list call (#896)."""
+    repos = {str(d.get("repo") or "").lower() for d in shown if d.get("stage") == "done" and d.get("repo")}
+    if not repos:
+        return None, {}, {}
+    settings_store = getattr(state, "settings", None)
+    proposals_repo = getattr(state, "proposals_repo", None)
+    areas_store = getattr(state, "areas", None)
+
+    async def _snap() -> Any | None:
+        return await settings_store.snapshot() if settings_store is not None else None
+
+    async def _owners() -> dict[str, list[str]]:
+        if proposals_repo is None:
+            return {}
+        return {str(k).lower(): list(v) for k, v in (await proposals_repo.owners()).items()}
+
+    async def _areas() -> dict[str, list[Any]]:
+        if areas_store is None:
+            return {}
+        return {str(k).lower(): list(v) for k, v in (await areas_store.areas_of(repos)).items()}
+
+    snap, repo_owners, repo_areas = await asyncio.gather(_snap(), _owners(), _areas())
+    return snap, repo_owners, repo_areas
+
+
+def _done_person_may_decide(
+    d: Mapping[str, Any],
+    viewer: Any,
+    *,
+    directory: Any | None,
+    settings_snapshot: Any | None,
+    repo_owners: Mapping[str, list[str]],
+    repo_areas: Mapping[str, list[Any]],
+) -> bool:
+    """Whether ``viewer`` may decide a ``done`` decision by person rule (excluding admin wildcard).
+
+    Mirrors :func:`embry0.services.answer_rule.merge_refusal` using batch-loaded
+    data (no CODEOWNERS, no per-item DB fan-out): hand-off recipient, else
+    ``question_cards.merge_approvers`` when set for the repo, else area/repo
+    owners preference.
+    """
+    from embry0.services.owner_people import email_key
+    from embry0.settings.sections.question_cards import QUESTION_CARDS
+
+    if viewer.disabled:
+        return False
+    to = (d.get("assigned_to") or {}).get("email")
+    if to and email_key(to) in viewer.emails():
+        return True
+    if not viewer.people:
+        return False
+    repo = str(d.get("repo") or "")
+    repo_lower = repo.lower()
+    named: tuple[str, ...] = ()
+    if settings_snapshot is not None:
+        named = tuple(settings_snapshot.scoped(QUESTION_CARDS).repo(repo or None).merge_approvers)
+    if named:
+        wanted = {key for n in named if (key := email_key(n))}
+        return any(
+            not p.disabled and (p.id.lower() in wanted or email_key(getattr(p, "email", None)) in wanted)
+            for p in viewer.people
+        )
+    if directory is None or not repo_lower:
+        return False
+    area_name = d.get("area")
+    owners: list[str] = []
+    if area_name:
+        for found in repo_areas.get(repo_lower, []):
+            if getattr(found, "name", None) == area_name and getattr(found, "owners", None):
+                owners = [str(o) for o in found.owners]
+                break
+    if not owners:
+        owners = list(repo_owners.get(repo_lower, []))
+    if not owners:
+        return False
+    probe = {"repo": repo, "owners": owners}
+    return any(directory.owns(p, probe) for p in viewer.people if not p.disabled)
+
+
 async def with_can_answer(
     request: Request,
     shown: list[dict[str, Any]],
@@ -288,12 +379,12 @@ async def with_can_answer(
     if not shown:
         return []
     from embry0.api.answers import request_answerer
-    from embry0.services.answer_rule import merge_of_decision, merge_refusal
     from embry0.services.owner_people import directory_of, email_key
 
     try:
         resolved_viewer = viewer if viewer is not None else await request_answerer(request)
         directory = await directory_of(request.app.state, (d.get("repo") for d in shown))
+        snap, repo_owners, repo_areas = await _preload_done_rule_context(request.app.state, shown)
     except Exception:  # noqa: BLE001 - fail closed when identity cannot be resolved
         logger.warning("decisions_can_answer_unread", exc_info=True)
         return [{**d, "can_answer": False} for d in shown]
@@ -307,33 +398,43 @@ async def with_can_answer(
         elif resolved_viewer.admin:
             can = True
         elif d.get("stage") == "done":
-            merge = merge_of_decision(d)
-            can = merge is not None and (await merge_refusal(request.app.state, resolved_viewer, merge)) is None
+            can = _done_person_may_decide(
+                d,
+                resolved_viewer,
+                directory=directory,
+                settings_snapshot=snap,
+                repo_owners=repo_owners,
+                repo_areas=repo_areas,
+            )
         else:
             to = (d.get("assigned_to") or {}).get("email")
             if to:
                 can = email_key(to) in viewer_emails
             else:
-                can = directory is not None and any(directory.owns(p, d) for p in persons)
+                can = directory is not None and any(directory.owns(p, d) for p in persons if not p.disabled)
         out.append({**d, "can_answer": can})
     return out
 
 
 async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What waits for the viewer: handed to them, or un-handed and owned/approvable by them
-    (covering both ``offered`` proposals and ``done`` reviews, #896)."""
+    under the shared person rule (covering both ``offered`` proposals and ``done`` reviews, #896)."""
     from embry0.api.answers import request_answerer
     from embry0.api.v1.handoffs import their_addresses
-    from embry0.services.answer_rule import merge_of_decision, merge_refusal
     from embry0.services.owner_people import email_key
 
-    me = email_key(request_actor(request))
-    theirs = await their_addresses(request) | ({me} if me else set())
-    directory, persons = await _me(request, shown)
+    if not shown:
+        return []
     try:
         viewer = await request_answerer(request)
     except Exception:  # noqa: BLE001
         viewer = None
+    if viewer is not None and viewer.disabled:
+        return []
+    me = email_key(request_actor(request))
+    theirs = await their_addresses(request) | ({me} if me else set())
+    directory, persons = await _me(request, shown)
+    snap, repo_owners, repo_areas = await _preload_done_rule_context(request.app.state, shown)
     out = []
     for d in shown:
         to = (d.get("assigned_to") or {}).get("email")
@@ -341,16 +442,18 @@ async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, 
             if email_key(to) in theirs:
                 out.append(d)
         elif d.get("stage") == "offered":
-            if directory is not None and any(directory.owns(p, d) for p in persons):
+            if directory is not None and any(directory.owns(p, d) for p in persons if not p.disabled):
                 out.append(d)
-        elif d.get("stage") == "done":
-            owned = directory is not None and any(directory.owns(p, d) for p in persons)
-            if owned:
+        elif d.get("stage") == "done" and viewer is not None:
+            if _done_person_may_decide(
+                d,
+                viewer,
+                directory=directory,
+                settings_snapshot=snap,
+                repo_owners=repo_owners,
+                repo_areas=repo_areas,
+            ):
                 out.append(d)
-            elif viewer is not None and not viewer.admin and not viewer.disabled:
-                merge = merge_of_decision(d)
-                if merge is not None and (await merge_refusal(request.app.state, viewer, merge)) is None:
-                    out.append(d)
     return out
 
 
@@ -362,6 +465,7 @@ async def waiting(
     repo: str | None = None,
     include_held: bool = True,
     report_chars: int = REPORT_CHARS,
+    include_pr_stats: bool = True,
 ) -> list[dict[str, Any]]:
     """Every decision waiting on a person, worst first, each with its open hand-off, none cut off by a page.
 
@@ -376,7 +480,7 @@ async def waiting(
     """
     offers, reviews = await asyncio.gather(
         _offers(request, owner=owner, repo=repo) if stage in ("offered", "all") else asyncio.sleep(0, result=[]),
-        _reviews(request, repo=repo, report_chars=report_chars)
+        _reviews(request, repo=repo, report_chars=report_chars, include_pr_stats=include_pr_stats)
         if stage in ("done", "all")
         else asyncio.sleep(0, result=[]),
     )
@@ -392,7 +496,9 @@ async def list_decisions(
     repo: str | None = Query(default=None, description="owner/name: only this repository's"),
     include_held: bool = Query(default=True, description="Also what a chat does not ask (shown on the page)"),
     for_: Literal["me", "all"] = Query(
-        default="all", alias="for", description="me: handed to you, or on offer, owned by one of your identities"
+        default="all",
+        alias="for",
+        description="me: handed to you, or un-handed and owned/approvable by your identities (offered and done)",
     ),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict[str, Any]:
