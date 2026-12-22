@@ -254,3 +254,17 @@ class GitHubClient(ForgeClient):
             return None
         issue = resp.json()
         return issue if isinstance(issue, dict) else None
+
+    async def create_issue_comment(self, repo: str, number: int, body: str) -> bool:
+        """Post a comment on a GitHub issue. Returns True on 200/201, else False."""
+        resp = await self.post(f"/repos/{repo}/issues/{number}/comments", repo=repo, json={"body": body})
+        if resp.status_code not in (200, 201):
+            logger.warning(
+                "github_issue_comment_failed",
+                repo=repo,
+                number=number,
+                status=resp.status_code,
+                detail=resp.text[:200],
+            )
+            return False
+        return True

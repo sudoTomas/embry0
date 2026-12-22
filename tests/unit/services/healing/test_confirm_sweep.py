@@ -409,8 +409,7 @@ async def test_the_linear_commenter_raises_when_it_cannot_post() -> None:
 
 
 def test_production_wires_the_linear_commenter() -> None:
-    """Pinned at the source, like #369: the old closure constructed fine and
-    failed only when a comment was sent."""
+    """Pinned at the source, like #369: app.py wires stack_commenter for multi-stack tracker routing (#890)."""
     import ast
     import pathlib
 
@@ -419,10 +418,101 @@ def test_production_wires_the_linear_commenter() -> None:
     tree = ast.parse(pathlib.Path(app_module.__file__).read_text())
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "ConfirmHealedSweep":
-            commenter = next(kw.value for kw in node.keywords if kw.arg == "commenter")
-            assert "linear_commenter(" in ast.unparse(commenter), ast.unparse(commenter)
+            commenter = next(kw.value for kw in node.keywords if kw.arg == "case_commenter")
+            assert "stack_commenter(" in ast.unparse(commenter), ast.unparse(commenter)
             return
     pytest.fail("ConfirmHealedSweep is not constructed in app.py")
+
+
+@pytest.mark.asyncio
+async def test_sweep_ignores_legacy_watcher_repo_and_sweeps_all_stacks() -> None:
+    """#890: setting legacy WATCHER_REPO must not filter out other stacks from confirm-healed or retries."""
+    seen_verdict_repos: list[object] = []
+    seen_retry_repos: list[object] = []
+
+    async def _awaiting(*, repo: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        seen_verdict_repos.append(repo)
+        return []
+
+    async def _retries(*, max_reopens: int, repo: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        seen_retry_repos.append(repo)
+        return []
+
+    sweep = ConfirmHealedSweep(
+        cases_repo=SimpleNamespace(awaiting_verdict=_awaiting, not_healed_awaiting_retry=_retries),
+        cases_service=SimpleNamespace(record_verdict=_async(None), reopen=_async(None)),
+        signatures_repo=SimpleNamespace(
+            get=_async(None), samples_of=_async({}), lines_like=_async([]), similar_lines=_async({})
+        ),
+        config=SimpleNamespace(watcher_repo="acme/stack-a"),
+    )
+    await sweep.run_once()
+    assert seen_verdict_repos == [None], f"legacy watcher_repo filtered awaiting_verdict: {seen_verdict_repos}"
+    assert seen_retry_repos == [None], f"legacy watcher_repo filtered not_healed_awaiting_retry: {seen_retry_repos}"
+
+
+@pytest.mark.asyncio
+async def test_stack_commenter_routes_each_stack_to_its_own_tracker() -> None:
+    """#890: stack_commenter routes Linear teams per stack, GitHub stacks to GitHub issues, and falls back when no stack row exists."""
+    from embry0.services.healing.confirm_sweep import stack_commenter
+    from embry0.services.watcher_stacks import WatcherStack
+
+    stacks = {
+        "acme/stack-a": WatcherStack(
+            repo="acme/stack-a", logql="{app='a'}", tracker="linear", tracker_target={"team_id": "team-a"}
+        ),
+        "acme/stack-b": WatcherStack(
+            repo="acme/stack-b", logql="{app='b'}", tracker="linear", tracker_target={"team_id": "team-b"}
+        ),
+        "acme/stack-c": WatcherStack(
+            repo="acme/stack-c", logql="{app='c'}", tracker="github", tracker_target={"repo": "acme/tracker-c"}
+        ),
+    }
+
+    class _StacksRepo:
+        async def get(self, repo: str) -> WatcherStack | None:
+            return stacks.get(repo)
+
+    class _MultiLinear:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str]] = []
+
+        async def native_ids(self, team_id: str, keys: list[str]) -> dict[str, str]:
+            return {k: f"uuid:{team_id}:{k}" for k in keys}
+
+        async def post_comment(self, native_id: str, body: str) -> bool:
+            _, team_id, key = native_id.split(":", 2)
+            self.calls.append((team_id, key, body))
+            return True
+
+    class _FakeGitHub:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int, str]] = []
+
+        async def create_issue_comment(self, repo: str, number: int, body: str) -> bool:
+            self.calls.append((repo, number, body))
+            return True
+
+    linear = _MultiLinear()
+    gh = _FakeGitHub()
+    comment = stack_commenter(
+        stacks_repo=_StacksRepo(),
+        linear_sync=linear,
+        default_team_id="legacy-team",
+        github_client=gh,
+    )
+
+    await comment({"repo": "acme/stack-a", "tracker_key": "A-1"}, "healed A")
+    await comment({"repo": "acme/stack-b", "tracker_key": "B-2"}, "healed B")
+    await comment({"repo": "acme/stack-c", "tracker_key": "#42"}, "healed C")
+    await comment({"repo": "acme/legacy", "tracker_key": "L-9"}, "healed legacy")
+
+    assert linear.calls == [
+        ("team-a", "A-1", "healed A"),
+        ("team-b", "B-2", "healed B"),
+        ("legacy-team", "L-9", "healed legacy"),
+    ]
+    assert gh.calls == [("acme/tracker-c", 42, "healed C")]
 
 
 # ---- #451: a not_healed verdict earns a retry ------------------------------

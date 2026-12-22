@@ -486,6 +486,7 @@ class ConfirmHealedSweep:
         signatures_repo: _Signatures,
         config: Any,
         commenter: Any = None,
+        case_commenter: Callable[[dict[str, Any], str], Awaitable[None]] | None = None,
         metrics: Any = None,
         clock: Callable[[], datetime] | None = None,
         signature_masks: Callable[[str], Awaitable[Any]] | None = None,
@@ -497,6 +498,7 @@ class ConfirmHealedSweep:
         self._signatures = signatures_repo
         self._config = config
         self._commenter = commenter
+        self._case_commenter = case_commenter
         self._metrics = metrics
         # ``(repo) -> masks``: a stack's own signature masks as its row holds them now, None when it has no row
         # (#172). The watcher made the lines' templates with them, so a case's template is matched to them with
@@ -540,9 +542,9 @@ class ConfirmHealedSweep:
             "failed": 0,
             "reopened": 0,
         }
-        repo = getattr(self._config, "watcher_repo", "") or None
+        # #890: sweep all stacks' cases rather than filtering by legacy single-repo WATCHER_REPO.
         try:
-            cases = await self._repo.awaiting_verdict(repo=repo)
+            cases = await self._repo.awaiting_verdict(repo=None)
         except Exception:
             logger.warning("confirm_healed_cases_unreadable", exc_info=True)
             return tally
@@ -560,7 +562,7 @@ class ConfirmHealedSweep:
                 continue
             tally[outcome] = tally.get(outcome, 0) + 1
 
-        tally["reopened"] = await self._reopen_not_healed(repo)
+        tally["reopened"] = await self._reopen_not_healed(None)
         logger.info("confirm_healed_sweep", **tally)
         return tally
 
@@ -939,10 +941,15 @@ class ConfirmHealedSweep:
         await self._post(case, body)
 
     async def _post(self, case: dict[str, Any], body: str) -> None:
-        if self._commenter is None or not case.get("tracker_key"):
+        if not case.get("tracker_key"):
+            return
+        if self._case_commenter is None and self._commenter is None:
             return
         try:
-            await self._commenter(str(case["tracker_key"]), body)
+            if self._case_commenter is not None:
+                await self._case_commenter(case, body)
+            else:
+                await self._commenter(str(case["tracker_key"]), body)
         except Exception:
             # A tracker that will not take a comment must not undo a recorded
             # write: the ledger is the record, the comment is the courtesy.
@@ -990,5 +997,60 @@ def linear_commenter(linear_sync: Any, team_id: str) -> Any:
             raise LookupError(f"no Linear issue found for {tracker_key}")
         if not await linear_sync.post_comment(native, body):
             raise RuntimeError(f"Linear rejected the comment on {tracker_key}")
+
+    return _comment
+
+
+def stack_commenter(
+    *,
+    stacks_repo: Any,
+    linear_sync: Any = None,
+    default_team_id: str = "",
+    github_client: Any = None,
+) -> Callable[[dict[str, Any], str], Awaitable[None]]:
+    """Route confirm-healed comments through each case's stack tracker (#890).
+
+    Resolves the case's ``watcher_stacks`` row by ``case["repo"]``:
+    - ``linear`` stacks comment via ``linear_commenter(linear_sync, team_id)``
+      using that stack's configured ``tracker_target.team_id``;
+    - ``github`` stacks comment via ``github_client.create_issue_comment(...)``
+      using ``tracker_target.repo`` (or ``stack.repo``);
+    - When no ``watcher_stacks`` row exists (legacy env-only single stack),
+      falls back to ``linear_commenter(linear_sync, default_team_id)`` when
+      configured.
+    """
+
+    async def _comment(case: dict[str, Any], body: str) -> None:
+        tracker_key = str(case.get("tracker_key") or "").strip()
+        if not tracker_key:
+            return
+        repo = str(case.get("repo") or "").strip()
+        stack = await stacks_repo.get(repo) if (stacks_repo is not None and repo) else None
+        if stack is None:
+            if linear_sync is not None and default_team_id:
+                await linear_commenter(linear_sync, default_team_id)(tracker_key, body)
+            return
+
+        tracker = str(getattr(stack, "tracker", "") or "").strip().lower()
+        target = getattr(stack, "tracker_target", None) or {}
+        if tracker == "linear":
+            team_id = str(target.get("team_id") or "").strip()
+            if linear_sync is None or not team_id:
+                raise LookupError(f"no Linear team_id configured for stack {repo}")
+            await linear_commenter(linear_sync, team_id)(tracker_key, body)
+            return
+
+        if tracker == "github":
+            if github_client is None:
+                raise LookupError(f"no GitHub client configured for stack {repo}")
+            target_repo = str(target.get("repo") or getattr(stack, "repo", "") or repo).strip()
+            raw_num = tracker_key.lstrip("#")
+            if not raw_num.isdigit() or int(raw_num) <= 0:
+                raise ValueError(f"invalid GitHub issue key {tracker_key!r} for stack {repo}")
+            if not await github_client.create_issue_comment(target_repo, int(raw_num), body):
+                raise RuntimeError(f"GitHub rejected the comment on {target_repo}#{raw_num}")
+            return
+
+        logger.warning("confirm_healed_tracker_unsupported", repo=repo, tracker=tracker)
 
     return _comment
