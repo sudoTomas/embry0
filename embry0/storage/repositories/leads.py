@@ -247,8 +247,10 @@ class LeadsRepository:
     ) -> dict[tuple[str, str], tuple[int, int]]:
         """Count trailing ``(accepted, declined)`` decisions per ``(lower(repo), kind)`` since ``since`` (#897).
 
-        Uses only the newest decision per ``proposal_id`` in ``proposal_decisions``
-        and counts ``accept`` vs ``decline`` (ignoring ``snooze``).
+        Uses only the newest decision per ``proposal_id`` in ``proposal_decisions``,
+        counts ``accept`` vs ``decline`` (ignoring ``snooze``), and excludes
+        historical bulk age-out cleanups (``reason ILIKE 'aged out:%'``) so
+        housekeeping purges never masquerade as human rejections.
         """
         lowered = sorted({r.lower() for r in repos if r})
         if not lowered:
@@ -257,7 +259,7 @@ class LeadsRepository:
             """
             WITH latest AS (
                 SELECT DISTINCT ON (d.proposal_id)
-                       d.proposal_id, d.repo, d.kind, d.decision, d.created_at
+                       d.proposal_id, d.repo, d.kind, d.decision, d.reason, d.created_at
                 FROM proposal_decisions d
                 WHERE lower(d.repo) = ANY($1::text[])
                   AND d.created_at >= $2
@@ -269,6 +271,10 @@ class LeadsRepository:
                    COUNT(*) FILTER (WHERE latest.decision = 'decline')::int AS declined
             FROM latest
             WHERE latest.decision IN ('accept', 'decline')
+              AND NOT (
+                  latest.decision = 'decline'
+                  AND btrim(COALESCE(latest.reason, '')) ILIKE 'aged out:%'
+              )
             GROUP BY lower(latest.repo), latest.kind
             """,
             lowered,

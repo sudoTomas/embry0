@@ -143,6 +143,15 @@ async def test_leads_repository_acceptance_counts_handles_latest_decision_snooze
     await prop_repo.record(
         proposal_id="lead:6", repo="acme/other", kind="ci", decision="decline", decided_by="op@example.com"
     )
+    # Proposal 7: bulk age-out cleanup decline -> excluded so housekeeping purges don't trigger throttling.
+    await prop_repo.record(
+        proposal_id="lead:7",
+        repo="Acme/Widgets",
+        kind="ci",
+        decision="decline",
+        decided_by="op@example.com",
+        reason="Aged out: untouched for 30 days",
+    )
 
     counts = await leads_repo.acceptance_counts(["acme/widgets"], since=NOW - timedelta(days=30))
     assert counts == {("acme/widgets", "ci"): (1, 2), ("acme/widgets", "ticket"): (0, 1)}, counts
