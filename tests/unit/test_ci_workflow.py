@@ -143,6 +143,21 @@ def _gate() -> dict[str, Any]:
     return gate
 
 
+def test_actionlint_runs_only_the_release_its_checksum_pins_on_the_example_verify_workflow():
+    """Spec 2026-12-10, section 13: the example verify workflow passes actionlint, and the actionlint that says so is
+    the pinned release, checked against its sha256 before it runs, as gitleaks is."""
+    steps = [s for s in _jobs()["backend-lint"]["steps"] if "actionlint" in str(s.get("run", ""))]
+    assert len(steps) == 1, f"the lint job has {len(steps)} actionlint steps"
+    (step,) = steps
+    env = step.get("env") or {}
+    assert re.fullmatch(r"\d+\.\d+\.\d+", str(env.get("ACTIONLINT_VERSION", ""))), env
+    assert re.fullmatch(r"[0-9a-f]{64}", str(env.get("ACTIONLINT_SHA256", ""))), env
+    run = str(step["run"])
+    checked, runs = run.find("sha256sum --check --strict"), run.find('"$RUNNER_TEMP/actionlint"')
+    assert 0 <= checked < runs, "actionlint runs before its download is checked against the pinned sha256"
+    assert "docs/examples/verify-workflow.yml" in run[runs:], "actionlint does not lint the example verify workflow"
+
+
 def test_the_required_backend_check_waits_for_the_lint_and_every_part_and_runs_whatever_they_did():
     """The main branch requires "Backend Lint & Test" (#695 split the suite behind it). A required check that is
     skipped counts as passed, so the gate runs whatever its needs did."""

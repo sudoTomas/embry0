@@ -112,6 +112,7 @@ CHOSEN_TOKEN_SITES = {
     ("api/v1/organizations.py", "make_pull_request_client"),
     ("services/organizations.py", "probe_github"),
     ("services/organizations.py", "probe_gitlab"),
+    ("workflows/verification_runs/github_workflow.py", "_client"),
 }
 #: Those of them whose token is an organization's: each names the owner, so a call for another owner's repository is
 #: refused. The others (a credential being verified, a listing's own token) are chosen for no owner.
@@ -122,6 +123,8 @@ OWNER_SITES = {
     ("api/v1/organizations.py", "make_pull_request_client"),
     ("services/organizations.py", "probe_github"),
     ("services/organizations.py", "probe_gitlab"),
+    # The verify credential (spec 2026-12-10, section 6): bound for the verify repository, of its owner alone.
+    ("workflows/verification_runs/github_workflow.py", "_client"),
 }
 #: Clients built with neither, each with why.
 NEITHER = {

@@ -41,6 +41,7 @@ from embry0.audit.helpers import emit_audit
 from embry0.services import org_actions, org_discovery
 from embry0.services.org_actions import ActionContext
 from embry0.services.watcher_stacks import WatcherStack
+from embry0.storage.repositories.repos import RegistrationRefused
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -76,6 +77,9 @@ class _JobStarter:
             return await jobs_api.start_onboard_job(self._request, repo=repo, branch=branch, run_with=run_with)
         except HTTPException as exc:
             raise org_actions.Refused(str(exc.detail)) from None
+        except RegistrationRefused as exc:
+            # A layer named it a verify repository after the action's own refusal: refused as that would have.
+            raise org_actions.Refused(str(exc)) from None
 
 
 class _Stacks:
@@ -107,9 +111,18 @@ async def _forge_client(
     return GitHubClient(default_token=token, max_attempts=2, owner_env_tokens=False, token_owner=owner, **timed)
 
 
-async def _refusal(request: Request, action: str, repo: str, *, dry_run: bool) -> str | None:
-    """What the caller's key is refused with on ``repo``, or None. A real run logs and audits the refusal,
-    as every route that refuses a repository does; a dry run only says what it would be."""
+async def _refusal(request: Request, name: str, repo: str, *, dry_run: bool) -> str | None:
+    """What running the action ``name`` on ``repo`` is refused with, or None. A real run logs and audits a key's
+    refusal, as every route that refuses a repository does; a dry run only says what it would be. An action that sets
+    a repository up as a job's (``SETS_UP_A_JOBS_REPOSITORY``) is refused on a verify repository (spec 2026-12-10,
+    section 17); ``hook`` and ``deactivate`` are not."""
+    from embry0.workflows.verification_runs.config import verify_repository_refusal
+
+    action = f"run the {name} action"
+    if name in org_actions.SETS_UP_A_JOBS_REPOSITORY:
+        verify = await verify_repository_refusal(getattr(request.app.state, "settings", None), repo, action=action)
+        if verify is not None:
+            return verify
     if dry_run:
         return refusal_detail(request, repo, action=action)
     try:
@@ -186,7 +199,7 @@ async def run_organization_action(owner: str, body: ActionBody, request: Request
         webhook_secret=webhook_secret,
         org_hook=org_hook,
         force=body.force,
-        refusal=partial(_refusal, request, f"run the {body.action} action", dry_run=body.dry_run),
+        refusal=partial(_refusal, request, body.action, dry_run=body.dry_run),
         forge_time=forge_time,
         request_time=request_time,
     )

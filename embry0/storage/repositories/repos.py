@@ -11,7 +11,7 @@ config/env rows.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import structlog
@@ -41,10 +41,38 @@ class UnregisteredRepoError(LookupError):
     """
 
 
-class ReposRepository:
-    """CRUD for the ``repos`` registry table."""
+#: What a registry or QA-config store asks before it writes: given the repository and the write in a verb phrase
+#: ("register a repository"), why that write is refused, or None. Production's refuses a verify repository (spec
+#: 2026-12-10, section 17; ``embry0.workflows.verification_runs.config.registration_guard``).
+RegistrationGuard = Callable[[str, str], Awaitable[str | None]]
 
-    def __init__(self, db: DatabasePool, *, default_forge: str = DEFAULT_FORGE) -> None:
+
+class RegistrationRefused(Exception):
+    """A repository this deployment never registers, nor stores a QA config for (a verify repository).
+
+    Raised by :meth:`ReposRepository.register` and the QA-config store's writes, where every registration and every
+    QA config is written (a QA config registers its repository), so no path registers it. Not a ValueError, which the
+    routes that write answer themselves (a forge they will not guess): the app answers it on every route, 422 with
+    its message and the error code ``ERR_REGISTRATION_REFUSED``; a background write logs it.
+    """
+
+
+async def refuse(guard: RegistrationGuard | None, repo: str, action: str) -> None:
+    """Raise :class:`RegistrationRefused` when ``guard`` refuses ``action`` on ``repo``."""
+    if guard is not None and (why := await guard(repo, action)) is not None:
+        raise RegistrationRefused(why)
+
+
+class ReposRepository:
+    """CRUD for the ``repos`` registry table.
+
+    ``refuse`` is asked before every registration (:data:`RegistrationGuard`). Production passes one
+    (``tests/unit/api/test_verification_runs_wiring.py``); without it nothing is refused.
+    """
+
+    def __init__(
+        self, db: DatabasePool, *, default_forge: str = DEFAULT_FORGE, refuse: RegistrationGuard | None = None
+    ) -> None:
         if default_forge and default_forge not in SUPPORTED_FORGES:
             raise ValueError(
                 f"unsupported default forge {default_forge!r} — expected one of "
@@ -52,6 +80,7 @@ class ReposRepository:
             )
         self._db = db
         self._default_forge = default_forge
+        self._refuse = refuse
 
     @property
     def default_forge(self) -> str:
@@ -92,6 +121,7 @@ class ReposRepository:
             )
         if forge not in SUPPORTED_FORGES:
             raise ValueError(f"unsupported forge {forge!r} — expected one of {list(SUPPORTED_FORGES)}")
+        await refuse(self._refuse, repo, "register a repository")
         await self._db.execute(
             """
             INSERT INTO repos (repo, notes, forge) VALUES ($1, $2, $3)

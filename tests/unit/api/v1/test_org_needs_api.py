@@ -428,3 +428,17 @@ async def test_more_vanished_registrations_than_a_run_confirms_propose_nothing(
         assert vanished is None
         assert [(e["reason"], e["candidates"], e["limit"]) for e in skipped] == [("over_confirm_limit", 51, 50)]
     assert run["summary"]["vanished"] == held
+
+
+@pytest.mark.asyncio
+async def test_the_verify_repository_is_offered_no_action_that_is_refused_on_it(app: Any) -> None:
+    """Spec 2026-12-10, section 17: registering a verify repository is refused, so the needs list never proposes it,
+    nor the webhook it lacks: the hook action's webhook only serves a job's repository."""
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    app.state.settings = FakeSettings("Acme/API")
+    async with _client(app) as client:
+        resp = await client.get("/api/v1/orgs/acme/needs")
+    assert resp.status_code == 200, resp.text
+    kinds = {n["kind"]: n["repos"] for n in resp.json()["needs"]}
+    assert kinds == {}, f"a need that cannot help the verify repository acme/api: {kinds}"

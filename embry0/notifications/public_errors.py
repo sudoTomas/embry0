@@ -49,6 +49,7 @@ _BY_CODE: dict[str, str] = {
     ErrorCode.DONE_WHEN_UNMET: "the change did not meet every item of its done-when list within the allowed retries",
     ErrorCode.VERIFICATION_RUN_FAILED: "the change did not pass its verification run within the allowed fix rounds",
     ErrorCode.REPO_UNREGISTERED: "the repository is not registered in embry0",
+    ErrorCode.REGISTRATION_REFUSED: "the repository is a verify repository, which embry0 never sets up for jobs",
     ErrorCode.AUTH_REJECTED: "a model provider rejected embry0's credentials",
     ErrorCode.PROVIDER_TOKEN_STALE: "a model provider's sign-in token had gone stale; embry0 refreshes it, so a retry should work",
     ErrorCode.MISSING_OAUTH_TOKEN: "embry0 is missing a model provider credential",

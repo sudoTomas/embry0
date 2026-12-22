@@ -56,6 +56,23 @@ jobs:
       - name: Ruff format check
         run: uv run --no-sync ruff format --check .
 
+      # actionlint on the example verify workflow an operator copies into a verify repository (spec 2026-12-10,
+      # section 13). The release is pinned by the sha256 its checksums file gives, as gitleaks is. Its shellcheck
+      # and pyflakes passes are off: the runner's copies of those are not pinned, and a release of them must never
+      # fail a run nobody changed (the example's scripts were checked with shellcheck when written).
+      - name: actionlint (the example verify workflow)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -sSfL -o "$tarball" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${tarball}" | sha256sum --check --strict
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -no-color -shellcheck= -pyflakes= docs/examples/verify-workflow.yml
+
       - name: Verify app imports
         run: uv run --no-sync python -c "from embry0.api.app import create_app; print('OK')"
 

@@ -93,6 +93,15 @@ async def start_onboard_job(
     Raises HTTPException as the route answers.
     """
     await enforce_repo_allowlist(request, repo, action=CREATE_A_JOB)
+    from embry0.storage.repositories.repos import RegistrationRefused
+    from embry0.workflows.verification_runs.config import verify_repository_refusal
+
+    # An onboard job stores a QA config, which registers the repository (spec 2026-12-10, section 17).
+    refused = await verify_repository_refusal(
+        getattr(request.app.state, "settings", None), repo, action="start an onboard job"
+    )
+    if refused is not None:
+        raise RegistrationRefused(refused)  # the app answers it: 422, ERR_REGISTRATION_REFUSED
     await check_agent_models(request, agent_models)
     executor = getattr(request.app.state, "issue_executor", None)
     if executor is None:

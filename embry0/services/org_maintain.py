@@ -24,15 +24,16 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from embry0.services.org_needs import contents_unread
+from embry0.services.org_needs import NOT_FOR_A_VERIFY_REPOSITORY, contents_unread
 
 #: The order steps are taken in, a subset of the needs actions
 #: (``org_needs.ACTIONS``; ``none`` is never a step). A repository is
 #: registered first, because the onboard action skips an unregistered one; the
 #: credential is widened before the webhook it has to create; the webhook goes
 #: on before onboarding, onboarding (which drafts the QA config) before
-#: watching; settings a person writes by hand come last.
-STEP_ORDER = ("register", "credential", "hook", "onboard", "watch", "setting")
+#: watching; settings a person writes by hand come last. A verify repository's registration (the one step
+#: proposed for it) is deactivated before anything.
+STEP_ORDER = ("deactivate", "register", "credential", "hook", "onboard", "watch", "setting")
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,8 @@ class Reading:
     ``listed`` is whether the latest discovery listed the repository;
     ``delivered_only`` is a row only the webhook receiver wrote (ADR 0012), so
     discovery never read the repository; ``hooks_allowed`` is the probe's
-    answer on hook administration for the owner (``None``: not probed).
+    answer on hook administration for the owner (``None``: not probed); ``verify`` is whether a settings layer names
+    the repository as a verification run's ``workflow_repository`` (spec 2026-12-10, section 17).
     """
 
     facts: Mapping[str, Any]
@@ -50,6 +52,7 @@ class Reading:
     listed: bool = True
     delivered_only: bool = False
     hooks_allowed: bool | None = None
+    verify: bool = False
 
     def has(self, key: str) -> bool:
         return bool(self.facts.get(key))
@@ -158,6 +161,14 @@ def _env_unset(r: Reading) -> str:
 #: then put in :data:`STEP_ORDER`, whatever the order here.
 RULES: tuple[Rule, ...] = (
     Rule("archived", lambda r: r.archived, "Archived", final=True),
+    Rule("verify_repository", lambda r: r.verify, "The verify repository of verification runs, never a job's"),
+    Rule(
+        "verify_repository_registered",
+        lambda r: r.verify and r.registered and r.has("active"),
+        "registered, which refuses every run on it",
+        step="deactivate",
+        does="deactivate it",
+    ),
     Rule(
         "not_listed",
         lambda r: not r.listed and not r.delivered_only,
@@ -278,6 +289,24 @@ RULES: tuple[Rule, ...] = (
 )
 
 
+#: The rules never read for a verify repository: a step refused on it, or one that only serves a job's repository, as
+#: the needs list draws none of their needs (``org_needs.NOT_FOR_A_VERIFY_REPOSITORY``); what a job's repository is
+#: (registered, its QA config, watched), which its own clauses say instead; and its contents, which nothing reads.
+NOT_FOR_A_VERIFY_REPOSITORY_RULES = frozenset(
+    {
+        "delivered_unregistered",
+        "no_webhook_without_hook_admin",
+        "registered",
+        "registered_watched",
+        "qa_configured",
+        "qa_config_absent_contents_unread",
+        "unwatched_contents_unread",
+        "contents_unanswered",
+        *NOT_FOR_A_VERIFY_REPOSITORY,
+    }
+)
+
+
 @dataclass(frozen=True)
 class MaintainHint:
     hint: str
@@ -301,6 +330,8 @@ def hint_for(reading: Reading, rules: Sequence[Rule] = RULES) -> MaintainHint:
     """
     matched: list[Rule] = []
     for rule in rules:
+        if reading.verify and rule.name in NOT_FOR_A_VERIFY_REPOSITORY_RULES:
+            continue
         if rule.when(reading):
             matched.append(rule)
             if rule.final:
@@ -330,12 +361,17 @@ def current_runs(runs: Sequence[Mapping[str, Any]]) -> frozenset[str] | None:
 
 
 def maintain_hint(
-    row: Mapping[str, Any], access: Mapping[str, Any], *, current: Collection[str] | None = None
+    row: Mapping[str, Any],
+    access: Mapping[str, Any],
+    *,
+    current: Collection[str] | None = None,
+    verify: bool = False,
 ) -> MaintainHint:
     """What it takes to maintain the repository of one fact row.
 
     ``row`` is an :meth:`OrgReposRepository.list_for_owner` row, ``access`` the
-    organization's stored probe, ``current`` the result of :func:`current_runs`.
+    organization's stored probe, ``current`` the result of :func:`current_runs`,
+    ``verify`` whether the repository is a verify repository (:attr:`Reading.verify`).
     """
     run_id = row.get("run_id")
     hooks = access.get("hooks")
@@ -346,5 +382,6 @@ def maintain_hint(
             listed=run_id is not None and (current is None or str(run_id) in current),
             delivered_only=run_id is None,
             hooks_allowed=hooks if isinstance(hooks, bool) else None,
+            verify=verify,
         )
     )

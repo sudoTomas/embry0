@@ -119,6 +119,13 @@ def _check_command(text: str) -> str:
             "the command holds a control, format or separator character; it may hold line breaks (\\n, not "
             "\\r\\n), tabs and plain spaces, and no other space, such as a no-break space"
         )
+    ending = text.rstrip(" \t\n")
+    if (len(ending) - len(ending.rstrip("\\"))) % 2:
+        # A run's command is sent without its surrounding whitespace (RunRequest.command), and a last line's
+        # backslash then escapes nothing rather than continue the line: what bash -c runs would change.
+        raise ValueError(
+            "the command's last line ends in a backslash, a line continuation with nothing after it: remove it"
+        )
     why = credential_in(text)
     if why is not None:
         raise ValueError(
@@ -153,8 +160,9 @@ class VerificationRunsSettings(SectionModel):
             "work tree; its exit status is the verdict. Empty, the default, turns verification runs off. It is a "
             "workflow input that anyone who reads the verify repository's runs reads, and it is shown on the job "
             "page: a secret belongs in the credential registry or the job's environment, never here. Refused, never "
-            f"cut: more than {COMMAND_MAX} characters; only whitespace; a control character but line break and tab, "
-            "a format character, or a space but the plain one. Refused, as a best effort that reads text with a "
+            f"cut: more than {COMMAND_MAX} characters; only whitespace; a last line ending in a backslash (a line "
+            "continuation into nothing, since a run's command is sent without its surrounding spaces, tabs and line "
+            "breaks); a control character but line break and tab, a format character, or a space but the plain one. Refused, as a best effort that reads text with a "
             "small model of the shell (quotes, line continuations, command separators, sh -c), not a shell's parse: "
             "a credential written in, which is a known token shape anywhere, a private key block, a URL with a "
             "password, a credential header (Authorization, PRIVATE-TOKEN, X-API-Key, X-Auth-Token, Cookie) or a "

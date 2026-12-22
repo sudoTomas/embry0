@@ -33,6 +33,7 @@ from embry0.workflows.verification_runs.backend import (
     VerificationBackend,
     command_digest,
     new_run_id,
+    run_id_time,
     trim_tail,
 )
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
@@ -307,3 +308,13 @@ async def test_the_fake_cannot_stop_a_run_it_cannot_find_yet() -> None:
     assert isinstance(found, RunHandle) and found.external_id
     assert await backend.cancel(request, RunHandle(request.run_id)) is True
     assert await backend.poll(request, found) == Cancelled()
+
+
+def test_a_run_id_tells_when_it_was_made() -> None:
+    """github_workflow lists the runs made since the dispatch less a minute (7.3): a run id's time bounds that."""
+    from datetime import UTC, datetime
+
+    made = datetime(2026, 12, 19, 11, 30, 15, 250000, tzinfo=UTC)
+    assert run_id_time(new_run_id(now_ms=int(made.timestamp() * 1000))) == made
+    with pytest.raises(ValueError, match="not a run id"):
+        run_id_time("vr_not-a-ulid")

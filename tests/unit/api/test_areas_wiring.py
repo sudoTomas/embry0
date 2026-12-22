@@ -62,6 +62,10 @@ KNOWN_READERS = {
     "embry0/api/v1/environment.py": "the repository's env templates, to detect the variables it needs",
     "embry0/services/org_discovery.py": "what the repository holds (its listing, package.json, an env file)",
     "embry0/services/context_audit.py": "the repository's tree of blob shas, for the context audit's fingerprint",
+    "embry0/workflows/verification_runs/github_workflow.py": (
+        "the verify repository's own workflow file, for readiness to check its inputs and run name (spec 2026-12-10, "
+        "section 11); never a target repository's"
+    ),
 }
 
 

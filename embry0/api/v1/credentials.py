@@ -989,6 +989,25 @@ async def set_repo_credentials(full_repo: str, req: BindingsSet, request: Reques
     st = _state(request)
     full_repo = _repo_path(full_repo)
     await enforce_repo_allowlist(request, full_repo, action="bind credentials to a repository")
+    from embry0.workflows.verification_runs.config import is_verify_repository
+
+    if await is_verify_repository(getattr(request.app.state, "settings", None), full_repo):
+        # Binding would register it as a job's repository (spec 2026-12-10, section 17). Clearing what it holds (bound
+        # before a layer named it) registers nothing, so an empty list is taken.
+        if req.bindings:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{full_repo} is a verify repository (a verification_runs section names it workflow_repository): "
+                    "bind its verify credential at the repository it verifies, or that repository's owner; an empty "
+                    "list clears what it holds"
+                ),
+            )
+        known = await st.repos_repo.get(full_repo)
+        await bind_repo_credentials(
+            request, full_repo, [], repo_forge=str((known or {}).get("forge") or "github"), actor=request_actor(request)
+        )
+        return await get_repo_credentials(full_repo, request)
     row = await st.repos_repo.get(full_repo)
     if row is None:
         try:

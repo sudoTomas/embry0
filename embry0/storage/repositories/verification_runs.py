@@ -30,6 +30,7 @@ from typing import Any
 import asyncpg
 
 from embry0.storage.database import DatabasePool
+from embry0.storage.repo_renames import repo_slug_variants
 from embry0.workflows.verification_runs.backend import ACTIVE_STATUSES, LIVE_STATUSES
 
 #: The statuses of the branch's live run, as the table's own SQL names them (migration 165, pinned by its test).
@@ -149,6 +150,47 @@ class VerificationRunsRepository:
             run.deadline_at,
             dict(report or {}),
         )
+
+    async def keep_verify_repository(self, repo: str, github_id: int) -> int:
+        """The GitHub id kept for the verify repository ``repo`` (spec 2026-12-10, section 17): the one first given,
+        which this records when none is kept. One per slug, whichever verify credential read it: a slug can come to
+        name another repository; the id cannot. Concurrent first writers agree: the first commit wins."""
+        row = await self._db.fetchrow(
+            """
+            INSERT INTO verification_verify_repositories (repo, github_id) VALUES ($1, $2)
+            ON CONFLICT (repo) DO UPDATE SET repo = EXCLUDED.repo
+            RETURNING github_id
+            """,
+            repo.lower(),
+            github_id,
+        )
+        if row is None:  # an upsert always returns its row
+            raise RuntimeError(f"no verify repository kept for {repo}")
+        return int(row["github_id"])
+
+    async def is_verify_repository_id(self, github_id: Any, names: Collection[str]) -> bool:
+        """Whether ``github_id`` is the GitHub id kept for one of ``names``, the verify repositories the settings name
+        now, under any of their ``REPO_RENAMES`` spellings and in any letter case (spec 2026-12-10, section 17): a
+        renamed verify repository's deliveries keep its id, and an id kept under an old name an operator declared is
+        the same repository's. Only for those names: an id kept for a name no setting gives any more (a mistyped one
+        corrected, a verify repository replaced) is an ordinary repository's again."""
+        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0 or not names:
+            return False
+        spellings = {variant.lower() for name in names for variant in (name, *repo_slug_variants(name))}
+        return bool(
+            await self._db.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM verification_verify_repositories WHERE github_id = $1 AND repo = ANY($2))",
+                github_id,
+                sorted(spellings),
+            )
+        )
+
+    async def kept_verify_repository(self, repo: str) -> int | None:
+        """The GitHub id kept for the verify repository ``repo``, if any (:meth:`keep_verify_repository`)."""
+        row = await self._db.fetchrow(
+            "SELECT github_id FROM verification_verify_repositories WHERE repo = $1", repo.lower()
+        )
+        return int(row["github_id"]) if row is not None else None
 
     async def get(self, run_id: str) -> dict[str, Any] | None:
         row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM verification_runs WHERE id = $1", run_id)

@@ -177,7 +177,8 @@ def verification_runs_state(
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """The verification runs' state gauges' source (spec 2026-12-10, section 12): active runs by backend and state,
     runs past their deadline plus 15 minutes, the backends a registered repository's effective section uses (a section
-    whose command says where it runs: one that does not is verification off), and the backends this process runs."""
+    whose command says where it runs: one that does not is verification off), and the backends this process runs whose
+    probe, if they have one, passes."""
 
     async def fetch() -> dict[str, Any]:
         from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
@@ -196,11 +197,24 @@ def verification_runs_state(
                 refusal = configuration_refusal(repo_name, str(row.get("forge") or "github"), section)
                 if refusal is None or refusal.reason != "not_configured":
                     in_use.add(section.backend)
+        # A backend is up when this process runs it and, if it has a probe and a repository uses it, its last answer
+        # was up (github_workflow: GitHub's API answered). Only the kept answer is read, never the network: the probe
+        # runs in the background, and this source shares the snapshot's short deadline with the others. No answer yet
+        # is up; a probe whose answer cannot be read is down. A backend nobody uses is not probed: its gauge alerts
+        # nobody, and a deployment that runs no verification runs asks GitHub nothing.
+        up: list[str] = []
+        for name, backend in backends.items():
+            answer = getattr(backend, "probe_answer", None)
+            try:
+                if answer is None or name not in in_use or answer() is not False:
+                    up.append(name)
+            except Exception:  # noqa: BLE001 - a probe that cannot answer is a backend down
+                logger.warning("verification_backend_probe_raised", backend=name, exc_info=True)
         return {
             "active": await repo.active_counts(),
             "overdue": await repo.overdue_counts(grace_seconds=900),
             "in_use": sorted(in_use),
-            "up": sorted(backends),
+            "up": sorted(up),
         }
 
     return fetch

@@ -231,6 +231,14 @@ class CredentialsRepository:
         )
         return [dict(r) for r in rows]
 
+    async def verify_only_ids(self) -> set[str]:
+        """The credentials whose every binding is role ``verify``: tokens for a verify repository alone, which discovery
+        never offers repositories from (spec 2026-12-10, section 17)."""
+        rows = await self._db.fetch(
+            "SELECT credential_id FROM credential_bindings GROUP BY credential_id HAVING bool_and(role = 'verify')"
+        )
+        return {str(r["credential_id"]) for r in rows}
+
     async def update_meta(
         self,
         credential_id: str,

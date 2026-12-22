@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -854,3 +854,141 @@ def test_an_inert_organization_hook_need_narrows_to_a_readers_repositories() -> 
     narrowed = narrow_need(stored, lambda repo: repo == "acme/web")
     assert narrowed is not None and narrowed["repos"] == ["acme/web"], narrowed
     assert "1 repository" in narrowed["detail"] and "hook 7" in narrowed["detail"], narrowed["detail"]
+
+
+#: The needs never drawn for a verify repository: those whose action is refused on it (registering, onboarding, its QA
+#: config, watching), and those that only serve a job's repository.
+NOT_FOR_VERIFY = (
+    "not_registered",
+    "onboarding_candidate",
+    "no_qa_config",
+    "not_watched",
+    "no_webhook",
+    "no_log_source",
+    "no_deploy_marker",
+    "env_values_needed",
+    "access_limited",
+)
+
+
+def test_the_needs_left_out_for_a_verify_repository_are_those_that_cannot_help_it() -> None:
+    from embry0.services.org_needs import NOT_FOR_A_VERIFY_REPOSITORY
+
+    assert NOT_FOR_A_VERIFY_REPOSITORY == frozenset(NOT_FOR_VERIFY)
+
+
+def _verify_rows() -> list[dict[str, Any]]:
+    """Five verify repositories and five ordinary ones, between them drawing every need a verify repository gets
+    none of: unregistered with no webhook, registered and runnable, registered with nothing to run and an env value
+    missing, one watched with no deploy marker, and one whose root the credential may not read."""
+    kinds: dict[str, dict[str, Any]] = {
+        "": {"registered": False, "hook_present": False, "boot_hint": "npm run dev"},
+        "-reg": {"registered": True, "active": False, "hook_present": True, "boot_hint": "npm run dev"},
+        "-static": {"registered": True, "active": False, "hook_present": True, "env_keys": ["A"], "env_keys_set": []},
+        "-watched": {
+            "registered": True,
+            "active": False,
+            "hook_present": True,
+            "qa_config": True,
+            "watcher_stack": True,
+            "deploy_marker": False,
+        },
+        "-limited": {"registered": False, "hook_present": True, "root_visible": False},
+    }
+    return [
+        _row(f"acme/{name}{suffix}", **{**SEEN, **facts})
+        for name in ("verify", "app")
+        for suffix, facts in kinds.items()
+    ]
+
+
+def test_no_need_that_cannot_help_a_verify_repository_is_drawn_for_one() -> None:
+    """Spec 2026-12-10, section 17: registering, onboarding, a QA config and watching are refused on a verify
+    repository, and a webhook, logs, a deploy marker or environment values only serve a job's repository, which it
+    never is: no such need names one. Another repository's needs are unchanged."""
+    rows = _verify_rows()
+    verify = {str(r["repo"]) for r in rows if str(r["repo"]).startswith("acme/verify")} | {"acme/verify-delivered"}
+    plain = {n.kind: set(n.repos) for n in derive_needs("acme", rows, delivered=["acme/verify-delivered"])}
+    for kind in NOT_FOR_VERIFY:
+        assert plain.get(kind, set()) & verify, f"{kind} names no verify repository without the predicate: {plain}"
+    needs = {
+        n.kind: set(n.repos)
+        for n in derive_needs(
+            "acme",
+            rows,
+            delivered=["acme/verify-delivered"],
+            verify_repository=lambda repo: repo.startswith("acme/verify"),
+        )
+    }
+    for kind in NOT_FOR_VERIFY:
+        assert not needs.get(kind, set()) & verify, (kind, needs)
+        assert needs[kind] == plain[kind] - verify, (kind, needs, plain)
+    assert "verify_repository_registered" not in needs, "no verify repository here holds an active registration"
+
+
+def test_a_verify_repository_s_active_registration_is_proposed_for_deactivation() -> None:
+    """One registered before a layer named it: every run on it is refused while its registration is active, and the
+    deactivate action switches it off. An inactive one, and an ordinary one, are proposed nothing of the kind."""
+    rows = [
+        _row("acme/verify", **SEEN, registered=True, active=True, hook_present=True),
+        _row("acme/verify-off", **SEEN, registered=True, active=False, hook_present=True),
+        _row("acme/app", **SEEN, registered=True, active=True, hook_present=True),
+    ]
+    needs = {n.kind: n for n in derive_needs("acme", rows, verify_repository=lambda r: r.startswith("acme/verify"))}
+    need = needs.get("verify_repository_registered")
+    assert need is not None and need.repos == ("acme/verify",), needs
+    assert need.action == {"type": "deactivate", "params": {}}, need.action
+    assert need.title == "Deactivate 1 verify repository", need.title
+    assert "verify_repository_registered" not in {n.kind for n in derive_needs("acme", rows)}
+
+
+def test_an_archived_verify_repository_s_registration_is_not_proposed_for_deactivation() -> None:
+    """An archived repository takes no new work and draws no need from its facts; its registration is not proposed for
+    deactivation either, as a repository gone from the forge's listing is (repo_vanished)."""
+    rows = [_row("acme/verify", archived=True, **SEEN, registered=True, active=True, hook_present=True)]
+    needs = {n.kind for n in derive_needs("acme", rows, verify_repository=lambda r: r == "acme/verify")}
+    assert "verify_repository_registered" not in needs, needs
+
+
+@pytest.mark.asyncio
+async def test_sync_reads_the_verify_repositories_from_the_settings() -> None:
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    needs, cases = FakeNeedsRepo(), FakeCases()
+    facts = FakeFactsRepo(
+        [{**r, "run_id": "odr-1"} for r in (_row("acme/verify", **SEEN, registered=False, hook_present=True),)],
+        [{"id": "odr-1", "owner": "acme", "status": "done", "summary": {}}],
+    )
+    listing = await OrgNeedsService(needs, facts, cases, settings=FakeSettings("Acme/Verify")).sync("acme")
+    assert listing["needs"] == [], f"a need for the verify repository: {listing['needs']}"
+    listing = await OrgNeedsService(FakeNeedsRepo(), facts, FakeCases()).sync("acme")
+    assert [n["kind"] for n in listing["needs"]] == ["not_registered"], "without the settings it is an ordinary one"
+
+
+@pytest.fixture
+def renamed_verify() -> Iterator[None]:
+    """An operator declared that acme/old-verify is now acme/verify (REPO_RENAMES)."""
+    from embry0.storage import repo_renames
+
+    repo_renames.configure_repo_renames('{"acme/old-verify": "acme/verify"}')
+    try:
+        yield
+    finally:
+        repo_renames.configure_repo_renames("")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("renamed_verify")
+@pytest.mark.parametrize(("named", "listed"), [("acme/verify", "acme/old-verify"), ("acme/old-verify", "acme/verify")])
+async def test_sync_knows_the_verify_repository_under_any_rename_spelling(named: str, listed: str) -> None:
+    """The settings name one spelling and discovery lists the other: the same repository, drawn no need."""
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    facts = FakeFactsRepo(
+        [{**_row(listed, **SEEN, registered=False, hook_present=False), "run_id": "odr-1"}],
+        [{"id": "odr-1", "owner": "acme", "status": "done", "summary": {}}],
+    )
+    listing = await OrgNeedsService(FakeNeedsRepo(), facts, FakeCases(), settings=FakeSettings(named)).sync("acme")
+    assert listing["needs"] == [], f"{listed}, a spelling of {named}, was drawn a need: {listing['needs']}"
+    plain = await OrgNeedsService(FakeNeedsRepo(), facts, FakeCases()).sync("acme")
+    assert plain["needs"], "without the settings it draws its needs"

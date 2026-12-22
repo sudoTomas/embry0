@@ -57,6 +57,16 @@ def _row(
 # One fact fixture per rule: (row, access, current runs, the step it asks for, a clause it says).
 CASES: dict[str, tuple[dict[str, Any], dict[str, Any], frozenset[str] | None, str | None, str]] = {
     "archived": (_row(archived=True, skipped="archived"), HOOKS_OK, None, None, "Archived"),
+    # The repository a settings layer names as a verification run's workflow_repository (read with verify=True).
+    "verify_repository": (_row(**MAINTAINED), HOOKS_OK, None, None, "The verify repository of verification runs"),
+    # The same, registered and active before a layer named it.
+    "verify_repository_registered": (
+        _row(**{**MAINTAINED, "registered": True, "active": True}),
+        HOOKS_OK,
+        None,
+        "deactivate",
+        "registered, which refuses every run on it",
+    ),
     "not_listed": (
         _row(run_id="odr-1", **MAINTAINED),
         HOOKS_OK,
@@ -185,7 +195,7 @@ def test_every_rule_has_a_fixture() -> None:
 @pytest.mark.parametrize("name", sorted(CASES))
 def test_each_rule_reads_its_fixture(name: str) -> None:
     row, access, current, step, clause = CASES[name]
-    hint = maintain_hint(row, access, current=current)
+    hint = maintain_hint(row, access, current=current, **({"verify": True} if name.startswith("verify_") else {}))
     assert name in hint.rules, f"{name} did not hold on its fixture; held: {hint.rules}"
     assert clause in hint.hint, hint.hint
     if step is None:
@@ -389,3 +399,71 @@ def test_an_inert_organization_hook_and_contents_nobody_could_read_say_both() ->
         "discovery again."
     ), hint.hint
     assert hint.steps == (), hint.steps
+
+
+#: The rules never read for a verify repository: a step refused on it (registering, onboarding, its QA config,
+#: watching), one that only serves a job's repository (a webhook, logs, a deploy marker, environment values, access for
+#: discovery), what a job's repository is (registered, its QA config, watched) and its contents.
+NOT_FOR_VERIFY = (
+    "delivered_unregistered",
+    "not_registered",
+    "onboarding_candidate",
+    "no_qa_config",
+    "not_watched",
+    "no_webhook",
+    "no_webhook_without_hook_admin",
+    "no_log_source",
+    "no_deploy_marker",
+    "env_values_needed",
+    "access_limited",
+    "registered",
+    "registered_watched",
+    "qa_configured",
+    "qa_config_absent_contents_unread",
+    "unwatched_contents_unread",
+    "contents_unanswered",
+)
+
+
+def test_the_rules_skipped_for_a_verify_repository_are_those_that_cannot_help_it() -> None:
+    from embry0.services.org_maintain import NOT_FOR_A_VERIFY_REPOSITORY_RULES
+
+    assert NOT_FOR_A_VERIFY_REPOSITORY_RULES == frozenset(NOT_FOR_VERIFY)
+
+
+@pytest.mark.parametrize("name", NOT_FOR_VERIFY)
+def test_a_verify_repository_is_asked_for_no_step_that_cannot_help_it(name: str) -> None:
+    """Spec 2026-12-10, section 17: no rule whose step is refused on a verify repository, or only serves a job's
+    repository, is read for it; on another repository the same facts ask for it."""
+    row, access, current, step, _clause = CASES[name]
+    assert name in maintain_hint(row, access, current=current).rules, f"{name} does not hold on its fixture"
+    hint = maintain_hint(row, access, current=current, verify=True)
+    assert name not in hint.rules and (step is None or step not in hint.steps), (name, hint)
+    assert "verify_repository" in hint.rules, hint
+
+
+def test_a_verify_repository_s_active_registration_is_the_one_step_it_is_asked_for() -> None:
+    row = _row(**{**MAINTAINED, "registered": True, "active": True, "hook_present": False})
+    hint = maintain_hint(row, HOOKS_OK, verify=True)
+    assert hint.steps == ("deactivate",), hint
+    assert maintain_hint(_row(**{**MAINTAINED, "registered": True, "active": False}), HOOKS_OK, verify=True).steps == ()
+
+
+@pytest.mark.parametrize("unread", [False, True])
+def test_a_registered_verify_repository_s_hint_says_once_what_it_is(unread: bool) -> None:
+    """One clause for its registration, never "registered" twice, and nothing of a job's repository, whether or not
+    its contents were read."""
+    facts = {**MAINTAINED, "registered": True, "active": True, "qa_config": False, "watcher_stack": False}
+    if unread:
+        facts["root_visible"] = None
+    hint = maintain_hint(_row(**facts), HOOKS_OK, verify=True)
+    assert hint.hint == (
+        "The verify repository of verification runs, never a job's; registered, which refuses every run on it, "
+        "so deactivate it."
+    ), hint.hint
+    assert hint.steps == ("deactivate",), hint
+
+
+def test_a_verify_repository_s_registration_is_deactivated_before_anything() -> None:
+    """Every run on it is refused while its registration is active, whatever else a person does first."""
+    assert STEP_ORDER[0] == "deactivate", STEP_ORDER

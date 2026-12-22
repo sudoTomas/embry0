@@ -230,6 +230,19 @@ class IssueExecutor:
     def draining(self) -> bool:
         return getattr(self, "_draining", False)
 
+    def _settings_store(self) -> Any:
+        """The settings store this executor reads: the one it was given, else one over its database, built once.
+        None without a DB (unit tests, legacy callers)."""
+        store = getattr(self, "_settings", None)
+        db = getattr(self, "_db", None)
+        if store is None and db is not None:
+            store = getattr(self, "_own_settings", None)
+            if store is None:
+                from embry0.settings.store import SettingsStore
+
+                store = self._own_settings = SettingsStore(db)
+        return store
+
     def _budget_policy(self) -> Any:
         """The budget policy: the app's, else one over the settings document the executor was given, or one
         over the shared pool, built once. None without a DB (unit tests, legacy callers), as the gate needs
@@ -350,8 +363,11 @@ class IssueExecutor:
         qa_configs_repo: Any = None
         if self._db is not None:
             from embry0.storage.repositories.repo_qa_configs import RepoQAConfigsRepository
+            from embry0.workflows.verification_runs.config import registration_guard
 
-            qa_configs_repo = RepoQAConfigsRepository(self._db)
+            # The onboard pipeline stores the QA config it drafts: never one of a verify repository (spec 2026-12-10,
+            # section 17; tests/unit/api/test_verification_runs_wiring.py).
+            qa_configs_repo = RepoQAConfigsRepository(self._db, refuse=registration_guard(self._settings_store))
 
         # #298/#299: the verify node stores its result here.
         job_verifications_repo: Any = None

@@ -1032,7 +1032,21 @@ async def organization_repositories(owner: str, request: Request, include_archiv
     rows = covered(request, found)
     current = org_maintain.current_runs(await facts_repo.list_runs(owner))
     access = org.access if isinstance(org.access, dict) else {}
-    repos = [{**row, **org_maintain.maintain_hint(row, access, current=current).to_dict()} for row in rows]
+    from embry0.workflows.verification_runs.config import is_named, verify_repositories
+
+    # A verify repository is never a job's: its hint asks for nothing that would set it up as one (spec 2026-12-10,
+    # section 17).
+    settings = getattr(request.app.state, "settings", None)
+    verify = verify_repositories(await settings.snapshot()) if settings is not None else frozenset()
+    repos = [
+        {
+            **row,
+            **org_maintain.maintain_hint(
+                row, access, current=current, verify=is_named(verify, str(row.get("repo") or ""))
+            ).to_dict(),
+        }
+        for row in rows
+    ]
     return {"owner": owner.lower(), "repos": repos, "count": len(repos)}
 
 

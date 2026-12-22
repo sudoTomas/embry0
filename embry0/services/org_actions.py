@@ -29,6 +29,10 @@ from embry0.services.watcher_stacks import WatcherStack
 logger = structlog.get_logger(__name__)
 
 ACTIONS = ("register", "hook", "onboard", "watch", "deactivate")
+#: The actions that set a repository up as a job's, never run on a verify repository (spec 2026-12-10, section 17).
+#: ``hook`` and ``deactivate`` set nothing up: a webhook only delivers, and deactivating is how a verify repository
+#: registered before a settings layer named it is switched off.
+SETS_UP_A_JOBS_REPOSITORY = frozenset({"register", "onboard", "watch"})
 OUTCOMES = ("done", "already", "skipped", "failed")
 
 #: The job statuses that mean an onboard job is still in flight.

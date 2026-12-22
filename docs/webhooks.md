@@ -99,6 +99,8 @@ The receiver's organization gate is additive: every delivery reaches the same ha
 | A registered, active GitHub organization | A record on the repository's fact row: `facts.registered = false`, `facts.webhook_events`, `facts.last_webhook_event` and `facts.webhook_delivery_ids` (a later discovery run keeps these keys). The needs list reads this row as the need `not_registered`; when the delivery creates the row (no discovery run has listed the repository), the gate runs the needs sync a finished run makes, so the need and its case awaiting a decision appear at once. `webhook_events` counts each `X-GitHub-Delivery` once: a redelivery of one of the last 50 deliveries is not counted again. |
 | The same, with `settings.auto_register` true | First, the repository is registered under the organization's forge and the audit log gets `repo.auto_register`; when the organization has a credential, it is bound to the repository as its forge credential through the same path as `PUT /api/v1/repos/{repo}/-/credentials`, unless the repository already has a forge binding. The fact row records `registered = true`, the gate runs the needs sync so the repository leaves the `not_registered` need, and the response carries `auto_registered`. |
 
+A delivery from a verify repository (one a settings layer names as `verification_runs.workflow_repository`, or whose GitHub id is kept for a name a layer gives now, under any of its `REPO_RENAMES` spellings, renamed or not) adds nothing under any owner: a verify repository is never a job's, so it is neither recorded as `not_registered` nor registered ([docs/verification-runs.md](verification-runs.md)). A `workflow_run` delivery also wakes the verification run its run name carries, whose waiter then reads the run from GitHub.
+
 A failure inside the gate (the database went away, say) is logged as `webhook_organization_gate_failed` and the delivery is handled as if the gate were not there; it never turns into a 500.
 
 `auto_register` is off by default. Turn it on with `PATCH /api/v1/orgs/{owner}` and the body `{"settings": {"auto_register": true}}`; the settings a PATCH accepts are a closed list, so an unknown key is refused with 422. A registered repository is never touched by this gate, whatever the owner.
@@ -289,7 +291,7 @@ Two details are load bearing:
 | Source | Origin | Dedup key | Resolved edge |
 |---|---|---|---|
 | Alertmanager alert | `alert` | Alertmanager's own `fingerprint` (stable per label set) | `status: resolved` → close as `self_resolved` |
-| GitHub `workflow_run` failing on the default branch | `ci` | `repo` + workflow + branch | the same workflow going green → close |
+| GitHub `workflow_run` failing on the default branch, except a [verification run](verification-runs.md)'s (a run of a repository a settings layer names as `workflow_repository`, or whose GitHub id is kept for a name a layer gives now, under any of its `REPO_RENAMES` spellings, or a run of the verify repository a run was dispatched to, named for that run's id; another repository's CI run that quotes a run id is a case as ever) | `ci` | `repo` + workflow + branch | the same workflow going green → close |
 
 A repeated firing alert counts a **recurrence** on the existing case rather
 than filing again — Alertmanager resends every `repeat_interval` (4h here). A

@@ -38,7 +38,13 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from embry0.api.actor_visibility import ActorView, actor_shown, deployment_actor_shown
 from embry0.api.deps import request_actor, require_admin
 from embry0.api.document_requests import if_match_versions, read_capped_body
-from embry0.api.repo_allowlist import enforce_repo_allowlist, key_covers, refusal_detail
+from embry0.api.repo_allowlist import (
+    enforce_deployment_allowlist,
+    enforce_repo_allowlist,
+    key_covers,
+    refusal_detail,
+    restricted_key_name,
+)
 from embry0.api.repository_reads import owner_hidden
 from embry0.api.served import ServedRoute
 from embry0.audit.actions import AuditAction
@@ -70,6 +76,8 @@ from embry0.settings.store import (
 router = APIRouter(route_class=ServedRoute)
 
 _WRITE_ACTION = "change the settings document"
+#: What a key with an allowlist is refused when a write sets a ``workflow_repository`` its list does not cover.
+NAME_A_VERIFY_REPOSITORY = "name a verify repository outside its allowlist"
 _BOTH = "Name one layer: owner or repo, not both."
 _OWNER = Query(default=None, max_length=200, description="an organization's layer, by its owner")
 _REPO = Query(default=None, max_length=400, description="a repository's layer, as owner/name")
@@ -178,6 +186,26 @@ def _allowlist_target(scope: Scope) -> str | None:
 async def _may_write(request: Request, scope: Scope) -> None:
     """A repository's layer takes a key whose allowlist covers it; every other document an unrestricted key."""
     await enforce_repo_allowlist(request, _allowlist_target(scope), action=_WRITE_ACTION)
+
+
+def _workflow_repository(document: Any) -> str | None:
+    """The ``verification_runs.workflow_repository`` a document's values name, or None."""
+    section = document.get("verification_runs") if isinstance(document, Mapping) else None
+    name = section.get("workflow_repository") if isinstance(section, Mapping) else None
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+async def _may_name(request: Request, scope: Scope, written: str | None) -> None:
+    """Refuse a key with an allowlist a write that sets ``verification_runs.workflow_repository`` to ``written``, a
+    repository its list does not cover, with the 403 of every deployment-wide write: a verify repository is never
+    registered nor given a QA config by anyone (spec 2026-12-10, section 17), so naming one reaches beyond the key's
+    repositories. The value the document holds now may stay, as whoever wrote it set it."""
+    if written is None or restricted_key_name(request) is None or key_covers(request, written):
+        return
+    stored = _workflow_repository((await _store(request).document(scope))["data"])
+    if stored is not None and stored.lower() == written.lower():
+        return
+    await enforce_deployment_allowlist(request, action=NAME_A_VERIFY_REPOSITORY)
 
 
 def _settable(catalog: Catalog, scope: Scope) -> dict[str, list[str]]:
@@ -389,6 +417,8 @@ async def put_settings(
     )
     with _write_refusals():
         text, values = parse_body(body, request.headers.get("content-type", ""))
+    await _may_name(request, scope, _workflow_repository(values))
+    with _write_refusals():
         if dry_run:
             return _previewed(scope, await store.preview(text, values, if_generation=expected, scope=scope))
         result = await store.save(
@@ -441,6 +471,9 @@ async def patch_settings_section(
     body = await read_capped_body(request, MAX_TEXT_BYTES, f"the body is larger than {MAX_TEXT_BYTES} bytes")
     with _write_refusals():
         keys = parse_keys(body, section)
+    if section == "verification_runs":
+        await _may_name(request, scope, _workflow_repository({section: keys}))
+    with _write_refusals():
         if dry_run:
             preview = await store.preview_keys(section, keys, if_generation=expected, scope=scope)
             return {**_previewed(scope, preview), "managed_by": preview.managed_by}
@@ -672,6 +705,8 @@ async def undo_settings_revision(revision_id: int, request: Request) -> dict[str
     await _may_write(request, scope)
     if revision is None:
         raise HTTPException(status_code=404, detail="That change was not found.")
+    # An undo writes back the document the change replaced: the verify repository it names is a value written.
+    await _may_name(request, scope, _workflow_repository((revision.get("before") or {}).get("data")))
     try:
         result = await store.undo(revision_id, actor=request_actor(request))
     except RevisionNotFound:

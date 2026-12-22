@@ -934,11 +934,18 @@ async def _init_app_state(
         from embry0.settings.store import SettingsStore
 
         app.state.settings = SettingsStore(db)
-    # Spec 2026-12-10: the verification-run backends this process runs, by name. None yet: the github_workflow
-    # and local_runner backends each add theirs, and a repository whose section names one this process does
-    # not run reads as not ready (embry0.workflows.verification_runs.readiness).
+    # Spec 2026-12-10: the verification-run backends this process runs, by name: github_workflow (section 7);
+    # local_runner adds its own. A repository whose section names one this process does not run reads as not ready
+    # (embry0.workflows.verification_runs.readiness).
     if not hasattr(app.state, "verification_backends"):
-        app.state.verification_backends = {}
+        from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+        app.state.verification_backends = {
+            "github_workflow": GitHubWorkflowBackend(
+                credentials=getattr(app.state, "credential_resolver", None),
+                github_token=github_token or "",
+            )
+        }
     # Spec 2026-12-10, 14.2: the engine the graph's verification_run node and a job's cancel reach a run through,
     # over the same backends (a later backend added to the mapping is the engine's too).
     if not hasattr(app.state, "verification_runs"):
@@ -1012,7 +1019,21 @@ async def _init_app_state(
     # #527: the operator's repo renames, installed process-wide before merge
     # sync, the PR webhook or the healing ledger normalise a URL through them.
     configure_repo_renames(app_config.repo_renames)
-    app.state.repos_repo = ReposRepository(db, default_forge=app_config.default_forge)
+    from embry0.workflows.verification_runs.config import registration_guard
+
+    # Spec 2026-12-10, section 17: a verify repository is never registered, nor given a QA config (which registers
+    # it), whatever the path. The settings store is read at each write: the lifespan replaces it.
+    refuse_registration = registration_guard(lambda: getattr(app.state, "settings", None))
+    app.state.repos_repo = ReposRepository(db, default_forge=app_config.default_forge, refuse=refuse_registration)
+    # The github_workflow backend quarantines a verify credential GitHub refuses, refuses a verify repository embry0
+    # runs jobs on, and keeps the GitHub id each verify repository's slug was first checked with (spec 2026-12-10,
+    # sections 6 and 17): what it needs exists only from here.
+    github_workflow = app.state.verification_backends.get("github_workflow")
+    if github_workflow is not None and hasattr(github_workflow, "repos"):
+        github_workflow.credentials = getattr(app.state, "credential_resolver", None) or github_workflow.credentials
+        github_workflow.health = getattr(app.state, "credential_health", None)
+        github_workflow.repos = app.state.repos_repo
+        github_workflow.pins = getattr(getattr(app.state, "verification_runs", None), "repo", None)
     # Progression (spec 2026-10-24): levels recomputed from the recorded work
     # under the active content pack (#176), read by GET /progression. The
     # pack is the stored one an operator activated, else the shipped default;
@@ -1055,7 +1076,9 @@ async def _init_app_state(
     # ADR 0014: an owner's versioned standards and each repository's mode under them.
     app.state.standards_repo = StandardsRepository(db)
     app.state.repo_standard_state_repo = RepoStandardStateRepository(db)
-    app.state.qa_configs_repo = RepoQAConfigsRepository(db, default_forge=app_config.default_forge)
+    app.state.qa_configs_repo = RepoQAConfigsRepository(
+        db, default_forge=app_config.default_forge, refuse=refuse_registration
+    )
     # ADR 0019: every change to a repo's test setup and preferences, for history and undo.
     app.state.repo_config_revisions_repo = RepoConfigRevisionsRepository(db)
     from embry0.storage.repositories.repo_setup_proposals import RepoSetupProposalsRepository
@@ -3421,6 +3444,16 @@ def create_app(
         # #721: whichever route asked for the job, the answer says why none started and what brings it back.
         return JSONResponse(
             status_code=409, content={"detail": str(exc), "error_code": ErrorCode.ORGANIZATION_REMOVED.value}
+        )
+
+    from embry0.storage.repositories.repos import RegistrationRefused
+
+    @app.exception_handler(RegistrationRefused)
+    async def registration_refused_handler(request: Request, exc: RegistrationRefused) -> JSONResponse:
+        # Whichever route would have registered it, or stored its QA config: a repository this deployment never
+        # registers (a verify repository, spec 2026-12-10, section 17).
+        return JSONResponse(
+            status_code=422, content={"detail": str(exc), "error_code": ErrorCode.REGISTRATION_REFUSED.value}
         )
 
     from embry0.storage.database import StoredValueTooDeep

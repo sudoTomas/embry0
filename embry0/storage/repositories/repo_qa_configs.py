@@ -21,7 +21,7 @@ import structlog
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories import registrations
 from embry0.storage.repositories.repo_config_revisions import RepoConfigRevisionsRepository, RevisionSource
-from embry0.storage.repositories.repos import DEFAULT_FORGE
+from embry0.storage.repositories.repos import DEFAULT_FORGE, RegistrationGuard, refuse
 
 logger = structlog.get_logger(__name__)
 
@@ -37,12 +37,27 @@ class SetupChanged(Exception):
 
 
 class RepoQAConfigsRepository:
-    """CRUD for the ``repo_qa_configs`` table."""
+    """CRUD for the ``repo_qa_configs`` table.
 
-    def __init__(self, db: DatabasePool, *, default_forge: str = DEFAULT_FORGE) -> None:
+    ``refuse`` is asked before every write of a QA config, which registers its repository
+    (``repos.RegistrationGuard``): what it refuses raises ``RegistrationRefused`` and writes nothing. Production
+    passes one (``tests/unit/api/test_verification_runs_wiring.py``); without it nothing is refused. A write on the
+    caller's transaction (:meth:`upsert_recorded_if_unchanged`) is the caller's to ask first (:meth:`check_refused`).
+    """
+
+    def __init__(
+        self, db: DatabasePool, *, default_forge: str = DEFAULT_FORGE, refuse: RegistrationGuard | None = None
+    ) -> None:
         self._db = db
         self._default_forge = default_forge
         self._revisions = RepoConfigRevisionsRepository(db)
+        self._refuse = refuse
+
+    async def check_refused(self, repo: str) -> None:
+        """Raise ``RegistrationRefused`` when a QA config of ``repo`` is refused (``refuse``). The guard reads the
+        settings on a connection of its own, so a caller that writes on its own transaction asks this before it opens
+        the transaction: asked inside, it could wait on a pool every such transaction holds."""
+        await refuse(self._refuse, repo, "store a QA config")
 
     async def get(self, repo: str) -> dict[str, Any] | None:
         row = await self._db.fetchrow(f"SELECT {_COLUMNS} FROM repo_qa_configs WHERE repo = $1", repo)
@@ -84,6 +99,7 @@ class RepoQAConfigsRepository:
         ``source`` defaults to the path ``updated_by`` names: ``bootstrap``,
         ``onboard-pipeline`` (onboard), anything else a person.
         """
+        await self.check_refused(repo)
         registered: list[str] = []
         async with self._db.transaction() as conn:
             stored = await self._upsert_on(
@@ -114,7 +130,10 @@ class RepoQAConfigsRepository:
         rolls back with nothing written.
 
         A repository it registers is added to ``registered``: the caller notes
-        each (``registrations.written``) once its transaction commits."""
+        each (``registrations.written``) once its transaction commits.
+
+        It does not ask ``refuse``: the caller does, with :meth:`check_refused`, before it opens its transaction, as
+        ``services.repo_setup.apply_proposal`` does (``tests/unit/storage/test_qa_config_registration_guard.py``)."""
         return await self._upsert_on(
             conn,
             repo,

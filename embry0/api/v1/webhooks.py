@@ -205,6 +205,8 @@ async def _record_organization_delivery(
         return None
     if await repos_repo.registered_as(repo_name):
         return None
+    if await _is_verify_repository_delivery(state, payload, repo_name):
+        return None  # a verify repository is never registered as a job's (spec 2026-12-10, section 17)
     org = await orgs_repo.get(repo_name.split("/", 1)[0])
     # This is the GitHub receiver: a GitLab group that happens to share the
     # owner's name is a different owner.
@@ -583,8 +585,19 @@ async def _handle_workflow_run(request: Request, payload: dict[str, Any], action
     deployment target is broken, which is a case — and a case reaches the
     operator over MCP, where a chat message may not.
     """
+    run = payload.get("workflow_run") if isinstance(payload.get("workflow_run"), dict) else {}
+    from embry0.workflows.verification_runs.github_workflow import run_ids_in
+
+    run_ids = run_ids_in(str((run or {}).get("display_title") or ""))
+    engine = getattr(request.app.state, "verification_runs", None)
+    if engine is not None:
+        for run_id in run_ids:
+            engine.wake(run_id)  # spec 2026-12-10, 7.3: a delivery wakes the waiter; its payload decides nothing
     if action != "completed":
         return {"status": "ignored", "event": "workflow_run", "action": action}
+    if await _is_verification_run(request, payload, run_ids):
+        # A verify workflow's run that failed is a verdict on a target's head, never a broken default branch.
+        return {"status": "ignored", "event": "workflow_run", "action": action, "reason": "verification_run"}
 
     from embry0.services.healing.signals import signal_from_workflow_recovery, signal_from_workflow_run
 
@@ -592,6 +605,52 @@ async def _handle_workflow_run(request: Request, payload: dict[str, Any], action
     if signal is None:
         return {"status": "ignored", "event": "workflow_run", "action": action}
     return await _record_signal(request, signal, delivery_id=request.headers.get("X-GitHub-Delivery"))
+
+
+async def _is_verification_run(request: Request, payload: dict[str, Any], run_ids: list[str]) -> bool:
+    """Whether a workflow run is a verification run's (spec 2026-12-10, 7.3): of a repository a settings layer names as
+    ``workflow_repository``, or of the verify repository embry0 dispatched a run its name carries to. Only there: a
+    target's own CI run whose title quotes a run id (a fix commit's message, say) is that target's CI, and its case
+    opens as ever."""
+    from embry0.storage.repo_renames import repo_slug_variants
+    from embry0.workflows.verification_runs.engine import request_of
+
+    state = request.app.state
+    repo = str((payload.get("repository") or {}).get("full_name") or "")
+    try:
+        if await _is_verify_repository_delivery(state, payload, repo):
+            return True
+        engine = getattr(state, "verification_runs", None)
+        spellings = {variant.lower() for variant in repo_slug_variants(repo)} if repo else set()
+        for run_id in run_ids:
+            row = await engine.repo.get(run_id) if engine is not None else None
+            dispatched = request_of(row, quiet=True) if row is not None else None
+            if dispatched is not None and dispatched.settings.workflow_repository.lower() in spellings:
+                return True
+    except Exception:  # noqa: BLE001 - unread, it is no verification run: the ci case stands as before
+        logger.warning("webhook_verification_run_unread", repo=repo, exc_info=True)
+    return False
+
+
+async def _is_verify_repository_delivery(state: Any, payload: dict[str, Any], repo: str) -> bool:
+    """Whether a delivery comes from a verify repository (spec 2026-12-10, section 17): one a settings layer names now
+    as ``workflow_repository``, under any of its slugs, or the repository whose GitHub id is kept for such a name,
+    whatever it is called now (a renamed verify repository's deliveries keep its id). An id kept for a name no layer
+    gives any more is an ordinary repository's."""
+    from embry0.workflows.verification_runs.config import is_named, verify_repositories
+
+    store = getattr(state, "settings", None)
+    if store is None:
+        return False
+    names = verify_repositories(await store.snapshot())
+    if not names:
+        return False
+    if is_named(names, repo):
+        return True
+    engine = getattr(state, "verification_runs", None)
+    if engine is None:
+        return False
+    return bool(await engine.repo.is_verify_repository_id((payload.get("repository") or {}).get("id"), names))
 
 
 _GITHUB_EVENT_HANDLERS: dict[str, Callable[[Request, dict[str, Any], str], Awaitable[dict[str, Any]]]] = {

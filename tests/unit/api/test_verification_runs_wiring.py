@@ -4,7 +4,7 @@ The readiness route reads ``app.state.verification_backends``: a repository
 whose section names a backend that is not there reads as not ready
 (``backend_down``). So this builds the app state the way production does and
 checks the mapping is there and holds only backends, each under its own
-name; the backends of this release are none.
+name.
 """
 
 from __future__ import annotations
@@ -146,3 +146,65 @@ def test_production_posts_the_runs_commit_statuses_with_the_forge_credential(das
     assert isinstance(engine.statuses, ForgeStatusPoster), "the engine must be handed the status poster"
     assert engine.statuses.access.credential_resolver is app.state.credential_resolver, "the forge credential"
     assert engine.job_page("job-1") == page, f"a dashboard at {dashboard!r} links {engine.job_page('job-1')!r}"
+
+
+def test_production_runs_the_github_workflow_backend_with_what_it_cannot_work_without() -> None:
+    """The #369 class: the backend constructs without the credential resolver, the credential health and the repos
+    registry, and then every run is ``no_verify_credential``, a 401 quarantines nothing (section 6), readiness
+    never refuses a verify repository embry0 runs jobs on, and no verify repository's GitHub id is kept (section
+    17). The engine runs the same backend."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+
+    app = create_app()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    backend = app.state.verification_backends.get("github_workflow")
+    assert isinstance(backend, GitHubWorkflowBackend), app.state.verification_backends
+    assert backend.credentials is app.state.credential_resolver, "the backend must resolve verify credentials"
+    assert backend.health is app.state.credential_health, "a 401 must reach the credential health"
+    assert backend.repos is app.state.repos_repo, "readiness must read the repos registry"
+    assert backend.pins is app.state.verification_runs.repo, "the verify repository's GitHub id must be kept"
+    assert backend.github_token == "test-token-32-characters-or-longer-x", "the target is read with the forge token"
+    assert app.state.verification_runs.backends["github_workflow"] is backend, "the engine runs another backend"
+
+
+def test_production_refuses_a_verify_repository_wherever_it_registers_or_stores_a_qa_config() -> None:
+    """The #369 class: the registry and the QA-config store construct without their guard, and then every path that
+    registers a repository, or stores a QA config (which registers it), registers a verify repository. Production
+    hands both the guard, and the onboard pipeline's QA-config store too; each reads the app's settings at each write
+    (the lifespan replaces the store)."""
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.storage.repositories.repos import RegistrationRefused
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    app = create_app()
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    app.state.settings = FakeSettings("acme/verify")
+    executor = app.state.issue_executor
+    executor._settings = FakeSettings("acme/verify")  # noqa: SLF001
+    onboard_store = executor._build_graph_config("job-1")["configurable"]["qa_configs_repo"]  # noqa: SLF001
+
+    async def go() -> None:
+        with pytest.raises(RegistrationRefused, match="verify repository"):
+            await app.state.repos_repo.register("Acme/Verify", forge="github")
+        for store in (app.state.qa_configs_repo, onboard_store):
+            with pytest.raises(RegistrationRefused, match="verify repository"):
+                await store.upsert_recorded("acme/verify", "version: 2\n")
+            with pytest.raises(RegistrationRefused, match="verify repository"):
+                await store.check_refused("acme/verify")  # what a write on the caller's transaction asks first
+
+    asyncio.run(go())

@@ -17,8 +17,10 @@ graph's ``verification_run`` node asks for one run of a job's head:
   cancel) makes its row ``stopping`` (migration 171), with its end kept in
   ``report.stopping``, and returns that end as the verdict at once. In the
   background, :meth:`VerificationRunEngine.stop` repeats find-then-cancel
-  until ``find`` sees the run itself ended or the run's deadline passes,
-  whatever ``cancel`` answers (section 17), and records the end only then.
+  until ``find`` sees the run itself ended or the run's deadline passes
+  (a stop made at the deadline goes on for :data:`STOP_GRACE` and two tries,
+  at most three minutes, so a backend's force-cancel is reached), whatever ``cancel`` answers
+  (section 17), and records the end only then.
   A stopping row is no longer the branch's active run, so a newer run starts
   without waiting; it has not ended, so the reconcile resumes its stop after
   a restart, and the overdue gauge counts it. A stopping row whose kept
@@ -84,6 +86,13 @@ logger = structlog.get_logger(__name__)
 
 #: What the deadline adds past the command's own time and the queue's (spec 7.6).
 DEADLINE_SLACK: Final = timedelta(minutes=10)
+#: How long a stop that begins at or past its run's deadline goes on, plus two of its tries: a backend's force-cancel
+#: follows its first cancel (github_workflow's two minutes later, 7.6), and has to be sent and seen (section 13: past
+#: the deadline, the run is cancelled, then force-cancelled, and recorded timed_out).
+STOP_GRACE: Final = timedelta(minutes=2)
+#: The longest a stop waits between two tries, whatever the section's poll_seconds_min (up to 600): so the grace above
+#: is at most three minutes, and a run stuck past its deadline never reaches the overdue dead-man's 15.
+STOP_TRY_EVERY_MAX_SECONDS: Final = 30.0
 #: How long after its end a run's owed commit status is still posted again, and how often (section 11): the reconcile
 #: tries a run whose post failed once its backoff has passed, doubling per try, and gives up after the last try. Six
 #: tries wait 10, 20, 40, 80 and 160 minutes between them: the last is made about 5 hours 10 minutes after the first.
@@ -151,6 +160,11 @@ class RunVerdict:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _stop_try_every(request: RunRequest) -> float:
+    """How long a stop waits between two tries: the section's poll_seconds_min, at most 30 seconds."""
+    return min(float(request.settings.poll_seconds_min), STOP_TRY_EVERY_MAX_SECONDS)
 
 
 def request_of(row: Mapping[str, Any], *, quiet: bool = False) -> RunRequest | None:
@@ -306,6 +320,8 @@ class VerificationRunEngine:
     #: reused, an entry is about 100 bytes per cancel, and a restart empties the set. Pruning, if ever wanted,
     #: belongs where such a job resumes, not where its cancel task ends.
     _cancelled_jobs: set[str] = field(default_factory=set)
+    #: The waiters a webhook delivery may wake, by run id (7.3: a delivery only wakes; the waiter's poll decides).
+    _wakers: dict[str, asyncio.Event] = field(default_factory=dict)
     #: The owed posts whose kept request this release cannot read: no post can be made for them, so the owed pass
     #: notes each once and then skips it quietly for as long as it is listed (a day). Never pruned, safely: run ids are
     #: never reused, an entry is about 100 bytes, rows like these come only from a release that changed the section's
@@ -617,7 +633,44 @@ class VerificationRunEngine:
 
     # ---- waiting ---------------------------------------------------------------------------------------------
 
+    def wake(self, run_id: str) -> bool:
+        """Wake the waiter of ``run_id`` at once, if this process has one: a webhook delivery about its workflow run
+        (spec 7.3). The waiter then reads the run as on any poll: the delivery decides nothing. Whether one was woken."""
+        event = self._wakers.get(run_id)
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    async def _nap(self, run_id: str, seconds: float) -> None:
+        """Sleep ``seconds`` between polls, or until :meth:`wake` wakes the run's waiter."""
+        event = self._wakers.get(run_id)
+        if event is None:
+            await self.sleep(seconds)
+            return
+        if event.is_set():
+            event.clear()
+            return
+        sleeper = asyncio.ensure_future(self.sleep(seconds))
+        woken = asyncio.ensure_future(event.wait())
+        try:
+            await asyncio.wait({sleeper, woken}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            woken.cancel()
+            event.clear()
+
     async def _wait(
+        self, request: RunRequest, row: Mapping[str, Any], known: list[str], say: Callable[[str], None]
+    ) -> RunVerdict:
+        """Wait on the run to its end (:meth:`_waiting`), wakeable by :meth:`wake` meanwhile."""
+        self._wakers.setdefault(request.run_id, asyncio.Event())
+        try:
+            return await self._waiting(request, row, known, say)
+        finally:
+            self._wakers.pop(request.run_id, None)
+
+    async def _waiting(
         self, request: RunRequest, row: Mapping[str, Any], known: list[str], say: Callable[[str], None]
     ) -> RunVerdict:
         settings = request.settings
@@ -704,7 +757,10 @@ class VerificationRunEngine:
                 if await self._lost_to_a_start_in_flight(request.run_id):
                     continue  # given back if that start is refused, when this run is stopped after all
                 return verdict
-            await self.sleep(delay)
+            # Never past the run's deadline (or, not started, its queue's): a long backoff (poll_seconds_max is up to
+            # ten minutes) would notice it that much later, and its stop would end that much later still.
+            due = deadline if started else min(queue_deadline, deadline)
+            await self._nap(request.run_id, max(0.0, min(delay, (due - self.now()).total_seconds())))
             if started:
                 delay = min(delay * 2, float(settings.poll_seconds_max))
 
@@ -736,6 +792,7 @@ class VerificationRunEngine:
         backend = self.backends.get(request.settings.backend)
         if backend is None:
             return False
+        every = _stop_try_every(request)
         while True:
             seen_ended = False
             try:
@@ -748,10 +805,11 @@ class VerificationRunEngine:
                 logger.warning("verification_run_stop_raised", run_id=request.run_id, exc_info=True)
             if seen_ended:
                 return True
-            if self.now() >= until:
+            left = (until - self.now()).total_seconds()
+            if left <= 0:
                 logger.warning("verification_run_stop_unconfirmed", run_id=request.run_id)
                 return False
-            await self.sleep(float(request.settings.poll_seconds_min))
+            await self.sleep(min(every, left))
 
     async def _stop_with(
         self, request: RunRequest, row: Mapping[str, Any], ending: Ending, *, wait: bool = False
@@ -787,6 +845,14 @@ class VerificationRunEngine:
         task.add_done_callback(self._tasks.discard)
         return task
 
+    def _stop_until(self, request: RunRequest, row: Mapping[str, Any]) -> datetime:
+        """When a stop of ``row``'s run gives up: its deadline, and never before :data:`STOP_GRACE` and two tries
+        from now (at most three minutes, whatever the poll setting), so a stop made at the deadline still reaches the
+        backend's force-cancel."""
+        grace = STOP_GRACE + timedelta(seconds=2 * _stop_try_every(request))
+        deadline: datetime = row["deadline_at"]
+        return max(self.now() + grace, deadline)
+
     async def _stop_then_end(self, request: RunRequest, row: Mapping[str, Any], *, bounded: bool) -> None:
         run_id = str(row["id"])
         try:
@@ -803,11 +869,11 @@ class VerificationRunEngine:
                 finally:
                     self._queued.discard(run_id)
                 try:
-                    seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
+                    seen = await self.stop(request, handle_of(row), until=self._stop_until(request, row))
                 finally:
                     self._reconcile_slots.release()
             else:
-                seen = await self.stop(request, handle_of(row), until=max(self.now(), row["deadline_at"]))
+                seen = await self.stop(request, handle_of(row), until=self._stop_until(request, row))
             ending = Ending.of(row)
             ended = await self.repo.finish(
                 run_id,
@@ -977,8 +1043,9 @@ class VerificationRunEngine:
         """End a run asked to stop whose kept request this release cannot read (a row an earlier release wrote, whose
         section this one refuses), once its deadline has passed: its stop needs the request to go on, so nothing else
         would ever end it. It ends as its stop would have recorded it (``report.stopping``). Before its deadline it is
-        left alone, since a release that can read it may still go on with its stop; past it even a readable stop gives
-        up and records this end, so this matches its bound. The write is conditional, so an end another writer
+        left alone, since a release that can read it may still go on with its stop; past it a readable stop gives up
+        too, at most :data:`STOP_GRACE` and two tries later (it waits that long only for a backend's force-cancel,
+        which an unreadable request cannot send), and records this end. The write is conditional, so an end another writer
         recorded first stands. Nothing is posted: a post needs the validated request (its forge, repository and
         section), and the head keeps the run's last state under its context until a newer run posts there. Whether it
         was ended."""
