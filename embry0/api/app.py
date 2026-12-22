@@ -2290,6 +2290,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.job_log_retention = JobLogRetentionSweep(
         JobLogRetentionRepository(db),
         retention_days=config.job_log_retention_days,
+        delete_after_days=config.job_log_delete_after_days,
         # Spec 2026-12-10, section 10: the verification runs' output goes with the job's events.
         verification_runs=VerificationRunsRepository(db),
     )
@@ -2297,7 +2298,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         job_log_retention_task = asyncio.create_task(app.state.job_log_retention.start())
         app.state.background_tasks.add(job_log_retention_task)
         job_log_retention_task.add_done_callback(app.state.background_tasks.discard)
-    logger.info("job_log_retention_configured", retention_days=config.job_log_retention_days)
+    logger.info(
+        "job_log_retention_configured",
+        retention_days=config.job_log_retention_days,
+        delete_after_days=config.job_log_delete_after_days,
+    )
 
     # ADR 0017: agent session retention, its own setting because deleting a
     # session ends the resume of a pull request comment follow-up. Same shape.

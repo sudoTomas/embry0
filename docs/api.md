@@ -1210,10 +1210,12 @@ what they would remove is every repository's.
 | `GET /api/v1/admin/retention/preview` | admin |
 
 ```bash
-curl "http://localhost:8200/api/v1/admin/retention/preview?job_log_days=30&agent_session_days=30&qa_image_days=30" \
+curl "http://localhost:8200/api/v1/admin/retention/preview?job_log_days=30&job_log_delete_days=90&agent_session_days=30&qa_image_days=30" \
   -H @<(printf 'Authorization: Bearer %s' "$EMBRY0_API_KEY")
-# -> {"job_logs": {"configured_days": null, "retention_days": 30, "jobs": 412,
-#      "events": 9031, "bytes": 21400000, "verification_runs": 12},
+# -> {"job_logs": {"configured_days": null, "configured_delete_after_days": null,
+#      "retention_days": 30, "jobs": 412, "events": 9031, "bytes": 21400000,
+#      "verification_runs": 12, "delete_after_days": 90, "deleted_jobs": 80,
+#      "deleted_rows": 14200},
 #     "agent_sessions": {"configured_days": null, "retention_days": 30,
 #      "sessions": 380, "bytes": 61000000},
 #     "qa_images": {"configured_days": null, "retention_days": 30, "images": 3,

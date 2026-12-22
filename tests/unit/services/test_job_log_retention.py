@@ -359,3 +359,105 @@ async def test_job_log_retention_redacts_rows_with_empty_string_event_type(db_wi
     result = await JobLogRetentionSweep(JobLogRetentionRepository(db), retention_days=30).run_once(now=NOW)
 
     assert result.events == 1, f"empty-string event_type row was silently skipped: {result}"
+
+
+# --- TTL row pruning (#894) -----------------------------------------------------
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_ttl_pruning_deletes_old_ended_job_logs_in_batches_and_keeps_live_and_recent_jobs(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """#894: delete_after_days prunes all streams of old ended jobs in batches while keeping jobs & sessions."""
+    db = db_with_migrations
+    very_old = NOW - timedelta(days=100)
+    mid_old = NOW - timedelta(days=50)
+    recent = NOW - timedelta(days=5)
+
+    # 1. Ended 100 days ago -> all log rows (pipeline + stdout) must be deleted; job row & session stay.
+    expired_job = await _job(db, "completed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", expired_job, very_old)
+    await _log(db, expired_job, _write(), very_old)
+    await _log(db, expired_job, _result("t-write"), very_old)
+    await db.execute(
+        "INSERT INTO job_logs (job_id, stream, text, created_at) VALUES ($1, 'stdout', 'plain line', $2)",
+        expired_job,
+        very_old,
+    )
+    await _session(db, expired_job, very_old)
+
+    # 2. Created 100 days ago, paused/resumed, finished 5 days ago -> must NOT be deleted!
+    recently_finished = await _job(db, "completed")
+    await db.execute(
+        "UPDATE jobs SET created_at = $2, finished_at = $3 WHERE job_id = $1",
+        recently_finished,
+        very_old,
+        recent,
+    )
+    rf_seq = await _log(db, recently_finished, _write(), very_old)
+
+    # 3. Still running (created 100 days ago) -> must NOT be deleted!
+    live_job = await _job(db, "running")
+    await db.execute("UPDATE jobs SET created_at = $2 WHERE job_id = $1", live_job, very_old)
+    live_seq = await _log(db, live_job, _write(), very_old)
+
+    # 4. Ended 50 days ago -> outside 90-day delete window, kept!
+    mid_job = await _job(db, "failed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", mid_job, mid_old)
+    mid_seq = await _log(db, mid_job, _write(), mid_old)
+
+    sweep = JobLogRetentionSweep(
+        JobLogRetentionRepository(db),
+        retention_days=None,
+        delete_after_days=90,
+        delete_batch_rows=2,
+    )
+    assert sweep.enabled, "delete_after_days alone must enable the retention sweep"
+
+    preview = await sweep.run_once(dry_run=True, now=NOW)
+    assert (preview.deleted_jobs, preview.deleted_rows) == (1, 3), preview
+    assert (
+        await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 3
+    ), "dry_run deleted rows"
+
+    real = await sweep.run_once(now=NOW)
+    assert real.as_dict() == preview.as_dict(), "dry_run must match real TTL deletion exactly"
+    assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 0
+    assert await db.fetchval("SELECT status FROM jobs WHERE job_id = $1", expired_job) == "completed"
+    assert await _sessions(db) == {expired_job}, "TTL log deletion must not delete agent_sessions"
+    for seq in (rf_seq, live_seq, mid_seq):
+        assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE id = $1", seq) == 1
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_combined_redaction_and_ttl_deletion_dry_run_matches_real_run(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """#894: when both retention_days and delete_after_days are set, dry_run matches real execution."""
+    db = db_with_migrations
+    very_old = NOW - timedelta(days=100)
+    mid_old = NOW - timedelta(days=50)
+
+    expired_job = await _job(db, "completed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", expired_job, very_old)
+    await _log(db, expired_job, _write(), very_old)
+
+    redact_job = await _job(db, "completed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", redact_job, mid_old)
+    redact_seq = await _log(db, redact_job, _write(), mid_old)
+
+    sweep = JobLogRetentionSweep(
+        JobLogRetentionRepository(db),
+        retention_days=30,
+        delete_after_days=90,
+    )
+    preview = await sweep.run_once(dry_run=True, now=NOW)
+    real = await sweep.run_once(now=NOW)
+
+    assert preview.as_dict() == real.as_dict(), (preview.as_dict(), real.as_dict())
+    assert (real.deleted_jobs, real.deleted_rows) == (1, 1)
+    assert (real.jobs, real.events) == (1, 1)
+    assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 0
+    assert (await _payload(db, redact_seq))["tool_input"]["content"] == REDACTED_TEXT

@@ -700,6 +700,11 @@ class Embry0Config(BaseSettings):
     # this many days (Write/Edit/Bash inputs, every tool result) with a marker
     # that keeps the tool, file path, size and hash. Ended jobs only.
     job_log_retention_days: int | None = Field(default=None, gt=0, le=3650)
+    # Set, a daily sweep deletes job_logs rows of ended jobs older than this
+    # many days in bounded batches, reclaiming table storage instead of only
+    # rewriting code payloads in place (#894). The jobs row itself (status,
+    # summary, cost, PR link) and agent_sessions are kept.
+    job_log_delete_after_days: int | None = Field(default=None, gt=0, le=3650)
     # Set, a daily sweep deletes the saved agent sessions (the whole
     # conversation) of ended jobs last used more than this many days ago. A
     # pull request comment follow-up on such a job then starts a fresh session
@@ -736,6 +741,7 @@ class Embry0Config(BaseSettings):
     @field_validator(
         "audit_log_path",
         "job_log_retention_days",
+        "job_log_delete_after_days",
         "agent_session_retention_days",
         "qa_image_retention_days",
         mode="before",
