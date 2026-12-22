@@ -93,6 +93,9 @@ _STRING_END = (
     r"""(?:\\{0,4}["']|[)\]}>,;]|\\[nrt]){1,16}"""
     r"""(?:\s|$|(?:(?<=[,{\[]["'])|(?<=[,{\[]\\["']))[\w$.\-]{1,64}\\?["']\s*:)"""
 )
+# A quoted value read past escaped quotes, as _QUOTED reads it, that stops at the next assignment: after a bare name,
+# main's reading takes over there.
+_QUOTED_TO_NAME = rf"""(?:"(?:(?!{_ASSIGNED})(?:[^"\\]|\\.))*+"|'(?:(?!{_ASSIGNED})(?:[^'\\]|\\.))*+')"""
 # A quoted secret name with its separator after it: the next name, never a value ("token": "password": x9...).
 _NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
 # A scalar after a quoted name: a number, true, null or a word, up to the next space, separator or closing bracket.
@@ -103,8 +106,8 @@ _NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
 _SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,}}\])])*+)"""
 _ASSIGNMENT_RE = re.compile(
     rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
-    rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}){_BARE_CLOSERS}|{_QUOTED}{_BARE_WORD_ENDS}"""
-    rf"""|(?:{_QUOTED}|{_MAINS_QUOTED})(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
+    rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}){_BARE_CLOSERS}|{_QUOTED_TO_NAME}{_BARE_WORD_ENDS}"""
+    rf"""|(?:{_QUOTED_TO_NAME}|{_MAINS_QUOTED})(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
     rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""
     rf"""((?:{_PREFIXED}|{_SEQUENCE}|{_QUOTED}|{_ESCAPED}){_WORD_ENDS}"""
     rf"""|(?!{_NAMED_QUOTE})(?:{_QUOTED}|{_ESCAPED})(?:(?![,;&]?{_ASSIGNED})\S)*+|{_SCALAR}))"""

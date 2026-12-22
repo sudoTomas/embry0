@@ -113,6 +113,14 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     "dotenv single": lambda pw: (f"DB_PASSWORD='{_no_quotes(pw)}'", _no_quotes(pw)),
     "yaml single": lambda pw: (f"password: '{_in_yaml_quotes(pw)}'", _in_yaml_quotes(pw)),
     "flag single": lambda pw: (f"run --password='{_in_shell_quotes(pw)}' --verbose", _in_shell_quotes(pw)),
+    "two single on a line": lambda pw: (
+        f"export DB_PASSWORD='{_in_shell_quotes(pw)}' API_TOKEN='{_in_shell_quotes(pw)}'",
+        _in_shell_quotes(pw),
+    ),
+    "yaml flow single": lambda pw: (
+        f"{{password: '{_in_yaml_quotes(pw)}', token: '{_in_yaml_quotes(pw)}'}}",
+        _in_yaml_quotes(pw),
+    ),
     "json": lambda pw: (json.dumps({"user": "bob", "password": pw}), _in_json(pw)),
     "json compact": lambda pw: (json.dumps({"n": 5, "password": pw}, separators=(",", ":")), _in_json(pw)),
     "json msg holds assignment": lambda pw: (json.dumps({"msg": f"login user=bob password={pw}"}), _in_json(pw)),
@@ -141,11 +149,12 @@ NAMED: dict[str, Callable[[str], tuple[str, str]]] = {
     ),
 }
 #: The name forms the scrubber leaves nothing of: all but a URL's password (#845), the value after a bare "=>", which
-#: ends at a separator, as in Ruby and PHP, and two whose quotes the password's own can end early: a quoted shell value
-#: in JSON escaped in a string, and a shell single-quoted one, whose escaped quote ('\'') ends a run of quotes at the
-#: line's end as main's quotes did. Main's scrubber left every password in JSON, a repr or a list whole, so main is no
-#: floor for it there.
-SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow", "docker log of a quoted export", "export single", "flag single"}
+#: ends at a separator, as in Ruby and PHP, and those whose quotes the password's own can end early: a quoted shell
+#: value in JSON escaped in a string, and shell single quotes, alone or two on a line, whose escaped quote ('\'') ends a
+#: run of quotes at the line's end as main's quotes did. Main's scrubber left every password in JSON, a repr or a list
+#: whole, so main is no floor for it there.
+SHELL_SINGLE = {"export single", "flag single", "two single on a line"}
+SCRUBBED_WHOLE = frozenset(NAMED) - {"url", "arrow", "docker log of a quoted export"} - SHELL_SINGLE
 #: Where a password stands that the redactor knows by value: the line, and the value it is given. Nothing of it may
 #: stay readable.
 KNOWN: dict[str, Callable[[str], tuple[str, str]]] = {
@@ -258,8 +267,8 @@ def test_the_leak_gate_tells_round_six_s_quote_led_value(monkeypatch: pytest.Mon
     """Round six's scrubber took a quoted value after a bare name where the word went on past its quote
     (DB_PASSWORD="ab"c:d...), which left the rest readable. The gate's own loop must fail on it."""
     taken = (
-        f"(?:{scrub._SEQUENCE}|{scrub._PREFIXED}){scrub._BARE_CLOSERS}|{scrub._QUOTED}{scrub._BARE_WORD_ENDS}"
-        f"|(?:{scrub._QUOTED}|{scrub._MAINS_QUOTED})(?:(?![,;&]?{scrub._ASSIGNED})(?!{scrub._STRING_END})\\S)*+|\\S+"
+        f"(?:{scrub._SEQUENCE}|{scrub._PREFIXED}){scrub._BARE_CLOSERS}|{scrub._QUOTED_TO_NAME}{scrub._BARE_WORD_ENDS}"
+        f"|(?:{scrub._QUOTED_TO_NAME}|{scrub._MAINS_QUOTED})(?:(?![,;&]?{scrub._ASSIGNED})(?!{scrub._STRING_END})\\S)*+|\\S+"
     )
     round_six = f"(?:{scrub._SEQUENCE}|{scrub._PREFIXED}){scrub._BARE_WORD_ENDS}|{scrub._QUOTED}|\\S+"
     assert taken in scrub._ASSIGNMENT_RE.pattern

@@ -787,3 +787,39 @@ def test_a_bearer_token_holding_an_assignment_goes_whole(line: str, scrubbed: st
     """An assignment inside a bearer token takes the token's tail, and what is left is too short to count as a token on
     its own: the bearer rule reads the marker as part of the token, so its head goes too."""
     assert scrub_output(line) == scrubbed
+
+
+# ---- round ten: the quoted-value reading stops at the next assignment --------------------------------------------
+
+#: Lines that hold two or three quoted values, each under its own name: each value goes whole.
+_SEVERAL_VALUES = [
+    (
+        f"export DB_PASSWORD='p@ss\\' API_TOKEN='correct horse {_VALUE}'",
+        f"export DB_PASSWORD='{REDACTED}' API_TOKEN='{REDACTED}'",
+    ),
+    (
+        f"docker run -e DB_PASSWORD='ab\\' -e GITHUB_TOKEN='x {_VALUE}' img",
+        f"docker run -e DB_PASSWORD='{REDACTED}' -e GITHUB_TOKEN='{REDACTED}' img",
+    ),
+    (f"{{password: 'abc\\', token: 'x {_VALUE}'}}", f"{{password: '{REDACTED}', token: '{REDACTED}'}}"),
+    (f"password: 'abc\\'  # token: 'x {_VALUE}'", f"password: '{REDACTED}'  # token: '{REDACTED}'"),
+    (f"DB_PASSWORD='ab\\' API_TOKEN=') {_VALUE}'", f"DB_PASSWORD='{REDACTED}' API_TOKEN='{REDACTED}'"),
+]
+
+
+@pytest.mark.parametrize(("line", "scrubbed"), _SEVERAL_VALUES, ids=[f"{i}" for i in range(len(_SEVERAL_VALUES))])
+def test_each_of_several_quoted_values_on_a_line_goes_whole(line: str, scrubbed: str) -> None:
+    assert scrub_output(line) == scrubbed
+
+
+def test_a_value_after_a_name_that_is_no_secret_still_goes() -> None:
+    """Between two secrets on a line, a name that is no secret may go with the first value: the second still goes."""
+    scrubbed = scrub_output(f"DB_PASSWORD='ab\\' USER='bob' TOKEN='x {_VALUE}'")
+    assert _VALUE not in scrubbed and scrubbed.endswith(f"TOKEN='{REDACTED}'"), scrubbed
+
+
+@pytest.mark.parametrize("value", ['"ab\\"c d"', '"ab\\"c d"x'])
+def test_a_double_quoted_value_holding_an_escaped_quote_goes_whole(value: str) -> None:
+    """A double-quoted value goes whole past an escaped quote, alone and with its word going on past the closing
+    quote."""
+    assert scrub_output(f"PASSWORD={value} next") == f'PASSWORD="{REDACTED}" next'
