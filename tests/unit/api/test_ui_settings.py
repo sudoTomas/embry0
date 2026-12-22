@@ -1,10 +1,10 @@
-"""The game layer turned off through the settings document's ``ui`` section (#177), end to end on a real database.
+"""The game layer toggled through the settings document's ``ui`` section (#177, #900), end to end on a real database.
 
-- Nothing written: ``GET /config/ui`` answers the game on with the guild as
-  home, and the game's routes answer as before.
-- ``ui.game: false``: the game's reads (``GET /world``, a character, a
-  quest's scroll, ``GET /progression``, ``POST /progression/rebuild``)
-  answer 404 saying the game is off, while reviewing a job, at
+- Nothing written: ``GET /config/ui`` answers the game off with the Overview
+  as home, and the game's routes answer 404.
+- ``ui.game: true`` enables the game's reads (``GET /world``, a character, a
+  quest's scroll, ``GET /progression``, ``POST /progression/rebuild``);
+  ``ui.game: false`` turns them back off (404), while reviewing a job, at
   ``/jobs/{job_id}/…`` and at its deprecated aliases, and the content pack's
   routes work as before.
 - A change applies on the next request, with no restart.
@@ -381,10 +381,16 @@ async def test_the_lifespans_app_gates_on_the_stored_document(db_with_migrations
     )
     app = create_app(config)
     async with lifespan(app):
-        text = "ui:\n  game: false\n"
-        await app.state.settings.save(text, load_yaml(text), actor="alex@example.com")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            assert (await client.get(UI)).json()["game"] is False, "the real app reads the stored document"
+            on_text = "ui:\n  game: true\n"
+            await app.state.settings.save(on_text, load_yaml(on_text), actor="alex@example.com")
+            assert (await client.get(UI)).json()["game"] is True, "the real app reads ui.game: true from the store"
+            on_resp = await client.get("/api/v1/world")
+            assert on_resp.status_code == 200, f"and the real app's guild answers 200 with the game on: {on_resp.text}"
+
+            off_text = "ui:\n  game: false\n"
+            await app.state.settings.save(off_text, load_yaml(off_text), actor="alex@example.com")
+            assert (await client.get(UI)).json()["game"] is False, "the real app reads ui.game: false from the store"
             resp = await client.get("/api/v1/world")
     assert resp.status_code == 404, f"and the real app's guild answers 404 with the game off: {resp.text}"
     assert resp.json()["detail"] == GAME_OFF, f"the 404 says the game is off, not that a record is missing: {resp.text}"

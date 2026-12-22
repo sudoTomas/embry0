@@ -48,7 +48,7 @@ slop_meter:
 
 | Key | Default | What it says |
 |---|---|---|
-| `enabled` | `true` | Whether the meter reads and scores at all. Off, it still removes what it kept of a repository that left its scope |
+| `enabled` | `false` | Whether the meter reads and scores at all. Off by default; while off, it still removes what it kept of a repository that left its scope |
 | `interval_hours` | `24` | Hours between two runs over every enrolled repository, at least a quarter hour |
 | `api_calls_per_tick` | `200` | Forge API calls one run makes with one credential. An organization's value only narrows its own share |
 | `rate_reserve` | `2000` | The rate limit a credential keeps for jobs: below it, the run calls the forge no more with it. An organization's larger value stops only its own reads sooner |

@@ -1,6 +1,6 @@
 """The dashboard's settings in effect (the ``ui`` section, #177), and the gate on the game's routes.
 
-- ``GET /config/ui``: ``{"game": true, "home": "guild"}``, the section's
+- ``GET /config/ui``: ``{"game": false, "home": "overview"}``, the section's
   values as they stand for the caller. The dashboard reads it before it
   draws its navigation and home page, so it never shows the game for a
   moment while the game is off. Any signed-in caller may read it: it holds no
@@ -27,10 +27,10 @@ restart. Reviewing a job (``/jobs/{job_id}/…``, and its deprecated aliases
 under ``/world/quests/{job_id}/…``) and the content pack's routes are not the
 game's reads and are never gated.
 
-The game is refused only when the section says it is off. An app built
-without its lifespan has no settings store, and a store that never managed
-a first read cannot say: both read as the defaults, the game on, which is
-what every deployment showed before the section.
+The game is served only when the section enables it. An app built without its
+lifespan has no settings store, and a store that never managed a first read
+cannot say: both fall back to ``UI.defaults()`` (the game off, Overview as
+home).
 """
 
 from __future__ import annotations

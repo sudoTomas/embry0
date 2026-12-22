@@ -956,10 +956,18 @@ async def test_the_rebuild_route_answers_the_rollup_it_wrote() -> None:
             return {"action": "rebuilt", "rollup": {"through_day": "2026-03-07"}}
 
     from embry0.api.deps import _admin_dependency
+    from embry0.settings.sections import CATALOG
+    from embry0.settings.store import build_snapshot
+
+    class _GameOnSettings:
+        async def snapshot(self) -> Any:
+            rows = [{"scope": "deployment", "data": {"ui": {"game": True}}, "generation": 1, "updated_at": None}]
+            return build_snapshot(CATALOG, rows, token=(), log=False)
 
     app = FastAPI()
     app.include_router(progression_api.router, prefix="/api/v1")
     app.dependency_overrides[_admin_dependency] = lambda: None  # the gate itself is pinned below
+    app.state.settings = _GameOnSettings()
     app.state.progression = Service()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post("/api/v1/progression/rebuild")

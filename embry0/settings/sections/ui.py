@@ -3,11 +3,12 @@
 An operator writes it the way they would say it::
 
     ui:
-      game: false     # a plain operations dashboard: no guild, levels, achievements or chat box
-      home: overview  # with the game on, open on the Overview instead of the guild
+      game: true      # enable the RPG guild, levels, achievements and chat box
+      home: guild     # with the game on, open on the guild instead of the Overview
 
-Nothing written keeps the dashboard as it was before the section: the game
-on, and the guild as its home. ``game: off`` reads as false too (YAML 1.1).
+Nothing written boots a plain operations dashboard: ``game`` is ``false`` and
+``home`` is ``overview``. ``game: on`` / ``game: off`` read as booleans too
+(YAML 1.1).
 
 An organization may set both keys for the people who see only its work: a
 caller whose API key has a repository allowlist reads the values of the

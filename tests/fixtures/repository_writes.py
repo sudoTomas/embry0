@@ -375,6 +375,15 @@ async def repository_writes_app(
         assert made.status_code in (200, 201), made.text
         for repo_values in values.values():
             repo_values["credential_id"] = str(made.json()["id"])
+        # Opt into the game layer directly in settings_documents (no synthetic
+        # settings_revisions row) so repository/deployment/aggregate inventory
+        # tests exercise /api/v1/world and /api/v1/progression alongside core routes.
+        await db.execute(
+            "INSERT INTO settings_documents (scope, yaml_text, data, generation, updated_by) "
+            "VALUES ('deployment', E'ui:\\n  game: true\\n', '{\"ui\": {\"game\": true}}'::jsonb, 1, '') "
+            "ON CONFLICT (scope) DO UPDATE SET yaml_text = EXCLUDED.yaml_text, data = EXCLUDED.data, "
+            "generation = settings_documents.generation + 1"
+        )
         yield app, keys, values
     bust_api_key_cache()
 
