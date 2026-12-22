@@ -118,6 +118,9 @@ class QuietSighting:
     template: str
     last_seen_at: datetime
     last_window_count: int = 1
+    #: #832: the templates the shape rule alone makes of its lines where they are not its own (``LogCluster.shapes``),
+    #: every one: a quiet window holds fewer lines than the stack's floor for a tick (``watcher_min_log_lines``).
+    shape_ids: tuple[str, ...] = ()
 
 
 class RecordedTime(list[Span]):
@@ -265,10 +268,17 @@ class WatcherRunsRepository:
         if quiet_sightings:
             try:
                 await self._insert_many(
-                    "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at) "
-                    "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (run_id, signature_id) DO NOTHING",
+                    "INSERT INTO watcher_quiet_sightings (run_id, repo, signature_id, template, seen_at, shape_ids) "
+                    "VALUES ($1, $2, $3, $4, $5, $6::text[]) ON CONFLICT (run_id, signature_id) DO NOTHING",
                     [
-                        (run_id, repo, each.signature_id, storable(each.template), each.last_seen_at)
+                        (
+                            run_id,
+                            repo,
+                            each.signature_id,
+                            storable(each.template),
+                            each.last_seen_at,
+                            list(each.shape_ids),
+                        )
                         for each in quiet_sightings
                     ],
                 )
@@ -279,6 +289,16 @@ class WatcherRunsRepository:
                 logger.error("watcher_run_quiet_sightings_unwritten", run_id=run_id, repo=repo, exc_info=True)
         logger.info("watcher_run_recorded", run_id=run_id, action=action, log_lines=log_lines, repo=repo)
         return run_id
+
+    async def read_through(self, *, repo: str | None) -> datetime | None:
+        """The end of the latest window a tick of this stack read and recorded (#841): a line a later window holds
+        beyond it is new. The window's end, not its recorded span's: the span stops short of it (the margin for
+        lines that reach Loki late), while the tick read every line up to it."""
+        row = await self._db.fetchrow(
+            "SELECT MAX(window_end) AS through FROM watcher_runs WHERE repo = $1 AND recorded_to IS NOT NULL",
+            repo or "",
+        )
+        return row["through"] if row else None
 
     async def _insert_many(self, statement: str, rows: list[tuple[Any, ...]]) -> None:
         """All of ``rows`` or none, apart from the run row they belong to."""

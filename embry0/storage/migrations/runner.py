@@ -5780,6 +5780,67 @@ deliverable under an "Assumptions" heading.$seed$
         ALTER TABLE users ALTER COLUMN email_verified SET NOT NULL;
         """,
     ),
+    (
+        179,
+        "signature_parts: what each stack learned of whether a correlation-id token is an id or a name (#832)",
+        # #832: the correlation-id rule told an id from a name by its
+        # characters alone, which escaped some generated ids and folded some
+        # twin names. A stack now learns from its own lines: for each frame (a
+        # line with its correlation-id tokens left out) and each token's place
+        # in it, how many lines and ticks showed it and up to K hashes of its
+        # values, never a value itself. K distinct values, brought by more
+        # than one tick, make it an id; enough ticks with fewer, a name. A
+        # decision only moves forward (none, name, id). Empty at first, so no
+        # template changes when this lands. Beside each signature row,
+        # signature_shapes keeps every template the shape rule alone made of
+        # its lines where the decisions gave them another, each at its latest
+        # line (a quiet sighting keeps its own in shape_ids), so confirm-healed
+        # can read the lines main would have filed under a case's: a name
+        # decision keeps a token whole, and another value of it is another
+        # template the outline may not see (no digit). Uncapped, and going
+        # with its row. Its index leaves last_seen_at out and its pages keep
+        # room, so the update every tick makes is a HOT one. signature_frames
+        # keeps the frames of those same lines, for a case whose rows held
+        # more templates than one sweep pass asks for one by one.
+        """
+        CREATE TABLE IF NOT EXISTS signature_parts (
+            repo          TEXT NOT NULL DEFAULT '',
+            frame_id      TEXT NOT NULL,
+            part          INTEGER NOT NULL,
+            lines         BIGINT NOT NULL DEFAULT 0,
+            ticks         INTEGER NOT NULL DEFAULT 0,
+            value_ids     TEXT[] NOT NULL DEFAULT '{}',
+            value_ticks   INTEGER NOT NULL DEFAULT 0,
+            decision      TEXT CHECK (decision IN ('variable', 'name')),
+            first_seen_at TIMESTAMPTZ NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            decided_at    TIMESTAMPTZ,
+            PRIMARY KEY (repo, frame_id, part)
+        );
+        CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_decided
+            ON signature_parts (repo, decided_at) WHERE decision IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_signature_parts_repo_last_seen ON signature_parts (repo, last_seen_at);
+        CREATE TABLE IF NOT EXISTS signature_shapes (
+            repo          TEXT NOT NULL DEFAULT '',
+            signature_id  TEXT NOT NULL,
+            shape_id      TEXT NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (repo, signature_id, shape_id),
+            FOREIGN KEY (signature_id, repo) REFERENCES log_signatures (signature_id, repo) ON DELETE CASCADE
+        ) WITH (fillfactor = 80);
+        CREATE INDEX IF NOT EXISTS idx_signature_shapes_repo_shape ON signature_shapes (repo, shape_id);
+        CREATE TABLE IF NOT EXISTS signature_frames (
+            repo          TEXT NOT NULL DEFAULT '',
+            signature_id  TEXT NOT NULL,
+            frame_id      TEXT NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (repo, signature_id, frame_id),
+            FOREIGN KEY (signature_id, repo) REFERENCES log_signatures (signature_id, repo) ON DELETE CASCADE
+        ) WITH (fillfactor = 80);
+        CREATE INDEX IF NOT EXISTS idx_signature_frames_repo_frame ON signature_frames (repo, frame_id);
+        ALTER TABLE watcher_quiet_sightings ADD COLUMN IF NOT EXISTS shape_ids TEXT[] NOT NULL DEFAULT '{}';
+        """,
+    ),
 ]
 
 

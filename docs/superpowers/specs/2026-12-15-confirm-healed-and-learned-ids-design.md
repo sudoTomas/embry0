@@ -334,18 +334,22 @@ A single token does not carry the evidence. What makes a value a variable is tha
 ### Design
 
 - **Candidate tokens.** What the correlation-id rule matches today: a name, then two hyphen-joined parts of 6 to 24 lower-case letters and digits (or parts an earlier rule folded), standing alone. A `<name>-<id>` token, which the shape rule or a decision wrote, also counts as a candidate when a frame is computed. Nothing else is ever a candidate, so nothing else can be merged by this.
-- **The frame.** The line under the stack's masks and every built-in rule except the correlation-id judgement, with each candidate token written `<?>`, whitespace collapsed and cut as a template is. Two lines with the same frame are otherwise identical.
-  - A raw line and any template made from it have the same frame, whether its tokens were masked or not. A property test holds this over a corpus and every decision state.
+- **The frame.** The template the built-in rules make of the line under the stack's masks (the shape rule judging every token), cut where that template is cut, with each candidate token written `<?>`. Two lines with the same frame are otherwise identical, and lines that share a template under the shape rule share a frame (the first review's band: a frame cut at its own length read a few characters further into the line than the template, so two spellings of one cut template got two frames and two decisions, and a case on the first went on settled while the error went on as the second).
+  - A raw line and a template made from it, not cut, have the same frame, whether its tokens were masked or not. A property test holds this over a corpus and every decision state.
   - A slot is a frame id and the ordinal of a candidate in it.
+  - Beside each signature row, `signature_shapes` keeps every template the shape rule alone made of its lines where the decisions gave them another, each at its latest line: uncapped, one row per (row, template), primary key `(repo, signature_id, shape_id)`, found by template through a btree index on `(repo, shape_id)` that leaves the time out, its pages a fifth free (`fillfactor = 80`), so each tick's update can be a HOT one, and going with its row (`ON DELETE CASCADE`). A quiet sighting keeps its own in an array (a quiet window's lines are few). For confirm-healed (below): what `main` would have filed them under.
+  - `signature_frames` keeps those lines' frames the same way (one row per (row, frame), the same keys and room, an index on `(repo, frame_id)`), for a case past the bound below.
+  - Both are written from every line a tick reads, fresh or not, in one transaction with the rows (the fourth review's late_skip: a tick that did not move its window is read again by the next, and a late line of the case's error in it, older than its row's last line of another template, was not fresh, so its template was lost and the case read `healed` +5 h while `main` read `not_healed` +2 h). They keep no count and only move a time forward, so a line read twice changes nothing.
 - **Evidence, per stack and slot,** in a new table `signature_parts`:
   - lines seen;
   - ticks that saw it;
-  - up to K distinct values, each a 12-hex hash of the token's two parts and never the value itself;
+  - up to K distinct values, each a 12-hex hash of the token's name and two parts and never the value itself, so tokens of two names never pool as one value;
+  - how many ticks brought a value it had not kept;
   - first and last seen;
   - the decision and when it was made.
 - **Decisions, which only move forward:**
   - **Undecided** until the evidence says otherwise.
-  - **Variable** once the slot has shown at least K distinct values, `learned_ids_min_values`, 3 by default.
+  - **Variable** once the slot has shown at least K distinct values, `learned_ids_min_values`, 3 by default, brought by more than one tick: a frame whose only values came in one window is not an id. Values from a noisy window still count toward it, so the next tick's one ordinary value folds it (the second review's x5c), and one noisy line folds a frame whose earlier ticks brought values (x5b).
   - **Name** once it has been seen in at least `learned_ids_min_ticks` ticks (3 by default) with fewer than K values.
   - A name becomes variable if K values appear later. Nothing goes back.
 - **Rendering:**
@@ -363,7 +367,7 @@ A single token does not carry the evidence. What makes a value a variable is tha
 
 - **What it needs to see.** K distinct values in one slot of one frame, for a part to be called an id. A part seen in K or more ticks with fewer values is called a name.
   - The values are those of lines in the stack's own windows. Another stack's lines never count.
-  - A burst of K requests in one window is enough. A warning that comes back weekly with a new id takes K weeks.
+  - A burst of K requests in one window is not enough by itself: a later tick must bring a value too. A warning that comes back weekly with a new id takes K weeks.
 - **How it avoids merging distinct problems.**
   - Only candidate tokens can be masked, and only within one frame: every other word of the two lines must be equal.
   - With K = 3, a pair of twin names stays two signatures, and the three pairs above are kept apart once seen.
@@ -371,16 +375,25 @@ A single token does not carry the evidence. What makes a value a variable is tha
   - Name decisions need several ticks, so a single request that logs one line many times is not read as a name.
 - **One-line histories.** A slot seen once stays undecided, so the shape rule writes it exactly as today. Learning only changes a template where evidence contradicts the shape rule. A recurring line with a fresh id each time is written as today until its K-th distinct id, and masked from then on whatever its characters: escapes in that frame drop to none.
 - **Cost.**
-  - **Per line:** one more linear scan, to find candidates and the frame, and a hash.
-  - **Per tick:** one batched upsert and one read, both keyed on the window's frames (at most the window's 200 lines).
+  - **Per line:** one more linear scan, to find candidates and the frame, and a hash. Each line is read once as it reaches the correlation-id rule, for its observations and, in `shadow`, both of its templates. Measured over the first review's 200-line window: clustering, which now keeps each signature's frame, 15.6 → 17.7 ms; `shadow`'s learning and comparison 54 ms → 21 ms (25 ms with a decision in every frame), about 1.2 times clustering on top of it rather than 3.4.
+  - **Per tick:** one batched upsert, a count and a read of the decisions made since the last, keyed on the window's frames (at most the window's 200 lines). The watcher's line-today cache is keyed on a version of its decisions, which changes only when they do.
   - **Storage:** one row per stack and slot, at most K short hashes each.
   - The pull request measures all of this with the CPU-cost test and query counts, as #793 did.
 - **Migrating existing signatures and cases without re-filing.**
   - **At deploy:** the memory is empty, so every token is undecided, every template is exactly today's, and no id changes.
   - **Afterwards:** decisions change templates only where they contradict the shape rule.
     - **An escape learned to vary** folds into `<name>-<id>`, which already exists for most frames because the shape rule masked most of its values. So it is not new, and nothing is filed. An open case on an escaped template moves by #793's path: today's rules change its stored template.
-    - **A twin pair learned to be names** splits into two templates. A rule that masks less is invisible to #793's check. Section 3 handles it: the case's samples give its line today. Confirm-healed reads both lines, and silence is `inconclusive`. The case moves if its samples name one twin. The dedupe counts a proposal on either twin as a recurrence while the case cannot move. A split is new to the signature memory, so one analysis is paid per split frame.
+    - **A twin pair learned to be names** splits into two templates. A rule that masks less is invisible to #793's check. Section 3 handles it: the case's samples give its line today. The case moves if its samples name one twin. The dedupe counts a proposal on either twin as a recurrence while the case cannot move. A split is new to the signature memory, so one analysis is paid per split frame.
+    - **A name keeps its token whole**, so another value of it is another template: the other twin, or the same instance id after the fix's deploy restarted it. Neither is held by the case's templates, and #833's outline sees it only when the token holds a digit; the first review found a case healed while its error went on under a letter-only id that changed at the deploy (`healed` +6 h, `main` `not_healed` +1 h), and a case healed while its letter-only twin fired. So confirm-healed reads, for a case whose frame has a place decided a name, a line that `main` would have filed, since the deploy, under a template one of the case's lines had as a similar line, whatever its characters: `inconclusive` where `main`, which masks both values, reads `not_healed`. The case asks with every template kept beside its rows (whenever their lines came) and those of its raw samples and templates (all a row written before the store kept them has); a line counts by the time it last made that template. The reviews found why each part is needed:
+      - `main`'s templates, not the frame a row's first line had: a learned template cut where `main`'s is not holds lines of two frames (the second review's rband, tband: `healed` +6 h and +4 h while the error went on).
+      - All of them, not 32 a row: a place decided an id folds every value `main` keeps apart (tenants, queues) into one row, and so does a long line's tail past the cut (the third review's cap_rev40, cap_twins_rev40, cap_rand100, rband_tail40: `healed` while the error went on).
+      - The rows' templates, not its two samples': a row's samples name two of those values, and the template's own shape (`ten-<id>`) is one `main` never makes (samp_rotate8: `healed` +5 h).
+      - Each at its own time: a row that fires since the deploy with another value matched on a template it showed only before (the third review's concern 4: `inconclusive` where `main` reads `healed`).
+      - A bound on the cost: every template is a probe or two on every pass (7 to 9 µs each; a case whose rows held 10,000 took 69 to 75 ms, 100,000 took 610 to 930 ms). Past `SHAPES_ASKED_MAX` (1,000) a case asks its frames' question instead: a row of a frame its rows held, seen since the deploy, and a row or quiet sighting since then whose own template its rows held. That holds every line the templates would (a row that showed one of the case's templates since the deploy also showed its frame then, as both are written together), so it errs safe. For the last two, the case's templates are read once from its rows' key and hashed against the rows and sightings since the earliest such case's deploy, with no probe a template or a row (the fifth review's form; its first form probed each row since the deploy, 2.5 µs a row a case, and was slower than the unbounded read past 20,000 rows). So the bounded read grows with the case's own templates (0.5 to 1 µs each) and with the stack's rows since that deploy, read once a pass for all such cases (under 0.5 µs a row). Measured on a store of 50,000 rows with 2,000, 20,000 and 50,000 seen since the deploy: one case of 1,001 templates 3.5, 11 and 23 ms (asked one by one: 6, 14 and 13), of 10,000: 10, 11 and 20 ms (72, 69, 75), of 100,000: 49, 58 and 86 ms (932, 762, 607); ten such cases 6 to 1,022 ms (55 to 6,991). Just past the bound on a busy stack one case is slower than asked one by one; ten are not. The read runs with `jit = off`: the planner cannot tell how few rows the asks bring, and compiling its plan cost about 45 ms against under 2 ms of work.
+    - Twins `main` keeps apart (`svc-orders-primary` and `svc-billing-primary`) stay apart, as on `main`: a fixed twin's case reads `healed`. Where the frame also has a place decided an id, another value's line under a changed name is similar too (`inconclusive` where `main`, reading only the case's opening value's template, says `healed`), as the case's own row firing for it reads `not_healed`: a cost of the fold, not of the name.
+    - **A cut template whose token a name decision keeps whole** is cut elsewhere than the shape rule cuts it, so it does not have its line's frame: read again, it does not find the decision, and the case is never settled while the stack is `on` (`rules`). A working fix reads `inconclusive` rather than `healed`. Reading its decisions from its raw samples' frame would settle it; not done, a cost on long lines only.
   - **Shadow first.** In `shadow` the watcher learns and logs, per tick, how many lines' templates a decision would change and in which direction (`watcher_learned_ids_shadow`), and applies none. An operator turns a stack `on` after reading that.
+- **Undoing and forgetting.** Deleting a stack's rows resets it. A running watcher keeps the decisions it read and reads only those made since, so after each read it compares how many it holds with how many the store decides; when the store holds fewer (rows deleted or pruned), it reads them all again, with no restart. Once a day a watcher forgets the parts its stack has not seen for 30 days.
 
 ### Replace the shape rule, or keep it as the first guess
 
@@ -476,7 +489,12 @@ Migration numbers are taken at merge time, the next free one on `main`. Nothing 
    - Decisions at K−1 and K, and a name after the tick threshold.
    - Monotone decisions.
    - A weekly warning that becomes one signature at its K-th id and keeps one case.
-   - Twins that split, with the case never `healed` while either fires.
+   - Twins that split: the case never `healed` while a twin `main` would have filed with it fires; twins `main` keeps apart judged apart.
+   - A frame with a name place and an id place: the case never `healed` while its error goes on, however many of `main`'s templates its rows hold or a window shows, in whatever order, and whichever two its samples name.
+   - A late line of the case's error, read again with its window after a tick that did not move it: kept, never `healed` while it goes on; nothing counted twice.
+   - A case past the bound: `healed` only when nothing of its frames was logged since the deploy; every similar-line test, asked both ways.
+   - The bound's purpose: past it, a case's templates are not probed one by one (read from the read's own plan, as no verdict can show it).
+   - Two writes of one stack at once, naming the same rows in opposite orders: neither deadlocks (rows written by id, the side rows by row and key).
    - A fleet that folds at K.
    - `shadow` changing no template.
    - Attribution with decisions.

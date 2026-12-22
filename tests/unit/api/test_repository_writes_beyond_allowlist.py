@@ -264,6 +264,10 @@ SETTING_CHANGES: dict[str, tuple[str, Any]] = {
     "skip_known_hours": ("deployment", 0),
     # #738: off analyses every window again, each paid for from the shared budget.
     "skip_unchanged_mode": ("deployment", "off"),
+    # #832: what a stack learns of its ids changes how its lines are signed; the watcher section is the deployment's.
+    "learned_ids": ("deployment", "on"),
+    "learned_ids_min_values": ("deployment", 5),
+    "learned_ids_min_ticks": ("deployment", 7),
     "min_log_lines": ("repository", 5),
     "max_open_proposals": ("repository", 3),
     "max_deferred_findings": ("repository", 4),

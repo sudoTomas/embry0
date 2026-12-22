@@ -52,11 +52,16 @@ from embry0.services.healing.confirm import (
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import (
     EarlierTemplate,
+    LearnedIds,
     LineToday,
     SignatureMasks,
     compile_masks,
+    learned_of,
     line_today,
+    read_line,
     rules_change_beyond_stored_pods,
+    signature_id,
+    with_learned,
 )
 from embry0.services.loop_schedule import seconds_until_next_run
 from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES, SimilarAsk
@@ -331,6 +336,44 @@ def _plain(case: dict[str, Any], today: LineToday | None) -> set[str]:
     return {stored} if today is not None and today.reads_as(stored) else set()
 
 
+def _main_shapes(
+    case: dict[str, Any],
+    samples: dict[str, list[str]],
+    templates: Sequence[str],
+    earlier_ids: Sequence[str],
+    masks: SignatureMasks,
+) -> tuple[list[str], list[str]]:
+    """What a case asks for of the templates main would have filed its lines under (#832), where its stack decided a
+    place of its frame a name: the ids of the shape-rule templates of its raw samples and its templates, and its
+    signature ids, every such template of whose lines the store kept (:class:`SimilarAsk`). Nothing otherwise.
+
+    A name keeps its token whole, so another value of it (an instance id
+    that changed at the deploy, a twin name) is another template, held by
+    none of the case's, similar to it by its outline only when the token
+    holds a digit, and on a long line cut elsewhere. Main masks the value
+    and files that line under the case's own template. So a line since the
+    deploy that main would have filed under a template one of the case's
+    lines had is read as a similar line, whatever its characters, and twins
+    main keeps apart stay apart. Its samples and templates alone would not
+    do: in a frame with a place decided an id, its row's two samples name
+    two of the many templates main kept apart, and its template one main
+    never makes; they are what a row written before the store kept its
+    templates has. A variable decision alone only folds lines main keeps
+    apart, so every line main files under a case is then on its own
+    template: nothing to ask."""
+    learned = learned_of(masks)
+    if learned is None:
+        return [], []
+    readings = [
+        read_line(line, masks)
+        for line in [*(line for sid in _ids_of(case) for line in samples.get(sid, [])), *templates]
+    ]
+    if not any(learned.names_in(reading.frame) for reading in readings):
+        return [], []
+    shapes = list(dict.fromkeys(signature_id(reading.shape) for reading in readings))
+    return shapes, list(dict.fromkeys([*_ids_of(case), *earlier_ids]))
+
+
 def _ids_of(case: dict[str, Any]) -> list[str]:
     """Every signature id a case has had: its own, then each it was moved from, each once."""
     ids = [case.get("signature_id"), *(case.get("rekeyed_from") or ())]
@@ -447,6 +490,7 @@ class ConfirmHealedSweep:
         clock: Callable[[], datetime] | None = None,
         signature_masks: Callable[[str], Awaitable[Any]] | None = None,
         recorded_spans: RecordedSpans | None = None,
+        learned_ids: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
         self._repo = cases_repo
         self._cases = cases_service
@@ -463,6 +507,10 @@ class ConfirmHealedSweep:
         # behind the clock by up to a tick, and has gaps. Without a reader (a test) all the time since the deploy
         # counts, as before.
         self._recorded_spans = recorded_spans
+        # #832: ``(repo) -> decisions``, what a stack learned of its correlation-id tokens when it applies them (None
+        # when it does not). Its watcher makes the lines' templates with them, so a case's templates are read with
+        # them too; without a reader (a test) there are none.
+        self._learned_ids = learned_ids
         # When a case is judged: the wall clock, or a test's fixed instant, so
         # a window is measured from the same now the test's times are.
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -604,6 +652,7 @@ class ConfirmHealedSweep:
                     assert deployed_at is not None  # waiting holds only cases with one
                     templates_of, earlier_ids, competing = read.reads(case, deployed_at)
                     plain = _plain(case, read.line_today(case)[0])
+                    shapes, shapes_of = _main_shapes(case, samples, templates_of, earlier_ids, masks)
                     asks.append(
                         SimilarAsk(
                             key=str(case["id"]),
@@ -617,6 +666,8 @@ class ConfirmHealedSweep:
                                 *earlier_ids,
                                 *(each.signature_id for each in competing),
                             ],
+                            shapes=shapes,
+                            shapes_of=shapes_of,
                         )
                     )
                 similar = await self._signatures.similar_lines(asks, repo=repo or None, ids_kept=_HELD_IDS_KEPT)
@@ -662,14 +713,18 @@ class ConfirmHealedSweep:
         for the watcher (``watcher._compiled_masks``). One that cannot be read
         raises: the caller waits rather than match without them.
         """
-        if self._signature_masks is None:
-            return ()
-        stored = await self._signature_masks(repo)
-        try:
-            return compile_masks(stored or ())
-        except Exception:  # noqa: BLE001 - the watcher clusters with none too
-            logger.warning("confirm_healed_signature_masks_unusable", repo=repo or None, exc_info=True)
-            return ()
+        masks: SignatureMasks = ()
+        if self._signature_masks is not None:
+            stored = await self._signature_masks(repo)
+            try:
+                masks = compile_masks(stored or ())
+            except Exception:  # noqa: BLE001 - the watcher clusters with none too
+                logger.warning("confirm_healed_signature_masks_unusable", repo=repo or None, exc_info=True)
+        if self._learned_ids is not None:
+            decisions = await self._learned_ids(repo)
+            if decisions is not None:
+                masks = with_learned(masks, LearnedIds(decisions))
+        return masks
 
     async def _judge_case(
         self,

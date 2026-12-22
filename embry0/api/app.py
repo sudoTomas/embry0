@@ -719,6 +719,33 @@ def _stack_signature_masks(app: FastAPI) -> Any:
     return read
 
 
+def _stack_learned_ids(app: FastAPI) -> Any:
+    """``(repo) -> decisions``: what a stack learned of its correlation-id tokens (#832), when it applies them.
+
+    None when the stack's ``learned_ids`` (its own value, else the settings
+    document's ``watcher`` section) is not ``on``, or it has no row: the
+    confirm-healed sweep then matches a case's templates with the shape rule
+    alone, as the stack's watcher makes them.
+    """
+    from embry0.services.watcher_stacks import usable_settings
+    from embry0.settings.sections.watcher import WATCHER
+
+    async def read(repo: str) -> dict[str, dict[int, str]] | None:
+        stack = await app.state.watcher_stacks_repo.get(repo)
+        if stack is None:
+            return None
+        mode = (
+            usable_settings(stack).get("learned_ids") or (await app.state.settings.snapshot()).get(WATCHER).learned_ids
+        )
+        if mode != "on":
+            return None
+        decisions: dict[str, dict[int, str]]
+        decisions, _ = await app.state.signature_parts_repo.decisions(repo=repo or None)
+        return decisions
+
+    return read
+
+
 def _watcher_slop_policy(app: FastAPI, repo: str) -> Any:
     """``() -> policy``: the settings document's ``slop_policy`` as the stack's repository reads it now (#169).
 
@@ -2491,6 +2518,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # nothing to read. Exactly the check-that-measures-nothing shape CLAUDE.md
     # warns about, which is why a test now pins this argument.
     app.state.log_signatures_repo = LogSignaturesRepository(db)
+    from embry0.storage.repositories.signature_parts import SignaturePartsRepository
+
+    app.state.signature_parts_repo = SignaturePartsRepository(db)
     # #378: one watcher per enabled stack. Each gets its stack's view of the
     # config (StackConfig: overrides from the row, everything else global) and
     # its own filer. A stack whose tracker cannot be built gets None and
@@ -2540,6 +2570,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             webhook_notifier=webhook_notifier,
             patterns_repo=app.state.watcher_patterns_repo,
             signatures_repo=app.state.log_signatures_repo,
+            parts_repo=app.state.signature_parts_repo,
             credential_resolver=app.state.credential_resolver,
             metrics=loop_metrics,
         )
@@ -2617,6 +2648,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             commenter=linear_commenter(linear_sync, team_id) if linear_sync is not None and team_id else None,
             metrics=loop_metrics,
             signature_masks=_stack_signature_masks(app),
+            learned_ids=_stack_learned_ids(app),
             recorded_spans=app.state.watcher_runs_repo.recorded_spans,
         )
         if app.state.confirm_healed.enabled:

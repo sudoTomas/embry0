@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 from embry0.services import log_signatures
@@ -1275,15 +1276,16 @@ async def test_a_flooded_outline_reads_a_bounded_answer(
         pod = f"agent-{letters[n % 20]}{letters[(n // 20) % 20]}{'bcd'[n // 400]}4p"
         await _record(db, JSON.format(pod=pod), at=now - 2 * HOUR)
     returned: list[int] = []
-    fetch = db.fetch
+    fetch = asyncpg.connection.Connection.fetch
 
-    async def counting(query: str, *args: Any) -> Any:
-        rows = await fetch(query, *args)
+    async def counting(conn: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        rows = await fetch(conn, query, *args, **kwargs)
         if "embry0_signature_outline" in query:
             returned.append(len(rows))
         return rows
 
-    monkeypatch.setattr(db, "fetch", counting)
+    # On the connection, as the read runs in a transaction of its own (#832: with JIT off).
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", counting)
     verdicts, evidence = await _judged(db, case_id)
     assert verdicts == ["inconclusive"], f"a case with 300 lines like its own since its deploy read {verdicts}"
     assert returned == [1], f"the similar read returned {returned} rows for one case"

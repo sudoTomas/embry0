@@ -401,6 +401,110 @@ own list of open tickets is its most recently updated, so a draft nobody
 touched for a while is not on it.
 
 
+## Learned ids
+
+The correlation-id mask judges a `<name>-<part>-<part>` token by its
+characters. Some generated ids read as names to it (a random part beside a
+word, `payment-intent-w02707bq`), so each occurrence is a signature of its
+own, and some twin names read as one id (`node-c5xlarge-useast1a` and
+`node-m5xlarge-uswest2b`), so two problems share a signature. A stack can
+learn instead which of those tokens vary between lines that are otherwise
+the same (#832):
+
+- **What it reads.** For each fresh line of a tick (one after the end of
+  the last window the stack's ticks read and recorded, so a window read
+  again is not counted again), its frame: the template the built-in rules
+  make of it under the stack's masks, cut where that template is cut, with
+  each correlation-id token left out. Lines that share a template share a
+  frame. For each token, its place in the frame and a hash of its name and
+  parts; never the value (`signature_parts`, migration 179). Beside each
+  signature row, every template the shape rule alone made of its lines
+  where the decisions gave them another, and those lines' frames, each at
+  its latest line (`signature_shapes`, `signature_frames`, uncapped, going
+  with their row; a quiet sighting keeps its own templates): what `main`
+  would have filed them under. These are kept from every line a tick
+  reads, not only the fresh ones: a window read again (after a tick that
+  did not move it) may hold a late line of another template in a row that
+  moved on with a later line. They hold no count, so a line read twice
+  changes nothing. A row and what is kept beside it are written in one
+  transaction.
+- **What it decides.** A place that shows `learned_ids_min_values` (3)
+  distinct values, brought by more than one tick, is an id: its token is
+  written `<name>-<id>` whatever its characters. A value from a second
+  tick is needed, so a frame whose only values came in one window is not an
+  id; but values from one noisy window count toward it, so one ordinary
+  value in a later tick folds it, and one noisy line folds a frame whose
+  earlier ticks already brought values. One seen in
+  `learned_ids_min_ticks` (3) ticks with fewer values is a name: kept
+  whole. A name that later shows enough values becomes an id; an id stays
+  one, also when `learned_ids_min_values` is raised. A token with no
+  decision is judged by its characters, as before, so a line seen once is
+  templated exactly as it was.
+- **Undoing it.** Delete the stack's rows from `signature_parts`
+  (`DELETE FROM signature_parts WHERE repo = '<stack>'`, one place by its
+  `frame_id` and `part`). Its running watcher finds its store holds fewer
+  decisions than it read and reads them all again on its next tick, and the
+  sweep reads the store on every pass, so no restart is needed. Turning the
+  stack `off` or `shadow` stops applying them at once, for both. A stack
+  forgets, once a day, the frames it has not logged for 30 days.
+- **`learned_ids`**, a key of the watcher section that a stack may set in its
+  own row, like every key of that section: `off` learns nothing; `shadow`,
+  the default, learns and logs each tick how many lines its decisions would
+  give another template (`watcher_learned_ids_shadow`, with `would_change`
+  and `would_mask`), applying none; `on` applies them in every signature the
+  stack's lines make: clustering, the signature memory, the attribution of a
+  finding, the move of a case, and the confirm-healed sweep.
+- **What turning it on does to open cases.** A token learned to be an id
+  folds into the `<name>-<id>` its other values already had, so the line
+  lands on a signature that exists, and an open case on the escaped template
+  moves to it as on any mask added. Twins learned to be names split: the
+  case's own raw line, read under the decisions, moves the case to its twin's
+  line (see *A case's line today* above). Each split line is new to the
+  signature memory, so one analysis is paid for it.
+- **A name keeps its token whole**, so another value of it is another
+  template: the other twin's line, or the same instance id after a deploy
+  restarted it, and on a long line one cut elsewhere. `main` masks both
+  values and files that line under the case's own template. So for a case
+  whose frame has a place decided a name, confirm-healed reads a line that
+  `main` would have filed, since the deploy, under a template one of the
+  case's lines had as a similar line, whatever its characters:
+  `inconclusive`, where `main` reads `not_healed`. The templates are the
+  ones kept beside the case's rows, whenever their lines came, and those
+  of its raw samples and templates; a line counts by the time it last made
+  that template. Twins `main` keeps apart (`svc-orders-primary` and
+  `svc-billing-primary`, which the shape rule keeps whole) stay apart, as
+  on `main`. Where a place of the frame is also decided an id, the case's
+  rows hold the lines of every value `main` kept apart, so another
+  value's line under a changed name (tenant 5's, where the case opened on
+  tenant 0's) is similar too: `inconclusive` where `main`, reading only
+  tenant 0's template, says `healed`. As the case itself: its own row
+  firing for tenant 5 reads `not_healed`.
+- **A bound on that read.** Each template a case's rows held costs a
+  probe or two on every sweep pass (7 to 9 µs). Past 1,000 of them
+  (`SHAPES_ASKED_MAX`) the case asks its frames' question instead: a row
+  of one of the frames its rows held, seen since its deploy, is a similar
+  line, and so is a row or a quiet sighting since then whose own template
+  one of its rows held. That holds every line the templates would and
+  more, so it errs safe: a working fix reads `healed` only when nothing of
+  those frames was logged since the deploy, and a line of another value
+  since then makes it `inconclusive`. Its templates are then read once,
+  whole, and hashed against the rows the stack logged since the earliest
+  such case's deploy, so the read grows with two things, neither of them
+  probed one by one: the case's own templates (about 0.5 to 1 µs each) and
+  the stack's rows since that deploy (read once a pass for every such case,
+  under 0.5 µs each). On a store of 50,000 rows, with 2,000 to 50,000 of
+  them seen since the deploy, a case of 10,000 templates read in 10 to 20
+  ms (asked one by one, 69 to 75 ms) and one of 100,000 in 50 to 90 ms
+  (610 to 930 ms). Just past the bound, on the busiest of those stacks, one
+  case reads slower than asked one by one (23 ms against 13), and ten
+  cases faster (32 against 106): the rows since the deploy are read once
+  for all of them.
+- **Lines longer than a template** (320 characters) whose token a name
+  decision keeps whole are cut elsewhere than the shape rule cuts them, so
+  their stored template, read again, does not find its line's decision: a
+  case on one is never settled while the stack is `on`, and a working fix
+  reads `inconclusive` rather than `healed`. The safe way; a cost.
+
 ## What confirm-healed counts as observed
 
 Confirm-healed reads a case's silence from the signature memory
