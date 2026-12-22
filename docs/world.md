@@ -1,6 +1,6 @@
 # The guild: embry0's home screen
 
-embry0 opens on its guild: the agents at work, drawn as characters in a hall and on a map. The page around the pictures is embry0's usual interface and speaks its usual words (agents, jobs, review); the pictures and the activity box speak the game's (loot, XP, attack, defeated). Both call a piece of work a quest through its whole life (spec 2026-10-27, decisions): a quest on offer (what embry0 found), a quest underway (a job running), a quest to review (a job done). The achievements journal is Deeds. The design is in [the spec](superpowers/specs/2026-10-25-world-design.md). It is on by default, and an operator can [turn it off](#turning-the-game-off).
+embry0 can open on its guild: the agents at work, drawn as characters in a hall and on a map. The page around the pictures is embry0's usual interface and speaks its usual words (agents, jobs, review); the pictures and the activity box speak the game's (loot, XP, attack, defeated). Both call a piece of work a quest through its whole life (spec 2026-10-27, decisions): a quest on offer (what embry0 found), a quest underway (a job running), a quest to review (a job done). The achievements journal is Deeds. The design is in [the spec](superpowers/specs/2026-10-25-world-design.md). It is off by default (`ui.game: false`, `ui.home: overview`), and an operator can [turn it on or off](#turning-the-game-off).
 
 ## The screen
 
@@ -37,14 +37,15 @@ Only an admin session reviews, starts and cancels; others see everything read-on
 
 ## Turning the game off
 
-The guild is the home screen of the game layer, which every deployment gets until it says otherwise. To run a plain operations dashboard instead, write the `ui` section of the [settings document](configuration.md#settings-document) (Settings → Policy, `embry0 settings apply`, or the `settings_set` MCP tool):
+The game layer is off by default (`ui.game: false`, `ui.home: overview`), so new deployments open on the plain operations Overview. To enable the guild and progression layer, write the `ui` section of the [settings document](configuration.md#settings-document) (Settings → Policy, `embry0 settings apply`, or the `settings_set` MCP tool):
 
 ```yaml
 ui:
-  game: false     # or `off`
+  game: true      # or `on`
+  home: guild     # optional: open `/` on the guild instead of `overview`
 ```
 
-With the game off:
+Set `ui.game: false` (or remove it) to return to the plain operations dashboard. With the game off:
 
 - `/` opens the Overview, with the brief above it, and the sidebar's Overview group holds the Overview alone.
 - The guild, the Achievements page, the chat box, each agent's level, skill sheet and outfit (the Agents pages, a job's party, the pipeline graph), and the Settings page's Game content tab are not shown. A link to `/guild`, `/achievements` or `/overview` opens the Overview at `/`.

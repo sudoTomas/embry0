@@ -192,8 +192,17 @@ class GameOff:
         return build_snapshot(CATALOG, rows, token=(), log=False)
 
 
+class GameOn:
+    """A settings store whose document turns the game layer on (``ui.game: true``)."""
+
+    async def snapshot(self) -> Any:
+        rows = [{"scope": DEPLOYMENT, "data": {UI.name: {"game": True}}, "generation": 1, "updated_at": None}]
+        return build_snapshot(CATALOG, rows, token=(), log=False)
+
+
 @pytest.mark.asyncio
 async def test_a_finished_job_is_a_quest_while_the_game_is_on(app: Any) -> None:
+    app.state.settings = GameOn()
     listed = (await get(app, "/api/v1/decisions?stage=done")).json()["decisions"]
     assert [d["kind_label"] for d in listed] == ["Quest done"], "the game's word stays while the game is on"
     assert (await get(app, "/api/v1/decisions/done:job-1")).json()["kind_label"] == "Quest done"

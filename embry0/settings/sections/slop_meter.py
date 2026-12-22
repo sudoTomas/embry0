@@ -229,9 +229,10 @@ def _agent(text: str) -> str:
 class SlopMeterSettings(SectionModel):
     # ---- when it reads ----
     enabled: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "The meter reads the repositories enrolled in background.slop_meter and scores them. false stops the "
+            "The meter reads the repositories enrolled in background.slop_meter and scores them. Defaults to false "
+            "(#900) so no background git mirrors or LLM judge calls run unless opted in. false stops the "
             "reading and the scoring everywhere; what was kept of a repository that left the scope is still "
             "removed after background.prune_after_days. The deployment's alone."
         ),

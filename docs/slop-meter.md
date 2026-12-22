@@ -48,7 +48,7 @@ slop_meter:
 
 | Key | Default | What it says |
 |---|---|---|
-| `enabled` | `true` | Whether the meter reads and scores at all. Off, it still removes what it kept of a repository that left its scope |
+| `enabled` | `false` | Whether the meter reads and scores at all. Off by default; while off, it still removes what it kept of a repository that left its scope |
 | `interval_hours` | `24` | Hours between two runs over every enrolled repository, at least a quarter hour |
 | `api_calls_per_tick` | `200` | Forge API calls one run makes with one credential. An organization's value only narrows its own share |
 | `rate_reserve` | `2000` | The rate limit a credential keeps for jobs: below it, the run calls the forge no more with it. An organization's larger value stops only its own reads sooner |
@@ -131,7 +131,7 @@ The meter reads the registered, active repositories enrolled in it: `background.
 
 A repository that leaves the meter's scope, opted out or unregistered, loses its mirror and everything the meter kept of it `background.prune_after_days` (a week) later, unless it comes back first; one made inactive is not read and keeps what was read ([what it keeps](#what-it-keeps)).
 
-The loop is on by default and reads what is enrolled. `slop_meter.enabled: false` turns the reading off; turned on again, the meter reads within five minutes.
+The loop is off by default (`slop_meter.enabled: false`). Set `slop_meter.enabled: true` in the settings document to start reading enrolled repositories; once enabled, the meter reads within five minutes.
 
 ## What it reads, and how much
 

@@ -174,8 +174,17 @@ describe("Sidebar — unified IA (ticket 011)", () => {
     expect(links.map((a) => a.textContent?.trim())).toEqual(["Settings", "LLM providers", "People"]);
   });
 
-  it("Overview section holds the guild (the home screen), the Overview, then the instance's Achievements", () => {
-    renderSidebar();
+  it("Overview section holds the guild (the home screen), the Overview, then the instance's Achievements when game is on", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>
+          <MemoryRouter initialEntries={["/"]}>
+            <Sidebar />
+          </MemoryRouter>
+        </UiSettingsContext.Provider>
+      </QueryClientProvider>,
+    );
     const section = screen.getByRole("heading", { level: 3, name: "Overview" })
       .parentElement as HTMLElement;
     const links = within(section).getAllByRole("link");
@@ -211,9 +220,7 @@ describe("Sidebar — unified IA (ticket 011)", () => {
   it("every nav item points to its expected route (blocker-ticket coverage check)", () => {
     renderSidebar();
     const expectedHrefs: Record<string, string> = {
-      Guild: "/",
-      Overview: "/overview",
-      Achievements: "/achievements",
+      Overview: "/",
       Console: "/console",
       Issues: "/issues",
       Jobs: "/jobs",

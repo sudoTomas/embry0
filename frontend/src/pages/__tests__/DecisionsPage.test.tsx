@@ -96,7 +96,7 @@ beforeEach(() => {
 });
 
 describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
-  it("opens on the quests to review, each card reading its verdict, facts and why before anything else", () => {
+  it("opens on the jobs to review, each card reading its verdict, facts and why before anything else", () => {
     renderPage("/decisions?stage=done");
     const cards = screen.getAllByTestId("decision-card");
     expect(cards).toHaveLength(1);
@@ -104,8 +104,8 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
     expect(card.getByText("Ready to merge")).toBeInTheDocument();
     expect(card.getByText("#44 · +212 −38 · 6 files")).toBeInTheDocument();
     expect(card.getByText("Users got 502s for two minutes.")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Quests to review/ })).toHaveTextContent("1");
-    expect(screen.getByRole("tab", { name: /Quests on offer/ })).toHaveTextContent("2");
+    expect(screen.getByRole("tab", { name: /Jobs to review/ })).toHaveTextContent("1");
+    expect(screen.getByRole("tab", { name: /Work on offer/ })).toHaveTextContent("2");
   });
 
   it("links a map of a repository's areas to where its areas wait for a person, and no other card", () => {
@@ -223,7 +223,13 @@ describe("DecisionsPage (decisions, spec 2026-10-27)", () => {
   });
 
   it("keeps the game's words while the game layer is on", () => {
-    renderPage("/decisions?stage=done");
+    render(
+      <UiSettingsContext.Provider value={{ game: true, home: "guild" }}>
+        <MemoryRouter initialEntries={["/decisions?stage=done"]}>
+          <DecisionsPage />
+        </MemoryRouter>
+      </UiSettingsContext.Provider>,
+    );
     expect(screen.getByText(/^Every quest waiting on someone/)).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Quests to review/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Quests on offer/ })).toBeInTheDocument();

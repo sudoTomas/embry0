@@ -29,8 +29,23 @@ class FakeService:
 
 
 def _app(service: Any) -> FastAPI:
+    from embry0.settings.sections import CATALOG
+    from embry0.settings.store import build_snapshot
+
+    snap = build_snapshot(
+        CATALOG,
+        [{"scope": "deployment", "data": {"ui": {"game": True}}, "generation": 1, "updated_at": None}],
+        token=(),
+        log=False,
+    )
+
+    class _Store:
+        async def snapshot(self) -> Any:
+            return snap
+
     app = FastAPI()
     app.include_router(progression_api.router, prefix="/api/v1")
+    app.state.settings = _Store()
     app.state.progression = service
     return app
 

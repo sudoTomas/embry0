@@ -472,6 +472,13 @@ async def client(api_client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> As
         transport=transport, base_url="http://test", headers={"X-Requested-With": "XMLHttpRequest"}
     ) as c:
         c.app = api_client.app  # type: ignore[attr-defined]
+        db = app.state.db
+        await db.execute(
+            "INSERT INTO settings_documents (scope, yaml_text, data, generation, updated_by) "
+            "VALUES ('deployment', E'ui:\\n  game: true\\n', '{\"ui\": {\"game\": true}}'::jsonb, 1, '') "
+            "ON CONFLICT (scope) DO UPDATE SET yaml_text = EXCLUDED.yaml_text, data = EXCLUDED.data, "
+            "generation = settings_documents.generation + 1"
+        )
         yield c
 
 
@@ -498,7 +505,10 @@ async def test_every_json_column_has_a_row_to_hold_a_value(client: AsyncClient) 
 
 
 #: Keys a column's check asks of its object, beside the deep one.
-SHAPES = {("hosts", "log_source"): {"kind": "journald"}}
+SHAPES = {
+    ("hosts", "log_source"): {"kind": "journald"},
+    ("settings_documents", "data"): {"ui": {"game": True}},
+}
 #: Where in a column's object its readers look, where not under any key: a map's details are by part, and a settings
 #: change holds its documents' values by section and key (``data.<section>.<key>``), which its read lists.
 PATHS: dict[tuple[str, str], tuple[str, ...]] = {

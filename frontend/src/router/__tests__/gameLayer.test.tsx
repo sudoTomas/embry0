@@ -131,11 +131,11 @@ describe("the game layer, as the settings document's ui section sets it (#177)",
     await waitFor(() => expect(http.asked).toContain("/progression"));
   });
 
-  it("keeps the game for an older backend that has no such section", async () => {
+  it("falls back to the plain operations defaults for an older backend that has no such section", async () => {
     http.uiStatus = 404;
     await open("/");
-    expect(await screen.findByRole("heading", { name: "guild page" })).toBeInTheDocument();
-    expect(overviewSection()).toEqual(["Guild /", "Overview /overview", "Achievements /achievements"]);
+    expect(await screen.findByRole("heading", { name: "overview page" })).toBeInTheDocument();
+    expect(overviewSection()).toEqual(["Overview /"]);
   });
 
   it("with the game off opens on the Overview, offers no game page and reads no progression", async () => {
@@ -238,7 +238,7 @@ describe("the game layer, as the settings document's ui section sets it (#177)",
     );
     expect(http.uiTimeouts.length, "one read, not retried").toBe(1);
     expect(http.uiTimeouts[0], "sent with a short timeout of its own").toBeLessThanOrEqual(3_000);
-    expect(await screen.findByRole("heading", { name: "guild page" }), "and the defaults are drawn").toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "overview page" }), "and the defaults are drawn").toBeInTheDocument();
   }, 10_000);
 
   it("draws the shell for a browser that says it is offline", async () => {
@@ -249,7 +249,7 @@ describe("the game layer, as the settings document's ui section sets it (#177)",
       () => expect(screen.queryByTestId("sidebar"), "an offline browser still reads (and fails) instead of waiting forever").not.toBeNull(),
       { timeout: 2_000 },
     );
-    expect(overviewSection(), "with the defaults").toEqual(["Guild /", "Overview /overview", "Achievements /achievements"]);
+    expect(overviewSection(), "with the defaults").toEqual(["Overview /"]);
   });
 
   it("draws at once from the answer this browser kept, and reads the section again behind it", async () => {

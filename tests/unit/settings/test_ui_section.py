@@ -31,9 +31,9 @@ def _read(data: dict[str, Any]) -> dict[str, Any] | None:
     return None if model is None else model.model_dump(mode="json")
 
 
-def test_nothing_written_keeps_the_game_on_with_the_guild_as_home() -> None:
-    assert _read({}) == {"game": True, "home": "guild"}, (
-        "an existing deployment that writes nothing keeps the game layer and opens on the guild"
+def test_nothing_written_keeps_the_game_off_with_the_overview_as_home() -> None:
+    assert _read({}) == {"game": False, "home": "overview"}, (
+        "a deployment that writes nothing opens on the Overview with the game layer opt-in (#900)"
     )
 
 
@@ -42,14 +42,14 @@ def test_nothing_written_keeps_the_game_on_with_the_guild_as_home() -> None:
     [
         ("ui:\n  game: false\n", {"game": False}),
         ("ui:\n  game: off\n", {"game": False}),
-        ("ui:\n  game: on\n  home: overview\n", {"game": True, "home": "overview"}),
+        ("ui:\n  game: on\n  home: guild\n", {"game": True, "home": "guild"}),
     ],
-    ids=["false", "off", "on-overview"],
+    ids=["false", "off", "on-guild"],
 )
 def test_the_section_reads_as_an_operator_writes_it(text: str, values: dict[str, Any]) -> None:
     data = _stored(load_yaml(text))
     assert data == {"ui": values}, f"{text!r} is stored as {values}: {data}"
-    assert _read(data) == {"game": True, "home": "guild", **values}, "and read back with the defaults for the rest"
+    assert _read(data) == {"game": False, "home": "overview", **values}, "and read back with the defaults for the rest"
 
 
 @pytest.mark.parametrize(

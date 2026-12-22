@@ -45,7 +45,7 @@ class Section:
     """The ``slop_meter`` section a test changes between looks: the deployment's values, and per owner."""
 
     def __init__(self, values: Mapping[str, Any] | None = None, **owners: Mapping[str, Any]) -> None:
-        self.values = dict(values or {})
+        self.values = {"enabled": True, **dict(values or {})}
         self.owners = {owner: dict(v) for owner, v in owners.items()}
 
     def deployment(self) -> Any:
@@ -222,7 +222,7 @@ async def test_a_repository_whose_rescore_fails_is_not_tried_again_every_look() 
         raise RuntimeError("the mirror cannot be read")
 
     mirror.read = failing  # type: ignore[method-assign]
-    section.values = {"weights": {"*.sql": 0.0}}
+    section.values = {"enabled": True, "weights": {"*.sql": 0.0}}
     for _ in range(3):
         clock[0] += timedelta(minutes=5)
         await loop.scheduled()
@@ -236,7 +236,7 @@ async def test_a_key_no_score_is_computed_from_rescores_nothing() -> None:
     section = Section()
     loop = _loop(section, store, fakes.FakeMirror(records, order), clock)
     await loop.scheduled()
-    section.values = {"api_calls_per_tick": 10, "judge_prompt": "Judge it."}
+    section.values = {"enabled": True, "api_calls_per_tick": 10, "judge_prompt": "Judge it."}
     clock[0] += timedelta(minutes=5)
     assert await loop.scheduled() is None, "the forge budget and the judge's guidance rescore nothing"
 
@@ -250,7 +250,7 @@ async def test_off_reads_nothing_and_turned_on_it_reads_at_the_next_look() -> No
     assert mirror.synced == [] and store.stored == {}, "and reads and scores nothing"
     clock[0] += timedelta(minutes=5)
     assert await loop.scheduled() is None
-    section.values = {}
+    section.values = {"enabled": True}
     clock[0] += timedelta(minutes=5)
     assert await loop.scheduled() == "run", "turned on, the next look reads, not a day after the last removal"
     assert mirror.synced == [(REPO, "github")] and REPO in store.stored

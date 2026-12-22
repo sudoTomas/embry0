@@ -75,18 +75,18 @@ UNRESTRICTED: dict[str, Principal | None] = {
 
 @pytest.mark.parametrize("caller", list(UNRESTRICTED))
 async def test_a_caller_no_list_restricts_reads_the_deployment_s_values(caller: str) -> None:
-    every_organization_off = Store({}, acme={"game": False}, globex={"game": False, "home": "overview"})
-    assert await _read(every_organization_off, UNRESTRICTED[caller]) == {"game": True, "home": "guild"}, (
+    every_organization_on = Store({}, acme={"game": True}, globex={"game": True, "home": "guild"})
+    assert await _read(every_organization_on, UNRESTRICTED[caller]) == {"game": False, "home": "overview"}, (
         f"{caller} names no organization, so it reads the deployment's values whatever an organization's layer says"
     )
-    deployment_off = Store({"game": False}, acme={"game": True})
-    assert (await _read(deployment_off, UNRESTRICTED[caller]))["game"] is False, (
+    deployment_on = Store({"game": True, "home": "guild"}, acme={"game": False})
+    assert (await _read(deployment_on, UNRESTRICTED[caller]))["game"] is True, (
         f"{caller}: the deployment's own switch stays a switch for everyone it does not restrict"
     )
 
 
 async def test_a_key_over_one_organization_reads_its_layer_over_the_deployment_s() -> None:
-    store = Store({"home": "overview"}, acme={"game": False})
+    store = Store({"game": True, "home": "overview"}, acme={"game": False})
     assert await _read(store, _key(ACME)) == {"game": False, "home": "overview"}, (
         "a key over acme's repositories reads acme's game: false, and the deployment's home it does not set"
     )
@@ -104,22 +104,24 @@ async def test_an_organization_turns_the_game_on_for_its_people_while_the_deploy
 
 
 async def test_a_key_over_several_organizations_sees_the_game_when_any_has_it_on() -> None:
-    one_off = Store({}, acme={"game": False})
-    assert (await _read(one_off, _key(BOTH)))["game"] is True, "globex keeps the game on, so the key sees it"
+    one_on = Store({}, acme={"game": True})
+    assert (await _read(one_on, _key(BOTH)))["game"] is True, "acme turns the game on, so the key sees it"
     both_off = Store({}, acme={"game": False}, globex={"game": False})
     assert (await _read(both_off, _key(BOTH)))["game"] is False, "off for every organization it covers: off"
 
 
 async def test_a_key_over_several_organizations_opens_on_the_page_those_with_the_game_on_agree_on() -> None:
-    agree = Store({}, acme={"home": "overview"}, globex={"home": "overview"})
+    agree = Store({"game": True, "home": "guild"}, acme={"home": "overview"}, globex={"home": "overview"})
     assert (await _read(agree, _key(BOTH)))["home"] == "overview", "both open on the Overview: so does the key"
-    differ = Store({}, acme={"home": "overview"})
+    differ = Store({"game": True, "home": "guild"}, acme={"home": "overview"})
     assert (await _read(differ, _key(BOTH)))["home"] == "guild", "acme's Overview, globex's guild: the deployment's"
-    differ_deployment = Store({"home": "overview"}, globex={"home": "guild"})
+    differ_deployment = Store({"game": True, "home": "overview"}, globex={"home": "guild"})
     assert (await _read(differ_deployment, _key(BOTH)))["home"] == "overview", (
         "acme inherits the Overview and globex sets the guild: the deployment's home, the Overview"
     )
-    only_playing = Store({}, acme={"game": False, "home": "guild"}, globex={"home": "overview"})
+    only_playing = Store(
+        {"game": True, "home": "guild"}, acme={"game": False, "home": "guild"}, globex={"home": "overview"}
+    )
     assert await _read(only_playing, _key(BOTH)) == {"game": True, "home": "overview"}, (
         "acme has the game off, so only globex, which plays it, decides the page the game opens on"
     )
@@ -128,7 +130,7 @@ async def test_a_key_over_several_organizations_opens_on_the_page_those_with_the
 async def test_a_key_over_an_owner_with_no_layer_or_over_nothing_reads_the_deployment_s_values() -> None:
     store = Store({"game": False}, acme={"game": True})
     assert (await _read(store, _key(ELSEWHERE)))["game"] is False, "initech has no layer: the deployment's"
-    covering_nothing = Store({}, acme={"game": False})
+    covering_nothing = Store({"game": True}, acme={"game": False})
     assert (await _read(covering_nothing, _key(())))["game"] is True, (
         "a list naming no repository covers no organization: the deployment's game, on"
     )
@@ -136,9 +138,9 @@ async def test_a_key_over_an_owner_with_no_layer_or_over_nothing_reads_the_deplo
 
 
 async def test_the_organization_is_found_as_a_repository_s_layer_is(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = Store({}, acme={"game": False})
-    assert (await _read(store, _key(("ACME/Widgets",))))["game"] is False, "a slug's case does not hide its owner"
+    store = Store({}, acme={"game": True})
+    assert (await _read(store, _key(("ACME/Widgets",))))["game"] is True, "a slug's case does not hide its owner"
     monkeypatch.setattr(repo_renames, "REPO_RENAMES", {"oldco/widgets": "acme/widgets"})
-    assert (await _read(store, _key(("oldco/widgets",))))["game"] is False, (
+    assert (await _read(store, _key(("oldco/widgets",))))["game"] is True, (
         "a list naming a repository by its old slug reads the organization it belongs to now"
     )

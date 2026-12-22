@@ -1,10 +1,10 @@
-"""The game layer turned off through the settings document's ``ui`` section (#177), end to end on a real database.
+"""The game layer toggled through the settings document's ``ui`` section (#177, #900), end to end on a real database.
 
-- Nothing written: ``GET /config/ui`` answers the game on with the guild as
-  home, and the game's routes answer as before.
-- ``ui.game: false``: the game's reads (``GET /world``, a character, a
-  quest's scroll, ``GET /progression``, ``POST /progression/rebuild``)
-  answer 404 saying the game is off, while reviewing a job, at
+- Nothing written: ``GET /config/ui`` answers the game off with the Overview
+  as home, and the game's routes answer 404.
+- ``ui.game: true`` enables the game's reads (``GET /world``, a character, a
+  quest's scroll, ``GET /progression``, ``POST /progression/rebuild``);
+  ``ui.game: false`` turns them back off (404), while reviewing a job, at
   ``/jobs/{job_id}/…`` and at its deprecated aliases, and the content pack's
   routes work as before.
 - A change applies on the next request, with no restart.
@@ -152,25 +152,27 @@ async def _put(client: AsyncClient, text: str) -> Any:
     return await client.put(SETTINGS, content=text, headers={"Content-Type": "application/yaml"})
 
 
-async def test_nothing_written_keeps_the_game_on_with_the_guild_as_home(client: AsyncClient) -> None:
+async def test_nothing_written_keeps_the_game_off_with_overview_as_home(client: AsyncClient) -> None:
     resp = await client.get(UI)
     assert resp.status_code == 200, f"GET /config/ui answers the dashboard's settings in effect: {resp.text}"
-    assert resp.json() == {"game": True, "home": "guild"}, "an existing deployment keeps the game, on the guild"
-    assert (await client.get("/api/v1/world")).status_code == 200, "and the guild's read answers as before"
-    assert (await client.get("/api/v1/progression")).status_code == 200
+    assert resp.json() == {"game": False, "home": "overview"}, (
+        "default deployment starts on Overview with game opt-in (#900)"
+    )
+    assert (await client.get("/api/v1/world")).status_code == 404
+    assert (await client.get("/api/v1/progression")).status_code == 404
 
 
 async def test_any_signed_in_caller_may_read_it_and_no_one_else(app: Any) -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anonymous:
         assert (await anonymous.get(UI)).status_code == 401, "it is not public: a sign-in comes first"
         reader = await anonymous.get(UI, headers={"Authorization": f"Bearer {READER}"})
-    assert reader.status_code == 200 and reader.json()["game"] is True, f"a read key may read it: {reader.text}"
+    assert reader.status_code == 200 and reader.json()["game"] is False, f"a read key may read it: {reader.text}"
 
 
 async def test_with_the_game_off_its_reads_answer_404_and_review_works(app: Any, client: AsyncClient) -> None:
     saved = await _put(client, "ui:\n  game: false\n")
     assert saved.status_code == 200, f"the ui section takes game: false: {saved.text}"
-    assert (await client.get(UI)).json() == {"game": False, "home": "guild"}
+    assert (await client.get(UI)).json() == {"game": False, "home": "overview"}
 
     for method, path in GAME_READS:
         resp = await client.request(method, path)
@@ -211,13 +213,13 @@ async def test_the_lead_kind_catalogue_answers_any_signed_in_caller_with_the_gam
 
 
 async def test_a_change_applies_on_the_next_request_with_no_restart(client: AsyncClient) -> None:
-    assert (await client.get("/api/v1/world")).status_code == 200
+    assert (await client.get("/api/v1/world")).status_code == 404
+    assert (await _put(client, "ui:\n  game: on\n  home: guild\n")).status_code == 200
+    assert (await client.get("/api/v1/world")).status_code == 200, "on on the very next request"
+    assert (await client.get(UI)).json() == {"game": True, "home": "guild"}
     assert (await _put(client, "ui:\n  game: off\n  home: overview\n")).status_code == 200
-    assert (await client.get("/api/v1/world")).status_code == 404, "off on the very next request"
+    assert (await client.get("/api/v1/world")).status_code == 404, "and off again, with no restart"
     assert (await client.get(UI)).json() == {"game": False, "home": "overview"}
-    assert (await _put(client, "ui:\n  home: overview\n")).status_code == 200
-    assert (await client.get("/api/v1/world")).status_code == 200, "and on again, with no restart"
-    assert (await client.get(UI)).json() == {"game": True, "home": "overview"}
 
 
 async def _organization(app: Any, client: AsyncClient, owner: str, text: str) -> Any:
@@ -240,6 +242,7 @@ async def test_an_organization_turns_the_game_off_for_the_keys_over_its_reposito
 ) -> None:
     """ADR 0029: a key whose allowlist covers only acme's repositories reads acme's layer; every caller no list
     restricts, an admin key here, reads the deployment's."""
+    assert (await _put(client, "ui:\n  game: true\n  home: guild\n")).status_code == 200
     saved = await _organization(app, client, "acme", "ui:\n  game: false\n")
     assert saved.status_code == 200, f"an organization's layer takes ui.game: false: {saved.text}"
 
@@ -280,7 +283,7 @@ async def test_the_chat_feeds_speak_the_game_s_words_as_the_caller_reads_the_gam
 
     from embry0.storage.repositories.asks import AsksRepository
 
-    every_hour = 'asks:\n  enabled: true\n  hours: "00-24"\n  weekdays: mon-sun\n'
+    every_hour = 'ui:\n  game: true\nasks:\n  enabled: true\n  hours: "00-24"\n  weekdays: mon-sun\n'
     assert (await _put(client, every_hour)).status_code == 200
     assert (await _organization(app, client, "acme", "ui:\n  game: false\n")).status_code == 200
     app.state.asks_repo = AsksRepository(app.state.db)
@@ -304,11 +307,12 @@ async def test_the_chat_feeds_speak_the_game_s_words_as_the_caller_reads_the_gam
 
 
 async def test_an_organization_s_change_applies_to_its_keys_on_the_next_request(app: Any, client: AsyncClient) -> None:
-    saved = await _organization(app, client, "acme", "ui:\n  home: overview\n")
-    assert saved.status_code == 200, f"an organization's layer takes ui.home: {saved.text}"
+    saved = await _organization(app, client, "acme", "ui:\n  game: on\n  home: overview\n")
+    assert saved.status_code == 200, f"an organization's layer takes ui.game and ui.home: {saved.text}"
     assert (await _as(app, ACME, "GET", UI)).json() == {"game": True, "home": "overview"}
+    assert (await _as(app, ACME, "GET", "/api/v1/world")).status_code == 200
     assert (await _organization(app, client, "acme", "ui:\n  game: off\n")).status_code == 200
-    assert (await _as(app, ACME, "GET", UI)).json() == {"game": False, "home": "guild"}, "off, with no restart"
+    assert (await _as(app, ACME, "GET", UI)).json() == {"game": False, "home": "overview"}, "off, with no restart"
     assert (await _as(app, ACME, "GET", "/api/v1/world")).status_code == 404
 
 
@@ -377,10 +381,16 @@ async def test_the_lifespans_app_gates_on_the_stored_document(db_with_migrations
     )
     app = create_app(config)
     async with lifespan(app):
-        text = "ui:\n  game: false\n"
-        await app.state.settings.save(text, load_yaml(text), actor="alex@example.com")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            assert (await client.get(UI)).json()["game"] is False, "the real app reads the stored document"
+            on_text = "ui:\n  game: true\n"
+            await app.state.settings.save(on_text, load_yaml(on_text), actor="alex@example.com")
+            assert (await client.get(UI)).json()["game"] is True, "the real app reads ui.game: true from the store"
+            on_resp = await client.get("/api/v1/world")
+            assert on_resp.status_code == 200, f"and the real app's guild answers 200 with the game on: {on_resp.text}"
+
+            off_text = "ui:\n  game: false\n"
+            await app.state.settings.save(off_text, load_yaml(off_text), actor="alex@example.com")
+            assert (await client.get(UI)).json()["game"] is False, "the real app reads ui.game: false from the store"
             resp = await client.get("/api/v1/world")
     assert resp.status_code == 404, f"and the real app's guild answers 404 with the game off: {resp.text}"
     assert resp.json()["detail"] == GAME_OFF, f"the 404 says the game is off, not that a record is missing: {resp.text}"

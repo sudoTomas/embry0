@@ -31,8 +31,15 @@ async def client(api_client: AsyncClient) -> AsyncIterator[AsyncClient]:
     db = api_client.app.state.db  # type: ignore[attr-defined]
     await db.execute("TRUNCATE progression_packs, progression_pack_defaults")
     await db.execute("DELETE FROM audit_log WHERE action LIKE 'progression.%'")
+    await db.execute(
+        "INSERT INTO settings_documents (scope, yaml_text, data, generation, updated_by) "
+        "VALUES ('deployment', E'ui:\\n  game: true\\n', '{\"ui\": {\"game\": true}}'::jsonb, 1, '') "
+        "ON CONFLICT (scope) DO UPDATE SET yaml_text = EXCLUDED.yaml_text, data = EXCLUDED.data, "
+        "generation = settings_documents.generation + 1"
+    )
     yield api_client
     await db.execute("TRUNCATE progression_packs, progression_pack_defaults")
+    await db.execute("DELETE FROM settings_documents WHERE scope = 'deployment'")
 
 
 def _tier(body: dict[str, Any]) -> str:

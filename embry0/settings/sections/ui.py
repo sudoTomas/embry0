@@ -3,11 +3,12 @@
 An operator writes it the way they would say it::
 
     ui:
-      game: false     # a plain operations dashboard: no guild, levels, achievements or chat box
-      home: overview  # with the game on, open on the Overview instead of the guild
+      game: true      # enable the RPG guild, levels, achievements and chat box
+      home: guild     # with the game on, open on the guild instead of the Overview
 
-Nothing written keeps the dashboard as it was before the section: the game
-on, and the guild as its home. ``game: off`` reads as false too (YAML 1.1).
+Nothing written boots a plain operations dashboard: ``game`` is ``false`` and
+``home`` is ``overview``. ``game: on`` / ``game: off`` read as booleans too
+(YAML 1.1).
 
 An organization may set both keys for the people who see only its work: a
 caller whose API key has a repository allowlist reads the values of the
@@ -33,11 +34,12 @@ Home = Literal["guild", "overview"]
 
 class UiSettings(SectionModel):
     game: bool = Field(
-        default=True,
+        default=False,
         description=(
             "Show the game layer: the guild, the agents' levels, skills and outfits, the Achievements page, "
-            "the chat box and the Game content tab. While false the dashboard opens on the Overview, and "
-            "GET /world, its characters and quests, GET /progression and POST /progression/rebuild answer 404. "
+            "the chat box and the Game content tab. Defaults to false (#900) so the dashboard opens on the "
+            "Overview and no progression worker processes run unless opted in. While false, GET /world, its "
+            "characters and quests, GET /progression and POST /progression/rebuild answer 404. "
             "Reviewing a job and the content pack's routes work either way. An organization's value is read by "
             "API keys whose repository allowlist covers its repositories: such a key sees the game when any "
             "organization it covers has it on. Every other caller, every SSO session among them, reads the "
@@ -45,9 +47,9 @@ class UiSettings(SectionModel):
         ),
     )
     home: Home = Field(
-        default="guild",
+        default="overview",
         description=(
-            "The page the dashboard opens on: guild or overview. While `game` is false it opens on the "
+            "The page the dashboard opens on: overview (default) or guild. While `game` is false it opens on the "
             "Overview, whatever this says. A key whose allowlist covers several organizations opens on the "
             "page those with the game on agree on, else on the deployment's."
         ),

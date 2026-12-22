@@ -289,7 +289,7 @@ curl -X PATCH "http://localhost:8200/api/v1/config/settings/asks?reason=office%2
 # -> {"scope": {...}, "generation": 5, "revision_id": 13, "changes": [...], ..., "managed_by": null}
 
 curl http://localhost:8200/api/v1/config/settings/effective   # every key: value, default, source, set_by, env, ...
-curl http://localhost:8200/api/v1/config/ui                   # the ui section in effect: {"game": true, "home": "guild"}
+curl http://localhost:8200/api/v1/config/ui                   # the ui section in effect: {"game": false, "home": "overview"}
 curl http://localhost:8200/api/v1/config/settings/schema      # JSON Schema of the document
 curl http://localhost:8200/api/v1/config/settings/revisions   # newest first
 curl http://localhost:8200/api/v1/config/settings/revisions/12

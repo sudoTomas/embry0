@@ -141,10 +141,29 @@ class FakeProgression:
         )
 
 
+def _opt_in_settings() -> Any:
+    from embry0.settings.sections import CATALOG
+    from embry0.settings.store import build_snapshot
+
+    snap = build_snapshot(
+        CATALOG,
+        [{"scope": "deployment", "data": {"ui": {"game": True, "home": "guild"}}, "generation": 1, "updated_at": None}],
+        token=(),
+        log=False,
+    )
+
+    class _Store:
+        async def snapshot(self) -> Any:
+            return snap
+
+    return _Store()
+
+
 @pytest.fixture
 def app(monkeypatch: pytest.MonkeyPatch) -> Any:
     app = create_app(Embry0Config(_env_file=None, auth_dev_mode=True, webhook_dev_mode=True))
     app.state.db = None
+    app.state.settings = _opt_in_settings()
     app.state.world_repo = FakeRepo()
     app.state.world_cache = WorldCache()
     app.state.progression = FakeProgression()

@@ -154,6 +154,10 @@ async def test_the_mcp_job_tools_read_a_job_holding_one(client: AsyncClient, mon
 async def test_a_cleanup_count_past_a_floats_range_is_read(client: AsyncClient, path: str) -> None:
     """A merged slop cleanup earns per line it removed: a count past a float's range counts none, and the page
     answers."""
+    from embry0.settings.document import load_yaml
+
+    settings_text = "ui:\n  game: true\n"
+    await client.app.state.settings.save(settings_text, load_yaml(settings_text), actor="alex@example.com")  # type: ignore[attr-defined]
     db = client.app.state.db  # type: ignore[attr-defined]
     await db.execute(
         "INSERT INTO jobs (job_id, task, repo, status, coding_agent, pr_url, finished_at) VALUES "
