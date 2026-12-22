@@ -130,6 +130,7 @@ class LoopMetrics:
         self._section = BoundedLabel(name="section", limit=12)
         self._discovery_repo = BoundedLabel(name="repo", limit=64)
         self._discovery_kind = BoundedLabel(name="kind", limit=24)
+        self._alertname = BoundedLabel(name="alertname", limit=64, empty="unknown")
 
         # ---- watcher ------------------------------------------------------
         # #378: `stack` is the watched repo. Without it two watchers write one
@@ -550,6 +551,14 @@ class LoopMetrics:
             registry=r,
         )
 
+        # ---- alert promotion (#898) ---------------------------------------
+        self._alert_unmapped = Counter(
+            "embry0_alert_unmapped_total",
+            "Alertmanager alerts received without an explicit repository mapping.",
+            ["alertname"],
+            registry=r,
+        )
+
         # ---- the DB snapshot itself ---------------------------------------
         self.snapshot_last_success = Gauge(
             "embry0_loop_snapshot_last_success_timestamp_seconds",
@@ -900,6 +909,11 @@ class LoopMetrics:
             repo=self._discovery_repo(repo),
             kind=self._discovery_kind(kind),
         ).set(1.0 if throttled else 0.0)
+
+    @_never_raises
+    def alert_unmapped(self, alertname: str | None) -> None:
+        """Count an Alertmanager alert received without an explicit repository mapping (#898)."""
+        self._alert_unmapped.labels(alertname=self._alertname(alertname)).inc()
 
 
 def _one_of(value: str, allowed: Iterable[str], *, other: str) -> str:
