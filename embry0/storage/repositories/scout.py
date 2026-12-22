@@ -34,8 +34,8 @@ class ScoutRunsRepository:
 
     async def last_scouted_shas(self) -> dict[tuple[str, str, str], str]:
         """The latest HEAD commit SHA recorded by a non-failed scouting job for each unit
-        (repository lowercased, area, template). Failed, cancelled, and expired jobs are
-        excluded so a transient failure never locks out re-scouting that commit (#899)."""
+        (repository lowercased, area, template). Failed, cancelled, expired, skipped, and
+        partial jobs are excluded so an incomplete run never locks out re-scouting (#899)."""
         rows = await self._db.fetch(
             """
             SELECT DISTINCT ON (lower(s.repo), s.area, s.template)
@@ -44,8 +44,8 @@ class ScoutRunsRepository:
             FROM scout_runs s
             JOIN jobs j ON j.job_id = s.job_id
             WHERE NULLIF(j.pipeline_config->>'scout_head_sha', '') IS NOT NULL
-              AND j.status NOT IN ('failed', 'cancelled', 'expired')
-            ORDER BY lower(s.repo), s.area, s.template, s.dispatched_at DESC
+              AND j.status NOT IN ('failed', 'cancelled', 'expired', 'skipped', 'partial')
+            ORDER BY lower(s.repo), s.area, s.template, s.dispatched_at DESC, s.job_id DESC
             """
         )
         return {(str(r["repo"]), str(r["area"]), str(r["template"])): str(r["head_sha"]) for r in rows}

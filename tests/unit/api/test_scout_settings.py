@@ -131,7 +131,11 @@ def _loop(store: SettingsStore, db: DatabasePool, jobs: FakeJobs, clock: list[da
     async def submit(job_id: str, unit: Any, text: str) -> None:
         return None
 
-    leads = MagicMock(upsert=AsyncMock(), expire=AsyncMock(return_value=[]))
+    leads = MagicMock(
+        upsert=AsyncMock(),
+        expire=AsyncMock(return_value=[]),
+        open_scout_lead_counts=AsyncMock(return_value={}),
+    )
 
     production = tick_settings(store)
 

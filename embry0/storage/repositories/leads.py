@@ -256,6 +256,7 @@ class LeadsRepository:
             FROM leads
             WHERE leads.state = 'open'
               AND lower(leads.repo) = ANY($1::text[])
+              AND leads.kind IN ('crack', 'weed')
               AND leads.data->>'template' = ANY($2::text[])
               AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.proposal_id = leads.id)
             GROUP BY lower(leads.repo)

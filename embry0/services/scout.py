@@ -231,7 +231,7 @@ class ScoutHeadReader:
         org = await self._organizations.get(parent)
         if org is None and "/" in parent:
             org = await self._organizations.get(repo.split("/", 1)[0])
-        if org is None or getattr(org, "status", None) == "removed":
+        if org is None or getattr(org, "status", None) != "active":
             return None
         return org
 
@@ -262,9 +262,12 @@ class ScoutHeadReader:
             kwargs: dict[str, Any] = {"params": {"per_page": 1}}
             if cached and cached[0]:
                 kwargs["extra_headers"] = {"If-None-Match": cached[0]}
-            resp = await client.get(f"/repos/{repo}/commits", **kwargs)
+            resp = await client.get(f"/repos/{repo}/commits", repo=repo, **kwargs)
             if resp.status_code == 304 and cached is not None:
                 return cached[1]
+            if resp.status_code in (404, 409, 410):
+                self._cache.pop(key, None)
+                return None
             if resp.status_code != 200:
                 return None
             body = resp.json()
@@ -922,7 +925,7 @@ class ScoutLoop:
                     open_counts = {}
         candidates: list[Unit] = []
         revisit: dict[str, timedelta] = {}
-        head_shas: dict[str, str] = {}
+        skip_unchanged: dict[str, bool] = {}
         for repo in modelled:
             own = section.repo(repo)
             backlog_cap = own.max_open_leads_per_repo
@@ -934,7 +937,21 @@ class ScoutLoop:
                     cap=backlog_cap,
                 )
                 continue
-            if own.skip_unchanged_commits and self.head_sha_for is not None:
+            try:
+                areas = await self.areas_for(repo)
+            except Exception:  # noqa: BLE001 - a repository we cannot read is scouted whole
+                areas = []
+            candidates += units(repo, areas, own.templates)
+            revisit[repo] = timedelta(hours=own.revisit_hours)
+            skip_unchanged[repo] = own.skip_unchanged_commits
+
+        # Filter by revisit_hours FIRST so we only poll the forge for repos that actually
+        # have at least one time-due unit (#899 review fix).
+        last_dispatched = await self.runs.last_dispatched()
+        time_due = due(candidates, last_dispatched, now, revisit)
+        head_shas: dict[str, str] = {}
+        if time_due and self.head_sha_for is not None:
+            for repo in dict.fromkeys(u.repo for u in time_due if skip_unchanged.get(u.repo, True)):
                 try:
                     sha = await self.head_sha_for(repo)
                 except Exception:  # noqa: BLE001 - fail open on forge read error
@@ -942,12 +959,6 @@ class ScoutLoop:
                     sha = None
                 if sha:
                     head_shas[repo] = sha
-            try:
-                areas = await self.areas_for(repo)
-            except Exception:  # noqa: BLE001 - a repository we cannot read is scouted whole
-                areas = []
-            candidates += units(repo, areas, own.templates)
-            revisit[repo] = timedelta(hours=own.revisit_hours)
         last_shas: dict[tuple[str, str, str], str] = {}
         if head_shas:
             last_shas_fn = getattr(self.runs, "last_scouted_shas", None)
@@ -957,15 +968,13 @@ class ScoutLoop:
                 except Exception:  # noqa: BLE001 - fail open on DB read error
                     logger.warning("scout_last_shas_failed", exc_info=True)
                     last_shas = {}
+        ready_units = (
+            due(time_due, last_dispatched, now, revisit, head_shas=head_shas, last_shas=last_shas)
+            if head_shas and last_shas
+            else time_due
+        )
         started: list[str] = []
-        for unit in due(
-            candidates,
-            await self.runs.last_dispatched(),
-            now,
-            revisit,
-            head_shas=head_shas or None,
-            last_shas=last_shas or None,
-        ):
+        for unit in ready_units:
             if len(started) >= room:
                 break
             refusal = await self.ask_gate()

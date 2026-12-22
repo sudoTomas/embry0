@@ -775,6 +775,16 @@ scout:
   # none.
   # max_jobs_per_day: null
 
+  # Skip re-scouting a repository or area when its default branch HEAD commit
+  # SHA has not changed since the last non-failed scouting run for that unit.
+  # Set false to re-scout on revisit_hours alone.
+  # skip_unchanged_commits: true
+
+  # Pause starting new scouting jobs for a repository while it already has at
+  # least this many open, unanswered scout leads; null sets no backlog cap,
+  # and 0 pauses scouting.
+  # max_open_leads_per_repo: 15
+
   # Days a crack or weed the scout found stays offered while nobody answers it
   # (no accept, decline or snooze), by its severity. Then it expires: it
   # leaves the page and the chat, is never asked again, and the scout never

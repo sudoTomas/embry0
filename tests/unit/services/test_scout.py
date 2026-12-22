@@ -1288,6 +1288,19 @@ async def test_dispatch_skips_unchanged_commits_and_records_head_sha_on_start() 
         await runs.harvested(jid, leads=0, now=T0)
         repo = jobs.rows[jid]["created_with"]["repo"]
         last_shas[(repo.lower(), "", "garden")] = shas[repo]
+    # Before revisit_hours elapses, dispatch must NOT poll head_sha_for at all.
+    head_calls = 0
+
+    async def counting_head_sha_for(repo: str) -> str | None:
+        nonlocal head_calls
+        head_calls += 1
+        return shas.get(repo)
+
+    loop.head_sha_for = counting_head_sha_for
+    loop.clock = lambda: T0 + timedelta(hours=1)
+    assert await loop.dispatch() == []
+    assert head_calls == 0, f"must not poll forge before revisit_hours elapses; got {head_calls} calls"
+
     shas["acme/b"] = "bbb333"
     loop.clock = lambda: T0 + timedelta(hours=48)
 
@@ -1358,12 +1371,16 @@ async def test_scout_head_reader_uses_etag_cache_and_fails_open() -> None:
 
     class _Orgs:
         async def get(self, owner: str) -> Any:
+            if owner == "paused-org":
+                return SimpleNamespace(owner=owner, forge="github", status="paused")
             return SimpleNamespace(owner=owner, forge="github", status="active")
 
     async def client_for(org: Any) -> Any:
         return client
 
     reader = ScoutHeadReader(organizations=_Orgs(), client_for=client_for)
+    assert await reader("paused-org/app") is None, "paused orgs must never be polled in background"
+    assert calls == []
     assert await reader("acme/app") == "deadbeef1234"
     assert await reader("acme/app") == "deadbeef1234", "304 must return cached SHA without re-reading body"
     assert calls[1].get("extra_headers") == {"If-None-Match": '"etag-1"'}
@@ -1396,22 +1413,23 @@ async def test_scout_runs_last_scouted_shas_and_open_lead_counts_postgres(db_wit
     await jobs.update(ok_job, status="completed")
     await runs.record(job_id=ok_job, repo="Acme/App", area="", template="garden", now=T0 - timedelta(hours=2))
 
-    # A newer failed run on sha-failed must NOT mask sha-good or lock out sha-failed.
-    bad_job = await jobs.create(
-        repo="Acme/App",
-        task="garden",
-        pipeline_template="garden",
-        pipeline_config={"scout_head_sha": "sha-failed"},
-        dispatched_by=ACTOR,
-    )
-    await jobs.update(bad_job, status="running")
-    await jobs.update(bad_job, status="failed")
-    await runs.record(job_id=bad_job, repo="Acme/App", area="", template="garden", now=T0 - timedelta(hours=1))
+    # A newer failed or partial run must NOT mask sha-good or lock out retrying that commit.
+    for status, sha, mins in (("failed", "sha-failed", 60), ("partial", "sha-partial", 30)):
+        bad_job = await jobs.create(
+            repo="Acme/App",
+            task="garden",
+            pipeline_template="garden",
+            pipeline_config={"scout_head_sha": sha},
+            dispatched_by=ACTOR,
+        )
+        await jobs.update(bad_job, status="running")
+        await jobs.update(bad_job, status=status)
+        await runs.record(job_id=bad_job, repo="Acme/App", area="", template="garden", now=T0 - timedelta(minutes=mins))
 
     shas = await runs.last_scouted_shas()
-    assert shas == {("acme/app", "", "garden"): "sha-good"}, f"failed run must be ignored: {shas}"
+    assert shas == {("acme/app", "", "garden"): "sha-good"}, f"failed/partial runs must be ignored: {shas}"
 
-    # Two open scout leads: one answered (declined), one unanswered; plus one expired scout lead.
+    # Three scout leads: one unanswered open, one declined, one expired.
     lead_open = Lead(
         kind="weed",
         repo="Acme/App",
@@ -1436,7 +1454,20 @@ async def test_scout_runs_last_scouted_shas_and_open_lead_counts_postgres(db_wit
         effort="small",
         data={"template": "garden"},
     )
-    await leads.add([lead_open, lead_declined], now=T0)
+    lead_expired = Lead(
+        kind="weed",
+        repo="Acme/App",
+        source_key=":c.py:3",
+        title="Weed 3",
+        summary="s",
+        details="d",
+        action="a",
+        severity="low",
+        effort="small",
+        data={"template": "garden"},
+    )
+    await leads.add([lead_open, lead_declined, lead_expired], now=T0)
+    await db.execute("UPDATE leads SET state = 'expired' WHERE id = $1", lead_expired.id)
     await db.execute(
         "INSERT INTO proposal_decisions (proposal_id, kind, repo, decision, decided_by) VALUES ($1, 'weed', 'Acme/App', 'decline', 'owner')",
         lead_declined.id,
