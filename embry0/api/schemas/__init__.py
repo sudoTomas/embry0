@@ -238,6 +238,7 @@ INTERNAL_PIPELINE_KEYS: tuple[str, ...] = (
     "open_pr",
     "context_fingerprint",
     "head_sha",
+    "scout_head_sha",
     "actor",
     # A person forced a context audit: it starts the schedule's count of failures in a row again (#818).
     "forced",
