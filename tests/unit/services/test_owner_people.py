@@ -53,6 +53,13 @@ def test_an_address_names_a_person_only_as_every_address_is_compared() -> None:
     assert d.recipient("acme/web", "kit") == "gitlab:kit", "a person whose address is not ASCII is asked by login"
 
 
+def test_a_recipient_s_forge_login_is_compared_without_case() -> None:
+    """A recipient named by a forge login (``<forge>:<login>``) is found whatever the case of either part."""
+    ada = person("Ada", email="ada@example.com", identities=[("github", "ada")])
+    found = Directory(people=(ada,), forges={}).of_recipient("GitHub:Ada")
+    assert found is ada, f"the recipient GitHub:Ada names {found}"
+
+
 def test_a_person_owns_a_decision_through_an_identity_on_its_forge() -> None:
     d = _directory()
     assert d.owns(ADA, {"repo": "acme/web", "owners": ["@ada"]})

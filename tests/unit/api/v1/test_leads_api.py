@@ -106,7 +106,8 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
         [_row("ci", "ci:1"), _row("review", "review:1"), _row("ticket", "ticket:1"), _row("ci", "ci:2", state="gone")]
     )
     st.proposals_repo = FakeProposals()
-    st.config = SimpleNamespace(audit_log_path=None)
+    # AUTH_DEV_MODE: the routers alone, with no auth dependency, run as the full-access caller it lets in.
+    st.config = SimpleNamespace(audit_log_path=None, auth_dev_mode=True)
     st.db = None
     st.settings = MemorySettings()
     st.issues_repo = MagicMock()

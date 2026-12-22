@@ -128,11 +128,13 @@ class ProposalsRepository:
         reason: str = "",
         until: datetime | None = None,
         job_id: str | None = None,
-    ) -> None:
-        await self._db.execute(
+    ) -> int:
+        """Record an answer; its row's id."""
+        decision_id: int = await self._db.fetchval(
             """
             INSERT INTO proposal_decisions (proposal_id, repo, kind, decision, decided_by, reason, until, job_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id
             """,
             proposal_id,
             repo,
@@ -143,3 +145,13 @@ class ProposalsRepository:
             until,
             job_id,
         )
+        return decision_id
+
+    async def attach_job(self, decision_id: int, job_id: str) -> None:
+        """Name the job an answer recorded before its start started (``proposals.LeadYes``)."""
+        await self._db.execute("UPDATE proposal_decisions SET job_id = $2 WHERE id = $1", decision_id, job_id)
+
+    async def withdraw(self, decision_id: int) -> None:
+        """Take back an answer recorded before a start that failed (``proposals.LeadYes``): the proposal is on offer
+        again, as a refused start leaves it."""
+        await self._db.execute("DELETE FROM proposal_decisions WHERE id = $1 AND job_id IS NULL", decision_id)

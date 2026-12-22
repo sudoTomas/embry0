@@ -757,3 +757,122 @@ async def test_auth_me_says_what_the_session_is_recorded_as_and_every_address_th
         assert (body.get("email"), body.get("actor"), body.get("addresses")) == ("", f"user:{una.id}", [PAT]), (
             f"/auth/me for a cookie minted {minted}, Una's own address unverified and Pat linked to her: {body}"
         )
+
+
+@pytest.mark.parametrize("change", ["disabled", "signed-out"])
+async def test_a_revoked_cookie_reads_nothing_live_from_auth_me(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """``/auth/me`` reads the users row only while the row still honours the cookie: one every route refuses (its user
+    disabled, or signed out since) does not learn the person an admin links to that user afterwards."""
+    from embry0.api.deps import bust_user_gate_cache
+    from embry0.api.session import SESSION_COOKIE, SessionData, encode_session
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        users = UsersRepository(db)
+        una = await users.upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+        )
+        _sign_in_works(app)
+        cookie = encode_session(
+            SECRET,
+            SessionData(
+                sub="sub|una",
+                email="",
+                user_id=una.id,
+                name="x",
+                roles=["embry0-operator"],
+                tier="operator",
+                epoch=una.session_epoch,
+            ),
+        )
+        if change == "disabled":
+            await users.set_disabled(una.id, True)
+        else:
+            await users.bump_epoch(una.id)
+        await PeopleRepository(db).create({"name": "pat", "email": PAT, "user_id": una.id}, actor="t")
+        bust_user_gate_cache()
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+            cookies={SESSION_COOKIE: cookie},
+        ) as client:
+            me = await client.get("/api/v1/auth/me")
+            gated = await client.get("/api/v1/handoffs?for=me")
+    assert gated.status_code in (401, 403), f"set-up: the revoked cookie reaches a route: {gated.status_code}"
+    body = me.json() if me.status_code == 200 else {}
+    assert PAT not in (body.get("addresses") or []), (
+        f"a cookie every route refuses ({change}) read the person linked after it was revoked: {body}"
+    )
+
+
+async def test_a_kept_close_of_a_user_started_job_tells_its_person_and_names_no_account_when_none_closed(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``job.close_kept`` tells a user-started job's linked person, read over the app's database, and a close that
+    names no account sends ``closed_by`` null."""
+    from unittest.mock import MagicMock
+
+    from embry0.services.answer_rule import close_gate
+    from embry0.trackers.dispatch import end_waits
+
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        una = await UsersRepository(db).upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+        )
+        await PeopleRepository(db).create({"name": "pat", "email": PAT, "user_id": una.id}, actor="t")
+        app.state.webhook_notifier = MagicMock()
+        await waiting_job(db, "job-una", f"user:{una.id}")
+        issue = ids(COVERED)["issue_id"]
+        await app.state.issues_repo.update(issue, status="closed")
+        await end_waits(app.state.issue_executor, issue, close_gate(app.state, "github", "stranger-dev"))
+        await end_waits(app.state.issue_executor, issue, close_gate(app.state, "github", ""))
+        told = [
+            c.args[1]
+            for c in app.state.webhook_notifier.emit_soon.call_args_list
+            if c.args[0] == "job.close_kept" and c.args[1]["job_id"] == "job-una"
+        ]
+    pairs = [(t["closed_by"], t["started_by"]) for t in told]
+    assert pairs == [("github:stranger-dev", PAT), (None, PAT)], f"job.close_kept for Una's job: {pairs}"
+
+
+async def test_a_user_without_a_verified_address_cancels_the_hand_off_they_sent(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-off sent by such a user is recorded as from ``user:<id>``, which is theirs to cancel; another's is not."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        await world(app, db)
+        una = await UsersRepository(db).upsert_login(
+            auth0_sub="sub|una", email="una@example.com", name="Una", tier="operator", email_verified=False
+        )
+        handoff = await app.state.handoffs_repo.send(
+            decision_id=f"done:{JOB}",
+            repo=COVERED,
+            title="t",
+            from_actor=f"user:{una.id}",
+            to_email=OWNER,
+            note="",
+            now=datetime.now(UTC),
+        )
+        other = await app.state.handoffs_repo.send(
+            decision_id="offer:x",
+            repo=COVERED,
+            title="t",
+            from_actor=BOSS,
+            to_email=OWNER,
+            note="",
+            now=datetime.now(UTC),
+        )
+        _sign_in_works(app)
+        cancelled = await _as(app, db, "sub|una", "POST", f"/api/v1/handoffs/{handoff['id']}/cancel", {})
+        not_hers = await _as(app, db, "sub|una", "POST", f"/api/v1/handoffs/{other['id']}/cancel", {})
+    assert (cancelled.status_code, not_hers.status_code) == (200, 403), (
+        f"Una cancelling her own hand-off: {cancelled.status_code} {cancelled.text[:160]}; another's: "
+        f"{not_hers.status_code}"
+    )

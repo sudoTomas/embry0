@@ -284,3 +284,14 @@ async def test_a_person_is_found_by_email_as_every_address_is_compared(db_with_m
     kit = await people.create({"name": "Kit", "email": "kit@example.com"}, actor="t")
     assert await people.by_email("KIT@example.com") == kit
     assert await people.by_email("\u212ait@example.com") is None, "an address that only folds to Kit's past ASCII"
+
+
+async def test_a_person_stored_with_an_address_that_only_folds_to_the_asked_one_is_not_found(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The other side: a Teams account's (ASCII) address does not find a person an admin entered with an address that
+    only folds to it (its K the Kelvin sign, which Postgres lowers to "k")."""
+    people = PeopleRepository(db_with_migrations)
+    await people.create({"name": "Kit", "email": "\u212ait@example.com"}, actor="t")
+    found = await people.by_email("kit@example.com")
+    assert found is None, f"kit@example.com found the person stored with a Kelvin sign: {found}"

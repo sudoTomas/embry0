@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -170,11 +170,21 @@ class FakeProposals:
     async def decisions(self) -> dict[str, Decision]:
         return self.answers
 
-    async def record(self, **row: Any) -> None:
+    async def record(self, **row: Any) -> int:
         self.recorded.append(row)
         self.answers[row["proposal_id"]] = Decision(
             row["proposal_id"], row["decision"], row["decided_by"], datetime.now()
         )
+        return len(self.recorded) - 1
+
+    async def attach_job(self, decision_id: int, job_id: str) -> None:
+        self.recorded[decision_id]["job_id"] = job_id
+
+    async def withdraw(self, decision_id: int) -> None:
+        row = self.recorded[decision_id]
+        if row.get("job_id") is None:
+            self.recorded[decision_id] = {**row, "withdrawn": True}
+            self.answers.pop(row["proposal_id"], None)
 
 
 @pytest.fixture
@@ -499,6 +509,89 @@ async def test_a_mark_and_a_send_name_someone_else_only_from_the_relay_s_credent
         f"{caller} naming ann: marked by {authors}, analysis dispatched by {dispatched!r}, limited as {limited!r}, "
         f"mine {mine!r}"
     )
+
+
+def _acting(app: FastAPI, caller: str) -> dict[str, bool]:
+    """``caller`` on every request once the returned switch is on (the map is uploaded before it)."""
+    session, principal, _expected = CALLERS[caller]
+    acting = {"now": False}
+
+    @app.middleware("http")
+    async def authenticated(request: Any, call_next: Any) -> Any:
+        if acting["now"]:
+            request.state.session = session
+            request.state.principal = principal
+        return await call_next(request)
+
+    return acting
+
+
+@pytest.mark.parametrize("together", [False, True])
+@pytest.mark.parametrize("caller", ["unverified-session", "an-operate-key-with-no-user", "the-master-key"])
+async def test_a_removal_records_the_lead_s_yes_as_whoever_sent_it(app: FastAPI, caller: str, together: bool) -> None:
+    """Removing a part whose lead is on offer records the lead's yes as who sent it, a user without a verified address
+    included (``user:<id>``, a form no request may give, is passed as who acted, not as a name), naming its job."""
+    acting = _acting(app, caller)
+    async with await _client(app) as client:
+        await _upload(client)
+        acting["now"] = True
+        sent = await client.post(
+            "/api/v1/maps/shop/send",
+            json={"node_ids": [PROBE], "kind": "remove", "by": "ann", "together": together},
+            headers=HEADERS,
+        )
+    recorded = [(r["decided_by"], r.get("job_id")) for r in app.state.proposals_repo.recorded]
+    assert sent.status_code == 202 and sent.json()["results"][0]["error"] is None, f"{caller}: {sent.text[:240]}"
+    assert recorded == [(CALLERS[caller][2], "job-issue")], f"{caller}: the lead's yes recorded as {recorded}"
+
+
+@pytest.mark.parametrize("together", [False, True])
+async def test_a_removal_whose_start_fails_leaves_its_lead_on_offer(app: FastAPI, together: bool) -> None:
+    """The lead's yes is recorded before its job starts and taken back when the start fails: the lead is still on
+    offer, and a later removal or yes starts it once."""
+    from embry0.services.proposals import still_open
+
+    app.state.issue_executor.dispatch_refusal = AsyncMock(
+        return_value=SimpleNamespace(public_message="the daily budget is spent")
+    )
+    app.state.issue_executor.execute = (
+        AsyncMock(side_effect=RuntimeError("dispatch refused")) if together else (app.state.issue_executor.execute)
+    )
+    async with await _client(app) as client:
+        await _upload(client)
+        try:
+            sent = await client.post(
+                "/api/v1/maps/shop/send",
+                json={"node_ids": [PROBE], "kind": "remove", "by": "ann", "together": together},
+                headers=HEADERS,
+            )
+            status = sent.status_code
+        except RuntimeError:  # the together path's dispatch raised what the app does not answer
+            status = 500
+    answers = app.state.proposals_repo.answers
+    assert status in (202, 500), status
+    assert still_open(PROBE_LEAD, answers, datetime.now(UTC)), (
+        f"a removal whose start failed left the lead answered: {app.state.proposals_repo.recorded}"
+    )
+
+
+async def test_a_removal_whose_yes_cannot_be_recorded_starts_nothing(app: FastAPI) -> None:
+    """The yes goes first: when it cannot be recorded, the lead's job is not started, so no lead runs while still on
+    offer."""
+
+    async def unrecorded(**row: Any) -> int:
+        raise RuntimeError("the database went away")
+
+    app.state.proposals_repo.record = unrecorded
+    async with await _client(app) as client:
+        await _upload(client)
+        try:
+            await client.post(
+                "/api/v1/maps/shop/send", json={"node_ids": [PROBE], "kind": "remove", "by": "ann"}, headers=HEADERS
+            )
+        except RuntimeError:
+            pass
+    assert app.state.issues_repo.create.await_count == 0, "a lead's job started though its yes was not recorded"
 
 
 async def test_a_session_sends_no_by_and_the_relay_must_say_who(app: FastAPI) -> None:

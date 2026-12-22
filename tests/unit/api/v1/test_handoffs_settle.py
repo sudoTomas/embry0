@@ -32,10 +32,16 @@ class FakeProposals:
         self.recorded.append(kw)
 
 
-def request(*, session_email: str | None = None, **state: Any) -> Any:
-    app = SimpleNamespace(state=SimpleNamespace(db=None, config=SimpleNamespace(audit_log_path=None), **state))
+def request(*, session_email: str | None = None, principal: Any = None, **state: Any) -> Any:
+    app = SimpleNamespace(
+        state=SimpleNamespace(db=None, config=SimpleNamespace(audit_log_path=None, auth_dev_mode=False), **state)
+    )
     session = SimpleNamespace(email=session_email) if session_email else None
-    return SimpleNamespace(app=app, state=SimpleNamespace(session=session, principal=None), headers={})
+    return SimpleNamespace(app=app, state=SimpleNamespace(session=session, principal=principal), headers={})
+
+
+#: The chat assistant's key: propose scope, no user, the relay's own credential.
+ASSISTANT = SimpleNamespace(kind="key", tier="propose", user_id=None, email=None, key_name="assistant", key_id="k1")
 
 
 @pytest.mark.asyncio
@@ -55,12 +61,12 @@ async def test_a_proposal_answer_settles_its_hand_off_and_names_the_signed_in_pe
         action="a",
         created_at=datetime.now(UTC),
     )
-    out = await proposals._answer(req, p, "decline", proposals.AnswerBody(by="dashboard", reason="no"))
+    out = await proposals._answer(req, p, "decline", by=proposals.decider(req, "dashboard"), reason="no")
     assert out["by"] == "ada@example.com" and repo.recorded[0]["decided_by"] == "ada@example.com"
     assert SETTLED == [("offer:crack:1", "decline", "ada@example.com")]
 
-    chat = request(proposals_repo=FakeProposals())
-    await proposals._answer(chat, p, "snooze", proposals.AnswerBody(by="octocat"))
+    chat = request(proposals_repo=FakeProposals(), principal=ASSISTANT)
+    await proposals._answer(chat, p, "snooze", by=proposals.decider(chat, "octocat"), reason="")
     assert SETTLED[-1] == ("offer:crack:1", "later", "octocat"), "a key acting for a person keeps the person it names"
 
 

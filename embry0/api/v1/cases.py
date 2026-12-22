@@ -538,6 +538,23 @@ async def accept_case(
     that does not exist, and the refusal is logged and audited
     (embry0.api.case_allowlist).
     """
+    # Who said yes: the person the relay's own credential names, else whoever authenticated.
+    return await accept_case_as(
+        case_id, request, cases, actor=named_actor(request, body.accepted_by), run_with=body.run_with
+    )
+
+
+async def accept_case_as(
+    case_id: str,
+    request: Request,
+    cases: HealingCasesRepository,
+    *,
+    actor: str,
+    run_with: RunWithRequest | None = None,
+) -> dict[str, Any]:
+    """Accept a watcher finding as ``actor`` (:func:`accept_case`): who said yes as the server decided it (the route's
+    ``named_actor``, an offer's ``decider``, the watcher's auto-accept), never a name a request gives, so no request
+    body's check applies to it. The job's dispatcher and the audit row's ``accepted_by``."""
     missing = HTTPException(status_code=404, detail="case not found")
     case = await cases.get(case_id)
     if case is None:
@@ -546,7 +563,7 @@ async def accept_case(
     repo = str(case.get("repo") or "")
     tracker = str(case.get("tracker") or "")
     key = str(case.get("tracker_key") or "")
-    run_with = await checked_run_with(request, body.run_with, repo)
+    checked = await checked_run_with(request, run_with, repo)
 
     if str(case.get("origin")) != Origin.WATCHER:
         raise HTTPException(status_code=409, detail=f"not a watcher finding (origin {case.get('origin')})")
@@ -576,8 +593,7 @@ async def accept_case(
     if stack is None or not stack.enabled:
         raise HTTPException(status_code=403, detail=f"{repo} is not a stack this embry0 watches")
 
-    actor = named_actor(request, body.accepted_by)
-    issue_id, job_id = await acceptor(request, dict(case), actor, run_with)
+    issue_id, job_id = await acceptor(request, dict(case), actor, checked)
 
     config = request.app.state.config
     await emit_audit(

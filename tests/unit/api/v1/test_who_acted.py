@@ -244,3 +244,31 @@ async def test_who_accepted_a_finding_is_its_job_s_starter_and_only_the_relay_na
     assert (accepted.json()["accepted_by"], dispatched) == (expected, expected), (
         f"{caller} naming {OWNER}: accepted as {accepted.json()['accepted_by']!r}, its job dispatched by {dispatched!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "caller", ["unverified-session", "verified-session", "user-bound-operate-key", "userless-propose-key"]
+)
+async def test_a_finding_on_offer_is_started_as_whoever_answered(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, caller: str
+) -> None:
+    """Start on a finding offered as ``case:<id>``: its job is dispatched by who answered, decided once, a user without
+    a verified address included (``user:<id>``, a form no request may give, is passed as who acted, not as a name)."""
+    db = db_with_migrations
+    async with repository_writes_app(db, monkeypatch) as (app, _keys, _values):
+        tokens = await world(app, db)
+        app.state.github_issues_client = _OpenDraft()
+        execute = AsyncMock(return_value="job-accepted")
+        monkeypatch.setattr(app.state.issue_executor, "execute", execute)
+        send, expected = await _caller(app, db, tokens, caller)
+        case = ids(COVERED)["case_id"]
+        accepted = await send("POST", f"/api/v1/proposals/case:{case}/accept", {"by": OWNER})
+        dispatched = execute.await_args.kwargs.get("dispatched_by") if execute.await_args else None
+        stored = await db.fetchval(
+            "SELECT decided_by FROM proposal_decisions WHERE proposal_id = $1 ORDER BY created_at DESC LIMIT 1",
+            f"case:{case}",
+        )
+    assert accepted.status_code == 202, f"{caller}: {accepted.status_code} {accepted.text[:200]}"
+    assert (dispatched, stored) == (expected, expected), (
+        f"{caller} starting a finding: dispatched by {dispatched!r}, the yes recorded as {stored!r}"
+    )

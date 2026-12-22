@@ -112,17 +112,16 @@ def named_actor(request: Request, said: str | None, *, required: bool = False) -
     """Who acted, on a route whose body may name them (``by``, ``accepted_by``, ``closed_by``): the person the body
     names when the relay's own credential sends it (:func:`relay_credential` over :data:`NAMING_SCOPES`), else whoever
     authenticated (``request_actor``): a signed-in user, an admin included, and every key bound to a user act as
-    themselves, whatever the body says, and a key with no user of another scope as itself.
+    themselves, whatever the body says, and a key with no user of another scope as itself. A request with no identity
+    at all is the relay only under ``AUTH_DEV_MODE``, as every gate admits it (:func:`relay_credential`); embry0's own
+    callers (the watcher's auto-accept) pass who acted as an argument, never through a request body.
 
-    A call with no caller at all (no session, no key) is embry0's own, such as the watcher's auto-accept, or
-    ``AUTH_DEV_MODE``'s: the name it gives is taken. ``required``: the relay's credential, or a call with no caller,
-    naming no one is refused (422), as the routes that always took a name refuse it; elsewhere it is recorded as
-    itself."""
+    ``required``: the relay's credential naming no one is refused (422), as the routes that always took a name
+    refuse it; elsewhere it is recorded as itself."""
     from embry0.api.deps import request_actor
 
     name = (said or "").strip()
-    no_caller = getattr(request.state, "session", None) is None and getattr(request.state, "principal", None) is None
-    if no_caller or relay_credential(request, NAMING_SCOPES):
+    if relay_credential(request, NAMING_SCOPES):
         if name:
             return name
         if required:

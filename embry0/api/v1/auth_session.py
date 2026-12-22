@@ -331,7 +331,9 @@ async def _who_the_session_is(request: Request, session: Any) -> tuple[str, str,
         return session.email, actor, own
     try:
         user = await users.get_by_sub(session.sub)
-        if user is None:
+        # A cookie its row no longer honours (disabled, or signed out since) reads nothing live, as every route
+        # refuses it: what the cookie itself carries will do.
+        if user is None or user.disabled or user.session_epoch != session.epoch:
             return session.email, actor, own
         verified = bool(getattr(user, "email_verified", False))
         answerer = await answerer_of(

@@ -219,8 +219,8 @@ def test_the_mask_tables_are_built_in_a_thread_before_any_stack_is_read() -> Non
 @pytest.mark.asyncio
 async def test_the_auto_acceptor_accepts_through_the_case_route_as_its_own_actor(monkeypatch) -> None:
     """The draft is accepted by the path POST /cases/{id}/accept takes, under
-    embry0:auto-accept, with an audit row of its own; the day's count is that
-    actor's dispatches."""
+    embry0:auto-accept given as itself (no request body), with an audit row of
+    its own; the day's count is that actor's dispatches."""
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -242,8 +242,8 @@ async def test_the_auto_acceptor_accepts_through_the_case_route_as_its_own_actor
     }
     accepted: list[tuple[str, str]] = []
 
-    async def accept_case(case_id, body, request, cases):
-        accepted.append((case_id, body.accepted_by))
+    async def accept_case_as(case_id, request, cases, *, actor, run_with=None):
+        accepted.append((case_id, actor))
         return {"job_id": "job-9"}
 
     audits: list[tuple[str, str]] = []
@@ -251,7 +251,7 @@ async def test_the_auto_acceptor_accepts_through_the_case_route_as_its_own_actor
     async def emit_audit(db, action, *, actor, **kw):
         audits.append((action, actor))
 
-    monkeypatch.setattr(cases_api, "accept_case", accept_case)
+    monkeypatch.setattr(cases_api, "accept_case_as", accept_case_as)
     monkeypatch.setattr("embry0.audit.helpers.emit_audit", emit_audit)
     db = SimpleNamespace(fetchval=AsyncMock(return_value=0))
     app = SimpleNamespace(

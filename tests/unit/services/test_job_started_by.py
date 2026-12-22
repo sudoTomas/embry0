@@ -119,3 +119,95 @@ async def test_a_user_with_no_person_is_told_at_their_address_once_it_is_verifie
         f"job.paused told: unverified {before!r}, verified {verified!r}, disabled {disabled!r}, no such user "
         f"{nobody!r}, an address {address!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_finished_job_s_event_tells_whom_a_user_started_job_tells() -> None:
+    """``job.<status>``: the starter is read through ``job_starters.whom_to_tell`` over the executor's own database,
+    as ``job.paused`` reads it, so a user-started job tells the person linked to that user."""
+    from unittest.mock import patch
+
+    from embry0.services.issue_executor import IssueExecutor
+
+    ex = IssueExecutor.__new__(IssueExecutor)
+    ex._jobs = MagicMock(
+        update=AsyncMock(),
+        get=AsyncMock(return_value={"repo": "acme/app", "task": "Do it", "dispatched_by": "user:usr-una"}),
+    )
+    ex._issues = MagicMock(
+        get=AsyncMock(return_value={"id": "iss-1", "status": "in_progress"}),
+        update=AsyncMock(),
+        update_parent_status=AsyncMock(),
+    )
+    ex._db = object()
+    ex._audit_log_path = None
+    ex._database_url = "postgresql://unused"
+    ex._webhook_notifier = MagicMock(emit_soon=MagicMock())
+    told = AsyncMock(return_value="pat@example.com")
+    with (
+        patch("embry0.services._executor_outcomes.whom_to_tell", new=told),
+        patch("embry0.services.issue_executor.emit_audit", new=AsyncMock()),
+        patch("embry0.orchestration.checkpoint.purge_thread", new=AsyncMock()),
+    ):
+        await ex._handle_workflow_result(
+            "iss-1", "job-1", {"agent_outputs": [{"agent_type": "review", "is_error": False}]}
+        )
+    _event, data = ex._webhook_notifier.emit_soon.call_args_list[0].args
+    assert data["started_by"] == "pat@example.com" and told.await_args.args[0] is ex._db, (
+        f"a finished user-started job's event names {data['started_by']!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_question_s_event_tells_whom_a_user_started_job_tells() -> None:
+    """``agent.question``: as a finished job's, through ``_handle_needs_info``."""
+    from unittest.mock import patch
+
+    from embry0.services.issue_executor import IssueExecutor
+
+    class _Conn:
+        async def fetchval(self, query: str, *args: Any) -> None:
+            return None
+
+        async def execute(self, query: str, *args: Any) -> None:
+            return None
+
+    class _Db:
+        def transaction(self) -> Any:
+            class _Cm:
+                async def __aenter__(self) -> _Conn:
+                    return _Conn()
+
+                async def __aexit__(self, *exc: Any) -> bool:
+                    return False
+
+            return _Cm()
+
+        async def execute(self, query: str, *args: Any) -> None:
+            return None
+
+    ex = IssueExecutor.__new__(IssueExecutor)
+    ex._db = _Db()
+    ex._inputs = MagicMock()
+    ex._jobs = MagicMock(
+        cas_transition_on_conn=AsyncMock(return_value=True),
+        get=AsyncMock(return_value={"dispatched_by": "user:usr-una"}),
+    )
+    ex._issues = MagicMock(get=AsyncMock(return_value=None), cas_transition_on_conn=AsyncMock(return_value=True))
+    ex._config = None
+    ex._audit_log_path = None
+    ex._webhook_notifier = MagicMock()
+    told = AsyncMock(return_value="pat@example.com")
+    with (
+        patch("embry0.services._executor_outcomes.whom_to_tell", new=told),
+        patch("embry0.services.issue_executor.emit_audit", new=AsyncMock()),
+    ):
+        await ex._handle_needs_info(
+            issue_id="iss-1",
+            job_id="job-1",
+            decision={"questions": [{"question": "Q?", "importance": "blocking"}], "asking_node": "triage"},
+        )
+    _event, data = ex._webhook_notifier.emit_soon.call_args_list[0].args
+    assert data["started_by"] == "pat@example.com" and told.await_args.args[0] is ex._db, (
+        f"a user-started job's question names {data['started_by']!r}"
+    )
