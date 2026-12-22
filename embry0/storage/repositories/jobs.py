@@ -68,6 +68,7 @@ VALID_JOB_TRANSITIONS: dict[str, set[str]] = {
         JobStatus.RUNNING,
         JobStatus.CANCELLED,
         JobStatus.FAILED,
+        JobStatus.EXPIRED,
     },
     JobStatus.PAUSED: {
         JobStatus.RUNNING,
@@ -1035,6 +1036,78 @@ class JobsRepository:
         self._count_finished(row)
         return True
 
+    async def claim_expired_awaiting_input(self, job_id: str) -> bool:
+        """Atomically expire an ``awaiting_input`` job past its TTL (#892).
+
+        CAS ``awaiting_input -> expired`` so a concurrent human answer/resume
+        racing the reaper cannot lose its sandbox. Stamps ``finished_at`` and
+        updates finished-job metrics.
+        """
+        row = await self._db.fetchrow(
+            f"""
+            UPDATE jobs SET status = 'expired', finished_at = COALESCE(finished_at, NOW())
+            WHERE job_id = $1 AND status = 'awaiting_input'
+            RETURNING {_FINISHED_COLUMNS}
+            """,
+            job_id,
+        )
+        if row is None:
+            return False
+        self._count_finished(row)
+        return True
+
+    async def claim_wedged_running(
+        self,
+        job_id: str,
+        *,
+        error_code: str,
+        error_message: str,
+        max_wall_hours: int | None = None,
+    ) -> bool:
+        """Atomically fail a wedged ``running`` job past the wall-clock watchdog (#892).
+
+        CAS ``running -> failed`` (re-checking ``updated_at`` when
+        ``max_wall_hours`` is provided) so a job that legitimately progressed or
+        completed right before the watchdog sweep is never overwritten.
+        """
+        if max_wall_hours is not None:
+            row = await self._db.fetchrow(
+                f"""
+                UPDATE jobs
+                SET status = 'failed',
+                    error_code = $2,
+                    error_message = $3,
+                    finished_at = COALESCE(finished_at, NOW())
+                WHERE job_id = $1
+                  AND status = 'running'
+                  AND updated_at < NOW() - INTERVAL '1 hour' * $4
+                RETURNING {_FINISHED_COLUMNS}
+                """,
+                job_id,
+                error_code,
+                error_message,
+                max_wall_hours,
+            )
+        else:
+            row = await self._db.fetchrow(
+                f"""
+                UPDATE jobs
+                SET status = 'failed',
+                    error_code = $2,
+                    error_message = $3,
+                    finished_at = COALESCE(finished_at, NOW())
+                WHERE job_id = $1 AND status = 'running'
+                RETURNING {_FINISHED_COLUMNS}
+                """,
+                job_id,
+                error_code,
+                error_message,
+            )
+        if row is None:
+            return False
+        self._count_finished(row)
+        return True
+
     async def claim_answer_wait(self, job_id: str) -> bool:
         """Take a job waiting for its answers for its resume: ``awaiting_input`` to ``running`` in one statement (#499).
 
@@ -1062,8 +1135,7 @@ class JobsRepository:
         ``since``, set by the database when it parked the job, :meth:`update`'s
         ``count_account_wait``) to ``account_waited_seconds`` (migration 160),
         which ``account_wait.max_total_wait_seconds`` bounds. A wait with no
-        ``since`` (a park for the proxies, or one from before that release)
-        adds nothing."""
+        ``since`` (for example, one from before that release) adds nothing."""
         row = await self._db.fetchrow(
             """
             UPDATE jobs SET status = 'running', account_wait = NULL,

@@ -261,7 +261,7 @@ stateDiagram-v2
     cancelled --> [*]
 ```
 
-A question pauses the pipeline for **as long as the answer takes** — `awaiting_input` has no TTL (RAV-1059); the answer can be anything, including redirecting the agent. Only `paused` issues (pipeline interrupts such as max-retries or budget overrun) expire: when the paused job passes `paused_job_ttl_hours`, the `ContainerReaper` expires the job, destroys its sandbox, and reopens the issue (`paused` → `open`). Resumption always rebuilds the sandbox.
+Both `paused` and `awaiting_input` jobs have configurable reaper TTLs (`paused_job_ttl_hours`, default 48h, and `awaiting_input_ttl_hours`, default 168h / 7 days; setting `awaiting_input_ttl_hours=0` disables `awaiting_input` expiry). When either passes its TTL (sparing paused jobs parked on an `account_wait`), the `ContainerReaper` expires the job, resolves any pending `issue_inputs` as skipped, destroys its sandbox, purges its checkpoint, and reopens the issue (`paused` / `awaiting_input` → `open`). A wedged `running` job with no status update or log activity for `running_job_max_wall_hours` (default 12h; `0` disables) is similarly failed by the reaper watchdog. Resumption always rebuilds the sandbox.
 
 ### Multi-Channel Notifications
 

@@ -173,8 +173,8 @@ async def test_the_fallback_pr_body_carries_the_recorded_summary() -> None:
         }
     )
 
-    assert [o["agent_type"] for o in result["agent_outputs"]] == ["review"], (
-        "precondition: the merged result holds only the review's fragment, as in production"
+    assert [o["agent_type"] for o in result["agent_outputs"]] == ["developer", "review"], (
+        "reducer-aware stream merge preserves both developer and review agent_outputs (#892)"
     )
     assert SUMMARY in body, f"the PR body must carry the developer's summary:\n{body}"
     assert NARRATION not in body, "narration is not a PR body"

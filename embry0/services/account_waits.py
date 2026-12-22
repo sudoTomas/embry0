@@ -45,6 +45,8 @@ logger = structlog.get_logger(__name__)
 LOCAL_BUSY = "local_busy"
 #: How long a woken job whose sandbox the proxies would not take back waits before it tries again.
 REENROLL_RETRY = timedelta(minutes=5)
+#: Maximum consecutive proxy re-enrollment retries before failing the woken job (#892).
+MAX_REENROLL_RETRIES = 6
 #: How often the loop looks at the parked jobs.
 POLL_SECONDS = 60.0
 #: Where a run's graph config carries its job's :class:`WaitPolicy` (:func:`job_wait_policy`).
@@ -88,13 +90,14 @@ class AccountWait:
     resume_with: Any = None
     # When the job was parked, by the database's clock (JobsRepository.update's
     # count_account_wait): the account-wait loop adds the time from then to
-    # jobs.account_waited_seconds when it goes on. None for a wait not parked
-    # yet, and for one that does not count (a park for the proxies).
+    # jobs.account_waited_seconds when it goes on. None until stamped on park.
     since: datetime | None = None
+    # Number of consecutive SandboxReenrollError re-parks on wake (#892).
+    reenroll_attempts: int = 0
 
     def record(self) -> dict[str, Any]:
         """The JSON ``jobs.account_wait`` holds; ``until`` in UTC ISO."""
-        record = {
+        record: dict[str, Any] = {
             "provider": self.provider,
             "reason": self.reason,
             "until": _aware(self.until).astimezone(UTC).isoformat(),
@@ -108,6 +111,8 @@ class AccountWait:
             record["resume_with"] = self.resume_with
         if self.since is not None:
             record["since"] = _aware(self.since).astimezone(UTC).isoformat()
+        if self.reenroll_attempts > 0:
+            record["reenroll_attempts"] = self.reenroll_attempts
         return record
 
     @classmethod
@@ -122,6 +127,11 @@ class AccountWait:
             since = _aware(datetime.fromisoformat(str(raw["since"]))) if raw.get("since") else None
         except ValueError:
             since = None
+        raw_attempts = raw.get("reenroll_attempts", 0)
+        try:
+            reenroll_attempts = max(0, int(raw_attempts)) if not isinstance(raw_attempts, bool) else 0
+        except (TypeError, ValueError):
+            reenroll_attempts = 0
         mode: Mode = "relaunch" if raw.get("mode") == "relaunch" else "resume"
         return cls(
             provider=str(raw["provider"]),
@@ -134,6 +144,7 @@ class AccountWait:
             mode=mode,
             resume_with=raw.get("resume_with"),
             since=since,
+            reenroll_attempts=reenroll_attempts,
         )
 
     def with_mode(self, mode: Mode) -> AccountWait:

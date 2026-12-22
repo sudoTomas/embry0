@@ -315,10 +315,13 @@ class ContainerReaper:
         check_interval_seconds: int = 3600,
         db: Any = None,
         paused_ttl_hours: int = 48,
+        awaiting_input_ttl_hours: int = 168,
+        running_max_wall_hours: int = 12,
         jobs_repo: Any = None,
         issues_repo: Any = None,
         database_url: str | None = None,
         on_job_finished: Callable[[str], Awaitable[None]] | None = None,
+        on_cancel_wedged: Callable[[str], Awaitable[None]] | None = None,
         *,
         sandbox_manager: SandboxManager,
     ) -> None:
@@ -331,12 +334,15 @@ class ContainerReaper:
         self._task: asyncio.Task[None] | None = None
         self._db = db
         self._paused_ttl_hours = paused_ttl_hours
+        self._awaiting_input_ttl_hours = awaiting_input_ttl_hours
+        self._running_max_wall_hours = running_max_wall_hours
         self._jobs_repo = jobs_repo
         self._issues_repo = issues_repo
         self._database_url = database_url
         # spec 3.5: expiry is terminal, so each expired job is announced. Set
         # by the lifespan once the executor exists (the reaper is built first).
         self.on_job_finished = on_job_finished
+        self.on_cancel_wedged = on_cancel_wedged
 
     def start(self) -> None:
         """Start the reaper background task."""
@@ -364,6 +370,8 @@ class ContainerReaper:
             ("reap", self._reap),
             ("qa_orphan_sweep", self._sweep_qa_orphans),
             ("paused_job_expiry", self._expire_paused_jobs),
+            ("awaiting_input_expiry", self._expire_awaiting_input_jobs),
+            ("wedged_running_watchdog", self._reap_wedged_running_jobs),
         )
         while True:
             try:
@@ -566,3 +574,163 @@ class ContainerReaper:
                 logger.info("paused_job_expired", job_id=job_id)
         except Exception:
             logger.exception("expire_paused_jobs_error")
+
+    async def _expire_awaiting_input_jobs(self) -> None:
+        """Expire ``awaiting_input`` jobs past their TTL and free their sandboxes (#892)."""
+        if not self._db or self._awaiting_input_ttl_hours <= 0:
+            return
+        try:
+            rows = await self._db.fetch(
+                "SELECT job_id FROM jobs WHERE status = 'awaiting_input' "
+                "AND updated_at < NOW() - INTERVAL '1 hour' * $1",
+                self._awaiting_input_ttl_hours,
+            )
+            for row in rows:
+                job_id = row["job_id"]
+                container_name = f"sandbox-{job_id}"
+                try:
+                    if self._jobs_repo is not None:
+                        if not await self._jobs_repo.claim_expired_awaiting_input(job_id):
+                            raise StatusTransitionConflict(f"job {job_id} no longer awaiting_input")
+                    else:
+                        claimed = await self._db.fetchrow(
+                            "UPDATE jobs SET status = 'expired', finished_at = COALESCE(finished_at, NOW()) "
+                            "WHERE job_id = $1 AND status = 'awaiting_input' RETURNING job_id",
+                            job_id,
+                        )
+                        if claimed is None:
+                            raise StatusTransitionConflict(f"job {job_id} no longer awaiting_input")
+                except (StatusTransitionConflict, ValueError):
+                    logger.warning("expire_awaiting_input_job_status_race", job_id=job_id)
+                    continue
+                logger.info("expiring_awaiting_input_job", job_id=job_id)
+                # Resolve pending inputs on this expired job so count_pending_blocking(issue_id)
+                # cannot deadlock future runs on the reopened issue (#892).
+                try:
+                    await self._db.execute(
+                        "UPDATE issue_inputs SET status = 'skipped', skipped_by = 'system:expired', "
+                        "skipped_at = NOW() WHERE job_id = $1 AND status = 'pending'",
+                        job_id,
+                    )
+                except Exception:
+                    logger.warning("expire_awaiting_input_skip_inputs_failed", job_id=job_id, exc_info=True)
+                if self.on_job_finished is not None:
+                    try:
+                        await self.on_job_finished(job_id)
+                    except Exception:
+                        logger.warning("job_finished_announce_failed", job_id=job_id, exc_info=True)
+                await self._sandbox.destroy(container_name, timeout=5)
+                if self._database_url:
+                    try:
+                        from embry0.orchestration.checkpoint import purge_thread
+
+                        await purge_thread(self._database_url, job_id)
+                    except Exception:
+                        logger.warning("expire_awaiting_input_purge_failed", job_id=job_id, exc_info=True)
+                issue_row = await self._db.fetchrow("SELECT issue_id FROM jobs WHERE job_id = $1", job_id)
+                if issue_row and issue_row.get("issue_id"):
+                    issue_id = issue_row["issue_id"]
+                    if self._issues_repo is not None:
+                        reopened = await self._issues_repo.cas_transition_on_conn(
+                            self._db, issue_id, "open", {"awaiting_input"}
+                        )
+                        if not reopened:
+                            logger.warning("expire_awaiting_input_issue_reopen_race", issue_id=issue_id, job_id=job_id)
+                    else:
+                        await self._db.execute(
+                            "UPDATE issues SET status = 'open' WHERE id = $1 AND status = 'awaiting_input'",
+                            issue_id,
+                        )
+                logger.info("awaiting_input_job_expired", job_id=job_id)
+        except Exception:
+            logger.exception("expire_awaiting_input_jobs_error")
+
+    async def _reap_wedged_running_jobs(self) -> None:
+        """Fail wedged ``running`` jobs past the global wall-clock watchdog (#892)."""
+        if not self._db or self._running_max_wall_hours <= 0:
+            return
+        from embry0.safety.error_codes import ErrorCode
+
+        error_message = f"Job exceeded running inactivity limit ({self._running_max_wall_hours}h without progress)"
+        try:
+            # Gate on BOTH updated_at (bumped on every resume and stage write)
+            # AND absence of recent job_logs so healthy resumed or long-running
+            # active jobs are never falsely terminated (#892).
+            rows = await self._db.fetch(
+                "SELECT j.job_id FROM jobs j WHERE j.status = 'running' "
+                "AND j.updated_at < NOW() - INTERVAL '1 hour' * $1 "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM job_logs l "
+                "  WHERE l.job_id = j.job_id AND l.created_at >= NOW() - INTERVAL '1 hour' * $1"
+                ")",
+                self._running_max_wall_hours,
+            )
+            for row in rows:
+                job_id = row["job_id"]
+                container_name = f"sandbox-{job_id}"
+                try:
+                    if self._jobs_repo is not None:
+                        ok = await self._jobs_repo.claim_wedged_running(
+                            job_id,
+                            error_code=ErrorCode.AGENT_TIMEOUT.value,
+                            error_message=error_message,
+                            max_wall_hours=self._running_max_wall_hours,
+                        )
+                        if not ok:
+                            raise StatusTransitionConflict(f"job {job_id} no longer running or recently updated")
+                    else:
+                        claimed = await self._db.fetchrow(
+                            "UPDATE jobs SET status = 'failed', error_code = $2, error_message = $3, "
+                            "finished_at = COALESCE(finished_at, NOW()) "
+                            "WHERE job_id = $1 AND status = 'running' "
+                            "AND updated_at < NOW() - INTERVAL '1 hour' * $4 RETURNING job_id",
+                            job_id,
+                            ErrorCode.AGENT_TIMEOUT.value,
+                            error_message,
+                            self._running_max_wall_hours,
+                        )
+                        if claimed is None:
+                            raise StatusTransitionConflict(f"job {job_id} no longer running or recently updated")
+                except (StatusTransitionConflict, ValueError):
+                    logger.warning("wedged_running_job_status_race", job_id=job_id)
+                    continue
+                logger.warning(
+                    "failing_wedged_running_job",
+                    job_id=job_id,
+                    max_wall_hours=self._running_max_wall_hours,
+                )
+                if self.on_cancel_wedged is not None:
+                    try:
+                        await self.on_cancel_wedged(job_id)
+                    except Exception:
+                        logger.warning("wedged_running_task_cancel_failed", job_id=job_id, exc_info=True)
+                if self.on_job_finished is not None:
+                    try:
+                        await self.on_job_finished(job_id)
+                    except Exception:
+                        logger.warning("job_finished_announce_failed", job_id=job_id, exc_info=True)
+                await self._sandbox.destroy(container_name, timeout=5)
+                if self._database_url:
+                    try:
+                        from embry0.orchestration.checkpoint import purge_thread
+
+                        await purge_thread(self._database_url, job_id)
+                    except Exception:
+                        logger.warning("wedged_running_purge_failed", job_id=job_id, exc_info=True)
+                issue_row = await self._db.fetchrow("SELECT issue_id FROM jobs WHERE job_id = $1", job_id)
+                if issue_row and issue_row.get("issue_id"):
+                    issue_id = issue_row["issue_id"]
+                    if self._issues_repo is not None:
+                        reopened = await self._issues_repo.cas_transition_on_conn(
+                            self._db, issue_id, "open", {"triaging", "in_progress"}
+                        )
+                        if not reopened:
+                            logger.warning("wedged_running_issue_reopen_race", issue_id=issue_id, job_id=job_id)
+                    else:
+                        await self._db.execute(
+                            "UPDATE issues SET status = 'open' WHERE id = $1 AND status IN ('triaging', 'in_progress')",
+                            issue_id,
+                        )
+                logger.info("wedged_running_job_failed", job_id=job_id)
+        except Exception:
+            logger.exception("reap_wedged_running_jobs_error")
