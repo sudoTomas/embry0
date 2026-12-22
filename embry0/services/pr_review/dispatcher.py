@@ -4,8 +4,9 @@ Every trigger — a pull request becoming ready, a ``/embry0 review`` comment,
 ``embry0 review`` on the CLI — ends in :meth:`PrReviewDispatcher._admit`, so
 the gates apply in one order everywhere:
 
-1. the repo is registered and its ``pr_review.enabled`` is on (the CLI skips
-   the setting, never the registration);
+1. the repo is registered, and for automatic ``ready`` events its
+   ``pr_review.enabled`` is on (explicit ``/embry0 review`` commands and the
+   CLI skip the enabled setting, never registration or author trust);
 2. the pull request is not embry0's own;
 3. the author is trusted: a comment's author has write access; for a ready
    event under ``pr_review.ready_authors: "team"`` (the default), so does
@@ -172,10 +173,17 @@ class PrReviewDispatcher:
         return await self._admit(trigger, registered, settings, command=None)
 
     async def _dispatch_command(self, command: ReviewCommand) -> DispatchResult:
-        enabled = await self._enabled(command.repo, number=command.number)
-        if isinstance(enabled, DispatchResult):
-            return enabled
-        registered, settings = enabled
+        registered = await self._repos.registered_as(command.repo)
+        if registered is None:
+            return self._refuse("repo_not_registered", repo=command.repo, number=command.number)
+        # Check commenter trust before calling the forge API so untrusted comments
+        # never trigger PR fetches on disabled or enabled repositories (#899).
+        trusted, reason = await self._commenter_trusted(command, repo=registered)
+        if not trusted:
+            return self._refuse(
+                reason, repo=registered, number=command.number, trigger="command", commenter=command.author
+            )
+        settings = review_settings(await self._prefs.get(registered))
         if command.forge == "github":
             pr = await self._fetch_pr("github", registered, command.number)
         else:
@@ -190,7 +198,7 @@ class PrReviewDispatcher:
             trigger_key=command_key(command.forge, command.comment_id),
             actor=command.author,
         )
-        return await self._admit(trigger, registered, settings, command=command)
+        return await self._admit(trigger, registered, settings, command=None)
 
     async def _enabled(self, repo: str, *, number: int) -> tuple[str, ReviewSettings] | DispatchResult:
         """Gate 1."""
@@ -267,10 +275,10 @@ class PrReviewDispatcher:
     def _github_roles(self) -> set[str]:
         return parse_author_roles(getattr(self._config, "comment_dispatch_author_roles", None) or DEFAULT_AUTHOR_ROLES)
 
-    async def _commenter_trusted(self, command: ReviewCommand) -> tuple[bool, str]:
+    async def _commenter_trusted(self, command: ReviewCommand, *, repo: str | None = None) -> tuple[bool, str]:
         if command.forge == "github":
             return check_comment_author(dict(command.github_comment or {}), self._github_roles())
-        return await self._gitlab_developer(command.repo, command.gitlab_user_id)
+        return await self._gitlab_developer(repo or command.repo, command.gitlab_user_id)
 
     async def _ready_author_trusted(self, trigger: ReviewTrigger) -> tuple[bool, str]:
         """Whether a ready pull request's author is on the team: write access, and not a bot.
