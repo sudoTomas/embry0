@@ -95,6 +95,10 @@ class AreasStore:
             out[name] = found
         return out
 
+    async def repos(self) -> list[str]:
+        """Every repository with an areas document, as stored."""
+        return await self._rows.repos()
+
     async def areas_for(self, repo: str) -> list[Area]:
         """``repo``'s areas; [] when it names none."""
         return (await self.areas_of([repo])).get(repo.lower(), [])

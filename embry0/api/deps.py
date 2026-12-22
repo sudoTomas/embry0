@@ -23,8 +23,10 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # safe methods in the auth dependency.
 #
 # `merge` sits off the ladder (#319 phase 2): the key the chat relay holds
-# for the operator's approval chat. It may read, relay a merge decision and
-# answer agent questions — and nothing else, so a leaked copy cannot cancel
+# for the operator's approval chat. It may read, relay a merge decision and,
+# bound to a user, answer agent questions as that user's person (every answer
+# is judged on the person behind it, so the relay's own merge key, which has
+# no user, answers none) — and nothing else, so a leaked copy cannot cancel
 # or create jobs, edit env vars or trigger the watcher.
 TIER_MERGE = "merge"
 # `propose` sits off the ladder too (owner proposals, spec 2026-10-24): the
@@ -89,6 +91,8 @@ class Principal:
     key_id: str | None = None
     key_name: str | None = None
     email: str | None = None
+    # The user a key is bound to (its users row id); None for the master key and a key with no user.
+    user_id: str | None = None
     # Repositories this key may start work on; None = unrestricted. Enforced
     # by embry0.api.repo_allowlist at each route that starts, continues or
     # stops work.
@@ -241,6 +245,7 @@ async def resolve_bearer_principal(app: Any, token: str) -> Principal | None:
         key_id=key_id,
         key_name=key_name,
         email=email or None,
+        user_id=user_id,
         allowed_repos=allowed_repos,
         service=user_id is None,
     )
@@ -294,7 +299,10 @@ async def _auth_dependency(
         ):
             raise HTTPException(
                 status_code=403,
-                detail="merge-scope key may only decide merge approvals, accept watcher findings and answer agent questions",
+                detail=(
+                    "merge-scope key may only decide merge approvals, accept watcher findings and, bound to a user,"
+                    " answer that user's agent questions"
+                ),
             )
         if (
             principal.tier == TIER_PROPOSE

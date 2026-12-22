@@ -85,121 +85,33 @@ def _telegram_reply_payload(
     }
 
 
-@pytest.mark.asyncio
-async def test_telegram_reply_routes_developer_ask_user_input():
-    """A reply to a developer's agent_ask_user message gets routed through
-    the same ``inputs_repo.answer`` call as triage needs_info — no
-    asking_node-specific branch — and resumes the pipeline once no
-    blocking inputs remain."""
-    input_row = {
-        "id": "inp-dev-1",
-        "issue_id": "iss-1",
-        "asking_node": "developer",
-        "status": "pending",
-    }
-    app, inputs_repo, executor = _make_app(input_row=input_row)
-
-    payload = _telegram_reply_payload(replied_message_id=555, text="yes please", username="user42")
+async def _reply(app, payload: dict):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post(
+        return await client.post(
             "/api/v1/telegram/callback",
             content=json.dumps(payload).encode(),
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": WEBHOOK_SECRET,
-                "Content-Type": "application/json",
-            },
+            headers={"X-Telegram-Bot-Api-Secret-Token": WEBHOOK_SECRET, "Content-Type": "application/json"},
         )
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asking_node", ["developer", "triage"])
+@pytest.mark.parametrize("username", ["user42", None])
+async def test_a_telegram_reply_answers_nothing_whichever_question_it_replies_to(
+    asking_node: str, username: str | None
+) -> None:
+    """Every answer is judged by the one answer rule (spec D6), and nothing ties a Telegram sender to a person: a
+    reply to a developer's question or a triage one is refused, records nothing and resumes nothing."""
+    input_row = {"id": "inp-1", "issue_id": "iss-1", "asking_node": asking_node, "status": "pending"}
+    app, inputs_repo, executor = _make_app(input_row=input_row, pending_blocking_after=0)
+    r = await _reply(app, _telegram_reply_payload(replied_message_id=555, text="yes please", username=username))
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["status"] == "answered"
-    assert body["input_id"] == "inp-dev-1"
+    assert (body.get("status"), body.get("input_id")) == ("refused", "inp-1"), (
+        f"a Telegram reply was taken as an answer: {body}"
+    )
+    assert "names no person" in body.get("reason", ""), body
     inputs_repo.get_by_telegram_message.assert_awaited_once_with(555)
-    inputs_repo.answer.assert_awaited_once_with("inp-dev-1", answer="yes please", answered_by="telegram:user42")
-    executor.resume_for_issue.assert_awaited_once_with("iss-1")
-
-
-@pytest.mark.asyncio
-async def test_telegram_reply_routes_triage_needs_info_input():
-    """The original triage path still works — same code, same call shape."""
-    input_row = {
-        "id": "inp-triage-1",
-        "issue_id": "iss-1",
-        "asking_node": "triage",
-        "status": "pending",
-    }
-    app, inputs_repo, executor = _make_app(input_row=input_row)
-
-    payload = _telegram_reply_payload(replied_message_id=777, text="bug in login", username="reporter")
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post(
-            "/api/v1/telegram/callback",
-            content=json.dumps(payload).encode(),
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": WEBHOOK_SECRET,
-                "Content-Type": "application/json",
-            },
-        )
-
-    assert r.status_code == 200, r.text
-    inputs_repo.answer.assert_awaited_once_with("inp-triage-1", answer="bug in login", answered_by="telegram:reporter")
-    executor.resume_for_issue.assert_awaited_once_with("iss-1")
-
-
-@pytest.mark.asyncio
-async def test_telegram_reply_does_not_resume_when_blocking_inputs_remain():
-    """If other blocking inputs are still pending, the answer is recorded
-    but the pipeline is NOT resumed."""
-    input_row = {
-        "id": "inp-dev-2",
-        "issue_id": "iss-1",
-        "asking_node": "developer",
-        "status": "pending",
-    }
-    app, inputs_repo, executor = _make_app(input_row=input_row, pending_blocking_after=1)
-
-    payload = _telegram_reply_payload(replied_message_id=556, text="ok", username="alice")
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post(
-            "/api/v1/telegram/callback",
-            content=json.dumps(payload).encode(),
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": WEBHOOK_SECRET,
-                "Content-Type": "application/json",
-            },
-        )
-
-    assert r.status_code == 200
-    inputs_repo.answer.assert_awaited_once()
+    inputs_repo.answer.assert_not_awaited()
     executor.resume_for_issue.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_telegram_reply_falls_back_to_chat_id_when_username_missing():
-    """Anonymous Telegram replies (no ``from.username``) fall back to chat id
-    in the audit trail rather than a bare ``"telegram"`` label."""
-    input_row = {
-        "id": "inp-dev-3",
-        "issue_id": "iss-1",
-        "asking_node": "developer",
-        "status": "pending",
-    }
-    app, inputs_repo, _ = _make_app(input_row=input_row, chat_id=4242)
-
-    payload = _telegram_reply_payload(replied_message_id=558, text="sure", username=None, chat_id=4242)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r = await client.post(
-            "/api/v1/telegram/callback",
-            content=json.dumps(payload).encode(),
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": WEBHOOK_SECRET,
-                "Content-Type": "application/json",
-            },
-        )
-
-    assert r.status_code == 200
-    inputs_repo.answer.assert_awaited_once_with("inp-dev-3", answer="sure", answered_by="telegram:4242")

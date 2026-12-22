@@ -69,7 +69,7 @@ class _Idp:
         return httpx.Response(404)
 
 
-def _callback(monkeypatch, idp: _Idp, cached_jwks: dict[str, Any] | None = None) -> httpx.Response:
+def _callback(monkeypatch, idp: _Idp, cached_jwks: dict[str, Any] | None = None, users: Any = None) -> httpx.Response:
     import embry0.api.v1.auth_session as auth_session
 
     real_client = httpx.AsyncClient
@@ -82,6 +82,8 @@ def _callback(monkeypatch, idp: _Idp, cached_jwks: dict[str, Any] | None = None)
     app.state.oidc_metadata = {"token_endpoint": TOKEN_URL, "jwks_uri": JWKS_URL}
     if cached_jwks is not None:
         app.state.oidc_jwks = cached_jwks
+    if users is not None:
+        app.state.users_repo = users
     client = TestClient(app)
     client.cookies.set(STATE_COOKIE, encode_state(SECRET, {"state": "st", "nonce": NONCE, "verifier": "v"}))
     return client.get("/api/v1/auth/callback?code=c&state=st", follow_redirects=False)
@@ -140,3 +142,50 @@ def test_a_cached_jwks_that_has_the_key_is_not_refetched(monkeypatch):
     resp = _callback(monkeypatch, idp, cached_jwks=_jwks(KEY))
     assert resp.status_code == 303
     assert idp.jwks_fetches == 0, "the JWKS was fetched although the cached set had the key"
+
+
+class _Users:
+    """The users table as the callback writes it: each sign-in it was handed, and the row it records."""
+
+    def __init__(self, recorded_email: str) -> None:
+        self.recorded_email = recorded_email
+        self.sign_ins: list[dict[str, Any]] = []
+
+    async def upsert_login(self, **sign_in: Any) -> Any:
+        from types import SimpleNamespace
+
+        self.sign_ins.append(sign_in)
+        return SimpleNamespace(session_epoch=1, disabled=False, email=self.recorded_email)
+
+
+@pytest.mark.parametrize(
+    ("claims", "verified"),
+    [
+        pytest.param({"email_verified": True}, True, id="verified"),
+        pytest.param({"email_verified": False}, False, id="not-verified"),
+        pytest.param({}, False, id="no-claim"),
+        pytest.param({"email_verified": "true"}, False, id="a-string"),
+    ],
+)
+def test_a_sign_in_says_whether_the_provider_verified_its_address(monkeypatch, claims, verified):
+    """Only a provider's ``email_verified: true`` lets a sign-in be matched to an existing user by its address
+    (UsersRepository.upsert_login); anything else, the claim absent included, is not verified."""
+    users = _Users("u@example.com")
+    resp = _callback(monkeypatch, _Idp(_id_token(**claims), _jwks(KEY)), users=users)
+    assert resp.status_code == 303, f"the sign-in was refused: {resp.status_code} {resp.text}"
+    assert [s.get("email_verified") for s in users.sign_ins] == [verified], (
+        f"the sign-in with {claims} was handed to the users table as {users.sign_ins}"
+    )
+
+
+def test_a_session_carries_the_address_embry0_recorded_not_the_one_claimed(monkeypatch):
+    """When another user holds the address a sign-in claims, embry0 records none for it, and its session names
+    none: the claimed address does not ride the session to act as that user."""
+    from embry0.api.session import SESSION_COOKIE, decode_session
+
+    users = _Users("")
+    resp = _callback(monkeypatch, _Idp(_id_token(email="kate@example.com"), _jwks(KEY)), users=users)
+    assert resp.status_code == 303, resp.text
+    cookie = resp.cookies.get(SESSION_COOKIE)
+    session = decode_session(SECRET, cookie, max_age=3600) if cookie else None
+    assert session is not None and session.email == "", f"the session carries {getattr(session, 'email', None)!r}"

@@ -378,3 +378,21 @@ async def test_a_bad_signature_is_refused_before_the_gate(app: Any) -> None:
         )
     assert resp.status_code == 401
     assert app.state.org_repos_repo.notes == []
+
+
+@pytest.mark.asyncio
+async def test_an_issues_delivery_carries_the_gate_of_the_account_that_sent_it(app: Any) -> None:
+    """A close stops an issue's waiting jobs only for the account the job rule lets stop each one: the route hands
+    the tracker that account's gate (``TriggerContext.may_end``), without which a close ends no wait."""
+    try:
+        from embry0.services.answer_rule import CloseGate
+    except ImportError:
+        pytest.fail("a close is told nothing about who closed it: there is no close gate")
+
+    handler = _handler_mock(app, "issues")
+    delivered = await _deliver(app, _issues_payload())
+    assert delivered.status_code == 200, delivered.text
+    ctx = handler.await_args.args[1]
+    assert ctx.may_end == CloseGate(state=app.state, forge="github", login="octocat"), (
+        f"the tracker was handed no gate for the account that sent the delivery: {ctx.may_end!r}"
+    )

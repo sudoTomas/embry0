@@ -231,6 +231,8 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
         roles = [roles]
     sub = str(claims.get("sub", ""))
     email = str(claims.get("email", ""))
+    # A sign-in is matched to an existing user by its address only when the provider vouches for it.
+    email_verified = claims.get("email_verified") is True
     name = str(claims.get("name", "") or claims.get("nickname", ""))
     tier = fold_tier([str(r) for r in roles])
 
@@ -239,10 +241,15 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
     # user gets tier forced to none (lands on the access-denied screen).
     # Fail-open when the repo is absent (unit-test stub apps).
     epoch = 0
+    session_email = email
     users_repo = getattr(request.app.state, "users_repo", None)
     if users_repo is not None:
-        user_row = await users_repo.upsert_login(auth0_sub=sub, email=email, name=name, tier=tier)
+        user_row = await users_repo.upsert_login(
+            auth0_sub=sub, email=email, name=name, tier=tier, email_verified=email_verified
+        )
         epoch = user_row.session_epoch
+        # The session carries the address embry0 recorded: none when another user holds the one claimed.
+        session_email = user_row.email
         if user_row.disabled:
             tier = TIER_NONE
         from embry0.api.deps import bust_user_gate_cache
@@ -259,7 +266,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Redirec
 
     data = SessionData(
         sub=sub,
-        email=email,
+        email=session_email,
         name=name,
         roles=[str(r) for r in roles],
         tier=tier,

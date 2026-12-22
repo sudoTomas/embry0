@@ -275,7 +275,9 @@ async def _me(request: Request, shown: list[dict[str, Any]]) -> tuple[Any, list[
     except Exception:  # noqa: BLE001 - without the people, owned quests are not known
         logger.warning("decisions_mine_people_unread", exc_info=True)
         return None, []
-    return directory, directory.claimants(email, user.id if user is not None else None)
+    # A user's address names the person with it only when the identity provider verified it (users.email_verified).
+    named = email if user is None or getattr(user, "email_verified", False) else None
+    return directory, directory.claimants(named, user.id if user is not None else None)
 
 
 async def mine(request: Request, shown: list[dict[str, Any]]) -> list[dict[str, Any]]:

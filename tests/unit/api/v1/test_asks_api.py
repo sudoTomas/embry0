@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -651,25 +652,38 @@ def steered(app: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     app.state.issue_executor = SimpleNamespace()
     app.state.calls = []
 
-    async def job_answer(job_id: str, input_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("job", job_id, input_id, req.answer, actor))
+    async def job_answer(
+        job_id: str, input_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any
+    ) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("job", job_id, input_id, req.answer, answerer.actor))
         return {"id": input_id, "status": "answered"}
 
     async def issue_answer(
-        issue_id: str, input_id: str, req: Any, request: Any, issues: Any, inputs: Any, executor: Any, actor: str
+        issue_id: str,
+        input_id: str,
+        req: Any,
+        request: Any,
+        issues: Any,
+        inputs: Any,
+        executor: Any,
+        answerer: Any,
+        **how: Any,
     ) -> Any:
-        app.state.calls.append(("issue", issue_id, input_id, req.answer, actor))
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("issue", issue_id, input_id, req.answer, answerer.actor))
         return SimpleNamespace(model_dump=lambda mode: {"id": input_id, "status": "answered"})
 
-    async def resume(job_id: str, req: Any, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("resume", job_id, req.choice, req.guidance, actor))
+    async def resume(job_id: str, req: Any, request: Any, jobs: Any, answerer: Any, **how: Any) -> dict[str, Any]:
+        assert how == {"via": "chat"}, how
+        app.state.calls.append(("resume", job_id, req.choice, req.guidance, answerer.actor))
         return {"job_id": job_id, "status": "resuming", "choice": req.choice}
 
     monkeypatch.setattr(jobs_api, "answer_job_input_as", job_answer)
     monkeypatch.setattr(issues_api, "answer_issue_input_as", issue_answer)
 
-    async def cancel(job_id: str, request: Any, jobs: Any, actor: str) -> dict[str, Any]:
-        app.state.calls.append(("cancel", job_id, actor))
+    async def cancel(job_id: str, request: Any, jobs: Any, answerer: Any) -> dict[str, Any]:
+        app.state.calls.append(("cancel", job_id, answerer.actor))
         return {"job_id": job_id, "status": "cancelled"}
 
     monkeypatch.setattr(jobs_api, "resume_job_as", resume)
@@ -743,9 +757,22 @@ async def test_a_chat_stops_a_job_as_the_person_whatever_state_it_is_in(steered:
 
 
 @pytest.mark.asyncio
-async def test_a_job_no_person_started_is_anyones_embry0_knows_when_a_group_answers_for_it(steered: Any) -> None:
-    steered.state.settings = FakeSettings({"asks": {"enabled": True, "unowned_group": "triage", **ALWAYS}})
+async def test_a_job_no_person_started_is_its_organization_s_people_s_while_a_group_takes_its_cards(
+    steered: Any,
+) -> None:
+    """The group is the one the cards of such a job go to (``question_cards.group``), and its people are those who
+    own a repository of the job's organization; the asks feed's ``asks.unowned_group`` alone opens nothing."""
     url = "/api/v1/asks/jobs/job-s/stop"
+    # Cy owns another repository of the job's organization: one of its people.
+    steered.state.proposals_repo = SimpleNamespace(owners=AsyncMock(return_value={"acme/api": ["cy"]}))
+    steered.state.settings = FakeSettings({"asks": {"enabled": True, "unowned_group": "triage", **ALWAYS}})
+    assert (await call(steered, "POST", url, json={"person": "cy@example.com"})).status_code == 403, (
+        "the asks feed's group opened a job no person started"
+    )
+    steered.state.settings = FakeSettings({"asks": {"enabled": True, **ALWAYS}, "question_cards": {"group": "triage"}})
+    assert (await call(steered, "POST", url, json={"person": "nora@example.com"})).status_code == 403, (
+        "a person who owns nothing in the job's organization stopped it"
+    )
     assert (await call(steered, "POST", url, json={"person": "cy@example.com"})).status_code == 200
     assert (await call(steered, "POST", url, json={"person": "stranger@example.com"})).status_code == 403
     theirs = await call(steered, "POST", "/api/v1/asks/jobs/job-q/stop", json={"person": "cy@example.com"})

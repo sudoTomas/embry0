@@ -204,8 +204,9 @@ async def _api_key(db: DatabasePool, name: str, scope: str, allowed: list[str]) 
 async def test_the_dispatch_bot_files_and_follows_its_own_issues(
     db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An operate key with a list files an issue on its repository, reads it and its questions back, answers its
-    own question, lists its own issues, and is refused another repository's."""
+    """An operate key with a list files an issue on its repository, reads it and its questions back, lists its own
+    issues, and is refused another repository's. It answers no question: a key with no user is no person, and every
+    answer is judged on the person behind it (question cards step 3b)."""
     db = db_with_migrations
     async with issue_reads_app(db, monkeypatch) as (app, _keys, _values):
         bot = await _api_key(db, "dispatch-bot", "operate", [COVERED])
@@ -216,7 +217,7 @@ async def test_the_dispatch_bot_files_and_follows_its_own_issues(
         listed = await server.issue_list()
         own = await server.issue_get(ISSUE[COVERED])
         own_questions = await server.job_inputs(JOB[COVERED])
-        answered = await server.job_answer(JOB[COVERED], INPUT[COVERED], "the first one", confirm=True)
+        answered = await _outcome(server.job_answer(JOB[COVERED], INPUT[COVERED], "the first one", confirm=True))
         elsewhere = await _outcome(server.issue_create("Fix theirs", repo=UNCOVERED))
         await client.aclose()
     assert filed["repo"] == COVERED and filed["job_id"] == "job-started-here", f"the bot files and starts it: {filed}"
@@ -228,7 +229,7 @@ async def test_the_dispatch_bot_files_and_follows_its_own_issues(
     assert listed["total"] == 4, listed
     assert own["id"] == ISSUE[COVERED] and own["jobs"] and own["jobs"][0]["job_id"] == JOB[COVERED], own
     assert [q["id"] for q in own_questions] == [INPUT[COVERED]], own_questions
-    assert answered["status"] == "answered", answered
+    assert answered[0] == "error" and answered[1] == 403, f"a key with no user answered a question: {answered}"
     assert elsewhere[0] == "error" and elsewhere[1] == 403, f"the bot files nothing on {UNCOVERED}: {elsewhere}"
 
 

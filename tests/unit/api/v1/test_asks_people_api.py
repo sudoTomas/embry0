@@ -237,7 +237,7 @@ async def test_a_dashboard_session_answers_only_as_the_person_signed_in(
         )
     bust_api_key_cache()
     bust_user_gate_cache()
-    assert as_other.status_code == 403 and "signed in" in as_other.json()["detail"], (
+    assert as_other.status_code == 403 and "a signed-in user" in as_other.json()["detail"], (
         f"a session answered as an admin it is not: {as_other.status_code} {as_other.text}"
     )
     assert as_self.status_code == 200, f"Ada, signed in, could not answer her own quest: {as_self.text}"

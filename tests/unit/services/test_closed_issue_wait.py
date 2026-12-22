@@ -62,11 +62,16 @@ def _no_checkpoint_or_audit(monkeypatch: pytest.MonkeyPatch) -> Any:
         yield
 
 
+async def _anyone(job: Any) -> bool:
+    """A close gate that lets the closer stop every job (``may_end``): what these tests ask is what a close does."""
+    return True
+
+
 def _end_waits(executor: IssueExecutor) -> Any:
     end_waits = getattr(executor, "end_waits", None)
     if end_waits is None:
         pytest.fail("nothing ends the waits of an issue that was closed")
-    return end_waits
+    return lambda issue_id: end_waits(issue_id, may_end=_anyone)
 
 
 async def _ended(jobs: Any, issues: Any, job_id: str, issue_id: str) -> tuple[str, str, str]:
@@ -118,6 +123,26 @@ async def test_an_answer_to_a_closed_issues_job_cancels_the_job_and_leaves_the_i
 
 
 @pytest.mark.asyncio
+async def test_a_wait_the_closer_may_not_end_is_kept(db_with_migrations: Any) -> None:
+    """A close ends a job's wait only when its gate (``may_end``, who closed it judged by the job rule) says the
+    closer may stop that job: the gate is asked about each waiting job, and one it refuses keeps waiting."""
+    issues, jobs, issue_id, job_id, _input_id = await _closed_while_waiting(db_with_migrations)
+    executor = _cancelling_executor(issues, jobs, db_with_migrations)
+    asked: list[str] = []
+
+    async def nobody(job: Any) -> bool:
+        asked.append(str(job["job_id"]))
+        return False
+
+    try:
+        ended = await executor.end_waits(issue_id, may_end=nobody)
+    except TypeError as unasked:
+        pytest.fail(f"the close asks no one whether its closer may end a wait: {unasked}")
+    assert (ended, asked) == ([], [job_id]), f"the gate was asked about {asked}, and the close ended {ended}"
+    assert (await jobs.get(job_id) or {})["status"] == "awaiting_input", "a wait the closer may not end was ended"
+
+
+@pytest.mark.asyncio
 async def test_closing_an_issue_cancels_its_job_that_waits_for_answers_and_no_other(db_with_migrations: Any) -> None:
     issues, jobs, issue_id, job_id, _input_id = await _closed_while_waiting(db_with_migrations)
     running = await jobs.create(repo="acme/app", task="Another run", issue_id=issue_id)
@@ -127,13 +152,13 @@ async def test_closing_an_issue_cancels_its_job_that_waits_for_answers_and_no_ot
     end_waits = getattr(executor, "end_waits", None)
     if end_waits is None:
         pytest.fail("nothing ends the answer waits of an issue that was closed")
-    ended = await end_waits(issue_id)
+    ended = await end_waits(issue_id, may_end=_anyone)
 
     assert ended == [job_id], f"the close ended {ended}"
     assert (await jobs.get(job_id) or {})["status"] == "cancelled"
     assert (await jobs.get(running) or {})["status"] == "running", "a job that does not wait for answers was cancelled"
     assert (await issues.get(issue_id) or {})["status"] == "closed", "cancelling the job reopened the issue"
-    assert await end_waits(issue_id) == [], "a wait was ended twice"
+    assert await end_waits(issue_id, may_end=_anyone) == [], "a wait was ended twice"
 
 
 @pytest.mark.asyncio

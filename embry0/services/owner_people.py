@@ -44,6 +44,14 @@ CHAT_KINDS = ("telegram", "slack", "teams", "discord")
 GROUP = "group:"
 
 
+def email_key(value: Any) -> str:
+    """An address as it is compared: stripped and lowercased while it is ASCII, else "" (it names no one). Case
+    folding past ASCII makes other addresses of one (U+212A KELVIN SIGN lowers to "k"), so an address that is not
+    ASCII matches nobody, as a person is given an identity by their email only when both are ASCII."""
+    text = str(value or "").strip()
+    return text.lower() if text and text.isascii() else ""
+
+
 def login_of(owner: Any) -> str:
     """An owner's login as stored, without its forge and its ``@``, lowercase: how it is compared."""
     return split_owner(owner)[1]
@@ -65,8 +73,8 @@ class Directory:
         for person in self.people:
             for identity in person.identities:
                 self._by_identity[(identity.kind, identity.value.lower())] = person
-            if person.email:
-                self._by_email[person.email.lower()] = person
+            if key := email_key(person.email):
+                self._by_email[key] = person
             if person.user_id:
                 self._by_user[person.user_id] = person
 
@@ -97,7 +105,10 @@ class Directory:
         return f"{forge}:{login}"
 
     def by_email(self, email: str) -> Person | None:
-        return self._by_email.get(email.strip().lower())
+        """The person with the address ``email``, compared as :func:`email_key` does: an address that is not
+        ASCII names no one."""
+        key = email_key(email)
+        return self._by_email.get(key) if key else None
 
     def by_user(self, user_id: str | None) -> Person | None:
         return self._by_user.get(user_id) if user_id else None

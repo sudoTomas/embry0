@@ -17,7 +17,7 @@ from embry0.storage.database import DatabasePool
 
 _COLUMNS = (
     "id, repo, pr_number, pr_url, head_sha, job_id, case_id, status, dry_run, decided_by, "
-    "decided_at, chat_id, detail, merge_sha, ask, posted_at, created_at, updated_at"
+    "decided_at, chat_id, detail, merge_sha, ask, posted_at, created_at, updated_at, acknowledged_by, acknowledged_at"
 )
 
 #: A decision whose merge call never reported back (the process died between
@@ -178,6 +178,21 @@ class MergeApprovalsRepository:
             decided_by,
             chat_id,
             dry_run,
+        )
+        return _row(row)
+
+    async def acknowledge(self, approval_id: str, *, by: str) -> dict[str, Any] | None:
+        """Record that ``by`` saw the pending ask (Hold on its card): who and when, a later one overwriting both.
+        None when the ask is not pending, which this leaves as it is."""
+        row = await self._db.fetchrow(
+            f"""
+            UPDATE merge_approvals
+               SET acknowledged_by = $2, acknowledged_at = NOW(), updated_at = NOW()
+             WHERE id = $1 AND status = 'pending'
+            RETURNING {_COLUMNS}
+            """,
+            approval_id,
+            by,
         )
         return _row(row)
 

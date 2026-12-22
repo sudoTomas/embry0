@@ -5710,6 +5710,53 @@ deliverable under an "Assumptions" heading.$seed$
             'verification runs (github_workflow): the GitHub id a verify repository''s slug was first checked with; reads and dispatches go to it';
         """,
     ),
+    (
+        176,
+        "merge_approvals.acknowledged_by, acknowledged_at: a merge approval a person said they saw (question cards)",
+        # Question cards step 3b (plan decision 4): Hold on a merge card means
+        # "acknowledged". It records who saw the pending ask, and when, and
+        # spares the next reminder about it; it decides nothing. A later
+        # acknowledgement overwrites both. NULL on a row nobody acknowledged.
+        """
+        ALTER TABLE merge_approvals ADD COLUMN IF NOT EXISTS acknowledged_by TEXT;
+        ALTER TABLE merge_approvals ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ;
+        """,
+    ),
+    (
+        177,
+        "users: an email is unique without case while ASCII, exactly otherwise, and only when there is one",
+        # Question cards step 3b. UsersRepository matches an address without
+        # case only while it is ASCII and exactly otherwise, never an empty
+        # one, so each sign-in with no email keeps a row of its own, and an
+        # address that case folding past ASCII makes equal to another (U+212A
+        # KELVIN SIGN lowers to "k") is a row of its own too. The one unique
+        # index on LOWER(email) refused both, so it gives way to two that
+        # follow the same split. The rows it kept unique satisfy both.
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_ascii ON users (LOWER(email))
+            WHERE email <> '' AND octet_length(email) = char_length(email);
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_other ON users (email)
+            WHERE octet_length(email) <> char_length(email);
+        DROP INDEX IF EXISTS uq_users_email_lower;
+        """,
+    ),
+    (
+        178,
+        "users.email_verified: whether the identity provider verified the address, which alone names a person",
+        # Question cards step 3b. A user's address names the person with it
+        # only when the identity provider verified it at the user's last
+        # sign-in (UsersRepository.upsert_login writes it each time). A row
+        # from before this migration is taken as verified: embry0 recorded no
+        # word on how its address was obtained, so it keeps matching as it did
+        # until its next sign-in rewrites the flag from that sign-in's token.
+        # A new row is not verified until a sign-in says so.
+        """
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN;
+        UPDATE users SET email_verified = TRUE WHERE email_verified IS NULL;
+        ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT FALSE;
+        ALTER TABLE users ALTER COLUMN email_verified SET NOT NULL;
+        """,
+    ),
 ]
 
 
