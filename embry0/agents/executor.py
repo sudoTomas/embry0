@@ -763,6 +763,9 @@ class SdkAgentExecutor:
         #   embry0/execution/agent_runner.py.
         captured_messages: list[dict[str, Any]] = []
         captured_session_id: str | None = None
+        streamed_turn_cost_usd = 0.0
+        halted_on_ask_user = False
+        halted_turns = 0
 
         # --- Ring 2: write settings.json. It replaces any settings file the
         # repository carries; the deny rules in it also reach the CLI on its
@@ -942,6 +945,7 @@ class SdkAgentExecutor:
             nonlocal result_fallback, cost_usd, captured_session_id
             nonlocal input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens
             nonlocal is_error, provider_failure, cli_error, result_seen
+            nonlocal streamed_turn_cost_usd, halted_on_ask_user, halted_turns
             turn_number = 0
             # The model responses already counted as a turn, by message id: the CLI sends each content block of a
             # response as its own assistant message under the response's id (#676). A message with no id is a
@@ -1037,13 +1041,16 @@ class SdkAgentExecutor:
                         added = (after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3])
                         if key not in run_usage_sent or any(added):
                             run_usage_sent.add(key)
+                            turn_cost = _turn_price(invocation, model_now, *added)
+                            if turn_cost is not None:
+                                streamed_turn_cost_usd += turn_cost
                             writer(
                                 events.turn_usage(
                                     input_tokens=added[0],
                                     output_tokens=added[1],
                                     cache_read_tokens=added[2],
                                     cache_creation_tokens=added[3],
-                                    cost_usd=_turn_price(invocation, model_now, *added),
+                                    cost_usd=turn_cost,
                                     model=model_now,
                                     **scoped,
                                 )
@@ -1154,24 +1161,16 @@ class SdkAgentExecutor:
                     writer(events.context_compacted(pre_tokens=int(pre) if isinstance(pre, int) else None, **ids))
                 elif hasattr(message, "content"):
                     # Tool results ride UserMessage (Anthropic protocol). Emit
-                    # each as tool_result and recover any ask_user event the
-                    # Bash tool captured in its output (EMB-44: the in-sandbox
-                    # ask_user helper prints its JSON to the Bash tool's
-                    # stdout, so it only ever reaches us inside a result).
-                    # String content is a user turn, not a result: scan it for
-                    # ask_user events and emit nothing else.
+                    # each as tool_result and recover any ask_user event ONLY
+                    # from succeeding mcp__embry0_hitl__ask_user or Bash tool
+                    # results (#895). Raw string UserMessage payloads and
+                    # unattributed/non-HITL tool outputs are never trusted as
+                    # ask_user signals so prompt/file content cannot spoof a
+                    # halt.
                     user_content = getattr(message, "content", None)
                     parent = getattr(message, "parent_tool_use_id", None) or None
                     scoped = _scoped_ids(parent)
-                    if isinstance(user_content, str):
-                        blocking_ask_emitted = False
-                        for embedded in _extract_embedded_ask_user_events(user_content):
-                            writer({**embedded, **scoped})
-                            if embedded.get("blocking", True):
-                                blocking_ask_emitted = True
-                        if blocking_ask_emitted:
-                            return
-                    elif isinstance(user_content, list):
+                    if isinstance(user_content, list):
                         blocking_ask_emitted = False
                         for block in user_content:
                             tool_use_id = getattr(block, "tool_use_id", None)
@@ -1180,10 +1179,10 @@ class SdkAgentExecutor:
                             result_text = _render_tool_result(getattr(block, "content", None))
                             is_error_result = bool(getattr(block, "is_error", False))
                             source_tool = tool_names_by_id.get(str(tool_use_id))
-                            if not is_error_result and source_tool in (None, "Bash", HITL_ASK_USER_TOOL):
+                            if not is_error_result and source_tool in ("Bash", HITL_ASK_USER_TOOL):
                                 for embedded in _extract_embedded_ask_user_events(result_text):
                                     writer({**embedded, **scoped})
-                                    if embedded.get("blocking", True):
+                                    if (embedded.get("importance") or "blocking") == "blocking":
                                         blocking_ask_emitted = True
                             writer(
                                 events.tool_result(
@@ -1198,6 +1197,11 @@ class SdkAgentExecutor:
                                 open_subagents.discard(str(tool_use_id))
                                 writer(events.subagent_end(tool_id=str(tool_use_id), is_error=is_error_result, **ids))
                         if blocking_ask_emitted:
+                            for open_id in list(open_subagents):
+                                open_subagents.discard(open_id)
+                                writer(events.subagent_end(tool_id=open_id, is_error=False, **ids))
+                            halted_on_ask_user = True
+                            halted_turns = turn_number
                             return
 
         async def execute() -> None:
@@ -1306,6 +1310,29 @@ class SdkAgentExecutor:
 
         if not result_seen:
             cost_usd = _tally_charge(invocation, run_usage, cost_usd)
+            if halted_on_ask_user:
+                if run_usage:
+                    calls = run_usage.values()
+                    input_tokens = sum(c[0] for c in calls)
+                    output_tokens = sum(c[1] for c in calls)
+                    cache_read_tokens = sum(c[2] for c in calls)
+                    cache_creation_tokens = sum(c[3] for c in calls)
+                if cost_usd == 0.0 and streamed_turn_cost_usd > 0.0:
+                    cost_usd = streamed_turn_cost_usd
+                if cost_usd > 0.0 or input_tokens or output_tokens or cache_read_tokens or cache_creation_tokens:
+                    writer(
+                        events.cost_update(
+                            cost_usd=cost_usd,
+                            duration_ms=elapsed_ms,
+                            duration_api_ms=0,
+                            num_turns=halted_turns,
+                            tokens_in=input_tokens,
+                            tokens_out=output_tokens,
+                            cache_read_tokens=cache_read_tokens,
+                            cache_creation_tokens=cache_creation_tokens,
+                            **ids,
+                        )
+                    )
         result = AgentOutput(
             agent_type=invocation.agent_type,
             is_error=is_error,

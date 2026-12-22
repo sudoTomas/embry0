@@ -273,7 +273,7 @@ class IssueToprWorkflow:
         builder.add_node(
             "ask_user_interrupt",
             ask_user_interrupt,  # type: ignore[type-var]
-            destinations=("triage", "developer", "review", END),
+            destinations=("triage", "developer", "review", "generic_agent", END),
         )
 
         # Multi-app QA subpath nodes (Phase 1 C1 fix).

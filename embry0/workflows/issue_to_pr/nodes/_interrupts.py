@@ -719,8 +719,7 @@ async def _raise_budget(
 # Resume target per asking node — answers must re-enter the node that asked
 # so it sees them in its rebuilt context (RAV-1271: the old static edge sent
 # every resume to the developer, so a triage QA-escalation answer never
-# reached triage). Only these three nodes emit ask_user questions;
-# generic_agent has no ask path by design.
+# reached triage). Includes generic_agent (#895).
 _RESUME_TARGETS: dict[str, str] = {
     "triage": "triage",
     "developer": "developer",

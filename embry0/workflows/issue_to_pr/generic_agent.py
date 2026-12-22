@@ -8,10 +8,10 @@ from its DB ``agent_definitions`` row (system prompt + toolset), so one
 node serves every non-code agent type: it reads the CURRENT route step to
 learn which agent to run, runs it single-pass, and advances the cursor.
 
-Deliberately minimal control flow (v1): no ask-user interrupt (the
-interrupt resume re-enters the asking node, and this node never asks —
-the non-code system prompts direct agents to state assumptions instead
-of asking), no retry loop, no session resume. An agent error fails the job — the
+A generic step supports ``ask_user`` interrupts (pausing without advancing
+``route_cursor`` and re-entering ``generic_agent`` with ``user_answers`` folded
+into the prompt; cap exhaustion routes to ``max_retries``) while keeping no
+built-in retry loop or session resume. An agent error fails the job — the
 executor's final-status pass reads the appended ``errors``.
 """
 
