@@ -154,7 +154,9 @@ def _redact_assignments(line: str) -> str:
         if value[:1] + value[-1:] in ("[]", "()") and _SEQUENCE_RE.fullmatch(value):
             inner = value[1:-1]
             if not inner.strip(" \t\"',"):
-                return match.group(0)  # an empty list holds nothing
+                # After a quoted name an empty list holds nothing. After a bare name brackets, quotes and commas alone
+                # may be the secret's own, and the whole value goes, as main's word did.
+                return match.group(0) if structured else f"{digits}{name}{sep}{REDACTED}"
             quote = next((c for c in inner if c in "'\""), "") or named
             return f"{digits}{name}{sep}{value[0]}{quote}{REDACTED}{quote}{value[-1]}"
         # Empty: quotes alone, as main read it, or after a quoted name an empty string whose quotes are escaped, as in

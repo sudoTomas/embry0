@@ -823,3 +823,10 @@ def test_a_double_quoted_value_holding_an_escaped_quote_goes_whole(value: str) -
     """A double-quoted value goes whole past an escaped quote, alone and with its word going on past the closing
     quote."""
     assert scrub_output(f"PASSWORD={value} next") == f'PASSWORD="{REDACTED}" next'
+
+
+@pytest.mark.parametrize("value", ["[,,,,,]", "['', '', '']", "( , , )", "[ ]", "[]"])
+def test_a_list_of_punctuation_alone_after_a_bare_name_goes(value: str) -> None:
+    """After a bare name brackets, quotes and commas alone may be the secret's own: the whole value goes, as main's
+    word did. After a quoted name such a list is empty and stays."""
+    assert scrub_output(f"PASSWORD={value} next") == f"PASSWORD={REDACTED} next"
