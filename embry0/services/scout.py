@@ -69,6 +69,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import structlog
 
@@ -175,12 +176,113 @@ def due(
     last: dict[tuple[str, str, str], datetime],
     now: datetime,
     revisit: Mapping[str, timedelta],
+    *,
+    head_shas: Mapping[str, str] | None = None,
+    last_shas: Mapping[tuple[str, str, str], str] | None = None,
 ) -> list[Unit]:
     """The units to scout, never-scouted first, then the longest ago; one scouted within its
-    repository's ``revisit`` (keyed by ``Unit.repo``) waits."""
+    repository's ``revisit`` (keyed by ``Unit.repo``) waits. When ``head_shas`` and ``last_shas``
+    are supplied, any unit whose repository's current HEAD SHA matches its last non-failed
+    scouting run is also skipped (#899)."""
     never = datetime.min.replace(tzinfo=UTC)
-    waiting = [u for u in candidates if last.get(u.key) is None or now - last[u.key] >= revisit[u.repo]]
+    lowered_heads = {repo.lower(): sha for repo, sha in (head_shas or {}).items() if sha}
+    waiting: list[Unit] = []
+    for u in candidates:
+        if last.get(u.key) is not None and now - last[u.key] < revisit[u.repo]:
+            continue
+        if last_shas:
+            current_sha = lowered_heads.get(u.repo.lower())
+            if current_sha and last_shas.get(u.key) == current_sha:
+                continue
+        waiting.append(u)
     return sorted(waiting, key=lambda u: last.get(u.key) or never)
+
+
+class ScoutHeadReader:
+    """Reads each repository's default-branch HEAD commit SHA with an in-memory ETag cache (#899).
+
+    On GitHub, conditional ``If-None-Match`` requests return HTTP 304 when a branch has not
+    moved (0 rate-limit cost) and reuse the cached SHA. On GitLab, reads the project's default
+    branch tip. Any forge/auth/network failure returns ``None`` (fail-open to ``revisit_hours``).
+    """
+
+    _MAX_CACHE = 2048
+
+    def __init__(self, *, organizations: Any, client_for: Callable[[Any], Awaitable[Any]]) -> None:
+        self._organizations = organizations
+        self._client_for = client_for
+        self._cache: dict[str, tuple[str | None, str]] = {}
+
+    @staticmethod
+    def _header(resp: Any, name: str) -> str | None:
+        headers = getattr(resp, "headers", None)
+        if not headers:
+            return None
+        target = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == target and isinstance(v, str) and v:
+                return v
+        return None
+
+    async def _org_for(self, repo: str) -> Any | None:
+        if "/" not in repo:
+            return None
+        parent = repo.rsplit("/", 1)[0]
+        org = await self._organizations.get(parent)
+        if org is None and "/" in parent:
+            org = await self._organizations.get(repo.split("/", 1)[0])
+        if org is None or getattr(org, "status", None) != "active":
+            return None
+        return org
+
+    async def __call__(self, repo: str) -> str | None:
+        try:
+            org = await self._org_for(repo)
+            if org is None:
+                return None
+            client = await self._client_for(org)
+            if getattr(org, "forge", "github") == "gitlab":
+                project = await client.get_project(repo)
+                if not isinstance(project, dict):
+                    return None
+                branch = project.get("default_branch")
+                if not isinstance(branch, str) or not branch:
+                    return None
+                resp = await client.get(
+                    client.project_path(repo, f"/repository/branches/{quote(branch, safe='')}"), repo=repo
+                )
+                if resp.status_code != 200:
+                    return None
+                body = resp.json()
+                sha = (body.get("commit") or {}).get("id") if isinstance(body, dict) else None
+                return sha if isinstance(sha, str) and sha else None
+
+            key = repo.lower()
+            cached = self._cache.get(key)
+            kwargs: dict[str, Any] = {"params": {"per_page": 1}}
+            if cached and cached[0]:
+                kwargs["extra_headers"] = {"If-None-Match": cached[0]}
+            resp = await client.get(f"/repos/{repo}/commits", repo=repo, **kwargs)
+            if resp.status_code == 304 and cached is not None:
+                return cached[1]
+            if resp.status_code in (404, 409, 410):
+                self._cache.pop(key, None)
+                return None
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+            if not isinstance(body, list) or not body or not isinstance(body[0], dict):
+                return None
+            sha = body[0].get("sha")
+            if not isinstance(sha, str) or not sha:
+                return None
+            if len(self._cache) >= self._MAX_CACHE and key not in self._cache:
+                self._cache.clear()
+            self._cache[key] = (self._header(resp, "etag"), sha)
+            return sha
+        except Exception:  # noqa: BLE001 - fail open so forge hiccups never halt scouting
+            logger.debug("scout_head_sha_read_failed", repo=repo, exc_info=True)
+            return None
 
 
 # ---- what a finished job found ----
@@ -700,6 +802,8 @@ class ScoutLoop:
     ask_gate: Callable[[], Awaitable[Any]]
     #: Starts a created job on the executor (and writes its audit row).
     submit: Callable[[str, Unit, str], Awaitable[None]]
+    #: Reads a repository's default-branch HEAD commit SHA; None skips SHA gating (#899).
+    head_sha_for: Callable[[str], Awaitable[str | None]] | None = None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     #: Whether the last tick could start jobs (``max_in_flight`` above 0); None before the first.
     _starting: bool | None = field(default=None, init=False, repr=False)
@@ -809,18 +913,68 @@ class ScoutLoop:
                     else "background.scout enrolls no registered repository",
                 )
             self._modelled = bool(modelled)
+        open_counts: dict[str, int] = {}
+        count_fn = getattr(self.leads, "open_scout_lead_counts", None)
+        if count_fn is not None and modelled:
+            capped_repos = [r for r in modelled if section.repo(r).max_open_leads_per_repo is not None]
+            if capped_repos:
+                try:
+                    open_counts = await count_fn(capped_repos, templates=TEMPLATES)
+                except Exception:  # noqa: BLE001 - fail open if backlog count read errors
+                    logger.warning("scout_open_lead_counts_failed", exc_info=True)
+                    open_counts = {}
         candidates: list[Unit] = []
         revisit: dict[str, timedelta] = {}
+        skip_unchanged: dict[str, bool] = {}
         for repo in modelled:
             own = section.repo(repo)
+            backlog_cap = own.max_open_leads_per_repo
+            if backlog_cap is not None and open_counts.get(repo.lower(), 0) >= backlog_cap:
+                logger.info(
+                    "scout_skipped_lead_backlog",
+                    repo=repo,
+                    open_leads=open_counts.get(repo.lower(), 0),
+                    cap=backlog_cap,
+                )
+                continue
             try:
                 areas = await self.areas_for(repo)
             except Exception:  # noqa: BLE001 - a repository we cannot read is scouted whole
                 areas = []
             candidates += units(repo, areas, own.templates)
             revisit[repo] = timedelta(hours=own.revisit_hours)
+            skip_unchanged[repo] = own.skip_unchanged_commits
+
+        # Filter by revisit_hours FIRST so we only poll the forge for repos that actually
+        # have at least one time-due unit (#899 review fix).
+        last_dispatched = await self.runs.last_dispatched()
+        time_due = due(candidates, last_dispatched, now, revisit)
+        head_shas: dict[str, str] = {}
+        if time_due and self.head_sha_for is not None:
+            for repo in dict.fromkeys(u.repo for u in time_due if skip_unchanged.get(u.repo, True)):
+                try:
+                    sha = await self.head_sha_for(repo)
+                except Exception:  # noqa: BLE001 - fail open on forge read error
+                    logger.debug("scout_head_sha_failed", repo=repo, exc_info=True)
+                    sha = None
+                if sha:
+                    head_shas[repo] = sha
+        last_shas: dict[tuple[str, str, str], str] = {}
+        if head_shas:
+            last_shas_fn = getattr(self.runs, "last_scouted_shas", None)
+            if last_shas_fn is not None:
+                try:
+                    last_shas = await last_shas_fn()
+                except Exception:  # noqa: BLE001 - fail open on DB read error
+                    logger.warning("scout_last_shas_failed", exc_info=True)
+                    last_shas = {}
+        ready_units = (
+            due(time_due, last_dispatched, now, revisit, head_shas=head_shas, last_shas=last_shas)
+            if head_shas and last_shas
+            else time_due
+        )
         started: list[str] = []
-        for unit in due(candidates, await self.runs.last_dispatched(), now, revisit):
+        for unit in ready_units:
             if len(started) >= room:
                 break
             refusal = await self.ask_gate()
@@ -828,7 +982,7 @@ class ScoutLoop:
                 logger.info("scout_gate_refused", reason=getattr(refusal, "message", str(refusal))[:200])
                 break
             try:
-                job_id = await self._start(unit, now, policy, modelled[unit.repo])
+                job_id = await self._start(unit, now, policy, modelled[unit.repo], head_sha=head_shas.get(unit.repo))
             except OrganizationRemoved as exc:
                 # #721: logged where the job store refused it; the next unit, of another repository, still starts.
                 logger.info("scout_skipped_organization_removed", repo=unit.repo, owner=exc.owner)
@@ -836,20 +990,31 @@ class ScoutLoop:
             started.append(job_id)
         return started
 
-    async def _start(self, unit: Unit, now: datetime, policy: ScoutSettings, model: str) -> str:
+    async def _start(
+        self,
+        unit: Unit,
+        now: datetime,
+        policy: ScoutSettings,
+        model: str,
+        *,
+        head_sha: str | None = None,
+    ) -> str:
         text = task(unit)
+        pipeline_config: dict[str, Any] = {
+            # A pin, not a preference: with every local slot taken the run waits for one.
+            "agent_models_override": {"*": model},
+            "max_budget_usd": policy.job_budget_usd,
+            "budget_overrun_mode": "hard",
+            "actor": ACTOR,
+        }
+        if head_sha:
+            pipeline_config["scout_head_sha"] = head_sha
         job_id = await self.jobs.create(
             repo=unit.repo,
             task=text,
             context={"type": "git", "repo": unit.repo},
             pipeline_template=unit.template,
-            pipeline_config={
-                # A pin, not a preference: with every local slot taken the run waits for one.
-                "agent_models_override": {"*": model},
-                "max_budget_usd": policy.job_budget_usd,
-                "budget_overrun_mode": "hard",
-                "actor": ACTOR,
-            },
+            pipeline_config=pipeline_config,
             trace_id=f"trc-{uuid.uuid4().hex[:12]}",
             dispatched_by=ACTOR,
         )

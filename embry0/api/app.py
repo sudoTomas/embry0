@@ -3137,10 +3137,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # read every tick from one snapshot, so a change to any needs no restart
     # and a tick never mixes two versions; a repository with
     # no model is not scouted.
+    from embry0.api.v1.organizations import app_request as _scout_request
+    from embry0.api.v1.organizations import org_own_forge_client as _scout_org_client
     from embry0.audit.helpers import emit_audit as _scout_audit
     from embry0.orchestration import dispatch_actors as _scout_actors
-    from embry0.services.scout import ScoutLoop, tick_settings
+    from embry0.services.scout import ScoutHeadReader, ScoutLoop, tick_settings
     from embry0.storage.repositories.scout import ScoutRunsRepository
+
+    async def _scout_forge_client(org: Any) -> Any:
+        return await _scout_org_client(_scout_request(app), org)
+
+    _scout_head_sha = ScoutHeadReader(
+        organizations=app.state.organizations_repo,
+        client_for=_scout_forge_client,
+    )
 
     async def _scout_gate() -> Any:
         executor = getattr(app.state, "issue_executor", None)
@@ -3171,6 +3181,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         areas_for=app.state.areas.areas_for,
         ask_gate=_scout_gate,
         submit=_scout_submit,
+        head_sha_for=_scout_head_sha,
     )
     scout_task = asyncio.create_task(app.state.scout.start())
     app.state.background_tasks.add(scout_task)

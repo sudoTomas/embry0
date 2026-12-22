@@ -1235,3 +1235,242 @@ async def test_an_expired_crack_found_again_graded_worse_is_offered_again_at_its
     clock[0] = T0 + timedelta(days=131)
     await loop.tick()
     assert (await _stored(store, high))["state"] == "expired", "after 90 days unanswered as a high lead it expires"
+
+
+# ---- #899: commit-SHA gate & open-lead backlog cap ----
+
+
+def test_due_skips_unit_when_head_sha_matches_last_scouted_sha() -> None:
+    """#899: a unit whose repo HEAD SHA has not moved since its last non-failed scout run is skipped."""
+    a, b, c = (Unit("acme/a", "", "garden"), Unit("acme/b", "", "garden"), Unit("acme/c", "", "garden"))
+    old = T0 - timedelta(hours=30)
+    last = {a.key: old, b.key: old, c.key: old}
+    revisit = {u.repo: timedelta(hours=24) for u in (a, b, c)}
+    got = due(
+        [a, b, c],
+        last,
+        T0,
+        revisit,
+        head_shas={"acme/a": "sha-111", "acme/b": "sha-222"},
+        last_shas={a.key: "sha-111", b.key: "sha-old", c.key: "sha-333"},
+    )
+    assert got == [b, c], f"acme/a unchanged (sha-111) must be skipped, acme/b moved and acme/c has unknown head: {got}"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_unchanged_commits_and_records_head_sha_on_start() -> None:
+    """#899: ScoutLoop skips units at the same commit SHA, records scout_head_sha in pipeline_config,
+    and re-dispatches when the commit moves or skip_unchanged_commits is False."""
+    loop, runs, jobs, _, _ = make_loop(repos=["acme/a", "acme/b"], max_in_flight=4, templates=("garden",))
+    shas = {"acme/a": "aaa111", "acme/b": "bbb222"}
+    last_shas: dict[tuple[str, str, str], str] = {}
+
+    async def head_sha_for(repo: str) -> str | None:
+        return shas.get(repo)
+
+    async def fake_last_shas() -> dict[tuple[str, str, str], str]:
+        return dict(last_shas)
+
+    runs.last_scouted_shas = fake_last_shas  # type: ignore[attr-defined]
+    loop.head_sha_for = head_sha_for
+
+    first = await loop.dispatch()
+    assert len(first) == 2
+    recorded = {
+        jobs.rows[jid]["created_with"]["repo"]: jobs.rows[jid]["created_with"]["pipeline_config"].get("scout_head_sha")
+        for jid in first
+    }
+    assert recorded == {"acme/a": "aaa111", "acme/b": "bbb222"}, (
+        f"dispatched scouting jobs must record scout_head_sha in pipeline_config: {recorded}"
+    )
+    # Mark both harvested and simulate revisit_hours elapsed with acme/a unchanged and acme/b moved.
+    for jid in first:
+        await runs.harvested(jid, leads=0, now=T0)
+        repo = jobs.rows[jid]["created_with"]["repo"]
+        last_shas[(repo.lower(), "", "garden")] = shas[repo]
+    # Before revisit_hours elapses, dispatch must NOT poll head_sha_for at all.
+    head_calls = 0
+
+    async def counting_head_sha_for(repo: str) -> str | None:
+        nonlocal head_calls
+        head_calls += 1
+        return shas.get(repo)
+
+    loop.head_sha_for = counting_head_sha_for
+    loop.clock = lambda: T0 + timedelta(hours=1)
+    assert await loop.dispatch() == []
+    assert head_calls == 0, f"must not poll forge before revisit_hours elapses; got {head_calls} calls"
+
+    shas["acme/b"] = "bbb333"
+    loop.clock = lambda: T0 + timedelta(hours=48)
+
+    second = await loop.dispatch()
+    assert [jobs.rows[jid]["created_with"]["repo"] for jid in second] == ["acme/b"], (
+        "unchanged acme/a must be skipped while moved acme/b is scouted again"
+    )
+
+    # Disabling skip_unchanged_commits allows re-scouting unchanged acme/a.
+    loop.settings.set(max_in_flight=4, templates=("garden",), skip_unchanged_commits=False)
+    third = await loop.dispatch()
+    assert [jobs.rows[jid]["created_with"]["repo"] for jid in third] == ["acme/a"], (
+        "skip_unchanged_commits=False must allow re-scouting unchanged commits"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_repo_at_open_lead_backlog_cap() -> None:
+    """#899: ScoutLoop pauses scouting for a repo once its unanswered open scout leads hit max_open_leads_per_repo."""
+    loop, _, jobs, leads, _ = make_loop(
+        repos=["acme/full", "acme/ok"],
+        max_in_flight=4,
+        templates=("garden",),
+        max_open_leads_per_repo=5,
+    )
+
+    async def fake_open_counts(repos: list[str], *, templates: Collection[str]) -> dict[str, int]:
+        return {"acme/full": 5, "acme/ok": 4}
+
+    leads.open_scout_lead_counts = fake_open_counts  # type: ignore[attr-defined]
+    started = await loop.dispatch()
+    assert [jobs.rows[jid]["created_with"]["repo"] for jid in started] == ["acme/ok"], (
+        "acme/full at backlog cap (5/5) must be skipped while acme/ok (4/5) still dispatches"
+    )
+
+
+@pytest.mark.asyncio
+async def test_scout_head_reader_uses_etag_cache_and_fails_open() -> None:
+    """#899: ScoutHeadReader caches (etag, sha) across GitHub 304 responses and returns None on error."""
+    from embry0.services.scout import ScoutHeadReader
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: Any = None, headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self) -> Any:
+            return self._body
+
+    class _FakeClient:
+        def __init__(self, responses: list[_FakeResp]) -> None:
+            self._responses = list(responses)
+
+        async def get(self, path: str, **kwargs: Any) -> _FakeResp:
+            calls.append({"path": path, **kwargs})
+            return self._responses.pop(0)
+
+    client = _FakeClient(
+        [
+            _FakeResp(200, [{"sha": "deadbeef1234"}], {"ETag": '"etag-1"'}),
+            _FakeResp(304, None, {}),
+            _FakeResp(500, None, {}),
+        ]
+    )
+
+    class _Orgs:
+        async def get(self, owner: str) -> Any:
+            if owner == "paused-org":
+                return SimpleNamespace(owner=owner, forge="github", status="paused")
+            return SimpleNamespace(owner=owner, forge="github", status="active")
+
+    async def client_for(org: Any) -> Any:
+        return client
+
+    reader = ScoutHeadReader(organizations=_Orgs(), client_for=client_for)
+    assert await reader("paused-org/app") is None, "paused orgs must never be polled in background"
+    assert calls == []
+    assert await reader("acme/app") == "deadbeef1234"
+    assert await reader("acme/app") == "deadbeef1234", "304 must return cached SHA without re-reading body"
+    assert calls[1].get("extra_headers") == {"If-None-Match": '"etag-1"'}
+    assert await reader("acme/app") is None, "non-200/304 must fail open to None"
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_scout_runs_last_scouted_shas_and_open_lead_counts_postgres(db_with_migrations: Any) -> None:
+    """#899: Postgres checks for ScoutRunsRepository.last_scouted_shas (ignores failed runs)
+    and LeadsRepository.open_scout_lead_counts (counts only unanswered open scout leads)."""
+    from embry0.services.leads import Lead
+    from embry0.storage.repositories.jobs import JobsRepository
+    from embry0.storage.repositories.leads import LeadsRepository
+    from embry0.storage.repositories.scout import ScoutRunsRepository
+
+    db = db_with_migrations
+    jobs = JobsRepository(db)
+    runs = ScoutRunsRepository(db)
+    leads = LeadsRepository(db)
+
+    ok_job = await jobs.create(
+        repo="Acme/App",
+        task="garden",
+        pipeline_template="garden",
+        pipeline_config={"scout_head_sha": "sha-good"},
+        dispatched_by=ACTOR,
+    )
+    await jobs.update(ok_job, status="running")
+    await jobs.update(ok_job, status="completed")
+    await runs.record(job_id=ok_job, repo="Acme/App", area="", template="garden", now=T0 - timedelta(hours=2))
+
+    # A newer failed or partial run must NOT mask sha-good or lock out retrying that commit.
+    for status, sha, mins in (("failed", "sha-failed", 60), ("partial", "sha-partial", 30)):
+        bad_job = await jobs.create(
+            repo="Acme/App",
+            task="garden",
+            pipeline_template="garden",
+            pipeline_config={"scout_head_sha": sha},
+            dispatched_by=ACTOR,
+        )
+        await jobs.update(bad_job, status="running")
+        await jobs.update(bad_job, status=status)
+        await runs.record(job_id=bad_job, repo="Acme/App", area="", template="garden", now=T0 - timedelta(minutes=mins))
+
+    shas = await runs.last_scouted_shas()
+    assert shas == {("acme/app", "", "garden"): "sha-good"}, f"failed/partial runs must be ignored: {shas}"
+
+    # Three scout leads: one unanswered open, one declined, one expired.
+    lead_open = Lead(
+        kind="weed",
+        repo="Acme/App",
+        source_key=":a.py:1",
+        title="Weed 1",
+        summary="s",
+        details="d",
+        action="a",
+        severity="low",
+        effort="small",
+        data={"template": "garden"},
+    )
+    lead_declined = Lead(
+        kind="weed",
+        repo="Acme/App",
+        source_key=":b.py:2",
+        title="Weed 2",
+        summary="s",
+        details="d",
+        action="a",
+        severity="low",
+        effort="small",
+        data={"template": "garden"},
+    )
+    lead_expired = Lead(
+        kind="weed",
+        repo="Acme/App",
+        source_key=":c.py:3",
+        title="Weed 3",
+        summary="s",
+        details="d",
+        action="a",
+        severity="low",
+        effort="small",
+        data={"template": "garden"},
+    )
+    await leads.add([lead_open, lead_declined, lead_expired], now=T0)
+    await db.execute("UPDATE leads SET state = 'expired' WHERE id = $1", lead_expired.id)
+    await db.execute(
+        "INSERT INTO proposal_decisions (proposal_id, kind, repo, decision, decided_by) VALUES ($1, 'weed', 'Acme/App', 'decline', 'owner')",
+        lead_declined.id,
+    )
+    counts = await leads.open_scout_lead_counts(["Acme/App", "acme/other"], templates=("garden", "kintsugi-trace"))
+    assert counts == {"acme/app": 1}, f"only unanswered open scout leads must count toward backlog cap: {counts}"

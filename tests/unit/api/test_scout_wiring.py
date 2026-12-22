@@ -47,6 +47,9 @@ def test_the_loop_reads_its_settings_and_its_collaborators_and_is_started() -> N
     assert passed.get("leads") == "app.state.leads_repo", "harvested cracks and weeds go where every lead goes"
     assert passed.get("jobs") == "app.state.jobs_repo"
     assert passed.get("ask_gate") == "_scout_gate" and passed.get("submit") == "_scout_submit"
+    assert passed.get("head_sha_for") == "_scout_head_sha", (
+        "the scout reads each repository's HEAD commit SHA so unchanged commits are skipped (#899)"
+    )
     assert any(
         isinstance(node, ast.Call)
         and ast.unparse(node.func) == "asyncio.create_task"

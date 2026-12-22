@@ -32,6 +32,24 @@ class ScoutRunsRepository:
         )
         return {(str(r["repo"]), str(r["area"]), str(r["template"])): r["at"] for r in rows}
 
+    async def last_scouted_shas(self) -> dict[tuple[str, str, str], str]:
+        """The latest HEAD commit SHA recorded by a non-failed scouting job for each unit
+        (repository lowercased, area, template). Failed, cancelled, expired, skipped, and
+        partial jobs are excluded so an incomplete run never locks out re-scouting (#899)."""
+        rows = await self._db.fetch(
+            """
+            SELECT DISTINCT ON (lower(s.repo), s.area, s.template)
+                   lower(s.repo) AS repo, s.area, s.template,
+                   j.pipeline_config->>'scout_head_sha' AS head_sha
+            FROM scout_runs s
+            JOIN jobs j ON j.job_id = s.job_id
+            WHERE NULLIF(j.pipeline_config->>'scout_head_sha', '') IS NOT NULL
+              AND j.status NOT IN ('failed', 'cancelled', 'expired', 'skipped', 'partial')
+            ORDER BY lower(s.repo), s.area, s.template, s.dispatched_at DESC, s.job_id DESC
+            """
+        )
+        return {(str(r["repo"]), str(r["area"]), str(r["template"])): str(r["head_sha"]) for r in rows}
+
     async def dispatched_since(self, since: datetime) -> int:
         """How many scouting jobs were started at ``since`` or later: what the daily cap counts."""
         return int(await self._db.fetchval("SELECT count(*) FROM scout_runs WHERE dispatched_at >= $1", since) or 0)

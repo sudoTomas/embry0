@@ -47,6 +47,8 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         "  max_leads_per_job: 3\n"
         "  job_budget_usd: 0.5\n"
         "  max_jobs_per_day: 20\n"
+        "  skip_unchanged_commits: false\n"
+        "  max_open_leads_per_repo: 10\n"
         "  lead_expiry_days: {low: 14, medium: 21, high: 60, critical: 90}\n"
     )
     data = _stored(load_yaml(text))
@@ -58,6 +60,8 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
             "max_leads_per_job": 3,
             "job_budget_usd": 0.5,
             "max_jobs_per_day": 20,
+            "skip_unchanged_commits": False,
+            "max_open_leads_per_repo": 10,
             "lead_expiry_days": {"low": 14, "medium": 21, "high": 60, "critical": 90},
         }
     }, f"the scout section is stored as written: {data}"
@@ -72,6 +76,8 @@ def test_nothing_written_is_how_the_scout_ran_before_the_section() -> None:
         "max_leads_per_job": 5,
         "job_budget_usd": 1.0,
         "max_jobs_per_day": None,
+        "skip_unchanged_commits": True,
+        "max_open_leads_per_repo": 15,
         "lead_expiry_days": {"low": 21, "medium": 21, "high": 90, "critical": 90},
     }, (
         "every default is the value the scout used before: SCOUT_* defaults, the 1.0 budget, no daily cap; "
@@ -113,6 +119,10 @@ def test_lead_expiry_days_sets_the_days_per_severity_or_null_for_never() -> None
         ("max_jobs_per_day", -1),
         ("max_jobs_per_day", 10001),
         ("max_jobs_per_day", "20"),
+        ("skip_unchanged_commits", "yes"),
+        ("max_open_leads_per_repo", -1),
+        ("max_open_leads_per_repo", 501),
+        ("max_open_leads_per_repo", "15"),
         ("templates", "garden"),
         ("templates", []),
         ("templates", ["garden", "garden"]),
@@ -157,7 +167,13 @@ def test_a_stored_value_the_code_refuses_reads_as_its_default_and_never_reaches_
 
 def test_what_an_organization_may_override_and_where_each_key_came_from() -> None:
     section = CATALOG.get("scout")
-    assert section is not None and section.org_keys == {"templates", "revisit_hours", "max_leads_per_job"}, (
+    assert section is not None and section.org_keys == {
+        "templates",
+        "revisit_hours",
+        "max_leads_per_job",
+        "skip_unchanged_commits",
+        "max_open_leads_per_repo",
+    }, (
         "an organization may choose what is scouted in its repositories, how often and how many leads a job adds; "
         "the shared local server's load (in flight, per day) and each job's hard cap stay the deployment's"
     )

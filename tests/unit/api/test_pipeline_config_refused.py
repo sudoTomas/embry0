@@ -31,6 +31,7 @@ SAMPLE: dict[str, Any] = {
     "open_pr": True,
     "context_fingerprint": "fp-000000000001",
     "head_sha": "0" * 40,
+    "scout_head_sha": "0" * 40,
     "actor": "embry0:scout",
     "forced": True,
     "pipeline": "onboard",
