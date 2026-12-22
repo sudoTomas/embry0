@@ -17,6 +17,7 @@ EVENT_VALUES = {member.value for member in EventType}
 # is the Anthropic API error body a model proxy answers with ({"type": "error", ...}).
 SCAN_EXEMPT = {
     "embry0/agents/mcp_client.py",
+    "embry0/sandbox/ask_user_mcp.py",
     "embry0/sandbox/context_mcp.py",
     "embry0/execution/proxy/model_request.py",
 }

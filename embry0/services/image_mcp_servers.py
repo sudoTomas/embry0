@@ -1,10 +1,12 @@
-"""The MCP servers embry0 keeps for an agent with no shell tool: the log tool's server alone.
+"""The MCP servers embry0 keeps for an agent with no shell tool: image-built stdio servers only.
 
 ``embry0.agents.mcp_servers`` drops every server that runs a command for an
 agent whose tools name no shell tool, except a server equal to one listed
-here, its command line and every other key included. Only the log tool's
-server (``embry0.workflows.issue_to_pr.log_tool``) is listed. It is
-``python3 -P -s -m embry0.sandbox.context_mcp``: Python then imports only from
+here, its command line and every other key included. Only embry0's own stdlib
+in-image stdio servers are listed: the log tool's server
+(``embry0.workflows.issue_to_pr.log_tool``) and the HITL ``ask_user`` server
+(``embry0.workflows.issue_to_pr.hitl_tool``). Each runs under
+``python3 -P -s -m embry0.sandbox.<module>``: Python then imports only from
 the image's ``/app`` and its system site-packages, which the agent cannot
 write, and from neither the working directory nor the agent's user
 site-packages, which it can.
@@ -24,6 +26,7 @@ from typing import Any
 
 def image_mcp_servers() -> tuple[dict[str, Any], ...]:
     """The server configs an agent with no shell tool keeps, as embry0 builds them."""
+    from embry0.workflows.issue_to_pr.hitl_tool import HITL_MCP_SERVER
     from embry0.workflows.issue_to_pr.log_tool import CONTEXT_MCP_SERVER
 
-    return tuple(dict(cfg) for cfg in CONTEXT_MCP_SERVER.values())
+    return tuple(dict(cfg) for cfg in (*CONTEXT_MCP_SERVER.values(), *HITL_MCP_SERVER.values()))
