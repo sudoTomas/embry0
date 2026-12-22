@@ -192,6 +192,14 @@ def test_the_task_prescribes_no_command_the_safety_policy_blocks() -> None:
     assert not blocked, f"the task prescribes commands the safety policy blocks: {blocked}"
 
 
+def test_the_task_prescribes_the_deterministic_context_audit_precheck() -> None:
+    """#899: the task hands the agent the built-in zero-token pre-checker instead of writing a /tmp script."""
+    task = _task()
+    assert "embry0.sandbox.context_audit_check" in task, (
+        "context-audit task must prescribe the built-in deterministic pre-checker (#899)"
+    )
+
+
 # ---- every job the service starts carries it -------------------------------------
 
 

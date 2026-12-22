@@ -320,10 +320,10 @@ async def test_each_job_s_auditor_is_handed_the_files_its_repository_read_when_t
 
 #: What the audit writes for acme/widgets at HEAD with CLAUDE.md and docs/AGENTS.md: the sha256 of the whole task,
 #: and of the command alone. They were what origin/main (f677bb90), whose list and cadence were constants, wrote;
-#: since then only the command's text on keeping the diff's file headers through a cut changed, and no setting
-#: reaches that text.
-MAIN_TASK_SHA256 = "732c307cec7943d7d34605003f6cc8210805c51c073df0e1d5724e878dc50c57"
-MAIN_COMMAND_SHA256 = "3f9acb29107e08a9f98e92f1cadbab78b178a6994a4aa4bbef426ab9d28c8f0f"
+#: since then only the command's text on keeping the diff's file headers through a cut and running the built-in
+#: deterministic pre-checker (#899) changed, and no setting reaches that text.
+MAIN_TASK_SHA256 = "43c852f6a020b7e3db8c510e3b4e91fb24146ea871d80eca07fca9a1660a0694"
+MAIN_COMMAND_SHA256 = "b04dadf5aba8e403d2270451586742c800195a004a6d939d182a40340115bc59"
 #: Paths on both sides of the built-in list, and what origin/main selected of them.
 CORPUS = (
     *("CLAUDE.md", "apps/hub/src/app/api/CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"),
