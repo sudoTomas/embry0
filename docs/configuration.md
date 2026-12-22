@@ -551,6 +551,18 @@ When and how often embry0 asks a person about a decision that waits on them.
 | `lease_minutes` | number | `15.0` | > 0, ≤ 1440 |  | Minutes an ask handed out by `GET /asks/due` stays with the poll that took it: it counts toward its person's limit and goes to no other poll until it is reported sent or this lapses. Then it is handed out again, before any other ask of its person. A second report of a send within this many minutes of the first, with no reminder handed out between, is a second poll's copy, not the reminder. |
 | `tick_seconds` | number | `120.0` | ≥ 30, ≤ 86400 |  | How often the ask loop runs: it expires asks past `expire_days`, withdraws those whose decision was answered or moved on, and queues one for each person a decision now waits on. |
 
+#### `autonomy`
+
+Graduated autonomy level (L0-L3) and L3 auto-merge guardrails.
+
+| Key | Type | Default | Allowed | Overridable by | Description |
+|---|---|---|---|---|---|
+| `level` | text | `"L1"` | one of `"L0"`, `"L1"`, `"L2"`, `"L3"` | organization, repository | Graduated autonomy level for discovery and delivery (#897): L0 (Observe — record findings only; no automatic offers or jobs), L1 (Digest Propose — default; batch proposals and require human approval to start and merge), L2 (Execute + Merge Card — start eligible tasks automatically and present a one-click merge card with CI and QA evidence), L3 (Auto-Merge with Guardrails — explicitly opt-in per repository for allowlisted paths when CI, review, QA, and empirical merge-rate thresholds pass). |
+| `auto_merge_paths` | list of text | `[]` |  | organization, repository | Repository-relative path glob patterns eligible for L3 auto-merge (for example `docs/**` or `tests/**`). Every changed file in a pull request must match at least one pattern. Empty by default so L3 never auto-merges without explicit allowlisted paths. |
+| `auto_merge_min_merge_rate` | number | `0.9` | ≥ 0.5, ≤ 1.0 | organization, repository | Minimum trailing 30-day empirical merge rate (between 0.5 and 1.0) required before L3 auto-merge is permitted for a repository. |
+| `auto_merge_min_samples` | whole number | `10` | ≥ 1, ≤ 1000 | organization, repository | Minimum number of decided pull request outcomes in the trailing 30-day window before L3 auto-merge can activate. |
+| `auto_merge_require_qa` | true or false | `true` |  | organization, repository | Require a passing QA verification run in addition to green CI and review approval before L3 auto-merge. |
+
 #### `background`
 
 Which repositories the leads finders, the scout and the Slop-O-Meter read.
@@ -647,6 +659,10 @@ Whether the finders run, which ones and how often, and which leads are offered a
 | `epic_title_words` | list of text | `["epic"]` |  | organization | Words that make a ticket an epic by its title, unlabelled: a title starting with one in brackets ([Epic] ...) or followed by a colon or a dash, with an optional scope in parentheses (Epic: ..., epic(billing): ...), in any case. It takes the not_ready weight. At most 32, each at most 40 characters. |
 | `small_estimate_max` | number | `2.0` | ≥ 0, ≤ 1000 | organization | A ticket whose tracker estimate is at most this reads as small, whatever its labels. |
 | `large_estimate_min` | number | `5.0` | ≥ 0, ≤ 1000 | organization | A ticket whose tracker estimate is at least this reads as large, whatever its labels; a ticket that reads as both small and large has the effort of a large one. |
+| `min_acceptance_rate` | number | `0.15` | ≥ 0.0, ≤ 1.0 | organization | Minimum trailing acceptance rate (0.0 to 1.0) per (repository, finder kind) before discovery throttling activates (#897). Set to 0 to disable acceptance-rate throttling. |
+| `throttle_action` | text | `"digest_only"` | one of `"digest_only"`, `"pause"` | organization | Action taken when a finder's trailing acceptance rate drops below `min_acceptance_rate` (#897): `digest_only` keeps recording leads for digests while suppressing chat asks; `pause` skips emitting new discovery offers until reset or acceptance recovers. |
+| `acceptance_window_days` | whole number | `30` | ≥ 7, ≤ 180 | organization | Trailing window in days over which proposal acceptance rate is computed for throttling (#897). |
+| `acceptance_min_samples` | whole number | `10` | ≥ 1, ≤ 500 | organization | Minimum number of decided proposals in `acceptance_window_days` before acceptance-rate throttling can trigger (#897). |
 
 #### `local_models`
 

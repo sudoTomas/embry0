@@ -166,6 +166,10 @@ def test_nothing_written_is_how_leads_ran_before_the_section_but_off() -> None:
         "epic_title_words": ["epic"],
         "small_estimate_max": 2.0,
         "large_estimate_min": 5.0,
+        "min_acceptance_rate": 0.15,
+        "throttle_action": "digest_only",
+        "acceptance_window_days": 30,
+        "acceptance_min_samples": 10,
     }, (
         "every default is the value the LEADS_* variables and PROPOSALS_TICKET_MIN_READINESS had, "
         "except enabled: leads are opt-in now; which severities of a crack or a weed are asked in "
@@ -359,6 +363,10 @@ def test_what_an_organization_may_override_and_where_each_key_came_from() -> Non
         "epic_title_words",
         "small_estimate_max",
         "large_estimate_min",
+        "min_acceptance_rate",
+        "throttle_action",
+        "acceptance_window_days",
+        "acceptance_min_samples",
     }, (
         "an organization chooses what one of its repositories' passes does: its finders, its issues' labels, "
         "its daily cap, "

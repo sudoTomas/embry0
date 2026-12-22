@@ -352,6 +352,38 @@ class LeadsSettings(SectionModel):
             "that reads as both small and large has the effort of a large one."
         ),
     )
+    min_acceptance_rate: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum trailing acceptance rate (0.0 to 1.0) per (repository, finder kind) before discovery "
+            "throttling activates (#897). Set to 0 to disable acceptance-rate throttling."
+        ),
+    )
+    throttle_action: Literal["digest_only", "pause"] = Field(
+        default="digest_only",
+        description=(
+            "Action taken when a finder's trailing acceptance rate drops below `min_acceptance_rate` (#897): "
+            "`digest_only` keeps recording leads for digests while suppressing chat asks; `pause` skips "
+            "emitting new discovery offers until reset or acceptance recovers."
+        ),
+    )
+    acceptance_window_days: int = Field(
+        default=30,
+        ge=7,
+        le=180,
+        description="Trailing window in days over which proposal acceptance rate is computed for throttling (#897).",
+    )
+    acceptance_min_samples: int = Field(
+        default=10,
+        ge=1,
+        le=500,
+        description=(
+            "Minimum number of decided proposals in `acceptance_window_days` before acceptance-rate throttling "
+            "can trigger (#897)."
+        ),
+    )
 
     @field_validator("labels", mode="before")
     @classmethod
@@ -545,6 +577,10 @@ LEADS = Section(
             "small_estimate_max",
             "large_estimate_min",
             "labels",
+            "min_acceptance_rate",
+            "throttle_action",
+            "acceptance_window_days",
+            "acceptance_min_samples",
         }
     ),
     repo_keys=frozenset(),

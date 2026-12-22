@@ -18,6 +18,7 @@ from embry0.settings.registry import Catalog
 from embry0.settings.sections.account_wait import ACCOUNT_WAIT
 from embry0.settings.sections.agent_questions import AGENT_QUESTIONS
 from embry0.settings.sections.asks import ASKS
+from embry0.settings.sections.autonomy import AUTONOMY
 from embry0.settings.sections.background import BACKGROUND
 from embry0.settings.sections.background_models import BACKGROUND_MODELS
 from embry0.settings.sections.budget import BUDGET
@@ -41,6 +42,7 @@ CATALOG: Catalog = Catalog(
         ACCOUNT_WAIT,
         AGENT_QUESTIONS,
         ASKS,
+        AUTONOMY,
         BACKGROUND,
         BACKGROUND_MODELS,
         BUDGET,
