@@ -1577,12 +1577,16 @@ class WatcherService:
                 # A line older than or equal to its signature's stored
                 # last_seen_at has been counted; anything later has not.
                 fresh = _fresh_entries(entries, prior, masks)
-                if fresh:
+                # #832: the templates and frames the stack's decisions gave another than main's go beside their rows
+                # from every line read, fresh or not: a window read again may hold a late line of another template
+                # in a row that moved on with a later line. Keeping no count, they only move a time forward.
+                if fresh or any(c.shapes or c.frames for c in clusters):
                     await self._signatures.record_window(
-                        cluster_entries(fresh, masks=masks),
+                        cluster_entries(fresh, masks=masks) if fresh else [],
                         repo=repo,
                         observed_at=window_start,
                         read_time=await self._read_time(window_start, window_end or window_start, recorded_from),
+                        read=clusters,
                     )
                 recorded = True
             except Exception:

@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 from embry0.services import log_signatures
@@ -1095,14 +1096,15 @@ async def test_a_stack_whose_masks_cannot_be_read_waits(db_with_migrations: Data
 def _signature_reads(db: DatabasePool, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Every query from now on that reads the signature memory's lines by when they were last seen."""
     reads: list[str] = []
-    fetch = db.fetch
+    fetch = asyncpg.connection.Connection.fetch
 
-    async def recording(query: str, *args: Any) -> list[Any]:
+    async def recording(conn: Any, query: str, *args: Any, **kwargs: Any) -> list[Any]:
         if "log_signatures" in query and "last_seen_at >" in query:
             reads.append(" ".join(query.split()))
-        return await fetch(query, *args)
+        return await fetch(conn, query, *args, **kwargs)
 
-    monkeypatch.setattr(db, "fetch", recording)
+    # On the connection: the read of the lines like a case's runs in a transaction of its own (#832: with JIT off).
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", recording)
     return reads
 
 

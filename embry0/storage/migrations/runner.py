@@ -5799,7 +5799,9 @@ deliverable under an "Assumptions" heading.$seed$
         # decision keeps a token whole, and another value of it is another
         # template the outline may not see (no digit). Uncapped, and going
         # with its row. Its index leaves last_seen_at out and its pages keep
-        # room, so the update every tick makes is a HOT one.
+        # room, so the update every tick makes is a HOT one. signature_frames
+        # keeps the frames of those same lines, for a case whose rows held
+        # more templates than one sweep pass asks for one by one.
         """
         CREATE TABLE IF NOT EXISTS signature_parts (
             repo          TEXT NOT NULL DEFAULT '',
@@ -5827,6 +5829,15 @@ deliverable under an "Assumptions" heading.$seed$
             FOREIGN KEY (signature_id, repo) REFERENCES log_signatures (signature_id, repo) ON DELETE CASCADE
         ) WITH (fillfactor = 80);
         CREATE INDEX IF NOT EXISTS idx_signature_shapes_repo_shape ON signature_shapes (repo, shape_id);
+        CREATE TABLE IF NOT EXISTS signature_frames (
+            repo          TEXT NOT NULL DEFAULT '',
+            signature_id  TEXT NOT NULL,
+            frame_id      TEXT NOT NULL,
+            last_seen_at  TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY (repo, signature_id, frame_id),
+            FOREIGN KEY (signature_id, repo) REFERENCES log_signatures (signature_id, repo) ON DELETE CASCADE
+        ) WITH (fillfactor = 80);
+        CREATE INDEX IF NOT EXISTS idx_signature_frames_repo_frame ON signature_frames (repo, frame_id);
         ALTER TABLE watcher_quiet_sightings ADD COLUMN IF NOT EXISTS shape_ids TEXT[] NOT NULL DEFAULT '{}';
         """,
     ),

@@ -961,6 +961,9 @@ class LogCluster:
     #: (``signature_shapes``), which confirm-healed reads a case's similar lines by where decisions split or folded
     #: main's templates. Empty where no decision changed its lines, as on every stack that does not apply them.
     shapes: dict[str, datetime | None] = field(default_factory=dict)
+    #: #832: the frames of those same lines, each at its latest line (``signature_frames``): what confirm-healed asks
+    #: instead of the templates for a case whose rows held too many of them (``SHAPES_ASKED_MAX``).
+    frames: dict[str, datetime | None] = field(default_factory=dict)
 
     @property
     def span_seconds(self) -> float:
@@ -1013,11 +1016,11 @@ def cluster_entries(
             cluster = LogCluster(signature_id=sig, template=template, count=0)
             buckets[sig] = cluster
         if template != reading.shape:
-            shape = signature_id(reading.shape)
-            seen = cluster.shapes.get(shape)
-            if entry.timestamp is not None and (seen is None or entry.timestamp > seen):
-                seen = entry.timestamp
-            cluster.shapes[shape] = seen
+            for kept, key in ((cluster.shapes, signature_id(reading.shape)), (cluster.frames, reading.frame)):
+                seen = kept.get(key)
+                if entry.timestamp is not None and (seen is None or entry.timestamp > seen):
+                    seen = entry.timestamp
+                kept[key] = seen
         cluster.count += 1
         if len(cluster.samples) < samples_per_cluster:
             cluster.samples.append(entry.line.strip())

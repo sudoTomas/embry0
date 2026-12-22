@@ -419,9 +419,15 @@ the same (#832):
   frame. For each token, its place in the frame and a hash of its name and
   parts; never the value (`signature_parts`, migration 179). Beside each
   signature row, every template the shape rule alone made of its lines
-  where the decisions gave them another, each at its latest line
-  (`signature_shapes`, uncapped, going with its row; a quiet sighting keeps
-  its own): what `main` would have filed them under.
+  where the decisions gave them another, and those lines' frames, each at
+  its latest line (`signature_shapes`, `signature_frames`, uncapped, going
+  with their row; a quiet sighting keeps its own templates): what `main`
+  would have filed them under. These are kept from every line a tick
+  reads, not only the fresh ones: a window read again (after a tick that
+  did not move it) may hold a late line of another template in a row that
+  moved on with a later line. They hold no count, so a line read twice
+  changes nothing. A row and what is kept beside it are written in one
+  transaction.
 - **What it decides.** A place that shows `learned_ids_min_values` (3)
   distinct values, brought by more than one tick, is an id: its token is
   written `<name>-<id>` whatever its characters. A value from a second
@@ -473,6 +479,26 @@ the same (#832):
   tenant 0's) is similar too: `inconclusive` where `main`, reading only
   tenant 0's template, says `healed`. As the case itself: its own row
   firing for tenant 5 reads `not_healed`.
+- **A bound on that read.** Each template a case's rows held costs a
+  probe or two on every sweep pass (7 to 9 µs). Past 1,000 of them
+  (`SHAPES_ASKED_MAX`) the case asks its frames' question instead: a row
+  of one of the frames its rows held, seen since its deploy, is a similar
+  line, and so is a row or a quiet sighting since then whose own template
+  one of its rows held. That holds every line the templates would and
+  more, so it errs safe: a working fix reads `healed` only when nothing of
+  those frames was logged since the deploy, and a line of another value
+  since then makes it `inconclusive`. Its templates are then read once,
+  whole, and hashed against the rows the stack logged since the earliest
+  such case's deploy, so the read grows with two things, neither of them
+  probed one by one: the case's own templates (about 0.5 to 1 µs each) and
+  the stack's rows since that deploy (read once a pass for every such case,
+  under 0.5 µs each). On a store of 50,000 rows, with 2,000 to 50,000 of
+  them seen since the deploy, a case of 10,000 templates read in 10 to 20
+  ms (asked one by one, 69 to 75 ms) and one of 100,000 in 50 to 90 ms
+  (610 to 930 ms). Just past the bound, on the busiest of those stacks, one
+  case reads slower than asked one by one (23 ms against 13), and ten
+  cases faster (32 against 106): the rows since the deploy are read once
+  for all of them.
 - **Lines longer than a template** (320 characters) whose token a name
   decision keeps whole are cut elsewhere than the shape rule cuts them, so
   their stored template, read again, does not find its line's decision: a

@@ -500,6 +500,10 @@ class _History:
             recorded_from=start,
             recorded_to=at - timedelta(minutes=2),
         )
+        await self.opened_and_rekeyed(hour, at, clusters)
+
+    async def opened_and_rekeyed(self, hour: int, at: datetime, clusters: Any) -> None:
+        """The case opened at ``OPEN_HOUR`` on its line's template, and moved as the watcher moves it."""
         if hour == OPEN_HOUR:
             stored = normalize_line(self.case_line(hour), self.masks)
             case = await self.service.open_case(
@@ -604,7 +608,7 @@ def test_the_history_fixtures_read_as_the_review_s() -> None:
 
 
 async def test_a_name_kept_whole_whose_value_changes_at_the_deploy_is_not_healed(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str
 ) -> None:
     """The first review's r_letters: one replica's instance id, letters only, shows one value for days, so the stack
     decides it a name and keeps it whole. The fix's deploy restarts the worker, the id changes, and the error goes on
@@ -621,7 +625,7 @@ async def test_a_name_kept_whole_whose_value_changes_at_the_deploy_is_not_healed
 
 
 async def test_a_letter_only_twin_that_goes_on_keeps_its_fixed_twin_s_case_from_healed(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str
 ) -> None:
     """The first review's t_letters: twins the shape rule folds (four consonants in a row), decided names, so their
     lines split. The case is twin A's; its fix stops A, and twin B goes on. B's line is of the case's frame, so the
@@ -817,7 +821,7 @@ async def test_a_row_keeps_every_template_main_made_of_its_lines_each_at_its_lat
 
     async def write(when: datetime, which: list[str]) -> None:
         """One window, its row seen last at ``when``; template n's latest line n minutes before, the last one's
-        without a time."""
+        without a time. Each template's lines have a frame of their own, kept the same way."""
         times: dict[str, datetime | None] = {shape: when - timedelta(minutes=n) for n, shape in enumerate(which)}
         times[which[-1]] = None if len(which) > 2 else times[which[-1]]
         await LogSignaturesRepository(db).record_window(
@@ -830,6 +834,7 @@ async def test_a_row_keeps_every_template_main_made_of_its_lines_each_at_its_lat
                     first_seen=when - HOUR,
                     last_seen=when,
                     shapes=times,
+                    frames={"f" + shape[1:]: seen for shape, seen in times.items()},
                 )
             ],
             repo=REPO,
@@ -854,6 +859,15 @@ async def test_a_row_keeps_every_template_main_made_of_its_lines_each_at_its_lat
     assert found == (at + 5 * HOUR, at + 2 * HOUR - timedelta(minutes=1), at - timedelta(minutes=2), at), (
         f"a template's time is not its own latest line's, did not move on, or a replay moved it back: {found}"
     )
+    if await db.fetchval("SELECT to_regclass('signature_frames')"):
+        frames = {
+            r["frame_id"]: r["last_seen_at"]
+            for r in await db.fetch("SELECT frame_id, last_seen_at FROM signature_frames WHERE repo = $1", REPO)
+        }
+        found = tuple(frames.get("f" + shapes[n][1:]) for n in (0, 1, 2, 39))
+        assert found == (at + 5 * HOUR, at + 2 * HOUR - timedelta(minutes=1), at - timedelta(minutes=2), at), (
+            f"a frame's time is not its own latest line's, did not move on, or a replay moved it back: {found}"
+        )
 
 
 async def test_one_write_that_names_a_row_twice_keeps_its_template_s_latest_line(
@@ -1009,11 +1023,14 @@ def _cluster(**fields: Any) -> LogCluster:
     """A cluster with the shape-rule templates of its lines (``shapes``: id to its latest line), as this tree's
     clusters keep them (#832): a map, the second round's array of ids, or none."""
     shapes = fields.pop("shapes", {})
+    frames = fields.pop("frames", {})
     kept = LogCluster.__dataclass_fields__
     if "shapes" in kept:
         fields["shapes"] = dict(shapes)
     elif "shape_ids" in kept:
         fields["shape_ids"] = list(shapes)
+    if "frames" in kept:
+        fields["frames"] = dict(frames)
     return LogCluster(**fields)
 
 
@@ -1025,6 +1042,11 @@ def _shape(line: str) -> str:
 def _shapes(lines: list[str], template: str, at: datetime) -> dict[str, datetime]:
     """What a cluster of ``lines`` on ``template`` keeps of them at ``at``: main's templates that are not its own."""
     return {_shape(line): at for line in lines if normalize_line(line) != template}
+
+
+def _frames(lines: list[str], template: str, at: datetime) -> dict[str, datetime]:
+    """The frames of those same lines, as a cluster keeps them."""
+    return {log_signatures.frame_id(line): at for line in lines if normalize_line(line) != template}
 
 
 #: A worker's instance id, letters only: the shape rule masks it, a name decision keeps it whole.
@@ -1046,6 +1068,7 @@ async def _kept_case(
     samples: bool = True,
     shapes: bool = True,
     first: tuple[str, ...] = (),
+    tracker: str = "ENG-41",
 ) -> str:
     """A case on ``line``'s template under ``decisions``, seen hourly for two days up to an hour before its fix,
     which deployed six hours ago (``samples``: its rows keep the raw line, after ``first``; ``shapes``: the store
@@ -1061,7 +1084,7 @@ async def _kept_case(
         signature=template,
         signature_id=signature_id(template),
         signature_source="evidence",
-        tracker=TrackerRef("linear", "ENG-41", "https://linear.test/ENG-41"),
+        tracker=TrackerRef("linear", tracker, f"https://linear.test/{tracker}"),
         at=now - 3 * 24 * HOUR,
     )
     for hour in range(48):
@@ -1076,6 +1099,7 @@ async def _kept_case(
                     first_seen=at,
                     last_seen=at + timedelta(minutes=10),
                     shapes=_shapes([line], template, at + timedelta(minutes=10)) if shapes else {},
+                    frames=_frames([line], template, at + timedelta(minutes=10)) if shapes else {},
                 )
             ],
             repo=REPO,
@@ -1104,6 +1128,7 @@ async def _seen(
                 first_seen=at,
                 last_seen=at,
                 shapes=_shapes([line], template, at),
+                frames=_frames([line], template, at),
             )
         ],
         repo=repo,
@@ -1131,7 +1156,7 @@ async def _judged(db: DatabasePool, case_id: str, decisions: dict[str, dict[int,
 
 @pytest.mark.parametrize("samples", [True, False], ids=["samples", "no-sample"])
 async def test_another_value_of_a_name_kept_whole_is_a_similar_line(
-    db_with_migrations: DatabasePool, samples: bool
+    db_with_migrations: DatabasePool, samples: bool, asked: str
 ) -> None:
     """The case's own line is silent since its fix; the same token, decided a name, fires since with another value,
     letters only, so its outline is no help. A line of the case's frame (read from its raw samples, or from its
@@ -1178,10 +1203,10 @@ async def test_a_line_main_would_file_under_the_case_s_is_similar_only_since_its
 
 @pytest.mark.parametrize("before", ["from-before-the-upgrade", "kept"], ids=lambda before: before)
 async def test_another_value_seen_before_the_deploy_and_again_since_is_a_similar_line(
-    db_with_migrations: DatabasePool, before: str
+    db_with_migrations: DatabasePool, before: str, asked: str
 ) -> None:
     """The other value's row fired a day before the case's fix and fires again since. Its main template was kept then
-    (its time moves on with the later line), or not at all, as before migration 176 (the later write keeps it): a
+    (its time moves on with the later line), or not at all, as before migration 179 (the later write keeps it): a
     similar line either way."""
     db = db_with_migrations
     now = datetime.now(UTC)
@@ -1190,7 +1215,12 @@ async def test_another_value_seen_before_the_deploy_and_again_since_is_a_similar
     case_id = await _kept_case(db, own, decisions, now)
     await _seen(db, other, decisions, now - 30 * HOUR)
     if before == "from-before-the-upgrade" and await db.fetchval("SELECT to_regclass('signature_shapes')"):
-        await db.execute("DELETE FROM signature_shapes WHERE repo = $1 AND shape_id = $2", REPO, _shape(other))
+        from embry0.services.log_signatures import LearnedIds, with_learned
+
+        row = signature_id(normalize_line(other, with_learned((), LearnedIds(decisions))))
+        for table in ("signature_shapes", "signature_frames"):
+            if await db.fetchval("SELECT to_regclass($1)", table):
+                await db.execute(f"DELETE FROM {table} WHERE repo = $1 AND signature_id = $2", REPO, row)
     await _seen(db, other, decisions, now - 2 * HOUR)
     verdict, evidence = await _judged(db, case_id, decisions)
     assert verdict == "inconclusive", (
@@ -1214,7 +1244,7 @@ async def test_a_case_from_before_the_upgrade_asks_with_its_samples(db_with_migr
 
 
 async def test_another_value_of_a_name_kept_whole_seen_in_a_quiet_window_is_a_similar_line(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str
 ) -> None:
     """The other value fired since the fix only in a quiet window: its sighting keeps its line's frame, and it is
     similar as a row of the memory is."""
@@ -1252,7 +1282,7 @@ def _long_line(token: str, word: str) -> str:
 
 
 async def test_a_name_kept_whole_that_comes_back_longer_on_a_cut_line_is_not_healed(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str
 ) -> None:
     """The second review's rband: the case's instance id, decided a name, comes back longer at the deploy, and the
     error goes on in two spellings that part past where the long value's template is cut. Both land on one cut row of
@@ -1269,7 +1299,7 @@ async def test_a_name_kept_whole_that_comes_back_longer_on_a_cut_line_is_not_hea
 
 
 async def test_a_longer_twin_on_a_cut_line_keeps_its_fixed_twin_s_case_from_healed(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str
 ) -> None:
     """The second review's tband: twins of two lengths, decided names; twin A's fix stops it, and the longer twin B
     goes on in two spellings on one cut row. It read healed four hours after the fix; main reads not_healed at +1 h."""
@@ -1416,7 +1446,7 @@ def _rband_tail(n: int) -> tuple[Any, Any]:
          "samp_rotate8"],
 )  # fmt: skip
 async def test_an_error_that_goes_on_among_more_of_main_s_templates_than_a_window_shows_is_not_healed(
-    db_with_migrations: DatabasePool, scenario: tuple[Any, Any], fixed: bool
+    db_with_migrations: DatabasePool, scenario: tuple[Any, Any], fixed: bool, asked: str
 ) -> None:
     """The third review's cap and samp histories: the case's error goes on (cap_twins: its twin's, A fixed), in a row
     that holds more of main's templates than 32 (a tenant decided an id, or the long line's last word), or that its
@@ -1444,21 +1474,71 @@ async def test_a_template_another_row_showed_only_before_the_deploy_is_not_a_sim
     assert verdict == "healed", f"a template the twin showed before the deploy made the case {verdict}: {evidence}"
 
 
+@pytest.mark.parametrize("where", ["since-the-fix", "before-the-deploy", "on-another-stack"], ids=lambda where: where)
 async def test_a_line_written_as_main_s_own_template_since_the_fix_is_a_similar_line(
-    db_with_migrations: DatabasePool,
+    db_with_migrations: DatabasePool, asked: str, where: str
 ) -> None:
     """The stack went to ``shadow`` for a while after the fix (an operator's toggle), and the case's tenant failed on
     under the new worker: written as main writes it, a row whose template is main's own, with nothing kept beside it.
-    Back ``on``, the sweep finds it by its key: similar."""
+    Back ``on``, the sweep finds it by its key: similar. Before the deploy, or on another stack, it is not."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    at = now - (8 if where == "before-the-deploy" else 2) * HOUR
+    await _seen(db, _tenant_line(W_NEW, TENANTS[0]), {}, at, repo="other/repo" if where == "on-another-stack" else REPO)
+    verdict, evidence = await _judged(db, case_id, decisions)
+    expected = "inconclusive" if where == "since-the-fix" else "healed"
+    assert verdict == expected, f"the case's line on main's own template, {where}, read {verdict}: {evidence}"
+
+
+@pytest.mark.parametrize("where", ["since-the-fix", "before-the-deploy", "on-another-stack"], ids=lambda where: where)
+async def test_past_the_bound_any_row_of_the_case_s_frames_since_its_deploy_is_similar(
+    db_with_migrations: DatabasePool, asked: str, where: str
+) -> None:
+    """The twin worker fails since the fix for tenant 3, which the case's rows never showed: another problem to main
+    (healed), and so to a case that asks by its templates. A case past the bound asks its frames' question, and any
+    row of its frame since its deploy is similar: inconclusive, the cost of the bound. Before the deploy, or on another
+    stack, it is not."""
     db = db_with_migrations
     now = datetime.now(UTC)
     decisions = _tenant_decisions()
     case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now)
-    await _seen(db, _tenant_line(W_NEW, TENANTS[0]), {}, now - 2 * HOUR)
+    at = now - (8 if where == "before-the-deploy" else 2) * HOUR
+    repo = "other/repo" if where == "on-another-stack" else REPO
+    await _seen(db, _tenant_line(W_NEW, TENANTS[3]), decisions, at, repo=repo)
     verdict, evidence = await _judged(db, case_id, decisions)
-    assert verdict == "inconclusive", (
-        f"the case's line on main's own template, since the fix, read {verdict}: {evidence}"
-    )
+    expected = "inconclusive" if (where, asked) == ("since-the-fix", "frames") else "healed"
+    assert verdict == expected, f"the twin's other tenant, {where}, asked by {asked}, read {verdict}: {evidence}"
+
+
+async def test_a_window_read_again_keeps_a_late_line_s_template_though_nothing_in_it_is_fresh(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The watcher's own write, a window read twice: the second read holds a late line of tenant 0, older than its
+    row's last line (tenant 3's), and nothing fresh. Nothing is counted again, and tenant 0's template is kept beside
+    the row at its own time."""
+    from embry0.services.log_signatures import LearnedIds, with_learned
+
+    db = db_with_migrations
+    svc, _ = _watcher(db, "on")
+    masks = with_learned((), LearnedIds(_tenant_decisions()))
+    start = datetime.now(UTC) - 2 * HOUR
+    late, later = _tenant_line(W_NEW, TENANTS[0]), _tenant_line(W_NEW, TENANTS[3])
+    first = _as_entries([later], base=start + 10 * MINUTE)
+    await svc._record_log_signatures(first, window_start=start, masks=masks)
+    again = [*_as_entries([late], base=start + 5 * MINUTE), *first]
+    await svc._record_log_signatures(again, window_start=start, masks=masks)
+    kept = {
+        r["shape_id"]: (r["last_seen_at"], r["n"])
+        for r in await db.fetch(
+            "SELECT ss.shape_id, ss.last_seen_at, s.occurrence_count AS n FROM signature_shapes ss "
+            "JOIN log_signatures s USING (repo, signature_id) WHERE ss.repo = $1",
+            REPO,
+        )
+    }
+    assert kept.get(_shape(late), (None,))[0] == again[0].timestamp, f"the late line's template was not kept: {kept}"
+    assert {n for _, n in kept.values()} == {1}, f"a line read twice was counted twice: {kept}"
 
 
 async def test_the_templates_another_stack_kept_beside_the_case_s_id_are_not_the_case_s(
@@ -1479,7 +1559,7 @@ async def test_the_templates_another_stack_kept_beside_the_case_s_id_are_not_the
 
 @pytest.mark.parametrize("when", ["since-the-fix", "before-the-deploy", "on-another-stack"], ids=lambda when: when)
 async def test_a_quiet_window_keeps_every_template_main_made_of_its_lines(
-    db_with_migrations: DatabasePool, when: str
+    db_with_migrations: DatabasePool, when: str, asked: str
 ) -> None:
     """A quiet window holds the new worker's lines for two tenants, the case's second: its sighting keeps both of
     main's templates, so since the fix, on the case's stack, the case's line is a similar one. Before the deploy, or on
@@ -1489,7 +1569,7 @@ async def test_a_quiet_window_keeps_every_template_main_made_of_its_lines(
     db = db_with_migrations
     now = datetime.now(UTC)
     decisions = _tenant_decisions()
-    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now)
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
     svc, _ = _watcher(db, "on")
     svc._learned_view = log_signatures.LearnedIds(decisions)
     quiet = [_tenant_line(W_NEW, TENANTS[3]), _tenant_line(W_NEW, TENANTS[0])]
@@ -1508,3 +1588,391 @@ async def test_a_quiet_window_keeps_every_template_main_made_of_its_lines(
     assert [sorted(getattr(each, "shape_ids", ())) for each in sightings] == [sorted(map(_shape, quiet))], (
         f"the quiet sighting did not keep both of main's templates: {sightings}"
     )
+
+
+#: The tests below that pin a branch of the read keep no raw sample on the case's rows: a sample's template is asked
+#: for in every way a case asks, so it would find the line by itself and hide the branch.
+@pytest.fixture(params=["templates", "frames"])
+def asked(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """How a case asks for the lines main would have filed under it (#832): by each template its rows held, or, past
+    ``SHAPES_ASKED_MAX`` of them (here every case with one), by its frames' question. Both must hold the bar."""
+    if request.param == "frames":
+        from embry0.storage.repositories import log_signatures as repository
+
+        if not hasattr(repository, "SHAPES_ASKED_MAX"):
+            pytest.fail("the store asks for every template a case's rows held, however many: no bound")
+        monkeypatch.setattr(repository, "SHAPES_ASKED_MAX", 0)
+    return str(request.param)
+
+
+# ---- the fourth review ----------------------------------------------------------------------------------------------
+
+
+class _Timed(_History):
+    """The fourth review's late line: each tick goes through the watcher's own write (``_record_log_signatures``,
+    which writes only a window's fresh lines) and reads the lines stamped in [its window's start, the tick) that
+    reached the log store by the tick. A tick in ``skips`` does not move its window (``skipped_backlog``), so the next
+    one reads it again."""
+
+    def __init__(self, db: DatabasePool, mode: str, case_line: Any, events: Any, fixed: bool, skips: set[int]) -> None:
+        super().__init__(db, mode, case_line, None, fixed)
+        self.events, self.skips, self.window_start = events(fixed), skips, T0
+
+    async def tick(self, hour: int) -> None:
+        from embry0.services.log_signatures import LogEntry
+
+        at, start = T0 + hour * HOUR, self.window_start
+        read = sorted((each for each in self.events if start <= each[0] < at and each[2] <= at), key=lambda e: e[0])
+        entries = [LogEntry(line=line, timestamp=stamped, service="svc") for stamped, line, _ in read]
+        self.svc._now = lambda: at  # type: ignore[method-assign]
+        self.svc._config.section_overrides = {"learned_ids": self.mode_at(hour)}
+        learn = getattr(self.svc, "_learn_ids", None)
+        self.masks = await learn(entries, (), await self.svc._settings_now()) if learn is not None else ()
+        clusters, _, recorded = await self.svc._record_log_signatures(
+            entries, window_start=start, masks=self.masks, recorded_from=start, window_end=at
+        )
+        await self.runs.create(
+            window_start=start,
+            window_end=at,
+            action="skipped_backlog" if hour in self.skips else "no_change",
+            log_lines=max(len(entries), 8),
+            repo=REPO,
+            recorded_from=start if recorded else None,
+            recorded_to=at - timedelta(minutes=2) if recorded else None,
+        )
+        if hour not in self.skips:
+            self.window_start = at
+        await self.opened_and_rekeyed(hour, at, clusters)
+
+
+def _late(fixed: bool) -> list[tuple[datetime, str, datetime]]:
+    """Eight tenants and one worker. Before the deploy every tenant fails each hour; the case opens on tenant 0. The
+    deploy restarts the worker. After it the fix works for every tenant but tenant 0 (unless ``fixed``), which fails
+    at +58:30 min, a line that reaches the log store a minute after the next tick read, and again at +30 h; a tenant
+    no line showed before fails at +59 min and every hour after: another problem to main. (stamped, line, arrived)"""
+    tenants, lines = TENANTS[:8], []
+    for hour in range(1, 78):
+        start = T0 + (hour - 1) * HOUR
+        order = [*tenants[1:], tenants[0]]
+        lines += [(start + timedelta(minutes=5 + 5 * n), _tenant_line(W_OLD, t), start) for n, t in enumerate(order)]
+    if not fixed:
+        lines.append(
+            (DEPLOY + timedelta(minutes=58, seconds=30), _tenant_line(W_NEW, tenants[0]), DEPLOY + 61 * MINUTE)
+        )
+        lines.append((DEPLOY + 30 * HOUR + 10 * MINUTE, _tenant_line(W_NEW, tenants[0]), DEPLOY))
+    lines += [(DEPLOY + hour * HOUR + 59 * MINUTE, _tenant_line(W_NEW, TENANTS[90]), DEPLOY) for hour in range(200)]
+    return [(stamped, line, max(arrived, stamped)) for stamped, line, arrived in lines]
+
+
+MINUTE = timedelta(minutes=1)
+
+
+async def test_a_late_line_of_the_error_read_again_with_its_window_is_not_lost(
+    db_with_migrations: DatabasePool, asked: str
+) -> None:
+    """The fourth review's late_skip: the tick an hour after the deploy does not move its window (a backlog), and the
+    next one reads it again, with a line of the case's error stamped before it that reached the log store late. Its
+    row had moved on with a later line of another tenant, so the line is not fresh and is not counted again; but its
+    template is kept beside its row, as every line read is: a similar line, where it read healed at +5 h (main reads
+    not_healed at +2 h)."""
+    history = _Timed(db_with_migrations, "on", lambda hour: _tenant_line(W_OLD, TENANTS[0]), _late, False, {79})
+    verdict, after, evidence = await history.verdict()
+    assert verdict not in (None, "healed"), f"the late line of its error, read again, was lost: {verdict} +{after}"
+
+
+async def test_a_late_line_s_template_is_kept_with_nothing_counted_twice(db_with_migrations: DatabasePool) -> None:
+    """The same window read twice (a tick that did not move it): the late line's template is kept beside its row, and
+    no line is counted twice."""
+    db = db_with_migrations
+    history = _Timed(db, "on", lambda hour: _tenant_line(W_OLD, TENANTS[0]), _late, False, {79})
+    for hour in range(1, 81):
+        await history.tick(hour)
+    late = _shape(_tenant_line(W_NEW, TENANTS[0]))
+    kept = await db.fetchval(
+        "SELECT max(last_seen_at) FROM signature_shapes WHERE repo = $1 AND shape_id = $2", REPO, late
+    )
+    assert kept == DEPLOY + timedelta(minutes=58, seconds=30), f"the late line's template was not kept: {kept}"
+    counts = await db.fetchval(
+        "SELECT sum(occurrence_count) FROM log_signatures WHERE repo = $1 AND template LIKE $2",
+        REPO,
+        f"%{W_NEW}%",
+    )
+    assert counts == 2, f"the new worker's two counted lines up to +2 h, one read twice, were counted {counts} times"
+
+
+async def test_a_quiet_sighting_on_main_s_own_template_since_the_fix_is_a_similar_line(
+    db_with_migrations: DatabasePool, asked: str
+) -> None:
+    """The fourth review's: the stack went back to ``shadow`` after the fix, and a quiet window then held the case's
+    tenant under the new worker, as main writes it: a sighting whose own id is main's template, with nothing beside
+    it. Back ``on``, the case finds it by that id: similar."""
+    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    svc, _ = _watcher(db, "shadow")
+    end = now - HOUR
+    quiet = _as_entries([_tenant_line(W_NEW, TENANTS[0])], base=end - HOUR)
+    sightings = await svc._quiet_sightings(quiet, end, await svc._settings_now())
+    assert all(not each.shape_ids for each in sightings), f"the fixture: a sighting on main's own template {sightings}"
+    await WatcherRunsRepository(db).create(
+        window_start=end - HOUR, window_end=end, action="skipped_quiet", repo=REPO, quiet_sightings=sightings
+    )
+    verdict, evidence = await _judged(db, case_id, decisions)
+    assert verdict == "inconclusive", f"the case's line, quiet, on main's own template since the fix: {verdict}"
+
+
+def _push_line(worker: str, tenant: str) -> str:
+    return '{"level":50,"msg":"tenant push failed","worker":"' + worker + '","tenant":"' + tenant + '"}'
+
+
+async def test_a_quiet_sighting_between_two_cases_deploys_is_similar_to_the_earlier(
+    db_with_migrations: DatabasePool, asked: str
+) -> None:
+    """The fourth review's: two cases on one stack, each in a frame with a name place, deployed 6 h and 1 h ago. A
+    quiet window 3 h ago holds the earlier case's tenant under the new worker: its similar line, though it is before
+    the later case's deploy."""
+    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    [(frame, worker, _), (_, tenant, _)] = log_signatures.observe(_push_line(W_OLD, TENANTS[0]))
+    decisions[frame] = {worker: log_signatures.NAME, tenant: log_signatures.VARIABLE}
+    earlier = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    later = await _kept_case(db, _push_line(W_OLD, TENANTS[0]), decisions, now + 5 * HOUR, tracker="ENG-42")
+    assert later != earlier
+    svc, _ = _watcher(db, "on")
+    svc._learned_view = log_signatures.LearnedIds(decisions)
+    end = now - 3 * HOUR
+    quiet = _as_entries([_tenant_line(W_NEW, TENANTS[0])], base=end - HOUR)
+    sightings = await svc._quiet_sightings(quiet, end, await svc._settings_now())
+    await WatcherRunsRepository(db).create(
+        window_start=end - HOUR, window_end=end, action="skipped_quiet", repo=REPO, quiet_sightings=sightings
+    )
+    verdict, evidence = await _judged(db, earlier, decisions)
+    assert verdict == "inconclusive", f"the earlier case's line, quiet between the two deploys, read {verdict}"
+
+
+async def test_a_row_before_a_later_case_s_deploy_is_not_its_similar_line(
+    db_with_migrations: DatabasePool, asked: str
+) -> None:
+    """Two cases of one frame, on two workers' rows that both held tenant 0's template, deployed 6 h and 5 h 30 min
+    ago. Between the two deploys tenant 0 failed under a third worker, written as main writes it (the stack in
+    ``shadow`` for a while): the earlier case's similar line, and before the later case's deploy, so not its own."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    earlier = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    later = await _kept_case(
+        db, _tenant_line("tls-kdfxvm-plkjhq", TENANTS[0]), decisions, now + 30 * MINUTE, tracker="ENG-42", samples=False
+    )
+    await _seen(db, _tenant_line(W_NEW, TENANTS[0]), {}, now - 5 * HOUR - 45 * MINUTE)
+    verdict, evidence = await _judged(db, earlier, decisions)
+    case = await HealingCaseService(HealingCasesRepository(db)).get(later)
+    assert case is not None
+    judged = [e["detail"]["updates"]["healed_verdict"] for e in case["events"] if e["event"] == "verdict_recorded"]
+    assert (verdict, judged) == ("inconclusive", ["healed"]), (
+        f"a line between the two deploys made the earlier case {verdict} and the later {judged}"
+    )
+
+
+async def test_a_quiet_sighting_before_a_later_case_s_deploy_is_not_its_similar_line(
+    db_with_migrations: DatabasePool, asked: str
+) -> None:
+    """Two cases of one frame, on two workers' rows that both held tenant 0's template, deployed 6 h and 5 h 30 min
+    ago. A quiet window between the two deploys holds tenant 0 under a third worker: the earlier case's similar line,
+    and before the later case's deploy, so not its own (healed)."""
+    from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    earlier = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    later_worker = "tls-kdfxvm-plkjhq"
+    later = await _kept_case(
+        db, _tenant_line(later_worker, TENANTS[0]), decisions, now + 30 * MINUTE, tracker="ENG-42", samples=False
+    )
+    svc, _ = _watcher(db, "on")
+    svc._learned_view = log_signatures.LearnedIds(decisions)
+    end = now - 5 * HOUR - 40 * MINUTE
+    quiet = _as_entries([_tenant_line(W_NEW, TENANTS[0])], base=end - 10 * MINUTE)
+    sightings = await svc._quiet_sightings(quiet, end, await svc._settings_now())
+    await WatcherRunsRepository(db).create(
+        window_start=end - 15 * MINUTE, window_end=end, action="skipped_quiet", repo=REPO, quiet_sightings=sightings
+    )
+    verdict, evidence = await _judged(db, earlier, decisions)
+    case = await HealingCaseService(HealingCasesRepository(db)).get(later)
+    assert case is not None
+    judged = [e["detail"]["updates"]["healed_verdict"] for e in case["events"] if e["event"] == "verdict_recorded"]
+    assert (verdict, judged) == ("inconclusive", ["healed"]), (
+        f"a quiet line between the two deploys made the earlier case {verdict} and the later {judged}"
+    )
+
+
+@pytest.mark.parametrize("fixed", [True, False], ids=["fix-works", "error-goes-on"])
+async def test_a_case_past_the_bound_reads_healed_only_when_its_frames_went_silent(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, fixed: bool
+) -> None:
+    """A case whose rows held more templates than the bound (eight tenants, past four) asks its frames' question: with
+    the fix working for every tenant, no line of its frame since the deploy, healed, as main; its error going on, a
+    similar line (main reads not_healed)."""
+    from embry0.storage.repositories import log_signatures as repository
+
+    monkeypatch.setattr(repository, "SHAPES_ASKED_MAX", 4)
+    case_line, lines = _cap_rotate(8, "rev")
+    verdict, after, evidence = await _History(db_with_migrations, "on", case_line, None, fixed, lines).verdict()
+    if fixed:
+        assert verdict == "healed", f"a case past the bound, its frame silent since the fix, read {verdict} +{after}"
+    else:
+        assert verdict not in (None, "healed"), f"a case past the bound, its error going on, read {verdict} +{after}"
+
+
+async def test_a_failed_side_write_records_nothing_of_the_window(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows and the templates beside them are one write: when the second statement fails, the rows are not left
+    without the templates, which a later read of the window would count as kept."""
+    from embry0.storage.repositories import log_signatures as repository
+
+    db = db_with_migrations
+    monkeypatch.setattr(
+        repository, "_FRAMES_UPSERT", "SELECT $1::text, $2::text[], $3::text[], $4::timestamptz[], 1 / 0"
+    )
+    template = "ERROR the store's fixture <id>"
+    at = datetime.now(UTC) - HOUR
+    cluster = _cluster(
+        signature_id=signature_id(template), template=template, count=1, samples=[template], first_seen=at, last_seen=at
+    )
+    cluster.shapes, cluster.frames = {"0" * 16: at}, {"1" * 16: at}
+    with pytest.raises(Exception, match="division by zero"):
+        await LogSignaturesRepository(db).record_window([cluster], repo=REPO, observed_at=at)
+    rows = await db.fetchval("SELECT count(*) FROM log_signatures WHERE repo = $1", REPO)
+    kept = await db.fetchval("SELECT count(*) FROM signature_shapes WHERE repo = $1", REPO)
+    assert (rows, kept) == (0, 0), f"a failed side write left {rows} rows and {kept} templates of the window"
+
+
+# ---- the fifth review -----------------------------------------------------------------------------------------------
+
+
+def _nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    found = [plan]
+    for child in plan.get("Plans", ()):
+        found += _nodes(child)
+    return found
+
+
+@pytest.mark.parametrize("bound", [1000, 0], ids=["below", "past"])
+async def test_past_the_bound_a_case_s_templates_are_not_asked_one_by_one(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch, bound: int
+) -> None:
+    """The fifth review's: what the bound is for. A case whose row holds 8 templates asks for each of them below the
+    bound (a probe of the template index each); past it, none: its frames' question reads them from the row's key.
+    No verdict can show this (every branch only adds lines), so the read's own plan is read back."""
+    import json
+
+    import asyncpg
+
+    from embry0.services.log_signatures import LearnedIds, LogEntry, cluster_entries, with_learned
+    from embry0.storage.repositories import log_signatures as repository
+
+    db = db_with_migrations
+    if not hasattr(repository, "SHAPES_ASKED_MAX"):
+        pytest.fail("the store asks for every template a case's rows held, however many: no bound")
+    monkeypatch.setattr(repository, "SHAPES_ASKED_MAX", bound)
+    now = datetime.now(UTC)
+    decisions = _tenant_decisions()
+    case_id = await _kept_case(db, _tenant_line(W_OLD, TENANTS[0]), decisions, now, samples=False)
+    at = now - 20 * HOUR
+    entries = [LogEntry(line=_tenant_line(W_OLD, t), timestamp=at, service="svc") for t in TENANTS[1:8]]
+    clusters = cluster_entries(entries, masks=with_learned((), LearnedIds(decisions)))
+    await LogSignaturesRepository(db).record_window(clusters, repo=REPO, observed_at=at)
+    held = await db.fetchval("SELECT count(*) FROM signature_shapes WHERE repo = $1", REPO)
+    assert held == 8, f"the fixture: the case's row holds {held} templates"
+    captured: dict[str, Any] = {}
+    real = asyncpg.connection.Connection.fetch
+
+    async def capture(conn: Any, query: str, *args: Any, **kwargs: Any) -> Any:
+        if "signature_shapes" in query and "WITH ask AS" in query:
+            captured["query"], captured["args"] = query, args
+        return await real(conn, query, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", capture)
+    await _judged(db, case_id, decisions)
+    monkeypatch.setattr(asyncpg.connection.Connection, "fetch", real)
+    assert captured, "the fixture: the sweep asked for no similar lines"
+    async with db.transaction() as conn:
+        await conn.execute("SET LOCAL jit = off")
+        [[plan]] = await conn.fetch("EXPLAIN (ANALYZE, FORMAT JSON) " + captured["query"], *captured["args"])
+    nodes = _nodes((json.loads(plan) if isinstance(plan, str) else plan)[0]["Plan"])
+    loops = sum(
+        int(n.get("Actual Loops", 0)) for n in nodes if n.get("Index Name") == "idx_signature_shapes_repo_shape"
+    )
+    if bound:
+        assert loops >= 8, f"below the bound, the case's 8 templates were asked {loops} times"
+    else:
+        assert loops < 8, f"past the bound, a case's templates were asked one by one ({loops} probes)"
+
+
+async def test_a_window_read_again_keeps_a_late_line_s_frame_on_a_cut_row(db_with_migrations: DatabasePool) -> None:
+    """A cut row holds lines of two frames: two spellings of a long line that part past where a name decision cuts
+    it. Read again, a window's late line of the other spelling is not fresh, and nothing else in it is; its frame is
+    kept beside the row all the same, at its own time, as its template is."""
+    from embry0.services.log_signatures import LearnedIds, frame_id, with_learned
+
+    db = db_with_migrations
+    svc, _ = _watcher(db, "on")
+    alpha, omega = _long_line("inst-" + LONG, "alpha"), _long_line("inst-" + LONG, "omega")
+    masks = with_learned((), LearnedIds({**_named(alpha), **_named(omega)}))
+    assert normalize_line(alpha, masks) == normalize_line(omega, masks), "the fixture: one cut row"
+    assert frame_id(alpha) != frame_id(omega), "the fixture: two frames"
+    start = datetime.now(UTC) - 2 * HOUR
+    first = _as_entries([omega], base=start + 10 * MINUTE)
+    await svc._record_log_signatures(first, window_start=start, masks=masks)
+    again = [*_as_entries([alpha], base=start + 5 * MINUTE), *first]
+    await svc._record_log_signatures(again, window_start=start, masks=masks)
+    kept = {
+        r["frame_id"]: r["last_seen_at"]
+        for r in await db.fetch("SELECT frame_id, last_seen_at FROM signature_frames WHERE repo = $1", REPO)
+    }
+    assert kept.get(frame_id(alpha)) == again[0].timestamp, f"the late line's frame was not kept: {kept}"
+
+
+@pytest.mark.parametrize("rows", [20, 200])
+async def test_two_writes_of_one_stack_at_once_do_not_deadlock(db_with_migrations: DatabasePool, rows: int) -> None:
+    """The fifth review's D1: two windows of one stack written at once (a drained tick and its successor's, or two
+    orchestrators on one database), naming the same rows in opposite orders, as a window's clusters are ranked by
+    count. Each write is one transaction that locks its rows, and the templates beside them lock them again: written
+    in one order (by row, then template), neither waits on the other in a circle."""
+    import asyncio
+
+    db = db_with_migrations
+    store = LogSignaturesRepository(db)
+    ids = [f"{n:016x}" for n in range(rows)]
+
+    def cluster(sid: str, count: int, at: datetime) -> LogCluster:
+        return _cluster(
+            signature_id=sid,
+            template=f"ERROR the store's fixture {sid}",
+            count=count,
+            samples=["ERROR the store's fixture"],
+            first_seen=at - 5 * MINUTE,
+            last_seen=at,
+            shapes={f"{sid[:8]}{n:08x}": at for n in range(3)},
+            frames={f"f{sid[:7]}00000000": at},
+        )
+
+    failures: list[str] = []
+    for attempt in range(10):
+        at = datetime.now(UTC) - 30 * HOUR + attempt * HOUR
+        ranked = [cluster(sid, rows - n, at) for n, sid in enumerate(ids)]
+        reversed_rank = [cluster(sid, n + 1, at + MINUTE) for n, sid in enumerate(reversed(ids))]
+        results = await asyncio.gather(
+            store.record_window(ranked, repo=REPO, observed_at=at - HOUR),
+            store.record_window(reversed_rank, repo=REPO, observed_at=at - HOUR),
+            return_exceptions=True,
+        )
+        failures += [type(result).__name__ for result in results if isinstance(result, BaseException)]
+    assert not failures, f"two writes of one stack at once failed {len(failures)} of 20 times: {sorted(set(failures))}"

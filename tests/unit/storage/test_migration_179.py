@@ -45,8 +45,9 @@ async def test_a_signature_s_lines_templates_under_the_shape_rule_are_kept_besid
     db_with_migrations: DatabasePool,
 ) -> None:
     """Beside each signature row, one row per template the shape rule made of its lines (``signature_shapes``), keyed
-    by row and template, found by template through a btree index, and going with its row; a quiet sighting keeps its
-    own in an array, never null. ``log_signatures`` itself carries none (no array, no GIN index)."""
+    by row and template, found by template through a btree index, and going with its row, and one per frame of those
+    lines (``signature_frames``), found by frame; a quiet sighting keeps its own templates in an array, never null.
+    ``log_signatures`` itself carries none (no array, no GIN index)."""
     db = db_with_migrations
     key = await db.fetchval(
         "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'signature_shapes'::regclass "
@@ -62,6 +63,29 @@ async def test_a_signature_s_lines_templates_under_the_shape_rule_are_kept_besid
     )
     index = await db.fetchval("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_signature_shapes_repo_shape'")
     assert index and "USING btree (repo, shape_id)" in index, f"migration {VERSION} indexes them by template: {index}"
+    frames_key = await db.fetchval(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'signature_frames'::regclass "
+        "AND contype = 'p'"
+    )
+    assert frames_key == "PRIMARY KEY (repo, signature_id, frame_id)", f"migration {VERSION} keys frames: {frames_key}"
+    frames_foreign = await db.fetchval(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'signature_frames'::regclass "
+        "AND contype = 'f'"
+    )
+    assert frames_foreign and "REFERENCES log_signatures(signature_id, repo) ON DELETE CASCADE" in frames_foreign, (
+        f"migration {VERSION}: a row's frames go with it: {frames_foreign}"
+    )
+    by_frame = await db.fetchval("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_signature_frames_repo_frame'")
+    assert by_frame and "USING btree (repo, frame_id)" in by_frame, (
+        f"migration {VERSION} finds rows by frame: {by_frame}"
+    )
+    room = await db.fetch(
+        "SELECT relname, reloptions FROM pg_class WHERE relname IN ('signature_shapes', 'signature_frames') ORDER BY 1"
+    )
+    assert [(r["relname"], r["reloptions"]) for r in room] == [
+        ("signature_frames", ["fillfactor=80"]),
+        ("signature_shapes", ["fillfactor=80"]),
+    ], f"migration {VERSION} leaves room on their pages for the update each tick makes: {room}"
     row = await db.fetchrow(
         "SELECT data_type, is_nullable FROM information_schema.columns WHERE table_name = $1 AND column_name = $2",
         "watcher_quiet_sightings",
