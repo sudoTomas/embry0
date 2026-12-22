@@ -665,6 +665,7 @@ The template a map's part is analysed with, and the labels on the issues a map o
 
 | Key | Type | Default | Allowed | Overridable by | Description |
 |---|---|---|---|---|---|
+| `enabled` | true or false | `false` |  |  | Whether knowledge maps (/api/v1/maps routes and the dashboard Maps page) are enabled. Off by default; set true in the deployment document to opt in. |
 | `analysis_template` | text | `"analysis-default"` | at least 1 characters, at most 100 characters | organization, repository | The pipeline template a part of a map sent for analysis runs. A write that changes it must name a template this deployment has that records its jobs as analysis jobs. A template a document names cannot be deleted, renamed or changed to stop recording analysis jobs. |
 | `labels` | list of text | `["embry0-map"]` |  | organization, repository | The labels on the issue a map's part opens when it is sent for a fix or a removal, beside the one naming the map: map: and its slug. At most 10, each at most 50 characters; none may be one of the deployment's trigger labels, so an issue embry0 runs itself never starts a job again. |
 

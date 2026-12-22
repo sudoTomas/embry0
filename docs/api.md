@@ -306,7 +306,7 @@ curl -X PATCH "http://localhost:8200/api/v1/config/settings/asks?reason=office%2
 # -> {"scope": {...}, "generation": 5, "revision_id": 13, "changes": [...], ..., "managed_by": null}
 
 curl http://localhost:8200/api/v1/config/settings/effective   # every key: value, default, source, set_by, env, ...
-curl http://localhost:8200/api/v1/config/ui                   # the ui section in effect: {"game": false, "home": "overview"}
+curl http://localhost:8200/api/v1/config/ui                   # the ui section in effect: {"game": false, "home": "overview", "maps": false}
 curl http://localhost:8200/api/v1/config/settings/schema      # JSON Schema of the document
 curl http://localhost:8200/api/v1/config/settings/revisions   # newest first
 curl http://localhost:8200/api/v1/config/settings/revisions/12
@@ -584,7 +584,7 @@ Work embry0 finds by itself and offers as owner proposals ([leads.md](leads.md),
 
 ## Knowledge maps
 
-A scanner's map of a codebase or an organization, marked and sent to agents ([maps.md](maps.md), [the design](superpowers/specs/2026-10-27-knowledge-maps-design.md)).
+A scanner's map of a codebase or an organization, marked and sent to agents ([maps.md](maps.md), [the design](superpowers/specs/2026-10-27-knowledge-maps-design.md)). Knowledge maps are off by default (`maps.enabled: false` in the deployment settings document): while off, every route below answers 404 with `{"detail": "Knowledge maps are off: maps.enabled is false in the settings document."}`. Set `maps.enabled: true` to enable them.
 
 **Owners and addresses.** Each map belongs to a forge owner, lowercased: the document's `owner`, else its `repo`'s owner; a map with neither belongs to no one (`owner: null`). A slug names a map within its owner. Every route below takes an optional `?owner=<owner>` that names the map (`?owner=` empty names the map of no owner). Without it, the address names the one map of the slug the caller sees, so the addresses from before owners still work while they are unambiguous; when the caller sees several, the route answers 409 naming their owners, and when it sees none, 404. A caller sees and changes the maps of the owners its key's [repository allowlist](#repository-allowlist) covers, every owner without one; a key with an allowlist reads a map of a repository only when its list covers the repository, and a map of no repository (an organization map) only when it covers the owner as a whole. A map it may not see answers 404 and is not listed; a change it may not make answers 403 `repo_not_allowed` naming `<owner>/*`, audited as a refused repository is. A map of no owner is an admin's alone (an admin without an allowlist): anyone else does not see it and is refused with 403 `map_has_no_owner`. See [maps.md](maps.md#who-owns-a-map).
 

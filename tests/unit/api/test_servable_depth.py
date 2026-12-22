@@ -107,7 +107,15 @@ async def client(api_client: AsyncClient) -> AsyncIterator[AsyncClient]:
         transport=transport, base_url="http://test", headers={"X-Requested-With": "XMLHttpRequest"}
     ) as c:
         c.app = api_client.app  # type: ignore[attr-defined]
+        db = api_client.app.state.db  # type: ignore[attr-defined]
+        await db.execute(
+            "INSERT INTO settings_documents (scope, yaml_text, data, generation, updated_by) "
+            "VALUES ('deployment', E'maps:\\n  enabled: true\\n', '{\"maps\": {\"enabled\": true}}'::jsonb, 1, '') "
+            "ON CONFLICT (scope) DO UPDATE SET yaml_text = EXCLUDED.yaml_text, data = EXCLUDED.data, "
+            "generation = settings_documents.generation + 1"
+        )
         yield c
+        await db.execute("DELETE FROM settings_documents WHERE scope = 'deployment'")
 
 
 @pytest.mark.parametrize("levels", [DEEP, 5000])

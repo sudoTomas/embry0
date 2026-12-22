@@ -189,6 +189,7 @@ def app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     st.issue_executor.dispatch_refusal = AsyncMock(return_value=None)
     st.jobs_repo = MagicMock()
     st.jobs_repo.create = AsyncMock(return_value="job-analysis")
+    st.settings = _Settings(deployment={"maps": {"enabled": True}})
 
     async def no_audit(*args: Any, **kwargs: Any) -> None:
         return None
@@ -782,6 +783,7 @@ async def test_a_maps_issues_and_analyses_follow_its_repositorys_settings_and_ca
     and a label that is a trigger label now (it became one after it was written) left off."""
     app.state.settings = _Settings(
         **{
+            "deployment": {"maps": {"enabled": True}},
             "organization:acme": {"leads": {"labels": ["team-lead", "later"]}},
             "repository:acme/shop": {"maps": {"labels": ["team-map"], "analysis_template": "deep-look"}},
         }
@@ -1118,3 +1120,15 @@ async def test_a_yes_that_cannot_be_taken_back_leaves_the_start_s_own_refusal(ap
         except RuntimeError as exc:  # the ASGI transport raises what the app did not answer
             outcome = (500, str(exc))
     assert outcome == (202, "the daily budget is spent"), f"a failed withdraw answered {outcome}"
+
+
+async def test_maps_routes_answer_404_when_maps_enabled_is_false(app: FastAPI) -> None:
+    """Knowledge maps are opt-in: default / maps.enabled=false returns 404 with MAPS_OFF (#900)."""
+    from embry0.api.v1.ui import MAPS_OFF
+
+    app.state.settings = _Settings()
+    async with await _client(app) as client:
+        listed = await client.get("/api/v1/maps")
+        uploaded = await _upload(client)
+    assert listed.status_code == 404 and listed.json()["detail"] == MAPS_OFF
+    assert uploaded.status_code == 404 and uploaded.json()["detail"] == MAPS_OFF

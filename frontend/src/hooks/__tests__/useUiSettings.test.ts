@@ -22,9 +22,13 @@ describe("the ui answer a browser keeps is the caller's (ADR 0029)", () => {
 
   it("keeps an answer read for the key still in use", async () => {
     const read = readUiSettings();
-    answer.resolve({ game: false, home: "guild" });
+    answer.resolve({ game: false, home: "guild", maps: false });
     await read;
-    expect(readStoredUiSettings(), "the next visit draws at once from it").toEqual({ game: false, home: "guild" });
+    expect(readStoredUiSettings(), "the next visit draws at once from it").toEqual({
+      game: false,
+      home: "guild",
+      maps: false,
+    });
   });
 
   it("drops an answer that comes back after the browser signed out", async () => {

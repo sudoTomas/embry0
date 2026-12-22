@@ -18,11 +18,12 @@ function nav(ui: UiSettings): Record<string, string[]> {
 }
 
 describe("the settings document's ui section, as the dashboard reads it (#177, #900)", () => {
-  it("defaults to ops console with game off and Overview as home when nothing is written", () => {
-    expect(UI_DEFAULTS).toEqual({ game: false, home: "overview" });
+  it("defaults to ops console with game and maps off and Overview as home when nothing is written", () => {
+    expect(UI_DEFAULTS).toEqual({ game: false, home: "overview", maps: false });
     expect(homePage(UI_DEFAULTS)).toBe("overview");
     expect(nav(UI_DEFAULTS).Overview).toEqual(["Overview /"]);
-    expect(navGroupsFor(NAV_GROUPS, { game: true, home: "guild" })).toEqual(NAV_GROUPS);
+    expect(nav(UI_DEFAULTS).Work).not.toContain("Maps /maps");
+    expect(navGroupsFor(NAV_GROUPS, { game: true, home: "guild", maps: true })).toEqual(NAV_GROUPS);
   });
 
   it("opens on the Overview while the game is off, whatever home says", () => {
@@ -47,11 +48,15 @@ describe("the settings document's ui section, as the dashboard reads it (#177, #
     ]);
   });
 
-  it("reads only game: true as the game on, and only guild as the guild home", () => {
-    expect(normalizeUiSettings({ game: true, home: "guild" })).toEqual({ game: true, home: "guild" });
+  it("reads only game: true as the game on, maps: true as maps on, and only guild as the guild home", () => {
+    expect(normalizeUiSettings({ game: true, home: "guild", maps: true })).toEqual({
+      game: true,
+      home: "guild",
+      maps: true,
+    });
     expect(normalizeUiSettings({})).toEqual(UI_DEFAULTS);
     expect(normalizeUiSettings(null)).toEqual(UI_DEFAULTS);
-    expect(normalizeUiSettings({ game: "true", home: "map" })).toEqual(UI_DEFAULTS);
+    expect(normalizeUiSettings({ game: "true", home: "map", maps: "true" })).toEqual(UI_DEFAULTS);
   });
 
   it("drops the Game content tab while the game is off, and opens General for a link to it", () => {
@@ -65,8 +70,12 @@ describe("the settings document's ui section, as the dashboard reads it (#177, #
 
 describe("the kept ui answer is the caller's (ADR 0029)", () => {
   it("is forgotten when the browser signs in with another key, or signs out", () => {
-    storeUiSettings({ game: false, home: "guild" });
-    expect(readStoredUiSettings(), "the answer is kept for the next visit").toEqual({ game: false, home: "guild" });
+    storeUiSettings({ game: false, home: "guild", maps: false });
+    expect(readStoredUiSettings(), "the answer is kept for the next visit").toEqual({
+      game: false,
+      home: "guild",
+      maps: false,
+    });
     setStoredApiKey("key-000000000001");
     expect(
       readStoredUiSettings(),

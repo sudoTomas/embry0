@@ -38,3 +38,8 @@ export function OwnPathRoute({ page, children }: { page: HomePage; children: Rea
 export function GameRoute({ children }: { children: ReactNode }) {
   return useUiSettings().game ? <>{children}</> : <Navigate to="/" replace />;
 }
+
+/** A knowledge maps page: sent to `/` while `maps.enabled` is false (#900). */
+export function MapsRoute({ children }: { children: ReactNode }) {
+  return useUiSettings().maps === true ? <>{children}</> : <Navigate to="/" replace />;
+}

@@ -264,13 +264,28 @@ describe("the game layer, as the settings document's ui section sets it (#177)",
   });
 
   it("keeps each answer for the browser's next visit", async () => {
-    http.ui = { game: false, home: "overview" };
+    http.ui = { game: false, home: "overview", maps: false };
     await open("/");
     await waitFor(() =>
       expect(JSON.parse(window.localStorage.getItem("embry0.ui-settings") ?? "null"), "the answer is kept").toEqual({
         game: false,
         home: "overview",
+        maps: false,
       }),
     );
+  });
+
+  it("hides Maps and redirects /maps home while maps.enabled is false, and shows Maps when enabled", async () => {
+    http.ui = { game: false, home: "overview", maps: false };
+    await open("/maps");
+    expect(await screen.findByRole("heading", { name: "overview page" })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/");
+    expect(sidebarLabels()).not.toContain("Maps");
+
+    http.ui = { game: false, home: "overview", maps: true };
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["settings-document"] });
+    });
+    await waitFor(() => expect(sidebarLabels()).toContain("Maps"));
   });
 });

@@ -106,6 +106,16 @@ async def app(db_with_migrations: DatabasePool) -> AsyncIterator[Any]:
     state.issues_repo.create = AsyncMock(return_value="iss-new")
     state.issues_repo.update = AsyncMock()
     state.issue_executor.execute = AsyncMock(return_value="job-issue")
+
+    class _MapsOn:
+        async def snapshot(self) -> Any:
+            from embry0.settings.sections import CATALOG
+            from embry0.settings.store import build_snapshot
+
+            rows = [{"scope": "deployment", "data": {"maps": {"enabled": True}}, "generation": 1, "updated_at": None}]
+            return build_snapshot(CATALOG, rows, token=(), log=False)
+
+    state.settings = _MapsOn()
     yield app
     bust_api_key_cache()
 

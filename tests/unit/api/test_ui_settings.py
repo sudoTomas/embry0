@@ -152,14 +152,15 @@ async def _put(client: AsyncClient, text: str) -> Any:
     return await client.put(SETTINGS, content=text, headers={"Content-Type": "application/yaml"})
 
 
-async def test_nothing_written_keeps_the_game_off_with_overview_as_home(client: AsyncClient) -> None:
+async def test_nothing_written_keeps_the_game_and_maps_off_with_overview_as_home(client: AsyncClient) -> None:
     resp = await client.get(UI)
     assert resp.status_code == 200, f"GET /config/ui answers the dashboard's settings in effect: {resp.text}"
-    assert resp.json() == {"game": False, "home": "overview"}, (
-        "default deployment starts on Overview with game opt-in (#900)"
+    assert resp.json() == {"game": False, "home": "overview", "maps": False}, (
+        "default deployment starts on Overview with game and maps opt-in (#900)"
     )
     assert (await client.get("/api/v1/world")).status_code == 404
     assert (await client.get("/api/v1/progression")).status_code == 404
+    assert (await client.get("/api/v1/maps")).status_code == 404
 
 
 async def test_any_signed_in_caller_may_read_it_and_no_one_else(app: Any) -> None:
@@ -172,7 +173,7 @@ async def test_any_signed_in_caller_may_read_it_and_no_one_else(app: Any) -> Non
 async def test_with_the_game_off_its_reads_answer_404_and_review_works(app: Any, client: AsyncClient) -> None:
     saved = await _put(client, "ui:\n  game: false\n")
     assert saved.status_code == 200, f"the ui section takes game: false: {saved.text}"
-    assert (await client.get(UI)).json() == {"game": False, "home": "overview"}
+    assert (await client.get(UI)).json() == {"game": False, "home": "overview", "maps": False}
 
     for method, path in GAME_READS:
         resp = await client.request(method, path)
@@ -214,12 +215,14 @@ async def test_the_lead_kind_catalogue_answers_any_signed_in_caller_with_the_gam
 
 async def test_a_change_applies_on_the_next_request_with_no_restart(client: AsyncClient) -> None:
     assert (await client.get("/api/v1/world")).status_code == 404
-    assert (await _put(client, "ui:\n  game: on\n  home: guild\n")).status_code == 200
+    assert (await client.get("/api/v1/maps")).status_code == 404
+    assert (await _put(client, "ui:\n  game: on\n  home: guild\nmaps:\n  enabled: true\n")).status_code == 200
     assert (await client.get("/api/v1/world")).status_code == 200, "on on the very next request"
-    assert (await client.get(UI)).json() == {"game": True, "home": "guild"}
+    assert (await client.get(UI)).json() == {"game": True, "home": "guild", "maps": True}
     assert (await _put(client, "ui:\n  game: off\n  home: overview\n")).status_code == 200
     assert (await client.get("/api/v1/world")).status_code == 404, "and off again, with no restart"
-    assert (await client.get(UI)).json() == {"game": False, "home": "overview"}
+    assert (await client.get("/api/v1/maps")).status_code == 404, "maps off again with no restart"
+    assert (await client.get(UI)).json() == {"game": False, "home": "overview", "maps": False}
 
 
 async def _organization(app: Any, client: AsyncClient, owner: str, text: str) -> Any:
@@ -247,7 +250,7 @@ async def test_an_organization_turns_the_game_off_for_the_keys_over_its_reposito
     assert saved.status_code == 200, f"an organization's layer takes ui.game: false: {saved.text}"
 
     shown = await _as(app, ACME, "GET", UI)
-    assert shown.status_code == 200 and shown.json() == {"game": False, "home": "guild"}, (
+    assert shown.status_code == 200 and shown.json() == {"game": False, "home": "guild", "maps": False}, (
         f"a key over acme's repositories reads acme's game: false: {shown.text}"
     )
     for method, path in GAME_READS[:4]:
@@ -263,7 +266,9 @@ async def test_an_organization_turns_the_game_off_for_the_keys_over_its_reposito
         f"and so does one decision read by its id: {one.status_code} {one.text[:200]}"
     )
 
-    assert (await client.get(UI)).json() == {"game": True, "home": "guild"}, "an unrestricted key reads the deployment"
+    assert (await client.get(UI)).json() == {"game": True, "home": "guild", "maps": False}, (
+        "an unrestricted key reads the deployment"
+    )
     assert (await client.get("/api/v1/world")).status_code == 200, "and the guild answers it"
     everyone = await client.get("/api/v1/decisions?stage=done")
     assert [d["kind_label"] for d in everyone.json()["decisions"]] == ["Quest done"], everyone.text
@@ -309,10 +314,12 @@ async def test_the_chat_feeds_speak_the_game_s_words_as_the_caller_reads_the_gam
 async def test_an_organization_s_change_applies_to_its_keys_on_the_next_request(app: Any, client: AsyncClient) -> None:
     saved = await _organization(app, client, "acme", "ui:\n  game: on\n  home: overview\n")
     assert saved.status_code == 200, f"an organization's layer takes ui.game and ui.home: {saved.text}"
-    assert (await _as(app, ACME, "GET", UI)).json() == {"game": True, "home": "overview"}
+    assert (await _as(app, ACME, "GET", UI)).json() == {"game": True, "home": "overview", "maps": False}
     assert (await _as(app, ACME, "GET", "/api/v1/world")).status_code == 200
     assert (await _organization(app, client, "acme", "ui:\n  game: off\n")).status_code == 200
-    assert (await _as(app, ACME, "GET", UI)).json() == {"game": False, "home": "overview"}, "off, with no restart"
+    assert (await _as(app, ACME, "GET", UI)).json() == {"game": False, "home": "overview", "maps": False}, (
+        "off, with no restart"
+    )
     assert (await _as(app, ACME, "GET", "/api/v1/world")).status_code == 404
 
 

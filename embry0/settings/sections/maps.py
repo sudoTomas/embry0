@@ -3,15 +3,18 @@
 A part of a knowledge map can be sent for a read-only analysis, which runs a
 job of ``analysis_template``, or for a fix or a removal, which opens an
 embry0 issue labelled ``labels`` and ``map:<slug>`` (spec 2026-11-23, map
-groups and settings). An operator writes::
+groups and settings). Knowledge maps are off by default (``enabled: false``
+in the deployment document, #900). An operator writes::
 
     maps:
+      enabled: true                         # enable /api/v1/maps routes and the Maps page
       analysis_template: analysis-default   # a template that records its jobs as analysis jobs
       labels: [embry0-map]                  # the labels beside map:<slug> on a map's issues
 
-An organization's layer and a repository's may set both: teams name their
-labels, and keep their own analysis templates. ``map:<slug>`` is not a
-setting: it keys a map's issues and leads.
+``enabled`` is deployment-only. An organization's layer and a repository's
+may set ``analysis_template`` and ``labels``: teams name their labels, and
+keep their own analysis templates. ``map:<slug>`` is not a setting: it keys
+a map's issues and leads.
 
 **The template** must be one this deployment has that records its jobs as
 analysis jobs. A write that changes it is checked against the templates
@@ -113,6 +116,13 @@ IssueLabel = Annotated[str, AfterValidator(_starts_no_job)]
 
 
 class MapsSettings(SectionModel):
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "Whether knowledge maps (/api/v1/maps routes and the dashboard Maps page) are enabled. "
+            "Off by default; set true in the deployment document to opt in."
+        ),
+    )
     analysis_template: str = Field(
         default=DEFAULT_ANALYSIS_TEMPLATE,
         min_length=1,

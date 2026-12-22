@@ -37,12 +37,14 @@ def _refused(section: Section[Any], raw: Mapping[str, Any], context: Mapping[str
 def test_the_defaults_are_what_the_readers_used_before_and_both_layers_may_set_the_maps_keys() -> None:
     assert MAPS.name in CATALOG, "the maps section is registered"
     maps = MAPS.defaults()
+    assert maps.enabled is False, "knowledge maps are opt-in (off by default, #900)"
     assert (maps.analysis_template, maps.labels) == ("analysis-default", ("embry0-map",)), (
         "nothing written runs a map's analysis and labels its issues as before the section"
     )
     assert MAPS.org_keys == MAPS.repo_keys == {"analysis_template", "labels"}, (
         "teams name their own labels and keep their own analysis templates, by organization and by repository"
     )
+    assert "enabled" not in MAPS.org_keys and "enabled" not in MAPS.repo_keys, "maps.enabled is deployment-only"
     assert LEADS.defaults().labels == ("embry0-lead",), "a lead's issue is labelled as before the key"
     assert "labels" in LEADS.org_keys and "labels" not in LEADS.repo_keys, (
         "leads.labels is the organization's, as the leads keys are"
