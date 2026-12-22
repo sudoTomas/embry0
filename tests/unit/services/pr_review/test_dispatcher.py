@@ -604,7 +604,13 @@ async def test_explicit_review_command_works_without_pr_review_enabled() -> None
     res_unreg = await unreg_dispatcher.handle_github_comment(payload)
     assert res_unreg is not None and (res_unreg.dispatched, res_unreg.reason) == (False, "repo_not_registered")
 
-    # GitLab /embry0 review on a disabled repo with developer access -> dispatches cleanly.
+    # GitLab /embry0 review on a disabled repo: developer (30) dispatches, reporter (20) is refused.
+    gl_untrusted, gl_untrusted_exec, _ = _dispatcher(prefs={}, gitlab=_GitLab(20))
+    res_gl_denied = await gl_untrusted.handle_gitlab_note(gitlab_mr_note())
+    assert res_gl_denied is not None and not res_gl_denied.dispatched
+    assert res_gl_denied.reason == "access_level_20_below_developer"
+    assert gl_untrusted_exec.started == []
+
     gitlab = _GitLab(30)
     gl_dispatcher, gl_executor, _ = _dispatcher(prefs={}, gitlab=gitlab)
     res_gl = await gl_dispatcher.handle_gitlab_note(gitlab_mr_note())

@@ -1,23 +1,24 @@
 """Turns a review trigger into a pr-review job, or says why not (#30).
 
 Every trigger — a pull request becoming ready, a ``/embry0 review`` comment,
-``embry0 review`` on the CLI — ends in :meth:`PrReviewDispatcher._admit`, so
-the gates apply in one order everywhere:
+``embry0 review`` on the CLI — passes through the same gates:
 
 1. the repo is registered, and for automatic ``ready`` events its
    ``pr_review.enabled`` is on (explicit ``/embry0 review`` commands and the
-   CLI skip the enabled setting, never registration or author trust);
-2. the pull request is not embry0's own;
-3. the author is trusted: a comment's author has write access; for a ready
-   event under ``pr_review.ready_authors: "team"`` (the default), so does
-   the pull request's author (``author_not_on_team`` otherwise). The CLI and
-   ``POST /jobs`` are operator actions and skip this gate;
+   CLI skip the enabled setting, never registration);
+2. for ``/embry0 review`` commands, the commenter has write access (checked
+   before fetching the pull request so untrusted comments never call the
+   forge); for ``ready`` events under ``pr_review.ready_authors: "team"``
+   (the default), the pull request's author has write access (checked in
+   :meth:`PrReviewDispatcher._admit`, ``author_not_on_team`` otherwise). The
+   CLI and ``POST /jobs`` are operator actions and skip author trust;
+3. the pull request is not embry0's own;
 4. the trigger key is new (``pr_reviews.trigger_key`` is UNIQUE);
 5. the budget gate allows the actor.
 
-A refusal is logged with its reason and posts nothing. Gate 3 runs before
-gates 4 and 5, so a refused author claims no key and never reaches the
-budget gate.
+A refusal is logged with its reason and posts nothing. Author trust runs
+before gates 4 and 5, so a refused author claims no key and never reaches
+the budget gate.
 """
 
 from __future__ import annotations
@@ -161,7 +162,7 @@ class PrReviewDispatcher:
             actor=actor,
         )
         settings = review_settings(await self._prefs.get(registered))
-        return await self._admit(trigger, registered, settings, command=None, run_with=run_with)
+        return await self._admit(trigger, registered, settings, run_with=run_with)
 
     # ---- gates -------------------------------------------------------------
 
@@ -170,7 +171,7 @@ class PrReviewDispatcher:
         if isinstance(enabled, DispatchResult):
             return enabled
         registered, settings = enabled
-        return await self._admit(trigger, registered, settings, command=None)
+        return await self._admit(trigger, registered, settings)
 
     async def _dispatch_command(self, command: ReviewCommand) -> DispatchResult:
         registered = await self._repos.registered_as(command.repo)
@@ -198,7 +199,7 @@ class PrReviewDispatcher:
             trigger_key=command_key(command.forge, command.comment_id),
             actor=command.author,
         )
-        return await self._admit(trigger, registered, settings, command=None)
+        return await self._admit(trigger, registered, settings)
 
     async def _enabled(self, repo: str, *, number: int) -> tuple[str, ReviewSettings] | DispatchResult:
         """Gate 1."""
@@ -216,18 +217,13 @@ class PrReviewDispatcher:
         repo: str,
         settings: ReviewSettings,
         *,
-        command: ReviewCommand | None,
         run_with: RunWith | None = None,
     ) -> DispatchResult:
         pr = trigger.pr
         ids = {"repo": repo, "number": pr.number, "trigger": trigger.trigger}
         if await self._is_own(pr):  # gate 2
             return self._refuse("own_pull_request", **ids)
-        if command is not None:  # gate 3
-            trusted, reason = await self._commenter_trusted(command)
-            if not trusted:
-                return self._refuse(reason, **ids, commenter=command.author)
-        elif trigger.trigger == "ready" and settings.ready_authors == "team":  # gate 3
+        if trigger.trigger == "ready" and settings.ready_authors == "team":  # gate 3
             trusted, reason = await self._ready_author_trusted(trigger)
             if not trusted:
                 extra = {"gitlab_author_id": trigger.gitlab_author_id} if pr.forge == "gitlab" else {}
