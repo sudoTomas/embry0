@@ -91,6 +91,7 @@ CASE_ROUTES: dict[str, str] = {
     "/api/v1/proposals/{proposal_id}": "reads another repository's finding as a missing one, since #297",
     "/api/v1/decisions": "lists the findings offered in the repositories the key covers, since #297",
     "/api/v1/decisions/{decision_id:path}": "reads another repository's finding as a missing one, since #297",
+    "/api/v1/inbox": "lists offered findings and reviews only in the repositories the key covers (#896)",
     "/api/v1/asks": "lists the asks about the repositories the key covers, since #297",
     "/api/v1/world": "shows the findings offered in the repositories the key covers, since #297",
 }

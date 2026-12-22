@@ -154,3 +154,51 @@ async def test_collect_reports_no_background_spend_on_a_quiet_day(db_with_migrat
     assert out.get("background_spend_usd") == 0 and out.get("background_spend_by_feature") == {}, (
         f"a day with no background call reports none: {out}"
     )
+
+
+async def test_collect_reports_attention_backlog_and_delivery_health(db_with_migrations) -> None:
+    """DigestRepository.collect reports attention_backlog and delivery_health (#896)."""
+    db = db_with_migrations
+    since, until = NOW - timedelta(days=1), NOW
+    await db.execute(
+        "INSERT INTO jobs (job_id, status, repo, task, created_at) VALUES ('j-await', 'awaiting_input', 'o/r', 'A', $1)",
+        NOW - timedelta(hours=2),
+    )
+    await db.execute(
+        "INSERT INTO jobs (job_id, status, repo, task, created_at) VALUES ('j-paused', 'paused', 'o/r', 'P', $1)",
+        NOW - timedelta(hours=2),
+    )
+    await db.execute(
+        "INSERT INTO issue_inputs (id, job_id, asking_node, question, importance, status) "
+        "VALUES ('inp-d1', 'j-await', 'developer', 'Which env?', 'blocking', 'pending')"
+    )
+    await db.execute(
+        "INSERT INTO handoffs (id, decision_id, repo, title, from_actor, to_email, note, state, created_at) "
+        "VALUES ('ho-d1', 'done:j-await', 'o/r', 'Review', 'a@x.com', 'b@x.com', '', 'open', $1)",
+        NOW - timedelta(hours=2),
+    )
+    await db.execute(
+        "INSERT INTO asks (id, decision_id, recipient, state, due_at, created_at) "
+        "VALUES ('ask-stale', 'done:j-await', 'b@x.com', 'queued', $1, $1)",
+        until - timedelta(hours=3),
+    )
+    await db.execute(
+        "INSERT INTO asks (id, decision_id, recipient, state, due_at, created_at, answered_at, closed_at) "
+        "VALUES ('ask-ans', 'done:j-paused', 'b@x.com', 'answered', $1, $1, $2, $2)",
+        since + timedelta(hours=1),
+        since + timedelta(hours=2),
+    )
+
+    out = await DigestRepository(db).collect(since=since, until=until, watcher_actor=dispatch_actors.WATCHER)
+    assert out["attention_backlog"] == {
+        "pending_questions": 1,
+        "awaiting_input_jobs": 1,
+        "paused_jobs": 1,
+        "pending_merge_approvals": 0,
+        "open_handoffs": 1,
+    }
+    assert out["delivery_health"] == {
+        "asks_queued_unleased": 1,
+        "asks_expired": 0,
+        "asks_answered": 1,
+    }

@@ -98,6 +98,7 @@ ISSUE_ROUTES: dict[str, str] = {
     "/api/v1/proposals": "lists the issues offered in the repositories the key covers, since #297",
     "/api/v1/decisions": "lists the issues offered in the repositories the key covers, since #297",
     "/api/v1/decisions/{decision_id:path}": "reads another repository's decision as a missing one, since #297",
+    "/api/v1/inbox": "lists blocked jobs (nulling hidden issue_id and filtering inputs) and decisions in covered repos (#896)",
     "/api/v1/asks": "lists the asks about the repositories the key covers, since #297",
     "/api/v1/asks/of": (
         "the jobs a person started that wait: those the key reads, each titled with no issue the key does not "

@@ -1166,7 +1166,11 @@ async def _init_app_state(
 
     app.state.job_delivery_repo = JobDeliveryRepository(db)
     app.state.delivery_recorder = DeliveryRecorder(
-        app.state.job_delivery_repo, app.state.issues_repo, app.state.healing_cases
+        app.state.job_delivery_repo,
+        app.state.issues_repo,
+        app.state.healing_cases,
+        handoffs_repo=getattr(app.state, "handoffs_repo", None),
+        webhook_notifier=webhook_notifier,
     )
     app.state.inputs_repo = IssueInputsRepository(db)
     app.state.agent_sessions_repo = AgentSessionsRepository(db)
@@ -3518,6 +3522,7 @@ def _register_routers(app: FastAPI) -> None:
         handoffs,
         health,
         hosts,
+        inbox,
         internal_qa,
         issues,
         job_review,
@@ -3642,6 +3647,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(job_review.deprecated_router, prefix="/api/v1", tags=["world"], dependencies=auth_deps)
     # Decisions (spec 2026-10-27): every choice waiting on a person, in one shape.
     app.include_router(decisions.router, prefix="/api/v1", tags=["decisions"], dependencies=auth_deps)
+    app.include_router(inbox.router, prefix="/api/v1", tags=["inbox"], dependencies=auth_deps)
     # Knowledge maps (spec 2026-10-27): upload, read, mark and send a scanner's maps.
     app.include_router(knowledge_maps.router, prefix="/api/v1", tags=["knowledge-maps"], dependencies=auth_deps)
     # Hand-offs (spec 2026-10-27): a decision sent to a teammate; who signs in, and their GitHub login.
