@@ -268,18 +268,18 @@ def build_user_prompt(
     return "".join(blocks)
 
 
-def _verdict_priority(verdict: ClusterVerdict) -> tuple[int, int, float]:
+def _verdict_priority(verdict: ClusterVerdict) -> tuple[int, float, float]:
     """Fail-safe ranking for deduplicating verdicts on the same signature_id.
 
     Actionable verdicts always outrank benign verdicts; within actionable,
     higher severity then higher confidence wins; within benign, *lower*
-    confidence wins so a low-confidence benign verdict cannot be masked by
-    a duplicate high-confidence benign verdict.
+    confidence wins first so a low-confidence benign verdict cannot be masked
+    by a duplicate high-confidence benign verdict of higher severity.
     """
     is_actionable = 1 if verdict.classification in ESCALATABLE_CLASSIFICATIONS else 0
     if is_actionable:
-        return (1, _SEVERITY_RANK.get(verdict.severity, 0), verdict.confidence)
-    return (0, _SEVERITY_RANK.get(verdict.severity, 0), -verdict.confidence)
+        return (1, float(_SEVERITY_RANK.get(verdict.severity, 0)), verdict.confidence)
+    return (0, -verdict.confidence, float(_SEVERITY_RANK.get(verdict.severity, 0)))
 
 
 def _dedupe_verdicts(
@@ -321,22 +321,23 @@ def parse_stage1_result(
     hijack the model's final verdict. Raises :class:`ValueError` when no valid
     JSON payload matching the schema is present.
     """
-    candidates: list[dict[str, Any]] = []
-    whole = json_object(text.strip())
-    if whole is not None:
-        candidates.append(whole)
-    candidates.extend(json_objects_in(text, scanner="watcher_stage1", from_end=True))
-
     last_error: Exception | None = None
     parsed_result: Stage1Result | None = None
-    for candidate in candidates:
-        if "verdicts" not in candidate:
-            continue
+    whole = json_object(text.strip())
+    if whole is not None and "verdicts" in whole:
         try:
-            parsed_result = Stage1Result.model_validate(candidate)
-            break
+            parsed_result = Stage1Result.model_validate(whole)
         except ValidationError as exc:
             last_error = exc
+    if parsed_result is None:
+        for candidate in json_objects_in(text, scanner="watcher_stage1", from_end=True):
+            if "verdicts" not in candidate:
+                continue
+            try:
+                parsed_result = Stage1Result.model_validate(candidate)
+                break
+            except ValidationError as exc:
+                last_error = exc
     if parsed_result is None:
         if last_error is not None:
             raise ValueError(f"invalid stage1 verdict schema: {type(last_error).__name__}") from last_error

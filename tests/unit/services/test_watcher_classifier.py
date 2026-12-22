@@ -172,6 +172,40 @@ def test_parse_stage1_result_rejects_malformed_bool_confidence_nan_and_extra_key
         with pytest.raises(ValueError):
             parse_stage1_result(json.dumps(bad_payload))
 
+    for bad_raw in (
+        '{"verdicts": [{"signature_id": "s", "classification": "noise", "confidence": NaN, "severity": "low", "summary": "x"}], "rationale": "r"}',
+        '{"verdicts": [{"signature_id": "s", "classification": "noise", "confidence": Infinity, "severity": "low", "summary": "x"}], "rationale": "r"}',
+    ):
+        with pytest.raises(ValueError):
+            parse_stage1_result(bad_raw)
+
+
+def test_decide_escalation_benign_duplicate_keeps_lowest_confidence_regardless_of_severity():
+    delta = _delta(("sig-1", "upstream blip", Change.NEW, 8))
+    result = Stage1Result(
+        verdicts=[
+            ClusterVerdict(
+                signature_id="sig-1",
+                classification="noise",
+                confidence=0.10,
+                severity="low",
+                summary="Uncertain noise",
+            ),
+            ClusterVerdict(
+                signature_id="sig-1",
+                classification="external_transient",
+                confidence=0.95,
+                severity="high",
+                summary="High-severity benign duplicate",
+            ),
+        ],
+        rationale="Conflicting benign verdicts",
+    )
+    decision = decide_escalation(result, delta, min_confidence=0.65)
+    assert decision.escalate is True
+    assert decision.reason == "low_confidence_fallback"
+    assert decision.primary_signature_id == "sig-1"
+
 
 def test_decide_escalation_suppresses_only_when_every_notable_cluster_is_high_confidence_benign():
     delta = _delta(
