@@ -2280,9 +2280,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     verification_reconcile_task.add_done_callback(app.state.background_tasks.discard)
 
     # ADR 0017: job log retention. The sweep object always exists, so the
-    # admin preview can dry-run it at any number of days; its loop runs only
-    # with JOB_LOG_RETENTION_DAYS set (one sweep now, then daily: a deploy
-    # more often than daily must not keep postponing it).
+    # admin preview can dry-run it at any number of days; its loop runs when
+    # either JOB_LOG_RETENTION_DAYS or JOB_LOG_DELETE_AFTER_DAYS is set (one
+    # sweep now, then daily: a deploy more often than daily must not keep
+    # postponing it).
     from embry0.services.job_log_retention import JobLogRetentionSweep
     from embry0.storage.repositories.job_log_retention import JobLogRetentionRepository
     from embry0.storage.repositories.verification_runs import VerificationRunsRepository

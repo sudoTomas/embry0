@@ -223,6 +223,8 @@ def plan_job(
     """
     events: list[tuple[LogRow, dict[str, Any]]] = []
     for row in rows:
+        if exclude_before is not None and row.created_at < exclude_before:
+            continue
         try:
             event = json.loads(row.text)
         except (TypeError, ValueError):
@@ -237,8 +239,6 @@ def plan_job(
     rewrites: list[Rewrite] = []
     for row, event in events:
         if row.created_at >= cutoff:
-            continue
-        if exclude_before is not None and row.created_at < exclude_before:
             continue
         planned = redact_event(event, tool_calls=calls, redacted_at=redacted_at)
         if planned is None:
@@ -307,15 +307,29 @@ class JobLogRetentionSweep:
                 result.deleted_jobs, result.deleted_rows = await self._repo.count_deletable_rows(cutoff=delete_cutoff)
             else:
                 deleted_job_ids: set[str] = set()
+                del_after: tuple[datetime, str] | None = None
                 while True:
-                    batch = await self._repo.delete_expired_rows_batch(
-                        cutoff=delete_cutoff, limit=self._delete_batch_rows
-                    )
-                    if not batch:
+                    del_page = await self._repo.deletable_jobs(cutoff=delete_cutoff, after=del_after, limit=self._batch)
+                    if not del_page:
                         break
-                    deleted_job_ids.update(batch)
-                    result.deleted_rows += len(batch)
-                    await asyncio.sleep(0)
+                    page_job_ids = [j.job_id for j in del_page]
+                    after_id = 0
+                    while True:
+                        rows_deleted, max_id, batch_jobs = await self._repo.delete_job_rows_batch(
+                            page_job_ids,
+                            cutoff=delete_cutoff,
+                            after_id=after_id,
+                            limit=self._delete_batch_rows,
+                        )
+                        if rows_deleted == 0:
+                            break
+                        deleted_job_ids.update(batch_jobs)
+                        result.deleted_rows += rows_deleted
+                        after_id = max_id
+                        await asyncio.sleep(0)
+                        if rows_deleted < self._delete_batch_rows:
+                            break
+                    del_after = (del_page[-1].created_at, del_page[-1].job_id)
                 result.deleted_jobs = len(deleted_job_ids)
 
         # 2. Code payload redaction for surviving rows older than retention_days.
@@ -340,8 +354,7 @@ class JobLogRetentionSweep:
                 for job in page:
                     job_exclude = (
                         dry_exclude
-                        if dry_exclude is not None
-                        and (job.ended_at or job.created_at) < dry_exclude
+                        if dry_exclude is not None and (job.ended_at or job.created_at) < dry_exclude
                         else None
                     )
                     rewrites = plan_job(

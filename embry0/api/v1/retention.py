@@ -54,9 +54,7 @@ async def retention_preview(
         expired = AgentSessionRetentionResult(_days(agent_session_days, sessions.retention_days))
         images = QAImageRetentionResult(_days(qa_image_days, qa_images.retention_days))
     else:
-        logs = await job_logs.run_once(
-            dry_run=True, retention_days=job_log_days, delete_after_days=job_log_delete_days
-        )
+        logs = await job_logs.run_once(dry_run=True, retention_days=job_log_days, delete_after_days=job_log_delete_days)
         expired = await sessions.run_once(dry_run=True, retention_days=agent_session_days)
         images = await qa_images.run_once(dry_run=True, retention_days=qa_image_days)
     return {

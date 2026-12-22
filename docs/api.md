@@ -1195,10 +1195,10 @@ Docker on a repo without the grant is refused before it starts, with
 
 ## Retention preview (admin)
 
-What the three retention sweeps (`JOB_LOG_RETENTION_DAYS`,
-`AGENT_SESSION_RETENTION_DAYS`, `QA_IMAGE_RETENTION_DAYS`; see SECURITY.md,
-"Data retention") would remove if they ran now. It is a dry run of the same
-code, so it removes nothing.
+What the three retention sweeps (`JOB_LOG_RETENTION_DAYS` /
+`JOB_LOG_DELETE_AFTER_DAYS`, `AGENT_SESSION_RETENTION_DAYS`,
+`QA_IMAGE_RETENTION_DAYS`; see SECURITY.md, "Data retention") would remove if
+they ran now. It is a dry run of the same code, so it removes nothing.
 Each sweep runs at its configured number of days, or at the value in the
 query, to see the effect of a setting before turning it on. A sweep with
 neither reports zeros and `"retention_days": null`. A key with a
@@ -1227,6 +1227,10 @@ curl "http://localhost:8200/api/v1/admin/retention/preview?job_log_days=30&job_l
 
 `verification_runs` counts the ended jobs' verification runs whose output
 (`output_tail`, `failing_tests`, `report`) the sweep blanks with the events.
+`job_log_delete_days` previews `JOB_LOG_DELETE_AFTER_DAYS` (reported as
+`configured_delete_after_days`, `delete_after_days`, `deleted_jobs`, and
+`deleted_rows` — the ended jobs and `job_logs` rows across all streams that
+would be deleted in bounded batches).
 `bytes` is what the redacted fields held in `job_logs`, and what the
 sessions hold in `agent_sessions`; `image_bytes` and `volume_bytes` are the
 sizes the daemon reports (`docker system df`, rounded), each image's own

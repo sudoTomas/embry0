@@ -171,6 +171,59 @@ def test_the_query_previews_a_value_before_it_is_set() -> None:
     assert app.state.qa_image_retention.calls == [{"dry_run": True, "retention_days": 7}]
     assert client.get(PATH, params={"job_log_days": 0}).status_code == 422
     assert client.get(PATH, params={"job_log_delete_days": 0}).status_code == 422
+    assert client.get(PATH, params={"job_log_delete_days": 3651}).status_code == 422
+
+
+def test_configured_delete_after_days_and_limited_key_hiding() -> None:
+    app = _app()
+    app.state.job_log_retention = FakeSweep(
+        JobLogRetentionResult(
+            retention_days=30,
+            jobs=1,
+            events=2,
+            bytes=100,
+            delete_after_days=90,
+            deleted_jobs=3,
+            deleted_rows=15,
+        ),
+        configured=30,
+        configured_delete=90,
+    )
+    resp = TestClient(app).get(PATH, headers={"Authorization": "Bearer master-key"})
+    assert resp.status_code == 200
+    assert resp.json()["job_logs"]["configured_delete_after_days"] == 90
+    assert resp.json()["job_logs"]["delete_after_days"] == 90
+    assert resp.json()["job_logs"]["deleted_rows"] == 15
+
+    # Limited-repo admin key must never call run_once and must see zero deleted counts.
+    limited_row = ApiKeyRow(
+        id="key-lim-123456",
+        user_id=None,
+        name="limited-admin",
+        prefix="emb_lim12345",
+        scope="admin",
+        created_by="op@example.com",
+        created_at=None,
+        expires_at=None,
+        last_used_at=None,
+        revoked_at=None,
+        allowed_repos=("acme/widgets",),
+    )
+    app.state.api_keys_repo.get_by_hash = AsyncMock(
+        side_effect=lambda h: limited_row if h == hash_token("emb_lim12345678") else None
+    )
+    app.state.job_log_retention.calls.clear()
+    lim_resp = TestClient(app).get(
+        PATH,
+        params={"job_log_delete_days": 45},
+        headers={"Authorization": "Bearer emb_lim12345678"},
+    )
+    assert lim_resp.status_code == 200
+    assert app.state.job_log_retention.calls == [], "limited key must not trigger run_once"
+    assert lim_resp.json()["job_logs"]["configured_delete_after_days"] == 90
+    assert lim_resp.json()["job_logs"]["delete_after_days"] == 45
+    assert lim_resp.json()["job_logs"]["deleted_jobs"] == 0
+    assert lim_resp.json()["job_logs"]["deleted_rows"] == 0
 
 
 def test_the_served_route_is_admin_tier() -> None:

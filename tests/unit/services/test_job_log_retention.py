@@ -417,9 +417,9 @@ async def test_ttl_pruning_deletes_old_ended_job_logs_in_batches_and_keeps_live_
 
     preview = await sweep.run_once(dry_run=True, now=NOW)
     assert (preview.deleted_jobs, preview.deleted_rows) == (1, 3), preview
-    assert (
-        await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 3
-    ), "dry_run deleted rows"
+    assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 3, (
+        "dry_run deleted rows"
+    )
 
     real = await sweep.run_once(now=NOW)
     assert real.as_dict() == preview.as_dict(), "dry_run must match real TTL deletion exactly"
@@ -461,3 +461,101 @@ async def test_combined_redaction_and_ttl_deletion_dry_run_matches_real_run(
     assert (real.jobs, real.events) == (1, 1)
     assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE job_id = $1", expired_job) == 0
     assert (await _payload(db, redact_seq))["tool_input"]["content"] == REDACTED_TEXT
+
+
+def test_plan_job_exclude_before_drops_deleted_tool_call_before_matching_results() -> None:
+    """#894: dry-run plan_job must exclude soon-to-be-deleted tool_calls before building tool_meta."""
+    cutoff = NOW - timedelta(days=30)
+    delete_cutoff = NOW - timedelta(days=90)
+    very_old = NOW - timedelta(days=100)
+    mid_old = NOW - timedelta(days=50)
+    rows = [
+        LogRow(1, very_old, json.dumps(_read("t-old"))),
+        LogRow(2, mid_old, json.dumps(_result("t-old"))),
+    ]
+    plan = plan_job(rows, cutoff=cutoff, redacted_at=NOW.isoformat(), exclude_before=delete_cutoff)
+    assert [r.id for r in plan] == [2]
+    redacted = json.loads(plan[0].text)["redacted"]
+    assert "tool_name" not in redacted and "file_path" not in redacted
+
+
+def test_config_validates_job_log_delete_after_days() -> None:
+    """#894: JOB_LOG_DELETE_AFTER_DAYS normalizes '' -> None and enforces 1..3650 bounds."""
+    from pydantic import ValidationError
+
+    from embry0.config import Embry0Config
+
+    assert Embry0Config(_env_file=None, job_log_delete_after_days="").job_log_delete_after_days is None  # type: ignore[arg-type]
+    assert Embry0Config(_env_file=None, job_log_delete_after_days=90).job_log_delete_after_days == 90
+    with pytest.raises(ValidationError):
+        Embry0Config(_env_file=None, job_log_delete_after_days=0)
+    with pytest.raises(ValidationError):
+        Embry0Config(_env_file=None, job_log_delete_after_days=3651)
+
+
+@pytest.mark.requires_postgres
+@pytest.mark.asyncio
+async def test_ttl_pruning_delete_le_retention_and_status_and_idempotency(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """#894: covers delete_after_days <= retention_days, finished_at IS NULL, live vs released statuses, and idempotency."""
+    db = db_with_migrations
+    old = NOW - timedelta(days=60)
+    mid = NOW - timedelta(days=40)
+
+    # Released jobs with finished_at NULL (legacy) & pr_merged/pr_closed -> deleted.
+    legacy_null_finished = await _job(db, "completed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = NULL WHERE job_id = $1", legacy_null_finished, old)
+    await _log(db, legacy_null_finished, _write(), old)
+
+    merged_job = await _job(db, "pr_merged")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", merged_job, old)
+    await _log(db, merged_job, _write(), old)
+
+    closed_job = await _job(db, "pr_closed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", closed_job, old)
+    await _log(db, closed_job, _write(), old)
+
+    # Single ended job with mixed old (< delete_cutoff) and mid-age (>= delete_cutoff, < cutoff) rows.
+    mixed_job = await _job(db, "completed")
+    await db.execute("UPDATE jobs SET created_at = $2, finished_at = $2 WHERE job_id = $1", mixed_job, old)
+    await _log(db, mixed_job, _read("t-mix"), old)
+    mixed_surviving_seq = await _log(db, mixed_job, _result("t-mix"), mid)
+
+    # Non-released statuses must NEVER be deleted.
+    protected: list[int] = []
+    for st in ("paused", "awaiting_input", "pending"):
+        j = await _job(db, st)
+        await db.execute("UPDATE jobs SET created_at = $2 WHERE job_id = $1", j, old)
+        protected.append(await _log(db, j, _write(), old))
+
+    # Case 1: delete_after_days (50) > retention_days (30) with mixed-age job + batch_jobs=2 pagination.
+    sweep = JobLogRetentionSweep(
+        JobLogRetentionRepository(db),
+        retention_days=30,
+        delete_after_days=50,
+        batch_jobs=2,
+        delete_batch_rows=2,
+    )
+    preview = await sweep.run_once(dry_run=True, now=NOW)
+    real = await sweep.run_once(now=NOW)
+    assert preview.as_dict() == real.as_dict(), (preview.as_dict(), real.as_dict())
+    assert (real.deleted_jobs, real.deleted_rows) == (4, 4)
+    assert (real.jobs, real.events) == (1, 1)
+    assert (await _payload(db, mixed_surviving_seq))["content"] == REDACTED_TEXT
+    assert "tool_name" not in (await _payload(db, mixed_surviving_seq))["redacted"]
+
+    # Idempotent second run changes nothing.
+    again = await sweep.run_once(now=NOW)
+    assert (again.deleted_jobs, again.deleted_rows, again.jobs, again.events) == (0, 0, 0, 0)
+
+    # Case 2: delete_after_days <= retention_days (30 vs 90) deletes surviving mid row, redacts 0.
+    sweep_tight = JobLogRetentionSweep(JobLogRetentionRepository(db), retention_days=90, delete_after_days=30)
+    prev_tight = await sweep_tight.run_once(dry_run=True, now=NOW)
+    real_tight = await sweep_tight.run_once(now=NOW)
+    assert prev_tight.as_dict() == real_tight.as_dict()
+    assert (real_tight.deleted_jobs, real_tight.deleted_rows, real_tight.jobs, real_tight.events) == (1, 1, 0, 0)
+
+    # Protected live statuses untouched.
+    for seq in protected:
+        assert await db.fetchval("SELECT COUNT(*) FROM job_logs WHERE id = $1", seq) == 1
