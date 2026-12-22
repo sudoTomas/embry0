@@ -45,7 +45,24 @@ REPO_LABEL_CANDIDATES: tuple[str, ...] = ("repo", "service", "container_name", "
 #: Alertmanager severities mapped onto the ledger's vocabulary. Anything else
 #: is passed through untouched — `severity` is free text on a case, and
 #: inventing a mapping for an unknown value would lose information.
-_SEVERITY_ALIASES = {"page": "critical", "warn": "warning", "info": "low", "none": "low"}
+ALERT_SEVERITY_ALIASES: dict[str, str] = {
+    "page": "critical",
+    "crit": "critical",
+    "fatal": "critical",
+    "warn": "warning",
+    "info": "low",
+    "none": "low",
+}
+_SEVERITY_ALIASES = ALERT_SEVERITY_ALIASES
+
+
+def normalize_alert_severity(raw: str | None) -> str | None:
+    """Normalize an Alertmanager severity label onto the ledger/promotion vocabulary."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    return ALERT_SEVERITY_ALIASES.get(text, text)
+
 
 #: Alerts that are about embry0 itself. They still become cases — a loop that
 #: cannot see its own failures is the thing this plan exists to fix — but they
@@ -167,8 +184,7 @@ def signal_from_alert(
     summary = (annotations.get("summary") or "").strip()
     title = f"[alert] {alertname}" + (f": {summary}" if summary else "")
 
-    severity = (labels.get("severity") or "").strip().lower() or None
-    severity = _SEVERITY_ALIASES.get(severity, severity) if severity else None
+    severity = normalize_alert_severity(labels.get("severity"))
 
     # Alertmanager's own fingerprint is stable per label set. Fall back to one
     # derived from the labels when a sender omits it, so the dedupe key never
