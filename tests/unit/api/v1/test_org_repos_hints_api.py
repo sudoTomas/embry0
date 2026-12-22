@@ -112,3 +112,24 @@ async def test_unknown_owner_is_404(app: Any) -> None:
     async with _client(app) as client:
         resp = await client.get("/api/v1/orgs/nobody/repos")
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", ["acme/api", "acme/old-api"])
+async def test_the_verify_repository_s_hint_asks_for_nothing_that_cannot_help_it(app: Any, named: str) -> None:
+    """Spec 2026-12-10, section 17: registering, onboarding and watching a verify repository are refused, and its
+    webhook would serve a job's repository only, so its hint names none of them. The settings may name it by an old
+    spelling an operator declared (REPO_RENAMES): the same repository."""
+    from embry0.storage import repo_renames
+    from tests.unit.api.v1.test_webhooks_verification_runs import FakeSettings
+
+    repo_renames.configure_repo_renames('{"acme/old-api": "acme/api"}')
+    try:
+        app.state.settings = FakeSettings(named)
+        api = (await _repos(app))["acme/api"]
+        web = (await _repos(app))["acme/web"]
+    finally:
+        repo_renames.configure_repo_renames("")
+    assert api["maintain_steps"] == [], api
+    assert api["maintain_hint"].startswith("The verify repository of verification runs, never a job's"), api
+    assert web["maintain_steps"] == [], "another repository's hint is unchanged"

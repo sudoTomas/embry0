@@ -37,7 +37,9 @@ def needs_service(request: Request, *, required: bool = True) -> OrgNeedsService
         if required:
             raise HTTPException(status_code=503, detail="organization storage not initialized")
         return None
-    return OrgNeedsService(needs_repo, facts_repo, getattr(st, "healing_cases", None))
+    return OrgNeedsService(
+        needs_repo, facts_repo, getattr(st, "healing_cases", None), settings=getattr(st, "settings", None)
+    )
 
 
 async def _owner(request: Request, owner: str) -> str:

@@ -40,8 +40,27 @@ KINDS = (
     "count_gap",
     "hook_origin_unknown",
     "repo_vanished",
+    "verify_repository_registered",
 )
 ACTIONS = ("register", "hook", "onboard", "watch", "deactivate", "setting", "credential", "none")
+#: The needs never drawn for a verify repository (spec 2026-12-10, section 17), which is never a job's repository:
+#: those whose action sets one up as a job's and is refused on it (register, onboard, its QA config, watch), and
+#: those that only serve a job's repository (a webhook for intake, logs and a deploy marker to watch, environment
+#: values for jobs, discovery's credential reading it). ``verify_repository_registered`` proposes deactivating one
+#: registered before a layer named it.
+NOT_FOR_A_VERIFY_REPOSITORY = frozenset(
+    {
+        "not_registered",
+        "onboarding_candidate",
+        "no_qa_config",
+        "not_watched",
+        "no_webhook",
+        "no_log_source",
+        "no_deploy_marker",
+        "env_values_needed",
+        "access_limited",
+    }
+)
 STATUSES = ("open", "done", "dismissed")
 
 WEBHOOK_URL_SETTING = "WEBHOOK_PUBLIC_URL"
@@ -132,6 +151,13 @@ def need_text(kind: str, repos: Sequence[str], action: Mapping[str, Any]) -> tup
             f"whether one of them points at this deployment (a webhooks tunnel hostname, for example) is "
             f"unknown.{seen} Set {WEBHOOK_URL_SETTING} to the public URL forges deliver webhooks to, then run "
             "discovery again.",
+        )
+    if kind == "verify_repository_registered":
+        return (
+            f"Deactivate {_n(count, 'verify repository', 'verify repositories')}",
+            "A settings layer names these as verify repositories of verification runs, which are never a job's "
+            "repository, and embry0 holds an active registration of each: every run on one is refused while it "
+            "is. Deactivating keeps the row and hides it.",
         )
     if kind == "not_registered":
         return (
@@ -261,6 +287,7 @@ def derive_needs(
     summary: dict[str, Any] | None = None,
     delivered: Sequence[str] = (),
     vanished: Sequence[dict[str, Any]] = (),
+    verify_repository: Callable[[str], bool] | None = None,
 ) -> list[Need]:
     """Needs from the fact rows of one owner's newest discovery run.
 
@@ -273,7 +300,9 @@ def derive_needs(
     ``vanished`` are the rows an earlier run stamped, this one did not, and
     a direct read in this run confirmed gone: repositories that left the
     owner (ADR 0016). One embry0 still holds as an active registration is
-    proposed for deactivation, never deactivated.
+    proposed for deactivation, never deactivated. ``verify_repository`` says whether a repository is a verify
+    repository, for which no need of :data:`NOT_FOR_A_VERIFY_REPOSITORY` is drawn, and whose active registration is
+    proposed for deactivation (``verify_repository_registered``).
     """
     by_kind: dict[str, list[str]] = {kind: [] for kind in KINDS}
     env_missing: dict[str, list[str]] = {}
@@ -337,6 +366,17 @@ def derive_needs(
 
     listed = {repo.lower() for repo in by_kind["not_registered"]}
     by_kind["not_registered"].extend(repo for repo in delivered if repo.lower() not in listed)
+    if verify_repository is not None:
+        for kind in NOT_FOR_A_VERIFY_REPOSITORY:
+            by_kind[kind] = [repo for repo in by_kind[kind] if not verify_repository(repo)]
+        by_kind["verify_repository_registered"] = [
+            str(row["repo"])
+            for row in rows
+            if not row.get("archived")
+            and verify_repository(str(row["repo"]))
+            and (row.get("facts") or {}).get("registered")
+            and (row.get("facts") or {}).get("active")
+        ]
     for row in vanished:
         facts = dict(row.get("facts") or {})
         if facts.get("registered") and facts.get("active"):
@@ -359,6 +399,8 @@ def derive_needs(
                 hosts_by_repo=dict(sorted(hosts.items())),
             ),
         )
+    if by_kind["verify_repository_registered"]:
+        add("verify_repository_registered", _action("deactivate"))
     if by_kind["not_registered"]:
         add("not_registered", _action("register"))
     if by_kind["no_webhook"]:
@@ -446,10 +488,16 @@ class OrgNeedsService:
     catches up, never both file a case for one need.
     """
 
-    def __init__(self, needs: _NeedsRepo, facts: _FactsRepo, cases: _Cases | None = None) -> None:
+    def __init__(
+        self, needs: _NeedsRepo, facts: _FactsRepo, cases: _Cases | None = None, *, settings: Any = None
+    ) -> None:
+        """``settings`` is the settings store whose verification-run sections name the verify repositories, for
+        which no need that sets a repository up is drawn (:data:`NOT_FOR_A_VERIFY_REPOSITORY`). Production passes it
+        (``api.v1.org_needs.needs_service``); without it every repository is an ordinary one."""
         self._needs = needs
         self._facts = facts
         self._cases = cases
+        self._settings = settings
 
     async def sync(self, owner: str) -> dict[str, Any]:
         """Bring the stored needs in line with the newest discovery run; the
@@ -561,7 +609,15 @@ class OrgNeedsService:
             and (r.get("facts") or {}).get("vanished_run") == run["id"]
         ]
         kept: list[str] = []
-        for need in derive_needs(owner, rows, summary=run.get("summary") or {}, delivered=delivered, vanished=vanished):
+        verify_repository = await self._verify_repositories()
+        for need in derive_needs(
+            owner,
+            rows,
+            summary=run.get("summary") or {},
+            delivered=delivered,
+            vanished=vanished,
+            verify_repository=verify_repository,
+        ):
             row = await self._needs.upsert(owner, need, run_id=run["id"])
             kept.append(row["id"])
             if row["status"] == "done":
@@ -570,6 +626,15 @@ class OrgNeedsService:
                 await self._ensure_case(owner, row)
         for settled in await self._needs.settle_missing(owner, kept):
             await self._close_case(settled, "self_resolved", "Rediscovery no longer finds this need")
+
+    async def _verify_repositories(self) -> Callable[[str], bool] | None:
+        """Whether a repository is a verify repository, as the settings read now (spec 2026-12-10, section 17)."""
+        if self._settings is None:
+            return None
+        from embry0.workflows.verification_runs.config import is_named, verify_repositories
+
+        names = verify_repositories(await self._settings.snapshot())
+        return lambda repo: is_named(names, repo)
 
     async def _answer_closed_cases(self, owner: str) -> None:
         """An open need whose case a person closed elsewhere (rejected on the

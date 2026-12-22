@@ -84,6 +84,7 @@ export const NEED_KINDS: readonly { kind: string; label: string }[] = [
   { kind: "count_gap", label: "Count gap" },
   { kind: "hook_origin_unknown", label: "Webhook origin unknown" },
   { kind: "repo_vanished", label: "Repositories gone from the forge" },
+  { kind: "verify_repository_registered", label: "Verify repositories registered" },
 ];
 
 export function needKindLabel(kind: string): string {
