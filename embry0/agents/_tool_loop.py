@@ -406,10 +406,17 @@ async def run_tool_loop(
 
             # Execute each requested tool, gating first; collect the results.
             results: list[ToolResult] = []
+            blocking_ask_emitted = False
             for call in turn.tool_calls:
                 name = call.name
                 tool_id = call.id
                 tool_input = call.input
+                if blocking_ask_emitted:
+                    skipped_msg = "Skipped: turn paused pending blocking ask_user answer."
+                    results.append(ToolResult(tool_id, skipped_msg, True))
+                    writer(events.tool_result(tool_id=tool_id, content=skipped_msg, is_error=True, **ids))
+                    continue
+
                 tools_called[name] = tools_called.get(name, 0) + 1
                 writer(
                     events.tool_call(
@@ -463,11 +470,15 @@ async def run_tool_loop(
                     else:
                         result_text, tool_err = execute_builtin(name, tool_input, cwd=cwd, policy=policy)
                     result_content = result_text
-                    # ask_user parity: the Bash ask_user helper prints its event to stdout,
-                    # which lands in this tool result — recover + re-emit it (EMB-44).
-                    if name == "Bash":
-                        for embedded in _extract_embedded_ask_user_events(result_text):
-                            writer({**embedded, **ids})
+
+                # Recover structured agent_ask_user events from both native MCP
+                # ask_user (#895) and the legacy Bash helper (EMB-44).
+                if (name == "Bash" or (name.startswith(MCP_TOOL_PREFIX) and not tool_err)) and result_text:
+                    for embedded in _extract_embedded_ask_user_events(result_text):
+                        writer({**embedded, **ids})
+                        if embedded.get("importance", "blocking") == "blocking":
+                            blocking_ask_emitted = True
+
                 results.append(ToolResult(tool_id, result_content, tool_err))
                 writer(events.tool_result(tool_id=tool_id, content=scrub(result_text), is_error=tool_err, **ids))
 
@@ -479,6 +490,10 @@ async def run_tool_loop(
                 captured.append({"role": "assistant", "content": f"[Tools called: {summaries}]"})
 
             messages.extend(wire.tool_result_messages(results))
+            if blocking_ask_emitted:
+                # #895: stop immediately after a blocking question so the model
+                # burns zero extra turns guessing while waiting for the human.
+                return
         # Loop exhausted max_turns without a natural stop.
         capped = True
         writer(

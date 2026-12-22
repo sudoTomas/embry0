@@ -24,6 +24,7 @@ from typing import Any
 
 def image_mcp_servers() -> tuple[dict[str, Any], ...]:
     """The server configs an agent with no shell tool keeps, as embry0 builds them."""
+    from embry0.workflows.issue_to_pr.hitl_tool import HITL_MCP_SERVER
     from embry0.workflows.issue_to_pr.log_tool import CONTEXT_MCP_SERVER
 
-    return tuple(dict(cfg) for cfg in CONTEXT_MCP_SERVER.values())
+    return tuple(dict(cfg) for cfg in (*CONTEXT_MCP_SERVER.values(), *HITL_MCP_SERVER.values()))
