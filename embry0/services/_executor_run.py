@@ -453,13 +453,19 @@ async def _run_onboard_workflow(
             await self._finish_credential_uses(job_id, error_code=None)
             await self._announce_finished(job_id)
         else:
-            await _fail_the_run(
-                self,
-                job_id,
-                error_message=failure[:4000],
-                error_code=ErrorCode.ONBOARD_FAILED.value,
-                finished_at=datetime.now(UTC),
-            )
+            try:
+                await self._jobs.update(
+                    job_id,
+                    status="failed",
+                    error_message=failure[:4000],
+                    error_code=ErrorCode.ONBOARD_FAILED.value,
+                    finished_at=datetime.now(UTC),
+                    expected_status=FAILABLE_JOB_STATUSES,
+                )
+                await self._finish_credential_uses(job_id, error_code=ErrorCode.ONBOARD_FAILED.value)
+                await self._announce_finished(job_id)
+            except StatusTransitionConflict:
+                logger.info("onboard_failure_skipped_already_ended", job_id=job_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("onboard_workflow_crashed", job_id=job_id, error=str(exc), exc_info=True)
         crash_code = classify_failure(exc=exc, stage="onboard").value
@@ -637,13 +643,19 @@ async def _run_pr_review_workflow(self: IssueExecutor, job_id: str) -> None:
             await self._announce_finished(job_id)
         else:
             code = str(rv.get("error_code") or ErrorCode.PR_REVIEW_NO_VERDICT.value)
-            await _fail_the_run(
-                self,
-                job_id,
-                error_message=str(rv.get("failure_summary") or "the pull request review did not complete")[:4000],
-                error_code=code,
-                finished_at=datetime.now(UTC),
-            )
+            try:
+                await self._jobs.update(
+                    job_id,
+                    status="failed",
+                    error_message=str(rv.get("failure_summary") or "the pull request review did not complete")[:4000],
+                    error_code=code,
+                    finished_at=datetime.now(UTC),
+                    expected_status=FAILABLE_JOB_STATUSES,
+                )
+                await self._finish_credential_uses(job_id, error_code=code)
+                await self._announce_finished(job_id)
+            except StatusTransitionConflict:
+                logger.info("pr_review_failure_skipped_already_ended", job_id=job_id)
     except Exception as exc:  # noqa: BLE001
         logger.error("pr_review_workflow_crashed", job_id=job_id, error=str(exc), exc_info=True)
         crash_code = classify_failure(exc=exc, stage="pr-review").value
@@ -2358,18 +2370,10 @@ async def _run_qa_workflow(
         profile_used = {}
         if qa_state.get("sandbox_profile_used"):
             profile_used["sandbox_profile"] = qa_state["sandbox_profile_used"]
+        qa_update_kwargs: dict[str, Any] = {}
         if job_status == "failed":
-            await _fail_the_run(
-                self,
-                job_id,
-                error_message=error_message,
-                error_code=error_code,
-                total_cost_usd=total_cost_usd,
-                budget_overrun_usd=float((final_state or {}).get("budget_overrun_usd") or 0.0),
-                finished_at=datetime.now(UTC),
-                **profile_used,
-            )
-        else:
+            qa_update_kwargs["expected_status"] = FAILABLE_JOB_STATUSES
+        try:
             await self._jobs.update(
                 job_id,
                 status=job_status,
@@ -2379,9 +2383,12 @@ async def _run_qa_workflow(
                 budget_overrun_usd=float((final_state or {}).get("budget_overrun_usd") or 0.0),
                 finished_at=datetime.now(UTC),
                 **profile_used,
+                **qa_update_kwargs,
             )
             await self._finish_credential_uses(job_id, error_code=error_code)
             await self._announce_finished(job_id)
+        except StatusTransitionConflict:
+            logger.info("qa_result_skipped_already_ended", job_id=job_id, requested_status=job_status)
 
         # Cleanup: sandbox + checkpoint state.
         await self._cleanup_sandbox(final_state, job_id)

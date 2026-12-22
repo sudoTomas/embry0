@@ -1183,11 +1183,11 @@ async def _handle_workflow_result(
                 finished_at=datetime.now(UTC),
                 **update_kwargs,
             )
+            await self._finish_credential_uses(job_id, error_code=error_code)
+            await self._announce_finished(job_id)
         except StatusTransitionConflict:
             logger.info("workflow_result_skipped_already_ended", job_id=job_id, requested_status=final_status)
             return
-        await self._finish_credential_uses(job_id, error_code=error_code)
-        await self._announce_finished(job_id)
         # Spec §3.6: a rate limit, a spent quota, or a refused token
         # quarantines the account that served this job. The job row is
         # already written. A quarantine failure must not flip it.

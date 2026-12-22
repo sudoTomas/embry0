@@ -1620,10 +1620,10 @@ class IssueExecutor:
                     await self._fail_resume(issue_id, job_id, exc, final_state, streamed_state)
                     return
                 # Nothing ran; the checkpoint still holds the stopped node.
-                # Count the retry wait via count_account_wait=True (which stamps
-                # since=NOW() in SQL so the prior wait is not double-counted while
-                # this retry wait advances account_waited_seconds) and bound the
-                # loop with reenroll_attempts (#892).
+                # A wait for the proxies, not for an account: no since /
+                # count_account_wait, so the job's account_waited_seconds does
+                # not count proxy downtime, while reenroll_attempts bounds the
+                # retry loop (#892).
                 logger.warning(
                     "account_wait_reenroll_failed_parked_again",
                     job_id=job_id,
@@ -1642,7 +1642,6 @@ class IssueExecutor:
                     job_id,
                     status="paused",
                     account_wait=retry.record(),
-                    count_account_wait=True,
                 )
                 return
             if after_restart:

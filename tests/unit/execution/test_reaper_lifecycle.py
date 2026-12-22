@@ -162,7 +162,7 @@ async def test_account_wait_reenroll_retries_are_bounded_and_counted():
     ex._jobs.update.assert_awaited_once()
     kwargs = ex._jobs.update.await_args.kwargs
     assert kwargs["status"] == "paused"
-    assert kwargs["count_account_wait"] is True
+    assert not kwargs.get("count_account_wait")
     assert kwargs["account_wait"]["reenroll_attempts"] == 1
 
     ex._jobs.update.reset_mock()
