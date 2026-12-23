@@ -135,10 +135,11 @@ def _longest_silence(rows: Sequence[Any], held: Sequence[HeldFix] = ()) -> timed
     older than ``log_signatures.longest_silence``.
 
     A gap between rows ends at the deploy of an earlier fix of the line that held (``held``), the first one in it
-    the gap outlasted (:data:`~embry0.services.healing.confirm.HELD_WINDOWS`), on a line seen for
-    :data:`~embry0.storage.repositories.log_signatures.HELD_SEEN_FOR` before it, as a row's own silence does in the
-    store: the quiet after it is the fix holding. The gap has no read time, so the next row's first sighting is
-    where the line came back."""
+    the gap outlasted (:data:`~embry0.services.healing.confirm.HELD_WINDOWS`), on a line seen before it for the
+    longer of :data:`~embry0.storage.repositories.log_signatures.HELD_SEEN_FOR` and the time the fix then had to keep
+    it away, from its first sighting under any id, as a row's own silence does in the store: the quiet after it is
+    the fix holding. The gap has no read time, so the next row's first sighting is where the line came back, and a
+    hole that made that sighting late is not seen."""
     kept: list[timedelta] = [
         silence for each in rows if (silence := getattr(each, "longest_silence", None)) is not None
     ]
@@ -154,7 +155,7 @@ def _longest_silence(rows: Sequence[Any], held: Sequence[HeldFix] = ()) -> timed
                     for fix in held
                     if reach < fix.deployed_at < start
                     and fix.held_from <= start
-                    and fix.deployed_at >= spans[0][0] + HELD_SEEN_FOR
+                    and fix.deployed_at >= spans[0][0] + max(HELD_SEEN_FOR, fix.held_from - fix.deployed_at)
                 ),
                 default=start,
             )
@@ -729,10 +730,11 @@ class ConfirmHealedSweep:
                 found[repo] = None
         return found
 
-    async def _held_fixes(self, case: dict[str, Any], signature_ids: list[str]) -> list[HeldFix]:
+    async def _held_fixes(self, case: dict[str, Any], signature_ids: list[str], now: datetime) -> list[HeldFix]:
         """The earlier fixes of a moved case's line that held (#838): keyed on one of its ids, now or before a move,
-        or the case its regression links back to (``parent_case_id``); never the case itself. None read, which keeps
-        the gaps between its ids whole, when they cannot be read."""
+        or the case its regression links back to (``parent_case_id``); never the case itself; deployed within
+        :data:`~embry0.services.healing.confirm.KEPT_FOR` of ``now``, while the quiet sightings that would show the
+        line back are kept. None read, which keeps the gaps between its ids whole, when they cannot be read."""
         reader = getattr(self._repo, "held_fixes", None)
         if reader is None:
             return []
@@ -743,6 +745,7 @@ class ConfirmHealedSweep:
                 signature_ids=signature_ids,
                 case_ids=[str(parent)] if parent else [],
                 held_windows=HELD_WINDOWS,
+                kept_since=now - KEPT_FOR,
             )
         except Exception:
             logger.warning("confirm_healed_held_fixes_unreadable", case_id=case.get("id"), exc_info=True)
@@ -852,7 +855,7 @@ class ConfirmHealedSweep:
         everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        held = await self._held_fixes(case, [str(signature_id), *earlier_ids]) if earlier else []
+        held = await self._held_fixes(case, [str(signature_id), *earlier_ids], now) if earlier else []
         prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at, held=held)
         prior_rate = prior.per_hour
         unsettled_by = _unsettled_by(case, stack.masks if stack is not None else (), today, has_row)

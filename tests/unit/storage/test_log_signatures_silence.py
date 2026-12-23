@@ -329,10 +329,10 @@ async def test_a_late_line_on_a_row_older_than_the_columns_keeps_no_negative_sil
 READ = [(T0 - 26 * HOUR, T0 + 97 * HOUR)]
 
 
-async def _a_day_hourly(db: DatabasePool) -> None:
-    """The line hourly for the day before T0, last seen at T0: a line seen for a day before any fix after T0, whose
-    own longest silence is the hour."""
-    for hour in range(25, -1, -1):
+async def _a_day_hourly(db: DatabasePool, hours: int = 25) -> None:
+    """The line hourly for the ``hours`` before T0 (a day by default), last seen at T0: a line seen for that long
+    before any fix after T0, whose own longest silence is the hour."""
+    for hour in range(hours, -1, -1):
         await _rec(db, T0 - hour * HOUR)
 
 
@@ -364,6 +364,51 @@ async def test_a_fix_on_a_line_seen_for_exactly_a_day_cuts(db_with_migrations: D
     assert kept == 23 * HOUR + 30 * MINUTE, f"a fix on a line seen for exactly a day did not cut: {kept}"
 
 
+@pytest.mark.parametrize(
+    ("seen_for", "cut"), [(40 * HOUR, True), (40 * HOUR - MINUTE, False)], ids=["as-long", "a-minute-less"]
+)
+async def test_a_fix_counts_only_on_a_line_seen_for_as_long_as_it_then_had_to_hold(
+    db_with_migrations: DatabasePool, seen_for: timedelta, cut: bool
+) -> None:
+    """The fifth review's T1: a fix that had to keep the line away 40 hours (twice a 20-hour window) counts as held
+    only on a line seen for those 40 hours before its deploy. A shorter history cannot tell the quiet the fix is
+    credited with from a rhythm of the line it was never watched long enough to show (#870 on a cycle longer than a
+    day): a Monday-and-Tuesday line fixed on its first Tuesday, quiet until the next Monday."""
+    db = db_with_migrations
+    deployed = T0 + 30 * MINUTE
+    await _rec(db, deployed - seen_for)
+    await _rec(db, T0)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(deployed, deployed + 40 * HOUR)])
+    kept = await _kept(db)
+    expected = max(seen_for - 30 * MINUTE, 30 * MINUTE) if cut else 96 * HOUR
+    assert kept == expected, (
+        f"a fix on a line seen {'as long as' if cut else 'a minute less than'} it had to hold kept {kept}, not {expected}"
+    )
+
+
+async def test_a_fix_on_a_line_seen_for_less_than_a_day_cuts_nothing_however_late_it_held(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The fifth review's A1: guard (a) counts the day before the deploy, not before the fix counts as held. Hourly
+    for 20 hours to T0; a fix deployed 5 minutes later counts as held at +6 h, a day after the line's first sighting;
+    the line is back at +30 h, read throughout. Seen for under a day before the deploy: no cut."""
+    db = db_with_migrations
+    for hour in range(20, -1, -1):
+        await _rec(db, T0 - hour * HOUR)
+    await _rec(db, T0 + 30 * HOUR, read=READ, held=[(T0 + 5 * MINUTE, T0 + 6 * HOUR)])
+    assert await _kept(db) == 30 * HOUR, f"a fix on a line seen 20 hours cut its silence: {await _kept(db)}"
+
+
+async def test_a_sighting_in_no_read_span_cuts_nothing(db_with_migrations: DatabasePool) -> None:
+    """The fifth review's B2: the read time ends an hour before the line's return (the window's own span empty, a line
+    the tick could not place), so nothing says where the line came back: no cut, however long ago the fix held."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    back = T0 + 96 * HOUR
+    await _rec(db, back, read=[(T0 - 26 * HOUR, back - HOUR)], held=[(T0 + 5 * MINUTE, T0 + 6 * HOUR)])
+    assert await _kept(db) == 95 * HOUR, f"a sighting in no read span cut the silence: {await _kept(db)}"
+
+
 async def test_read_time_that_starts_at_the_last_sighting_reaches_back_to_it(db_with_migrations: DatabasePool) -> None:
     """The bound of the earliest return: the read stretch that holds the sighting starts at the last one."""
     db = db_with_migrations
@@ -382,9 +427,10 @@ async def test_a_fix_the_line_came_back_before_it_counted_as_held_cuts_nothing(
 
 
 async def test_a_fix_that_counts_as_held_at_the_line_s_return_cuts(db_with_migrations: DatabasePool) -> None:
-    """The boundary: the line back at the very moment the fix counts as held."""
+    """The boundary: the line back at the very moment the fix counts as held. The line was seen for the four days the
+    fix then had to hold (the fifth review's T1)."""
     db = db_with_migrations
-    await _a_day_hourly(db)
+    await _a_day_hourly(db, hours=96)
     await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 96 * HOUR)])
     assert await _kept(db) == HOUR, f"a fix that held up to the line's return did not cut: {await _kept(db)}"
 
@@ -399,9 +445,9 @@ async def test_a_hole_before_the_line_s_first_sighting_may_hide_an_earlier_retur
 ) -> None:
     """The fourth review's nit: Loki cut the window the line came back in, so the 40 minutes before its first fetched
     sighting were never read, and it may have come back at their start. A fix counts as held only if it held to
-    there."""
+    there. The line was seen for as long as the fix then had to hold (the fifth review's T1)."""
     db = db_with_migrations
-    await _a_day_hourly(db)
+    await _a_day_hourly(db, hours=96)
     read = [(T0 - 26 * HOUR, T0 + 95 * HOUR), (T0 + 95 * HOUR + 40 * MINUTE, T0 + 97 * HOUR)]
     await _rec(db, T0 + 96 * HOUR, read=read, held=[(T0 + 30 * MINUTE, held_from)])
     expected = HOUR if cut else 95 * HOUR + 20 * MINUTE

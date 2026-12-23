@@ -12,11 +12,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from embry0.services.healing.confirm_sweep import ConfirmHealedSweep
 from embry0.services.healing.lifecycle import ResolutionPath
@@ -423,17 +424,43 @@ async def test_a_moved_business_hours_line_is_not_healed_on_its_new_id_s_short_s
 LOOKBACK = 6 * HOUR
 
 
+def watcher_reads(db: DatabasePool) -> Any:
+    """A stand-in for the watcher holding only what its reads before a write use (``_read_time``, ``_held_fixes``):
+    its runs, its cases, and its memory, for a closed case's own samples (``_closed_kept_by_its_samples``, #833)."""
+    watcher = SimpleNamespace(
+        _runs=WatcherRunsRepository(db),
+        _cases=HealingCasesRepository(db),
+        _repo=REPO,
+        _signatures=LogSignaturesRepository(db),
+    )
+    kept_by_samples = getattr(WatcherService, "_closed_kept_by_its_samples", None)
+    if kept_by_samples is not None:
+        watcher._closed_kept_by_its_samples = MethodType(kept_by_samples, watcher)
+    return watcher
+
+
+async def held_fixes_of(watcher: Any, clusters: list[LogCluster], now: datetime) -> Any:
+    """``WatcherService._held_fixes`` on the stand-in, which must read them: a read that fails passes no fix, and
+    every silence would stay whole, which reads exactly like a tree with no cut."""
+    with capture_logs() as logs:
+        clock = (now,) if "now" in inspect.signature(WatcherService._held_fixes).parameters else ()
+        held = await WatcherService._held_fixes(watcher, clusters, (), *clock)
+    failed = [each for each in logs if each.get("event") == "watcher_held_fixes_unreadable"]
+    assert not failed, f"the stand-in could not read the held fixes: {failed}"
+    return held
+
+
 async def _watcher_read(
     db: DatabasePool, start: datetime, end: datetime, recorded_from: datetime, clusters: list[LogCluster]
 ) -> dict[str, Any]:
     """What the watcher's own reads pass to the store for a window: its read time (``WatcherService._read_time``)
     and its lines' held fixes (``_held_fixes``), as the tree has them. On the tree before #838's fourth round, where
     the read time began (``_read_since``); before its second, nothing."""
-    watcher = SimpleNamespace(_runs=WatcherRunsRepository(db), _cases=HealingCasesRepository(db), _repo=REPO)
+    watcher = watcher_reads(db)
     params = inspect.signature(LogSignaturesRepository.record_window).parameters
     held: dict[str, Any] = {}
     if "held_fixes" in params:
-        held["held_fixes"] = await WatcherService._held_fixes(watcher, clusters, ())  # type: ignore[arg-type]
+        held["held_fixes"] = await held_fixes_of(watcher, clusters, end)
     if "read_time" in params:
         return {"read_time": await WatcherService._read_time(watcher, start, end, recorded_from), **held}  # type: ignore[arg-type]
     if "read_since" in params:

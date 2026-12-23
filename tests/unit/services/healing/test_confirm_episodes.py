@@ -216,15 +216,46 @@ def _gap_rate(held: list[Any], *, seen_from: timedelta = 100 * HOUR) -> Any:
 
 @pytest.mark.parametrize(
     ("held_from", "seen_from"),
-    [(50 * HOUR, 100 * HOUR), (12 * HOUR, 100 * HOUR), (50 * HOUR, 83 * HOUR)],
+    [(50 * HOUR, 100 * HOUR), (12 * HOUR, 106 * HOUR), (50 * HOUR, 83 * HOUR)],
     ids=["held-long-before", "held-as-the-line-came-back", "seen-for-exactly-a-day"],
 )
 def test_a_gap_between_ids_ends_at_an_earlier_fix_that_held_in_it(held_from: timedelta, seen_from: timedelta) -> None:
     """The third review's (c): an earlier fix deployed an hour into the gap held (the line stayed away twice its
     window before it came back): the gap is the fix holding. The longest silence is the rows' hour. The bounds: the
-    fix counts as held at the very moment the line came back, or its line was first seen exactly a day before it."""
+    fix counts as held at the very moment the line came back, its line seen for exactly as long as the fix then had
+    to hold (47 hours, the fifth review's T1); or its line was first seen exactly a day before it."""
     rate = _gap_rate([_fix(59 * HOUR, held_from)], seen_from=seen_from)
     assert rate.longest_silence == HOUR, f"a gap an earlier fix held was kept as the line's: {rate.longest_silence}"
+
+
+def test_a_gap_s_fix_counts_only_on_a_line_seen_for_as_long_as_it_then_had_to_hold() -> None:
+    """The fifth review's T1 in the gap: the fix had to keep the line away 47 hours; its line was seen 46 hours before
+    it (under the old id), a day and more, but not as long as that quiet. The gap stays the line's."""
+    rate = _gap_rate([_fix(59 * HOUR, 12 * HOUR)], seen_from=105 * HOUR)
+    assert rate.longest_silence == 48 * HOUR, (
+        f"a fix on a line seen for less than it had to hold cut: {rate.longest_silence}"
+    )
+
+
+async def test_the_sweep_asks_for_the_fixes_deployed_while_their_quiet_sightings_are_kept() -> None:
+    """The fifth review's Q2 in the gaps: the sweep reads a moved case's held fixes as of its own clock."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from embry0.services.healing.confirm import HELD_WINDOWS, KEPT_FOR
+
+    repo = SimpleNamespace(held_fixes=AsyncMock(return_value=[]))
+    case = {"id": "case-1", "repo": "owner/repo", "parent_case_id": "case-0"}
+    method = confirm_sweep.ConfirmHealedSweep._held_fixes
+    now = (DEPLOY,) if "now" in inspect.signature(method).parameters else ()
+    await method(SimpleNamespace(_repo=repo), case, ["new", "old"], *now)
+    assert repo.held_fixes.await_args.kwargs == {
+        "repo": "owner/repo",
+        "signature_ids": ["new", "old"],
+        "case_ids": ["case-0"],
+        "held_windows": HELD_WINDOWS,
+        "kept_since": DEPLOY - KEPT_FOR,
+    }, f"the sweep asked for {repo.held_fixes.await_args.kwargs}"
 
 
 @pytest.mark.parametrize(

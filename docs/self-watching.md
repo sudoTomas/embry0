@@ -316,11 +316,17 @@ failed for record <record>: upstream timeout`.
   that ended it (kept per 15-day period, the current one and the one
   before). A silence that spans the deploy of an earlier fix of the same
   line ends there if that fix held: its case read healed on the episode
-  rate (a verdict from before #838 never counts), on a line seen for at
-  least a day before the deploy, before the line came back, at least twice
-  its window after the deploy, with no quiet tick seeing the line in
-  between. So the days an earlier fix held are not the line's, and its
-  re-fix is judged like a loud line. A weekday-only line whose last 15 to
+  rate (a verdict from before #838 never counts), on a line seen before
+  the deploy for at least a day and for as long as the fix then had to
+  keep it away, before the line came back, at least twice its window
+  after the deploy, with no quiet tick seeing the line in between, and
+  the deploy is within the 15 days quiet sightings are kept. So the days
+  an earlier fix held are not the line's, and its re-fix is judged like a
+  loud line. A line steady for longer than the quiet it then needed
+  cannot be told from a fix that held: a weekday line active 16 hours a
+  day, or a weekly job that runs a day, fixed uselessly in its quiet part,
+  has that quiet cut, and the next cycle's useless fix reads healed
+  (spec 2026-12-15, section 2, What remains). A weekday-only line whose last 15 to
   30 days hold a weekend is too rare to judge. A history of
   one episode (a burst, or a line seen once) has at most the longest
   window's rate, so it waits seven days, or is too rare to judge when it

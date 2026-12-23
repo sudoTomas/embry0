@@ -998,6 +998,7 @@ class HealingCasesRepository:
         signature_ids: Collection[str],
         case_ids: Collection[str] = (),
         held_windows: int,
+        kept_since: datetime,
     ) -> list[HeldFix]:
         """The earlier fixes of these lines that held (#838): the cases keyed on one of ``signature_ids``, now or
         before a move, or named in ``case_ids`` (the closed cases a regression links back to by template), whose
@@ -1017,9 +1018,16 @@ class HealingCasesRepository:
         that time would count as held. A quiet tick's sighting of the fix's
         line (its id, now or before a move) before ``held_from`` means the
         line was back: a quiet window's lines are never written to the
-        memory, so a silence the store measures would not end there. Quiet
-        sightings are kept for ``confirm.KEPT_FOR``; a fix whose windows are
-        older is judged on what is kept.
+        memory, so a silence the store measures would not end there. That is
+        any quiet sighting after the deploy in a window that began before
+        ``held_from``: a window keeps one sighting per line, its last, and an
+        earlier line of the same window may lie inside the fix's windows. For
+        a fix linked by ``case_ids`` (by template, or a regression's parent),
+        a quiet sighting under any of ``signature_ids`` counts too: the line's
+        id today may be none the case was keyed on. Quiet sightings are kept
+        for ``confirm.KEPT_FOR``, so only a fix deployed since ``kept_since``
+        (that far behind the caller's clock) counts: past it, a sighting that
+        showed the line back may be gone, and nothing says the fix held.
         """
         ids = sorted({str(sid) for sid in signature_ids if sid})
         cases = sorted({str(cid) for cid in case_ids if cid})
@@ -1055,18 +1063,24 @@ class HealingCasesRepository:
                      WHERE r.repo = c.repo AND r.recorded_to IS NOT NULL
                      ORDER BY r.recorded_to LIMIT 1
                )
+               AND c.deployed_at >= $5::timestamptz
             ) AS fix
              WHERE NOT EXISTS (
                    SELECT 1 FROM watcher_quiet_sightings q
+                     JOIN watcher_runs r ON r.id = q.run_id
                     WHERE q.repo = fix.repo
-                      AND q.signature_id = ANY(fix.signature_id || fix.rekeyed_from)
-                      AND q.seen_at > fix.deployed_at AND q.seen_at < fix.held_from
+                      AND q.signature_id = ANY(
+                          fix.signature_id || fix.rekeyed_from
+                          || CASE WHEN fix.id = ANY($3::text[]) THEN $2::text[] ELSE '{}'::text[] END
+                      )
+                      AND q.seen_at > fix.deployed_at AND r.window_start < fix.held_from
              )
             """,  # noqa: S608 - _REKEYED_FROM is a module constant, never input
             repo,
             ids,
             cases,
             held_windows,
+            kept_since,
         )
         return [
             HeldFix(

@@ -993,18 +993,22 @@ class WatcherService:
         return [*spans, (own, window_end)] if own < window_end else list(spans)
 
     async def _held_fixes(
-        self, clusters: Sequence[LogCluster], masks: SignatureMasks
+        self, clusters: Sequence[LogCluster], masks: SignatureMasks, now: datetime
     ) -> dict[str, list[tuple[datetime, datetime]]]:
         """Per signature id of ``clusters``, the earlier fixes of its line that held (#838): each fix's deploy, which
         ends a silence of the line that spans it, and when the silence must last to for the fix to count.
 
         A fix of the line is a case linked to it as a regression is: keyed on
         its id, now or before a move, or a closed case whose template is the
-        line's under today's rules (:meth:`_closed_case_holding`'s link), and
-        it held when it read ``healed`` and the line stayed away
+        line's under today's rules and whose own samples do not still give
+        that template (:meth:`_closed_case_holding`'s link, #833), and it held
+        when it read ``healed`` and the line stayed away
         :data:`~embry0.services.healing.confirm.HELD_WINDOWS` of its windows
-        (``HealingCasesRepository.held_fixes``).
-        Nothing, which keeps the whole silence, when the cases cannot be read.
+        (``HealingCasesRepository.held_fixes``), deployed within
+        :data:`~embry0.services.healing.confirm.KEPT_FOR` of ``now`` (the
+        tick's window end), while the quiet sightings that would show the line
+        back are kept. Nothing, which keeps the whole silence, when the cases
+        cannot be read.
         """
         ids = {cluster.signature_id for cluster in clusters}
         try:
@@ -1013,15 +1017,22 @@ class WatcherService:
                 repo=self._repo or None, limit=_REGRESSION_SCAN_LIMIT
             )
             earlier = _earlier_templates(closed if isinstance(closed, list) else [], masks)
+            kept: dict[str, bool] = {}
             for cluster in clusters:
                 for case, template in earlier:
-                    if template.holds(cluster.template):
-                        by_template.setdefault(cluster.signature_id, set()).add(str(case["id"]))
+                    if not template.holds(cluster.template):
+                        continue
+                    case_id = str(case["id"])
+                    if case_id not in kept:
+                        kept[case_id] = await self._closed_kept_by_its_samples(case, masks)
+                    if not kept[case_id]:
+                        by_template.setdefault(cluster.signature_id, set()).add(case_id)
             fixes = await self._cases.held_fixes(
                 repo=self._repo or None,
                 signature_ids=ids,
                 case_ids={case_id for linked in by_template.values() for case_id in linked},
                 held_windows=HELD_WINDOWS,
+                kept_since=now - KEPT_FOR,
             )
         except Exception:  # noqa: BLE001
             logger.warning("watcher_held_fixes_unreadable", stack=self._repo, exc_info=True)
@@ -1634,7 +1645,11 @@ class WatcherService:
                         observed_at=window_start,
                         read_time=await self._read_time(window_start, window_end or window_start, recorded_from),
                         read=clusters,
-                        held_fixes=await self._held_fixes(fresh_clusters, masks) if fresh_clusters else None,
+                        held_fixes=(
+                            await self._held_fixes(fresh_clusters, masks, window_end or window_start)
+                            if fresh_clusters
+                            else None
+                        ),
                     )
                 recorded = True
             except Exception:

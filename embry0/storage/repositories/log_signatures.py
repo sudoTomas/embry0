@@ -55,9 +55,10 @@ MAX_STORED_SERVICES = 12
 #: again. Two periods, not one value with a date: one value dropped when old
 #: would forget every shorter silence of the same days with it.
 SILENCE_PERIOD = timedelta(days=15)
-#: How long a line must have been seen before an earlier fix's deploy for that fix to end the line's silence (#838).
-#: A fix judged on a history shorter than the line's day can read healed only because its window was shorter than the
-#: line's night (#870); the night it then appears to hold is the line's own.
+#: How long a line must have been seen before an earlier fix's deploy for that fix to end the line's silence (#838),
+#: at least: it must also have been seen for as long as the fix then had to keep it away (its ``held_from`` less its
+#: deploy). A fix judged on a history shorter than the line's cycle can read healed only because its window was
+#: shorter than the quiet part of that cycle (#870); the quiet it then appears to hold is the line's own.
 HELD_SEEN_FOR = timedelta(days=1)
 #: Where the periods start counting (a Monday). Any fixed instant would do.
 _SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
@@ -67,8 +68,9 @@ _SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
 #: ``$12`` and ``$13``, the starts and stops of the stack's read spans) summed, or all of it where the write names
 #: no read time. The two sightings' range is empty, not inverted, when a late line comes before the last one. It ends
 #: at the deploy of an earlier fix of the line that held (``$14``, the deploys; ``$15``, when a silence must last to
-#: for each to count): the first one between the two sightings, on a line seen for :data:`HELD_SEEN_FOR` before it,
-#: that the line stayed away past (:data:`_BACK_FROM`). The quiet after it is the fix holding.
+#: for each to count): the first one between the two sightings, on a line seen before it for :data:`HELD_SEEN_FOR`
+#: and for as long as it then had to stay away, that the line stayed away past (:data:`_BACK_FROM`). The quiet after
+#: it is the fix holding.
 _SILENCE = """CASE
         WHEN $12::timestamptz[] IS NULL THEN EXCLUDED.first_seen_at - log_signatures.last_seen_at
         ELSE COALESCE((
@@ -82,7 +84,8 @@ _SILENCE = """CASE
                              FROM unnest($14::timestamptz[], $15::timestamptz[]) AS held(deployed_at, held_from)
                             WHERE held.deployed_at > log_signatures.last_seen_at
                               AND held.deployed_at < EXCLUDED.first_seen_at
-                              AND held.deployed_at >= log_signatures.first_seen_at + $16::interval
+                              AND held.deployed_at >= log_signatures.first_seen_at
+                                  + GREATEST($16::interval, held.held_from - held.deployed_at)
                               AND held.held_from <= {back_from}
                        ), EXCLUDED.first_seen_at)))
               ) AS piece

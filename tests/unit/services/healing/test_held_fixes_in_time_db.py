@@ -27,6 +27,7 @@ from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.log_signatures import LogSignaturesRepository
 from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
+from tests.unit.services.healing.test_confirm_episodes_db import held_fixes_of, watcher_reads
 
 pytestmark = pytest.mark.requires_postgres
 
@@ -53,6 +54,28 @@ def _weekdays(first: datetime, days: int, *, hours: int = 9) -> list[datetime]:
         while at <= day + hours * HOUR:
             out.append(at)
             at += 10 * MINUTE
+    return out
+
+
+def _cycle(
+    first: datetime,
+    cycles: int,
+    weekdays: set[int],
+    *,
+    hours: float,
+    every: timedelta = 10 * MINUTE,
+    cycle_days: int = 7,
+) -> list[datetime]:
+    """Every ``every`` for ``hours`` from ``first``'s time of day, on the given days (0 = ``first``'s, ``first`` a
+    Monday) of the first week of each ``cycle_days``-day cycle."""
+    out = []
+    for cycle in range(cycles):
+        for day in sorted(weekdays):
+            at = first + (cycle * cycle_days + day) * DAY
+            stop = at + hours * HOUR
+            while at <= stop:
+                out.append(at)
+                at += every
     return out
 
 
@@ -94,12 +117,12 @@ class Stack:
                     )
                 )
         if clusters:
-            watcher = SimpleNamespace(_runs=self.runs, _cases=self.cases, _repo=REPO)
+            watcher = watcher_reads(self.db)
             extra: dict[str, Any] = {}
             if "read_time" in PARAMS:
-                extra["read_time"] = await WatcherService._read_time(watcher, start, at, start)  # type: ignore[arg-type]
+                extra["read_time"] = await WatcherService._read_time(watcher, start, at, start)
             if "held_fixes" in PARAMS:
-                extra["held_fixes"] = await WatcherService._held_fixes(watcher, clusters, ())  # type: ignore[arg-type]
+                extra["held_fixes"] = await held_fixes_of(watcher, clusters, at)
             await LogSignaturesRepository(self.db).record_window(clusters, repo=REPO, observed_at=start, **extra)
         await self.runs.create(
             window_start=start,
@@ -322,3 +345,131 @@ async def test_a_case_s_own_deploy_never_cuts_its_line_s_night(
     assert fix.verdict == expected, f"the fixture: the case read {fix.verdict!r}, not {expected!r}"
     kept = await stack.kept()
     assert kept is not None and kept >= 14 * HOUR, f"the night spanning the case's own deploy was cut: {kept}"
+
+
+# The fifth review's class (i): the quiet an earlier fix was credited with is longer than the line had been watched
+# for. Each first fix is #870's false healed (round 3 reads it healed too); its line then stays away twice its window,
+# for a rhythm longer than its history. A fix counts as held only on a line seen for as long as it then had to stay
+# away (T1), so none of these re-fixes reads healed: round 3's verdicts.
+
+
+def _refixes_falsely_healed(fixes: list[Fix], lines: list[datetime]) -> list[str]:
+    return [label for label in _falsely_healed(fixes[1:], lines)]
+
+
+@pytest.mark.parametrize(
+    ("days", "fix_day", "fix_at"),
+    [({0, 1}, 1, 9 * HOUR + 5 * MINUTE), ({0, 1}, 2, 2 * HOUR), ({0, 1, 2}, 2, 9 * HOUR + 5 * MINUTE)],
+    ids=["mon-tue-fixed-tuesday-evening", "mon-tue-fixed-next-morning", "mon-to-wed-fixed-wednesday-evening"],
+)
+async def test_a_line_of_some_weekdays_keeps_its_week_after_a_false_healed(
+    db_with_migrations: DatabasePool, days: set[int], fix_day: int, fix_at: timedelta
+) -> None:
+    """MT, MT the next morning, MW: a business-hours line (every ten minutes, 08:00 to 17:00) on Mondays and Tuesdays
+    (or Monday to Wednesday), a useless fix after its last day of each of two weeks. The first reads healed (its
+    window is under two days); the line is away until Monday, twice that window, on a history of a day or two."""
+    db = db_with_migrations
+    lines = _cycle(MONDAY, 3, days, hours=9)
+    fixes = [Fix(MONDAY + (7 * week + fix_day) * DAY + fix_at, f"week-{week + 1}") for week in range(2)]
+    stack = Stack(db, {TEMPLATE: lines})
+    await stack.run(fixes, start=MONDAY - HOUR, end=MONDAY + 14 * DAY + 6 * HOUR)
+    assert fixes[0].verdict == "healed", f"the fixture: the first useless fix read {fixes[0].verdict!r} (#870's shape)"
+    assert not _refixes_falsely_healed(fixes, lines), (
+        f"the week-2 useless re-fix read healed {fixes[1].decided and fixes[1].decided - fixes[1].deployed} after it; "
+        "the line is back the next Monday"
+    )
+
+
+async def test_a_month_end_close_keeps_its_month_after_a_false_healed(db_with_migrations: DatabasePool) -> None:
+    """MC: Monday to Wednesday of every fourth week, business hours; a useless fix at 17:05 on the third day of each
+    of two cycles."""
+    db = db_with_migrations
+    lines = _cycle(MONDAY, 3, {0, 1, 2}, hours=9, cycle_days=28)
+    fixes = [Fix(MONDAY + (28 * cycle + 2) * DAY + 9 * HOUR + 5 * MINUTE, f"close-{cycle + 1}") for cycle in range(2)]
+    stack = Stack(db, {TEMPLATE: lines})
+    await stack.run(fixes, start=MONDAY - HOUR, end=MONDAY + 56 * DAY + 6 * HOUR)
+    assert fixes[0].verdict == "healed", f"the fixture: the first useless fix read {fixes[0].verdict!r} (#870's shape)"
+    assert fixes[1].verdict != "healed", (
+        f"the next close's useless fix read healed {fixes[1].decided and fixes[1].decided - fixes[1].deployed} after "
+        "it; the line is back four weeks on"
+    )
+
+
+async def test_a_weekly_hour_keeps_its_week_after_a_false_healed_the_next_night(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """WB1: every ten minutes from 02:00 to 03:00 each Monday. A useless fix at 02:05 on Tuesday (the line seen exactly
+    a day before it), and one at 03:05 the day the line is back."""
+    db = db_with_migrations
+    two = MONDAY - 6 * HOUR
+    lines = _cycle(two, 3, {0}, hours=1)
+    fixes = [Fix(two + DAY + 5 * MINUTE, "tuesday-w1"), Fix(two + 7 * DAY + HOUR + 5 * MINUTE, "monday-w2")]
+    stack = Stack(db, {TEMPLATE: lines})
+    await stack.run(fixes, start=two - HOUR, end=two + 14 * DAY + 6 * HOUR)
+    assert fixes[0].verdict == "healed", f"the fixture: the first useless fix read {fixes[0].verdict!r} (#870's shape)"
+    assert fixes[1].verdict != "healed", (
+        f"the week-2 useless re-fix read healed {fixes[1].decided and fixes[1].decided - fixes[1].deployed} after it; "
+        "the line is back the next Monday"
+    )
+
+
+async def test_a_line_of_some_weekdays_moved_over_the_weekend_keeps_its_week(db_with_migrations: DatabasePool) -> None:
+    """MV: MT, the line moved to a new id over its first weekend (a rule change) and the week-2 re-fix with it, so the
+    week is the gap between its ids, which the sweep cuts only at a fix that held."""
+    db = db_with_migrations
+    first = _cycle(MONDAY, 1, {0, 1}, hours=9)
+    then = _cycle(MONDAY + 7 * DAY, 2, {0, 1}, hours=9)
+    fixes = [
+        Fix(MONDAY + DAY + 9 * HOUR + 5 * MINUTE, "tuesday-w1"),
+        Fix(MONDAY + 8 * DAY + 9 * HOUR + 5 * MINUTE, "tuesday-w2", rekey_to=MOVED),
+    ]
+    stack = Stack(db, {TEMPLATE: first, MOVED: then})
+    await stack.run(fixes, start=MONDAY - HOUR, end=MONDAY + 14 * DAY + 6 * HOUR)
+    assert fixes[0].verdict == "healed", f"the fixture: the first useless fix read {fixes[0].verdict!r} (#870's shape)"
+    assert fixes[1].verdict != "healed", (
+        f"the moved week-2 re-fix read healed {fixes[1].decided and fixes[1].decided - fixes[1].deployed} after it; "
+        "the line is back the next Monday"
+    )
+
+
+# The fifth review's class (ii): a line steady for longer than the quiet it then needed. The data cannot tell that
+# quiet from a fix that held (O1's own row is steady three days, then quiet four), so the cut takes it, and the next
+# cycle's useless fix reads healed where #838 alone reads it not healed. Pinned as the residual the spec names (section
+# 2, What remains): a change that closes it, or widens it, shows here.
+
+
+@pytest.mark.parametrize(
+    ("days", "first", "hours", "every", "fix_day", "fix_at", "healed_after"),
+    [
+        ({0, 1, 2, 3, 4}, MONDAY - 2 * HOUR, 16, 10 * MINUTE, 4, 16 * HOUR + 5 * MINUTE, DAY + 55 * MINUTE),
+        ({0, 1, 2, 3, 4}, MONDAY - 8 * HOUR, 23.5, 30 * MINUTE, 4, 23 * HOUR + 35 * MINUTE, 4 * HOUR + 25 * MINUTE),
+        ({6}, MONDAY - 7 * DAY + 14 * HOUR, 26, 10 * MINUTE, 7, 2 * HOUR + 5 * MINUTE, 11 * HOUR + 55 * MINUTE),
+    ],
+    ids=["weekdays-16-hours-friday-night", "a-weekday-job-all-day-friday-night", "a-weekly-job-of-26-hours"],
+)
+async def test_a_line_steady_for_longer_than_the_quiet_it_needed_reads_its_next_useless_fix_healed(
+    db_with_migrations: DatabasePool,
+    days: set[int],
+    first: datetime,
+    hours: float,
+    every: timedelta,
+    fix_day: int,
+    fix_at: timedelta,
+    healed_after: timedelta,
+) -> None:
+    """Weekdays 06:00 to 22:00 every ten minutes, fixed at Friday 22:05; a job every half hour all weekday, fixed at
+    Friday 23:35; a weekly job every ten minutes for 26 hours from Sunday 22:00, fixed at Tuesday 00:05. Every fix is
+    useless. The first is #870's false healed; it holds the line's quiet part, which is cut, and the next cycle's fix
+    reads healed before the line is back."""
+    db = db_with_migrations
+    lines = _cycle(first, 3, days, hours=hours, every=every)
+    fixes = [Fix(first + (7 * week + fix_day) * DAY + fix_at, f"week-{week + 1}") for week in range(2)]
+    stack = Stack(db, {TEMPLATE: lines})
+    await stack.run(fixes, start=first - HOUR, end=fixes[1].deployed + 6 * DAY)
+    assert fixes[0].verdict == "healed", f"the fixture: the first useless fix read {fixes[0].verdict!r} (#870's shape)"
+    back = min(each for each in lines if each > fixes[1].deployed)
+    assert fixes[1].decided is not None and back > fixes[1].decided, "the fixture: the line was back before a verdict"
+    assert (fixes[1].verdict, fixes[1].decided - fixes[1].deployed) == ("healed", healed_after), (
+        f"the residual changed: the next cycle's useless fix read {fixes[1].verdict!r} "
+        f"{fixes[1].decided - fixes[1].deployed} after it (the line back at {back - fixes[1].deployed})"
+    )
