@@ -805,6 +805,7 @@ _SEVERAL_VALUES = [
     (f"{{password: 'abc\\', token: 'x {_VALUE}'}}", f"{{password: '{REDACTED}', token: '{REDACTED}'}}"),
     (f"password: 'abc\\'  # token: 'x {_VALUE}'", f"password: '{REDACTED}'  # token: '{REDACTED}'"),
     (f"DB_PASSWORD='ab\\' API_TOKEN=') {_VALUE}'", f"DB_PASSWORD='{REDACTED}' API_TOKEN='{REDACTED}'"),
+    (f'DB_PASSWORD="ab\\" API_TOKEN="x {_VALUE}"', f'DB_PASSWORD="{REDACTED}" API_TOKEN="{REDACTED}"'),
 ]
 
 
