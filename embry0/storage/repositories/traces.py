@@ -267,14 +267,17 @@ class TracesRepository:
             added = cost_update.get("cost_usd") if cost_update is not None else None
             if isinstance(added, int | float) and not isinstance(added, bool) and math.isfinite(added) and added > 0:
                 event = {**cost_update, "job_id": job_id, "timestamp": datetime.now(UTC).isoformat()}  # type: ignore[dict-item]
+                run_id_val = event.get("run_id")
+                node_val = event.get("node")
+                event_type_val = event.get("type")
                 await conn.execute(
                     "INSERT INTO job_logs (job_id, stream, text, run_id, node, event_type)"
                     " VALUES ($1, 'pipeline', $2, $3, $4, $5)",
                     job_id,
                     json.dumps(event, default=str),
-                    event.get("run_id") or None,
-                    event.get("node") or None,
-                    event.get("type"),
+                    run_id_val if isinstance(run_id_val, str) and run_id_val else None,
+                    node_val if isinstance(node_val, str) and node_val else None,
+                    event_type_val if isinstance(event_type_val, str) and event_type_val else None,
                 )
                 await conn.execute(
                     "UPDATE jobs SET total_cost_usd = total_cost_usd + $2 WHERE job_id = $1", job_id, float(added)
