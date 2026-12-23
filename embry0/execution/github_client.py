@@ -43,6 +43,19 @@ from embry0.execution.github_tokens import resolve_for_repo
 logger = structlog.get_logger(__name__)
 
 GITHUB_API = "https://api.github.com"
+_GITHUB_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _validate_github_repo_slug(repo: str) -> str:
+    """Validate an exact ``owner/name`` GitHub slug, rejecting traversal/query/fragment injection."""
+    if not isinstance(repo, str) or not _GITHUB_REPO_SLUG_RE.fullmatch(repo):
+        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
+    return repo
+
+
 API_VERSION = "2022-11-28"
 DEFAULT_ACCEPT = "application/vnd.github+json"
 
@@ -254,3 +267,24 @@ class GitHubClient(ForgeClient):
             return None
         issue = resp.json()
         return issue if isinstance(issue, dict) else None
+
+    async def create_issue_comment(self, repo: str, number: int, body: str) -> bool:
+        """Post a comment on a GitHub issue. Returns True on 200/201, else False."""
+        clean_repo = _validate_github_repo_slug(repo)
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError(f"invalid GitHub issue number: {number!r}")
+        resp = await self.post(
+            f"/repos/{clean_repo}/issues/{number}/comments",
+            repo=clean_repo,
+            json={"body": body},
+        )
+        if resp.status_code not in (200, 201):
+            logger.warning(
+                "github_issue_comment_failed",
+                repo=clean_repo,
+                number=number,
+                status=resp.status_code,
+                detail=resp.text[:200],
+            )
+            return False
+        return True

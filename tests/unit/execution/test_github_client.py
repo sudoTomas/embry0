@@ -398,3 +398,48 @@ async def test_get_issue_is_none_when_it_is_gone():
     assert await _client(lambda r: httpx.Response(404, json={})).get_issue("o/r", 9) is None
     got = await _client(lambda r: httpx.Response(200, json={"number": 9, "state": "closed"})).get_issue("o/r", 9)
     assert got["state"] == "closed"
+
+
+async def test_create_issue_comment_posts_and_forwards_repo_to_resolver():
+    import json
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(201, json={"id": 99})
+
+    resolved_repos: list[tuple[str, str]] = []
+
+    class _Resolver:
+        async def resolve_forge(self, repo: str, forge: str) -> object:
+            from types import SimpleNamespace
+
+            resolved_repos.append((repo, forge))
+            return SimpleNamespace(secret="org-tok")
+
+    client = _client(handler, credential_resolver=_Resolver())
+    ok = await client.create_issue_comment("acme/app", 42, "Confirmed healed")
+    assert ok is True
+    assert seen == {
+        "method": "POST",
+        "path": "/repos/acme/app/issues/42/comments",
+        "body": {"body": "Confirmed healed"},
+        "auth": "Bearer org-tok",
+    }
+    assert resolved_repos == [("acme/app", "github")]
+
+
+async def test_create_issue_comment_returns_false_on_error_and_rejects_bad_inputs():
+    client = _client(lambda r: httpx.Response(403, json={"message": "Forbidden"}))
+    assert await client.create_issue_comment("acme/app", 42, "hi") is False
+
+    for bad_repo in ("", "acme", "acme/app/extra", "acme/..", "../app", "acme/app?x=1", "acme/app#frag"):
+        with pytest.raises(ValueError, match="invalid GitHub repository slug"):
+            await client.create_issue_comment(bad_repo, 42, "hi")
+    for bad_num in (0, -5, True, False):
+        with pytest.raises(ValueError, match="invalid GitHub issue number"):
+            await client.create_issue_comment("acme/app", bad_num, "hi")  # type: ignore[arg-type]
