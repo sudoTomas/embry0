@@ -57,8 +57,9 @@ from embry0.services.log_signatures import (
     LineToday,
     SignatureMasks,
     compile_masks,
+    learned_matcher,
     learned_of,
-    learned_templates,
+    learned_tokens,
     line_today,
     read_line,
     rules_change_beyond_stored_pods,
@@ -106,6 +107,10 @@ class _Signatures(Protocol):
     async def lines_like(
         self, *, templates: Sequence[str], heads: Sequence[str], since: datetime, repo: str | None = ...
     ) -> list[Any]: ...
+
+    async def templates_of_shapes(
+        self, shape_ids: Sequence[str], *, repo: str | None = ..., tokens: Sequence[tuple[str, str]] | None = ...
+    ) -> dict[str, str]: ...
 
 
 @dataclass(frozen=True)
@@ -437,6 +442,16 @@ def _unsettled_by(case: dict[str, Any], masks: SignatureMasks, today: LineToday 
 
 
 @dataclass(frozen=True)
+class _LearnedAsk:
+    """A case's line as the sweep looks for its rows under its stack's other decisions (#931): its raw samples and
+    templates, their shape-rule templates' ids, and the tokens a row must hold (None: any)."""
+
+    texts: list[str]
+    shapes: list[str]
+    tokens: list[tuple[str, str]] | None
+
+
+@dataclass(frozen=True)
 class _StackLines:
     """One repository's share of a sweep, read once for all its cases: the stack's own masks, the raw samples of
     every signature id its watcher cases have had (#835), and every line logged since the earliest deploy among
@@ -467,31 +482,36 @@ class _StackLines:
             self.read[key] = (today, bool(kept))
         return self.read[key]
 
-    def learned_ids_of(self, case: dict[str, Any]) -> list[str]:
-        """The other ids a case's line may have had under its stack's decisions (#931), none of the case's own: its
-        raw samples' and its templates' every template under them (:func:`learned_templates`).
+    def learned_ask(self, case: dict[str, Any]) -> _LearnedAsk | None:
+        """How a case's line's rows under its stack's other decisions are found (#931): by the shape-rule templates of
+        its raw samples and its templates, keeping only the rows that hold its decided tokens whole or as
+        ``<name>-<id>`` (:func:`learned_tokens`). None when the stack decided nothing, as it never moved a line.
 
         A line a decision moved has a row under each template it had, and a
         case opened after the move is keyed on the new one only: unlike a case
         moved while open, it has no ``rekeyed_from``. Its own row starts at the
         move, so its history alone may be shorter than its line's cycle (#870),
         and the silence between its old row and its new one is in neither.
-        Every template here is one the line's own text gives: twins a name
-        keeps apart are not read as each other's, though the shape rule's row
-        holds both, as main reads them. Nothing when the stack decided nothing,
-        as it never moved a line.
-        """
+        Every row written under a decided template keeps its lines' shape-rule
+        template beside it (``signature_shapes``), so the line's rows under
+        any decision are found by an index, however many decisions its frame
+        has."""
         if not self.decided:
-            return []
-        own = _ids_of(case)
+            return None
         texts = [
-            *(line for each in own for line in self.samples.get(each, ())),
+            *(line for each in _ids_of(case) for line in self.samples.get(each, ())),
             *_templates_of(case, self.line_today(case)[0]),
         ]
-        found = (
-            signature_id(template) for text in texts for template in learned_templates(text, self.masks, self.decided)
-        )
-        return [each for each in dict.fromkeys(found) if each not in own]
+        shapes = list(dict.fromkeys(signature_id(read_line(text, self.masks).shape) for text in texts))
+        return _LearnedAsk(texts, shapes, learned_tokens(texts, self.masks, self.decided))
+
+    def learned_ids_of(self, case: dict[str, Any], ask: _LearnedAsk, found: Mapping[str, str]) -> list[str]:
+        """Of the rows ``found`` by its line's shapes (id to template), those whose template one of its raw samples or
+        templates may have had under its stack's decisions (:func:`learned_matcher`), none of the case's own. Twins a
+        name keeps apart share a shape but not a template: they are not read as each other's."""
+        own = set(_ids_of(case))
+        matchers = [learned_matcher(text, self.masks, self.decided) for text in ask.texts]
+        return [sid for sid, template in found.items() if sid not in own and any(match(template) for match in matchers)]
 
     def reads(self, case: dict[str, Any], since: datetime) -> tuple[list[str], list[str], list[Any]]:
         """What the sweep reads of a case: its templates (its stored one, each it had before a move, its line today),
@@ -687,7 +707,12 @@ class ConfirmHealedSweep:
         for repo, of_repo in waiting.items():
             try:
                 masks = await self._read_masks(repo)
-                decided = (await self._decided_ids(repo) or {}) if self._decided_ids is not None else {}
+                # A stack that applies its decisions applies every one it made (``_stack_learned_ids``): read once.
+                applied = learned_of(masks)
+                if applied is not None:
+                    decided: Mapping[str, Mapping[int, str]] = applied.decisions
+                else:
+                    decided = (await self._decided_ids(repo) or {}) if self._decided_ids is not None else {}
                 samples = await self._signatures.samples_of(
                     [each for case in of_repo for each in _ids_of(case)], repo=repo or None
                 )
@@ -819,12 +844,16 @@ class ConfirmHealedSweep:
         )
         # #931: the ids its line had under its stack's other decisions, which a case opened after a move was never keyed
         # on: their sightings count, and the silences they show set the longest silence with its own.
-        learned_ids = stack.learned_ids_of(case) if stack is not None else []
+        learned_ids: list[str] = []
         try:
             row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
             earlier = [
                 found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None
             ]
+            ask = stack.learned_ask(case) if stack is not None else None
+            if stack is not None and ask is not None and ask.shapes:
+                found_shapes = await self._signatures.templates_of_shapes(ask.shapes, repo=repo, tokens=ask.tokens)
+                learned_ids = stack.learned_ids_of(case, ask, found_shapes)
             moved = [found for sid in learned_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
         except Exception:
             # Unreadable is not the same as absent: the counter may be back

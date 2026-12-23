@@ -53,7 +53,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -667,46 +667,113 @@ class LineReading:
         return _finish(_written(self.text, decided), after)
 
 
-#: The most decided places of one frame whose every past state :func:`learned_templates` reads (3 ** 6 templates);
-#: past it, the line's templates under no decision and under every one as decided now.
-LEARNED_PLACES_READ_MAX = 6
+@dataclass(frozen=True)
+class _LearnedPlace:
+    """One decided place of a line's frame that holds a raw token in the line (#931): the token whole, its
+    ``<name>-<id>``, and how the decisions may have written it, the shape rule's way among them."""
+
+    whole: str
+    written_id: str
+    forms: frozenset[str]
 
 
-def learned_templates(line: str, masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]) -> list[str]:
-    """Every template ``line`` may have had under what its stack decided of its correlation-id tokens (#931), the
-    shape rule's first.
+def _learned_places(reading: LineReading, decided: Mapping[str, Mapping[int, str]]) -> dict[int, _LearnedPlace]:
+    places = decided.get(reading.frame) or {}
+    found: dict[int, _LearnedPlace] = {}
+    for place, token in enumerate(_FRAME_TOKEN.finditer(reading.text)):
+        if place not in places or token.group(2) is None:
+            continue
+        shape = NAME if _correlation_id(token) == token.group(0) else VARIABLE
+        # A decision only moves from none to a name to an id, so the place was each of those at most, in that order.
+        forms = {shape, NAME} if places[place] == NAME else {shape, NAME, VARIABLE}
+        found[place] = _LearnedPlace(token.group(0), f"{token.group(1)}-<id>", frozenset(forms))
+    return found
+
+
+def learned_matcher(
+    line: str, masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]
+) -> Callable[[str], bool]:
+    """``template -> whether line may have had it`` under what its stack decided of its correlation-id tokens (#931).
 
     A stack's line moves to another template when a decision on its frame is
     applied: when it is made on a stack that applies them, when the stack
-    turns them on, and back when it turns them off. Each decided place of the
-    frame is read as the shape rule reads it, as a name, and, where it is
-    decided an id now, as an id: a decision only moves from none to a name to
-    an id, so the place was each of those at most, in that order. ``decided``
-    is every decision the stack made, whether it applies them or not; a frame
-    with none has one template, the shape rule's. So every template here is
-    one the line's own text gives: a row under it holds the line's history
-    under that template, never another line's that the line's own does not
-    hold (twins a name keeps apart stay apart; under the shape rule they were
-    one line). A frame with more than :data:`LEARNED_PLACES_READ_MAX` decided
-    places is read with none and with every one as decided now.
+    turns them on, and back when it turns them off. ``decided`` is every
+    decision the stack made, whether it applies them or not. Each decided
+    place of the line's frame may have been written whole or as its
+    ``<name>-<id>``, within what its decision allows (a place decided a name
+    was never ``<name>-<id>`` unless its shape writes it so); every other
+    place is written by its shape. The template says which: a token neither
+    the line's whole one nor its ``<name>-<id>`` is another line's (a twin a
+    name keeps apart), and otherwise the line is written that way, as the
+    watcher writes it, and compared. Where the template is cut, the places
+    from its last token on cannot be read off it, so each way they may be
+    written is tried: at most two places, since every later one lies past
+    the cut and changes nothing of it. One template is a check, whatever the
+    number of decided places.
     """
     reading = read_line(line, masks)
-    places = decided.get(reading.frame) or {}
+    places = _learned_places(reading, decided)
     if not places:
-        return [reading.shape]
-    order = sorted(places)
-    combos: Iterable[tuple[str | None, ...]]
-    if len(order) > LEARNED_PLACES_READ_MAX:
-        combos = [tuple(None for _ in order), tuple(places[place] for place in order)]
-    else:
-        combos = itertools.product(
-            *([None, NAME] if places[place] == NAME else [None, NAME, VARIABLE] for place in order)
+        return lambda template: template == reading.shape
+
+    def written_as(template: str) -> Iterator[dict[int, str]]:
+        tokens = [found.group(0) for found in _FRAME_TOKEN.finditer(template)]
+        # A token the cut may have shortened, and every one past it, are read by trying each way they may be written.
+        readable = len(tokens) - 1 if template.endswith(CUT_MARK) else len(tokens)
+        fixed: dict[int, str] = {}
+        open_places: list[int] = []
+        for place, learned in sorted(places.items()):
+            if place >= readable:
+                open_places.append(place)
+                continue
+            if tokens[place] == learned.whole:
+                form = NAME
+            elif tokens[place] == learned.written_id:
+                form = VARIABLE
+            else:
+                return
+            if form not in learned.forms:
+                return
+            fixed[place] = form
+        tried = [sorted(places[place].forms & {NAME, VARIABLE}) for place in open_places[:2]]
+        for forms in itertools.product(*tried):
+            yield {**fixed, **dict(zip(open_places, forms, strict=False))}
+
+    def matches(template: str) -> bool:
+        return any(
+            reading.template(LearnedIds({reading.frame: applied})) == template for applied in written_as(template)
         )
-    found = [reading.shape]
-    for combo in combos:
-        applied = {place: state for place, state in zip(order, combo, strict=True) if state is not None}
-        found.append(reading.template(LearnedIds({reading.frame: applied})) if applied else reading.shape)
-    return list(dict.fromkeys(found))
+
+    return matches
+
+
+def learned_tokens(
+    texts: Iterable[str], masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]
+) -> list[tuple[str, str]] | None:
+    """What every template the line of ``texts`` may have had under ``decided`` holds (#931, :func:`learned_matcher`):
+    for each decided place, its token whole or its ``<name>-<id>``. A store reads only the rows that hold one of each
+    pair, before the line is written to compare. A place the texts read otherwise is left out. None, so that nothing
+    is left unread, when the texts are of different frames, or the line written its longest way would be cut: a
+    place past the cut is in no template."""
+    _, _, after = _split_rules()
+    agreed: dict[int, tuple[str, str] | None] = {}
+    frames: set[str] = set()
+    for text in texts:
+        reading = read_line(text, masks)
+        frames.add(reading.frame)
+        places = _learned_places(reading, decided)
+        longest = {
+            place: NAME if len(learned.whole) >= len(learned.written_id) else VARIABLE
+            for place, learned in places.items()
+        }
+        if len(_finish_uncut(_written(reading.text, longest), after)) > TEMPLATE_MAX_CHARS:
+            return None
+        for place, learned in places.items():
+            pair = (learned.whole, learned.written_id)
+            agreed[place] = pair if agreed.get(place, pair) == pair else None
+    if len(frames) > 1:
+        return None
+    return [pair for _, pair in sorted(agreed.items()) if pair is not None]
 
 
 def _finish_uncut(text: str, after: Sequence[Callable[[str], str]]) -> str:

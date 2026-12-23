@@ -467,15 +467,19 @@ the same (#832):
   afterwards is keyed on the new template only, whose row starts at the
   move, so the silence between the line's old row and its new one would
   be in neither. Confirm-healed reads every decision the stack made,
-  whatever it applies now, and the case's raw samples and templates under
-  each state their decided places passed (none, a name, an id): the rows
-  under those templates are the line's. A sighting there since the deploy
+  whatever it applies now, and finds the line's rows under any of them by
+  the shape-rule template kept beside every row a decision moved
+  (`signature_shapes`): those whose template the case's raw samples or
+  templates may have had, each decided place whole or `<name>-<id>` as
+  its decision allows, are the line's. A sighting there since the deploy
   is one, and their silences and the gaps between them and the case's
   rows count toward its longest silence (never toward its episodes, so
   the window only grows), for 15 to 30 days after the line came back, as
   the store counts any silence. The shape rule's row holds every value of
-  a name, so a value first seen long after its frame's first lines waits
-  out that gap too, for those days.
+  a name, and was last written when the frame was decided: so a new value
+  of a name decided long ago (an instance id a restart changed) counts the
+  time since as its silence, and its case reads `inconclusive` after the
+  full week, for a person to decide, where `main` reads `healed`.
 - **A name keeps its token whole**, so another value of it is another
   template: the other twin's line, or the same instance id after a deploy
   restarted it, and on a long line one cut elsewhere. `main` masks both

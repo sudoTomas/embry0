@@ -108,9 +108,21 @@ class Stack:
             return "on" if at < SWITCH else "shadow"
         return self.mode
 
+    def entries(self, start: datetime, at: datetime) -> list[LogEntry]:
+        """The stack's lines in ``[start, at)``: the case's line's."""
+        return [LogEntry(line=self.line(), timestamp=each, service="svc") for each in self.lines if start <= each < at]
+
+    def line(self) -> str:
+        """The case's line, as it is logged."""
+        return LINE
+
+    def first(self) -> datetime:
+        """The first tick's end: the hour of the stack's first line."""
+        return self.lines[0]
+
     async def tick(self, at: datetime) -> None:
         start = at - HOUR
-        entries = [LogEntry(line=LINE, timestamp=each, service="svc") for each in self.lines if start <= each < at]
+        entries = self.entries(start, at)
         entries += [
             LogEntry(line="ERROR unrelated a", timestamp=start + 7 * MINUTE, service="svc"),
             LogEntry(line="ERROR unrelated b", timestamp=start + 9 * MINUTE, service="svc"),
@@ -173,7 +185,7 @@ class Stack:
         )
 
     async def deploy(self, at: datetime, parent: str | None, n: int) -> str:
-        stored = normalize_line(LINE, self.masks)
+        stored = normalize_line(self.line(), self.masks)
         case = await self.service.open_case(
             repo=REPO,
             origin="watcher",
@@ -196,7 +208,7 @@ class Stack:
         waiting = sorted(fixes)
         state: list[dict[str, Any]] = []
         parent: str | None = None
-        at, n = min(self.lines[0], waiting[0][0]) - HOUR, 0
+        at, n = min(self.first(), waiting[0][0]) - HOUR, 0
         while at <= end:
             while waiting and waiting[0][0] <= at:
                 deployed, label = waiting.pop(0)
@@ -258,8 +270,11 @@ DEPLOY = MONDAY + 8 * DAY + 17 * HOUR + 5 * MINUTE
 
 async def _row(db: DatabasePool, template: str, days: list[int], *, raw: str | None = LINE, repo: str = REPO) -> None:
     """The line under ``template``, hourly from 08:00 to 17:00 on each of ``days`` (from MONDAY), one tick each;
-    ``raw`` its sample (None: a row that keeps none)."""
+    ``raw`` its sample (None: a row that keeps none). A row its stack's decisions gave another template than the shape
+    rule's keeps the shape-rule template of its lines beside it (``signature_shapes``), as the watcher writes it."""
     store = LogSignaturesRepository(db)
+    line = read_line(raw if raw is not None else LINE)
+    decided = template != line.shape and read_line(template).frame == line.frame
     for day in days:
         for hour in range(8, 18):
             at = MONDAY + day * DAY + hour * HOUR
@@ -270,6 +285,7 @@ async def _row(db: DatabasePool, template: str, days: list[int], *, raw: str | N
                 samples=[raw] if raw is not None else [],
                 first_seen=at,
                 last_seen=at,
+                shapes={signature_id(line.shape): at} if decided else {},
             )
             await store.record_window([cluster], repo=repo, observed_at=at)
 
@@ -298,24 +314,24 @@ async def _judged(
     *,
     decided: Any = None,
     applied: bool = True,
-    every: bool = True,
     recorded: bool = False,
+    store: LogSignaturesRepository | None = None,
 ) -> dict[str, tuple[str | None, dict[str, Any]]]:
     """One sweep at ``at``, each case's first verdict. ``decided``: ``(repo) -> decisions``, what the stack decided
-    of its ids; ``applied``: whether it applies them (``learned_ids`` on, the app's ``_stack_learned_ids``);
-    ``every``: whether the sweep reads them whatever the mode (the app's ``_stack_decided_ids``), as main does not."""
+    of its ids, read whatever it applies (the app's ``_stack_decided_ids``); ``applied``: whether it applies them
+    (``learned_ids`` on, the app's ``_stack_learned_ids``)."""
 
     async def learned(repo: str) -> Any:
         return await decided(repo) if decided is not None and applied else None
 
     readers: dict[str, Any] = {"learned_ids": learned}
-    if decided is not None and every and "decided_ids" in inspect.signature(ConfirmHealedSweep.__init__).parameters:
+    if decided is not None and "decided_ids" in inspect.signature(ConfirmHealedSweep.__init__).parameters:
         readers["decided_ids"] = decided
     service = HealingCaseService(HealingCasesRepository(db))
     await ConfirmHealedSweep(
         cases_repo=HealingCasesRepository(db),
         cases_service=service,
-        signatures_repo=LogSignaturesRepository(db),
+        signatures_repo=store or LogSignaturesRepository(db),
         config=SimpleNamespace(watcher_repo=REPO),
         commenter=AsyncMock(),
         clock=lambda: at,
@@ -367,17 +383,18 @@ async def test_a_case_opened_after_a_move_waits_out_the_quiet_between_its_line_s
     """The line fired on a Monday under one template, was quiet six days and a half, and fired the next Monday and
     Tuesday under another its stack's decisions gave it: turned on, turned off again, or a name later decided an id
     (a decision moves from none to a name to an id). A case opened on the second, fixed uselessly on the Tuesday,
-    reads only its own two days without the line's other rows (healed on its 45-hour window). With them, the quiet
-    between the rows is the line's longest silence: too rare to judge, so inconclusive after the week. Rows that kept
-    no sample are found by the case's template, read under the decisions."""
+    reads only its own two days without the line's other rows (healed on its 45-hour window, as before the line's
+    first row was there). With them, the quiet between the rows is the line's longest silence: too rare to judge, so
+    inconclusive after the week. Rows that kept no sample are found by the case's template, read under the
+    decisions."""
     db = db_with_migrations
-    await _row(db, before, [0], raw=raw)
     await _row(db, after, [7, 8], raw=raw)
     case_id = await _case(db, after)
     at = DEPLOY + 7 * DAY + HOUR
-    alone = (await _judged(db, at, decided=_decisions(decision), applied=applied, every=False))[case_id]
+    alone = (await _judged(db, at, decided=_decisions(decision), applied=applied))[case_id]
     assert alone[0] == "healed", f"the fixture: the case alone read {alone}"
     await db.execute("DELETE FROM healing_cases")
+    await _row(db, before, [0], raw=raw)
     case_id = await _case(db, after)
     verdict, evidence = (await _judged(db, at, decided=_decisions(decision), applied=applied))[case_id]
     assert (verdict, evidence.get("rate_basis"), evidence.get("longest_silence_s")) == (
@@ -405,12 +422,11 @@ async def test_a_quiet_tick_s_sighting_under_the_line_s_other_template_is_not_he
     db_with_migrations: DatabasePool,
 ) -> None:
     """A quiet window's lines are never written to the memory (#841): a quiet tick since the deploy saw the line under
-    the template it had before the move. Without it, that is only a line like the case's (#832's similar lines,
-    ``inconclusive``); it is the case's own line, so a sighting."""
+    the template it had before the move. Without that template's row, the sighting is only a line like the case's
+    (#832's similar lines, ``inconclusive``); with it, it is the case's own line, so a sighting."""
     from embry0.storage.repositories.watcher_runs import QuietSighting
 
     db = db_with_migrations
-    await _row(db, SHAPE, [0])
     await _row(db, NAMED, [7, 8])
     runs = WatcherRunsRepository(db)
     start = MONDAY + 7 * DAY + 8 * HOUR
@@ -445,24 +461,36 @@ async def test_a_quiet_tick_s_sighting_under_the_line_s_other_template_is_not_he
     )
     case_id = await _case(db, NAMED)
     at = DEPLOY + 3 * DAY
-    alone = (await _judged(db, at, decided=_decisions(), every=False, recorded=True))[case_id]
-    assert alone[0] == "inconclusive", f"the fixture: the case alone read {alone}"
+    alone = (await _judged(db, at, decided=_decisions(), recorded=True))[case_id]
+    assert alone[0] == "inconclusive", f"the fixture: the case with no other row of its line read {alone}"
     await db.execute("DELETE FROM healing_cases")
+    await _row(db, SHAPE, [0])
     case_id = await _case(db, NAMED)
     verdict, evidence = (await _judged(db, at, decided=_decisions(), recorded=True))[case_id]
     assert verdict == "not_healed", f"a quiet sighting under the line's other template read {verdict!r} ({evidence})"
 
 
 async def test_a_twin_a_name_keeps_apart_is_not_the_case_s_line(db_with_migrations: DatabasePool) -> None:
-    """Another value of the decided name is another line: its row, seen since the deploy, neither is a sighting of
-    the case's line nor sizes its window. The case's own line went quiet: healed on its own history."""
+    """Another value of the decided name is another line: its row, which shares the case's line's shape, seen since
+    the deploy, is neither a sighting of the case's line nor its history. (It is a line like the case's, #832's
+    similar lines, so the case reads ``inconclusive``: not this change's to decide.)"""
     db = db_with_migrations
     await _row(db, NAMED, [7, 8])
     await _row(db, TWIN_NAMED, [0, 9, 10], raw=TWIN)
     case_id = await _case(db, NAMED)
-    verdict, evidence = (await _judged(db, DEPLOY + 3 * DAY, decided=_decisions()))[case_id]
-    assert verdict == "healed", f"a twin's row was read as the case's line: {verdict!r} ({evidence})"
-    assert "learned_signature_ids" not in evidence, evidence
+    store = LogSignaturesRepository(db)
+    real = store.templates_of_shapes
+    found: dict[str, str] = {}
+
+    async def templates_of_shapes(shape_ids: Any, *, repo: str | None = None, tokens: Any = None) -> Any:
+        found.update(await real(shape_ids, repo=repo, tokens=tokens))
+        return found
+
+    store.templates_of_shapes = templates_of_shapes  # type: ignore[method-assign]
+    verdict, evidence = (await _judged(db, DEPLOY + 3 * DAY, decided=_decisions(), store=store))[case_id]
+    assert signature_id(TWIN_NAMED) not in found, f"the store read the twin's row, which holds neither token: {found}"
+    assert "learned_signature_ids" not in evidence, f"a twin's row was read as the case's line's: {evidence}"
+    assert verdict != "not_healed", f"a twin's sighting was read as the case's line's: {verdict!r} ({evidence})"
 
 
 async def test_the_quiet_between_a_line_s_rows_counts_as_long_as_the_store_keeps_a_silence(
@@ -494,7 +522,8 @@ async def test_the_quiet_between_a_line_s_rows_counts_as_long_as_the_store_keeps
 
 async def test_a_stack_that_moved_no_line_is_judged_as_before(db_with_migrations: DatabasePool) -> None:
     """In shadow the stack decides but never applies: its lines keep the shape rule's templates, no row is under
-    another, and a case reads exactly as it does with nothing decided, verdict and evidence."""
+    another, and a case reads exactly as it does with nothing decided, verdict and evidence. A stack that decided
+    nothing is not asked for its lines' other rows at all."""
     db = db_with_migrations
     for repo in ("owner/decided", "owner/none"):
         await _row(db, SHAPE, [7, 8], repo=repo)
@@ -504,7 +533,17 @@ async def test_a_stack_that_moved_no_line_is_judged_as_before(db_with_migrations
     async def decided(repo: str) -> dict[str, dict[int, str]]:
         return {FRAME: {PLACE: NAME}} if repo == "owner/decided" else {}
 
-    judged = await _judged(db, DEPLOY + 3 * DAY, decided=decided, applied=False)
+    store = LogSignaturesRepository(db)
+    real = store.templates_of_shapes
+    asked: list[str | None] = []
+
+    async def templates_of_shapes(shape_ids: Any, *, repo: str | None = None, tokens: Any = None) -> Any:
+        asked.append(repo)
+        return await real(shape_ids, repo=repo, tokens=tokens)
+
+    store.templates_of_shapes = templates_of_shapes  # type: ignore[method-assign]
+    judged = await _judged(db, DEPLOY + 3 * DAY, decided=decided, applied=False, store=store)
+    assert asked == ["owner/decided"], f"the stacks asked for their lines' other rows: {asked}"
     (verdict, evidence), (plain_verdict, plain_evidence) = judged[decided_case], judged[plain_case]
     evidence.pop("repo"), plain_evidence.pop("repo")
     assert (verdict, evidence) == (plain_verdict, plain_evidence), f"{judged[decided_case]} != {judged[plain_case]}"
@@ -524,3 +563,187 @@ async def test_a_stack_whose_decisions_cannot_be_read_waits(db_with_migrations: 
 
     verdict, _ = (await _judged(db, DEPLOY + 7 * DAY + HOUR, decided=failing, applied=False))[case_id]
     assert verdict is None, f"a stack whose decisions could not be read was judged: {verdict!r}"
+
+
+# ---- frames with many decided places, the window that only grows, and what it costs ------------------------------
+
+WIDE = [
+    "svc-qwrtzpkd-hjkdfxvm",
+    "db-bnmcxzlk-trwplkjh",
+    "q-zxcvbnml-pqrstvwx",
+    "rg-mnbvcxzl-kjhgfdsq",
+    "az-plkjhgfd-wqrtzxcv",
+    "tn-dfghjklz-xcvbnmqw",
+]
+
+
+def _wide(places: int, tenant: str = "acme-invoices-2026q4", worker: str = "inst-qwrtzpkd-hjkdfxvm") -> str:
+    """A line of ``places`` correlation-id tokens: a tenant the shape rule keeps whole, constant names, a worker."""
+    body = ",".join(f'"k{i}":"{value}"' for i, value in enumerate(WIDE[: places - 2]))
+    return f'{{"level":50,"msg":"order export failed","tenant":"{tenant}",{body},"worker":"{worker}"}}'
+
+
+@pytest.mark.parametrize("places", [6, 7, 8])
+async def test_a_case_opened_after_an_intermediate_state_reads_that_state_s_row(
+    db_with_migrations: DatabasePool, places: int
+) -> None:
+    """The line passed through a state between none and its decisions now: every place a name, then its worker place
+    decided an id. It never had a row under the shape rule (its frame's places were decided from other lines of the
+    frame, and its tenant, kept whole by the shape rule, is its own). Its week-1 row, under the intermediate template,
+    holds its quiet days; a case opened on its current template must read it, however many places are decided."""
+    db = db_with_migrations
+    line = _wide(places)
+    reading = read_line(line)
+    found = [place for _, place, _ in reading.observations()]
+    assert len(found) == places, f"the fixture: {found}"
+    worker = found[-1]
+    now = {reading.frame: {**{place: NAME for place in found[:-1]}, worker: VARIABLE}}
+    intermediate = normalize_line(line, with_learned((), LearnedIds({reading.frame: {p: NAME for p in found}})))
+    current = normalize_line(line, with_learned((), LearnedIds(now)))
+    assert len({intermediate, current, reading.shape}) == 3, "the fixture: three templates"
+
+    async def decided(repo: str) -> Any:
+        return now
+
+    await _row(db, intermediate, [0], raw=line)
+    await _row(db, current, [7, 8], raw=line)
+    case_id = await _case(db, current)
+    verdict, evidence = (await _judged(db, DEPLOY + 2 * DAY, decided=decided))[case_id]
+    assert verdict != "healed", (
+        f"{places} decided places: a useless fix read healed 2 days after its deploy; the line's week-1 row under "
+        f"the intermediate template was not read (learned ids {evidence.get('learned_signature_ids')}, longest "
+        f"silence {evidence.get('longest_silence_s')} s, window {evidence.get('window_s')} s)"
+    )
+
+
+class _WideStack(Stack):
+    """A frame whose places are decided from other lines of it first (tenant globex, in week 0), so the case's line
+    (tenant acme) is written under a decided template from its first tick: every place a name. On the Saturday of
+    week 1 a third worker id arrives on a globex line, so the worker place is decided an id and acme's line moves."""
+
+    def __init__(self, db: DatabasePool, mode: str, lines: list[datetime], places: int) -> None:
+        super().__init__(db, mode, lines)
+        self.ours = _wide(places)
+        first = _wide(places, "globex-invoices-2026q4", "inst-lkjhgfdz-mnbvcxzq")
+        third = _wide(places, "globex-invoices-2026q4", "inst-wqrtzpxc-vbnmlkjh")
+        # Five past the hour: the learning step reads only lines after the last window's end.
+        self.siblings = [
+            *((first, at + 5 * MINUTE) for at in _days({2, 3, 4}, 8 * HOUR, 9, 1, first=MONDAY - 7 * DAY)),
+            *((third, at + 5 * MINUTE) for at in _days({5}, 8 * HOUR, 9, 1)),
+        ]
+        self.siblings = [(text, at) for text, at in self.siblings if at.minute == 5]
+
+    def entries(self, start: datetime, at: datetime) -> list[LogEntry]:
+        return [
+            *super().entries(start, at),
+            *(LogEntry(line=text, timestamp=each, service="svc") for text, each in self.siblings if start <= each < at),
+        ]
+
+    def line(self) -> str:
+        return self.ours
+
+    def first(self) -> datetime:
+        return min(each for _, each in self.siblings).replace(minute=0)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("places", [6, 7, 8])
+async def test_a_re_fix_after_an_intermediate_state_is_not_healed_in_any_mode(
+    db_with_migrations: DatabasePool, places: int, mode: str
+) -> None:
+    """Played in time order (the frame's places decided from its other lines, the case's line moved by a third
+    worker id over its weekend): the week-2 useless fix reads not healed when the line is back, however many places
+    are decided, in every mode."""
+    lines = _days({0, 1}, 8 * HOUR, 9, 3)
+    fixes = [(MONDAY + (7 * week + 1) * DAY + 17 * HOUR + 5 * MINUTE, f"week-{week + 1}") for week in range(2)]
+    stack = _WideStack(db_with_migrations, mode, lines, places)
+    state = await stack.run(fixes, end=MONDAY + 14 * DAY + 12 * HOUR)
+    refix = state[1]
+    back = min(each for each in lines if each > refix["deployed"])
+    assert refix["verdict"] == "not_healed", (
+        f"{places} decided places, learned ids {mode!r}: the useless week-2 fix read {refix['verdict']!r} "
+        f"{refix.get('after')} after it; the line is back at {back - refix['deployed']} (evidence "
+        f"{refix.get('evidence')})"
+    )
+
+
+async def test_merging_the_line_s_other_rows_never_shortens_its_longest_silence(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """A case moved by a rule change has the quiet between its earlier row and its own as its longest silence. Its
+    line's shape-rule row, which also holds a twin that fired every day in between, spans that quiet: merged with it,
+    the spans leave a shorter gap, which must never replace the longer silence the case's own rows show."""
+    db = db_with_migrations
+    earlier = '{"level":<n>,"msg":"order export failed","worker":"<masked>"}'
+    await _row(db, earlier, [0])
+    await _row(db, NAMED, [7, 8])
+    await _row(db, SHAPE, [0, 1, 2, 3, 4, 5, 6], raw=TWIN)
+    case_id = await _case(db, earlier)
+    service = HealingCaseService(HealingCasesRepository(db))
+    await service.rekey_signature(case_id, signature_id=signature_id(NAMED), signature=NAMED)
+    verdict, evidence = (await _judged(db, DEPLOY + 2 * DAY, decided=_decisions()))[case_id]
+    assert verdict != "healed", (
+        f"the line's other row shortened the case's longest silence: {verdict!r} 2 days after a useless fix "
+        f"(longest silence {evidence.get('longest_silence_s')} s, learned ids {evidence.get('learned_signature_ids')}, "
+        f"earlier ids {evidence.get('earlier_signature_ids')})"
+    )
+
+
+async def test_the_quiet_before_the_case_s_rows_is_aged_from_their_first_sighting(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The 15-to-30-day rule counts from the sighting that ended the quiet, the case's own rows' first, not from the
+    other rows': an old shape row and a young row of the case still count the quiet between them."""
+    db = db_with_migrations
+    await _row(db, SHAPE, [-40])
+    await _row(db, NAMED, [7, 8])
+    case_id = await _case(db, NAMED)
+    verdict, evidence = (await _judged(db, DEPLOY + 2 * DAY, decided=_decisions()))[case_id]
+    assert verdict != "healed", (
+        f"the quiet before the case's young row was aged from the old row: {verdict!r} {evidence}"
+    )
+
+
+async def test_a_line_s_other_row_that_cannot_be_read_makes_the_case_wait(db_with_migrations: DatabasePool) -> None:
+    """Unreadable is not absent: judged without it, the case would read only its history since the move."""
+    db = db_with_migrations
+    await _row(db, SHAPE, [0])
+    await _row(db, NAMED, [7, 8])
+    case_id = await _case(db, NAMED)
+    store = LogSignaturesRepository(db)
+    real = store.get
+
+    async def get(sid: str, *, repo: str | None = None) -> Any:
+        if sid == signature_id(SHAPE):
+            raise RuntimeError("the store is down for this row")
+        return await real(sid, repo=repo)
+
+    store.get = get  # type: ignore[method-assign]
+    verdict, _ = (await _judged(db, DEPLOY + 7 * DAY + HOUR, decided=_decisions(), store=store))[case_id]
+    assert verdict is None, f"a case whose line's other row could not be read was judged: {verdict!r}"
+
+
+async def test_a_new_value_of_a_long_decided_name_reads_inconclusive_never_healed(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The cost the change takes on the safe side: a long-lived instance id, decided a name 27 days ago, changes at a
+    restart, and the fix of the case opened on the new id's row works. The line's row under the old id is another
+    value of the name, not read; its shape-rule row was last written when the frame was decided, so the quiet since
+    counts as the line's. Too rare to judge: ``inconclusive`` after the full week, for a person to decide, where
+    ``main`` reads ``healed``. Never ``healed``."""
+    db = db_with_migrations
+    old = LINE
+    new = '{"level":50,"msg":"order export failed","worker":"inst-bnmcxzlk-trwplkjh"}'
+    named_old = normalize_line(old, with_learned((), LearnedIds({FRAME: {PLACE: NAME}})))
+    named_new = normalize_line(new, with_learned((), LearnedIds({FRAME: {PLACE: NAME}})))
+    await _row(db, SHAPE, [-20], raw=old)
+    await _row(db, named_old, list(range(-19, 7)), raw=old)
+    await _row(db, named_new, [7, 8], raw=new)
+    seen = []
+    for days in (2, 3, 7, 8):
+        case_id = await _case(db, named_new)
+        verdict, evidence = (await _judged(db, DEPLOY + days * DAY, decided=_decisions()))[case_id]
+        seen.append((days, verdict, evidence.get("rate_basis")))
+        await db.execute("DELETE FROM healing_cases")
+    assert all(verdict != "healed" for _, verdict, _ in seen), f"a new value of a long-decided name read healed: {seen}"
+    assert seen[-1][1:] == ("inconclusive", "longest_silence"), f"judged on each day after its deploy: {seen}"
