@@ -461,6 +461,33 @@ the same (#832):
   case's own raw line, read under the decisions, moves the case to its twin's
   line (see *A case's line today* above). Each split line is new to the
   signature memory, so one analysis is paid for it.
+- **A case opened after its line moved** (#931). A decision applied, the
+  stack turned `on`, or turned `off` or `shadow` again moves a line to
+  another template, and a case open then moves with it. One opened
+  afterwards is keyed on the new template only, whose row starts at the
+  move, so the silence between the line's old row and its new one would
+  be in neither. Confirm-healed reads every decision the stack made,
+  whatever it applies now, and finds the line's rows under any of them by
+  the shape-rule template kept beside every row a decision moved
+  (`signature_shapes`), and by the shapes kept beside the case's own rows:
+  those whose template the case's raw samples or templates may have had,
+  each decided place whole or `<name>-<id>` as its decision allows, are
+  the line's. Where the row the case is keyed on holds every value of a
+  place (its template writes it `<name>-<id>`, or is cut before it), any
+  value of its name there may be the line's: a row keeps its first
+  window's samples only, which may be another value's. A row read only so
+  counts for the line's history, and a line in it since the deploy is a
+  similar line (`inconclusive`), as it may be another value's. A row the
+  case left does not count: there a twin a name keeps apart is another
+  line. A sighting in the other rows since the deploy is one, and their
+  silences and the gaps between them and the case's rows count toward its
+  longest silence (never toward its episodes, so the window only grows),
+  for 15 to 30 days after the line came back, as the store counts any
+  silence. The shape rule's row holds every value of a name, and was last
+  written when the frame was decided: so a new value of a name decided
+  long ago (an instance id a restart changed) counts the time since as its
+  silence, and its case reads `inconclusive` after the full week, for a
+  person to decide, where `main` reads `healed`.
 - **A name keeps its token whole**, so another value of it is another
   template: the other twin's line, or the same instance id after a deploy
   restarted it, and on a long line one cut elsewhere. `main` masks both
