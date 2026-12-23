@@ -243,3 +243,41 @@ async def test_load_decision_memory_block_fails_open_when_repo_raises() -> None:
             raise RuntimeError("db unavailable")
 
     assert await load_decision_memory_block(_BrokenRepo(), "acme/widgets", scope="triage") == ""
+
+
+@pytest.mark.asyncio
+async def test_load_decision_memory_block_fails_open_on_non_iterable_mock_return() -> None:
+    class _WeirdRepo:
+        async def list_rules_for_prompt(self, repo: str, *, scope: Any = None) -> Any:
+            return None
+
+    assert await load_decision_memory_block(_WeirdRepo(), "acme/widgets", scope="developer") == ""
+
+
+@pytest.mark.asyncio
+async def test_schedule_consumes_unexpected_task_exception_cleanly() -> None:
+    import asyncio
+
+    repo = _FakeMemoriesRepo()
+    calls = _FakeCalls()
+
+    async def lookup() -> Any:
+        return lambda _r: "custom/qwen3-32b"
+
+    distiller = DecisionMemoryDistiller(memories=repo, calls=calls, model_reader=lookup)
+
+    async def _boom(**_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected failure")
+
+    distiller.distill_once = _boom  # type: ignore[method-assign]
+    scheduled = distiller.schedule(
+        repo="acme/widgets",
+        source_kind="send_back",
+        source_id="job-1",
+        feedback_text="Avoid mutating shared globals.",
+        context_summary="PR review",
+    )
+    assert scheduled is True
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    await distiller.close()

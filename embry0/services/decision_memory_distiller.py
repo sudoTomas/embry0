@@ -97,8 +97,16 @@ class DecisionMemoryDistiller:
         except RuntimeError:
             return False
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._on_task_done)
         return True
+
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("decision_memory_distill_task_error", error=str(exc), exc_info=exc)
 
     async def distill_once(
         self,
@@ -147,7 +155,11 @@ class DecisionMemoryDistiller:
             logger.warning("decision_memory_distill_failed", repo=repo, source_kind=source_kind, exc_info=True)
             return None
 
-        verdict = parse_distillation_response(raw, existing_rule_ids=frozenset(str(r.id) for r in existing))
+        try:
+            verdict = parse_distillation_response(raw, existing_rule_ids=frozenset(str(r.id) for r in existing))
+        except Exception:  # noqa: BLE001 - malformed output or mock object must never escape
+            logger.warning("decision_memory_parse_failed", repo=repo, source_kind=source_kind, exc_info=True)
+            return None
         if verdict is None or verdict.action == "skip":
             return None
         try:
@@ -218,10 +230,10 @@ async def load_decision_memory_block(
         store = DecisionMemoriesRepository(memories_or_db)
     try:
         rules = await store.list_rules_for_prompt(repo, scope=scope)
+        block, applied_ids = render_decision_memory_block(rules, scope=scope, area=area)
     except Exception:  # noqa: BLE001 - fail open into agent prompts
         logger.warning("decision_memory_load_failed", repo=repo, scope=scope, exc_info=True)
         return ""
-    block, applied_ids = render_decision_memory_block(rules, scope=scope, area=area)
     if applied_ids and hasattr(store, "touch_applied"):
         try:
             await store.touch_applied(applied_ids)

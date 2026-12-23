@@ -263,23 +263,11 @@ async def review_node(state: dict[str, Any], config: RunnableConfig) -> Command[
     )
     slop_section = _slop_review_section(state)
 
-    # #897: durable repo-scoped decision memory rules (bounded, fail-open).
-    from embry0.services.decision_memory_distiller import load_decision_memory_block
-
-    review_cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
-    memory_block = await load_decision_memory_block(
-        review_cfg.get("decision_memories_repo") or review_cfg.get("db"),
-        str(repo or ""),
-        scope="review",
-        area=state.get("area") or None,
-    )
-    memory_section = f"{memory_block}\n\n" if memory_block else ""
-
     prompt = f"""Repository: {repo}
 Branch: {branch}
 PR: {pr_url or "N/A"}
 
-{task_block}{scope_block}{open_prs_section}{slop_section}{memory_section}
+{task_block}{scope_block}{open_prs_section}{slop_section}
 You are reviewing code changes made by the developer agent against the task above. Your job:
 
 1. Run the tests that cover the change — the test files the diff touches and the tests of
@@ -373,7 +361,7 @@ The JSON object is the last thing you output — nothing after it."""
     # response-shape contract is re-sent in full — it's cheap and guarantees
     # the output stays parseable.
     if session_resumable(resume_session):
-        schema_start = prompt.index("Return ONLY a JSON object:")
+        schema_start = prompt.rindex("Return ONLY a JSON object:")
         if answers_block:
             intro = f"{answers_block}\n\nWith this information, finish your review of the current diff and decide.\n\n"
         else:
@@ -383,9 +371,22 @@ The JSON object is the last thing you output — nothing after it."""
                 "the updated diff, and decide again.\n\n"
             )
         prompt = intro + prompt[schema_start:]
-    elif answers_block:
-        schema_start = prompt.index("Return ONLY a JSON object:")
-        prompt = prompt[:schema_start] + f"{answers_block}\n\n" + prompt[schema_start:]
+    else:
+        # #897: load repo-scoped decision memory only for fresh review prompts so resumed
+        # sessions neither query the DB nor stamp last_applied_at for omitted rules.
+        from embry0.services.decision_memory_distiller import load_decision_memory_block
+
+        review_cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+        memory_block = await load_decision_memory_block(
+            review_cfg.get("decision_memories_repo") or review_cfg.get("db"),
+            str(repo or ""),
+            scope="review",
+            area=state.get("area") or None,
+        )
+        insert_parts = [p for p in (memory_block, answers_block) if p]
+        if insert_parts:
+            schema_start = prompt.rindex("Return ONLY a JSON object:")
+            prompt = prompt[:schema_start] + "\n\n".join(insert_parts) + "\n\n" + prompt[schema_start:]
 
     # RAV-602: definition from the DB row + per-step template overrides;
     # triage's pipeline_config still wins on top.

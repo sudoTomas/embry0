@@ -143,7 +143,7 @@ async def create_memory(full_repo: str, body: MemoryCreateBody, request: Request
     await _audit(
         request,
         "repo.decision_memory.created",
-        {"repo": repo, "memory_id": row["id"], "scope": row["scope"], "area": row["area"]},
+        {"repo": repo, "memory_id": row["id"], "agent_scope": row["scope"], "area": row["area"]},
     )
     shown = await actor_shown(request)
     return _serialize(row, shown)
@@ -179,11 +179,12 @@ async def patch_memory(
     row = await _store(request).update(memory_id, repo=repo, **kwargs)
     if row is None:
         raise HTTPException(status_code=404, detail="decision memory not found")
-    await _audit(
-        request,
-        "repo.decision_memory.updated",
-        {"repo": repo, "memory_id": memory_id, "fields": sorted(kwargs)},
-    )
+    if kwargs:
+        await _audit(
+            request,
+            "repo.decision_memory.updated",
+            {"repo": repo, "memory_id": memory_id, "fields": sorted(kwargs)},
+        )
     shown = await actor_shown(request)
     return _serialize(row, shown)
 
