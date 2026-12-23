@@ -82,8 +82,9 @@ _BARE_CLOSERS = r"""[),;\]}>]*(?=\s|$)"""
 # Where an assignment starts: a secret name where a word starts, then its separator. The rest of a word after a quoted
 # value stops there, or at the one "," ";" or "&" before it, so the name stays for the rule to read with its value,
 # which may stand after a space (PASSWORD="ab";TOKEN= x9...): taken with the word, that value was left behind. Only a
-# word's start is tried, so each word is read once.
-_ASSIGNED = rf"""(?<![A-Za-z0-9_])[0-9]*(?>{_SECRET_NAME})(?:\s*(?:=|:\s)|\\?["']\s*(?:=>|:))"""
+# word's start is tried, so each word is read once. A word starts after anything but an ASCII letter, digit or
+# underscore, matched with case (?-i:...), as main's rule has it.
+_ASSIGNED = rf"""(?<!(?-i:[A-Za-z0-9_]))[0-9]*(?>{_SECRET_NAME})(?:\s*(?:=|:\s)|\\?["']\s*(?:=>|:))"""
 # Where the string a line of JSON or a repr holds ends: up to 16 quotes, each after up to 4 backslashes, closing
 # brackets, separators and escaped line breaks, then a space, the line's end, or the next key of compact JSON
 # (,"key":). The rest of a word after a quoted value stops there, so it never takes the closing '"}' of the string
@@ -105,7 +106,7 @@ _NAMED_QUOTE = rf"""\\?["'](?>{_SECRET_NAME})\\?["']\s*(?:=>|:)"""
 # the "}" and the rest stayed).
 _SCALAR = rf"""(?>(?!{_ASSIGNED})[^\s,{{}}\[\]()"'](?:(?![,;&]?{_ASSIGNED})[^\s,}}\])])*+)"""
 _ASSIGNMENT_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])([0-9]*)((?>{_SECRET_NAME}))"""
+    rf"""(?i)(?<!(?-i:[A-Za-z0-9_]))([0-9]*)((?>{_SECRET_NAME}))"""
     rf"""(?:(\s*(?:=(?!>\s)|:\s)\s*)((?:{_SEQUENCE}|{_PREFIXED}){_BARE_CLOSERS}|{_QUOTED_TO_NAME}{_BARE_WORD_ENDS}"""
     rf"""|(?:{_QUOTED_TO_NAME}|{_MAINS_QUOTED})(?:(?![,;&]?{_ASSIGNED})(?!{_STRING_END})\S)*+|\S+)"""
     rf"""|(\s*(?:=>|\\?["']\s*(?:=>|:))\s*)"""

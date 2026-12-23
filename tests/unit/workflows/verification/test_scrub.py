@@ -831,3 +831,23 @@ def test_a_list_of_punctuation_alone_after_a_bare_name_goes(value: str) -> None:
     """After a bare name brackets, quotes and commas alone may be the secret's own: the whole value goes, as main's
     word did. After a quoted name such a list is empty and stays."""
     assert scrub_output(f"PASSWORD={value} next") == f"PASSWORD={REDACTED} next"
+
+
+# ---- round eleven: names read where main reads them, and quoted parts of a bare list --------------------------------
+
+#: A secret name wherever main's rule reads one, alone and as the second of two quoted values.
+_NAMES_AS_MAIN_READS_THEM = [
+    (f"x ıPASSWORD={_VALUE}", f"x ıPASSWORD={REDACTED}"),
+    (f"KTOKEN={_VALUE}", f"KTOKEN={REDACTED}"),
+    (
+        f"export DB_PASSWORD='p@ss\\' ıTOKEN='a {_VALUE}'",
+        f"export DB_PASSWORD='{REDACTED}' ıTOKEN='{REDACTED}'",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"), _NAMES_AS_MAIN_READS_THEM, ids=[f"{i}" for i in range(len(_NAMES_AS_MAIN_READS_THEM))]
+)
+def test_a_secret_name_is_read_wherever_main_reads_one(line: str, scrubbed: str) -> None:
+    assert scrub_output(line) == scrubbed
