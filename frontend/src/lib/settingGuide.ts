@@ -10,7 +10,8 @@ export type SettingKey =
   | "accounts"
   | "docker"
   | "designStandard"
-  | "areas";
+  | "areas"
+  | "memories";
 
 export interface SettingGuide {
   title: string;
@@ -100,6 +101,15 @@ export const SETTING_GUIDE: Record<SettingKey, SettingGuide> = {
     takesEffect: "At once: the next proposal, pull request or job names the new areas.",
     risk: "check",
     undo: "History puts back the areas a change replaced, an applied map included.",
+  },
+  memories: {
+    title: "Decision memory",
+    what:
+      "Short engineering rules distilled from declined proposals, send-back notes, and job ratings, or written here directly. " +
+      "Up to 12 active rules per agent scope are injected into triage, developer, review, and scout prompts.",
+    takesEffect: "From the next agent run.",
+    risk: "safe",
+    undo: "Dismiss or delete any rule at any time.",
   },
 };
 

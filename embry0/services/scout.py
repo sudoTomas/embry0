@@ -804,6 +804,8 @@ class ScoutLoop:
     submit: Callable[[str, Unit, str], Awaitable[None]]
     #: Reads a repository's default-branch HEAD commit SHA; None skips SHA gating (#899).
     head_sha_for: Callable[[str], Awaitable[str | None]] | None = None
+    #: Renders bounded repo-scoped decision memory rules for scout prompts (#897); None disables injection.
+    memories_for: Callable[[str, str | None], Awaitable[str]] | None = None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     #: Whether the last tick could start jobs (``max_in_flight`` above 0); None before the first.
     _starting: bool | None = field(default=None, init=False, repr=False)
@@ -1000,6 +1002,14 @@ class ScoutLoop:
         head_sha: str | None = None,
     ) -> str:
         text = task(unit)
+        if self.memories_for is not None:
+            try:
+                memory_block = await self.memories_for(unit.repo, unit.area or None)
+            except Exception:  # noqa: BLE001 - fail open into scout prompt
+                logger.warning("scout_decision_memory_load_failed", repo=unit.repo, area=unit.area, exc_info=True)
+                memory_block = ""
+            if memory_block:
+                text = f"{text}\n\n{memory_block}"
         pipeline_config: dict[str, Any] = {
             # A pin, not a preference: with every local slot taken the run waits for one.
             "agent_models_override": {"*": model},

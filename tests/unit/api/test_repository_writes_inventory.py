@@ -154,6 +154,8 @@ BODIES: dict[str, Any] = {
     "/api/v1/repos/{full_repo:repo}/-/environment": {"variables": [{"key": "API_URL", "value": "https://e.test"}]},
     "/api/v1/repos/{full_repo:repo}/-/qa-config": _QA_SETUP,
     "/api/v1/repos/{full_repo:repo}/-/areas": "areas:\n  - name: Web\n    paths: [web/**]\n",
+    "/api/v1/repos/{full_repo:repo}/-/memories": {"rule": "Keep PRs focused.", "scope": "developer"},
+    "/api/v1/repos/{full_repo:repo}/-/memories/{memory_id}": {"status": "dismissed"},
     "/api/v1/repos/{full_repo:repo}/-/setup/propose": {"confirm_spend": True},
     "/api/v1/standards/{owner}/{kind}": {"schema": {}, "values": {}},
     "/api/v1/standards/{owner}/{kind}/audit/{repo:path}": {},

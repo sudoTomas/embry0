@@ -222,6 +222,12 @@ background_models:
   # provisional.
   # slop_judge: null
 
+  # The model that distills human decline reasons, send-back notes, and job
+  # rating notes into reusable repository decision memory rules over chat
+  # completions; a hosted one's calls count against the budget caps. null: the
+  # default; false: automatic distillation is disabled.
+  # decision_memory: null
+
 # What embry0 may spend: each job's ceiling, the daily and monthly caps, the
 # unattended jobs' caps, and how far a person may continue a job past its cap.
 budget:

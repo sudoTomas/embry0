@@ -67,6 +67,7 @@ FEATURES: Final[Mapping[str, frozenset[Need]]] = {
     "proposal_brief": frozenset({"chat"}),
     "job_brief": frozenset({"chat"}),
     "slop_judge": frozenset({"chat"}),
+    "decision_memory": frozenset({"chat"}),
 }
 #: The default serves every feature that names no model of its own, so it needs what each of them does.
 DEFAULT_NEEDS: Final[frozenset[Need]] = frozenset(need for needs in FEATURES.values() for need in needs)
@@ -151,6 +152,14 @@ class BackgroundModels(SectionModel):
             "The model the Slop-O-Meter asks whether an outlier commit is slop, over chat completions; a "
             "hosted one's calls count against the budget caps. null: the default; false: outliers stay "
             "unjudged and the score provisional."
+        ),
+    )
+    decision_memory: ModelId | Literal[False] | None = Field(
+        default=None,
+        description=(
+            "The model that distills human decline reasons, send-back notes, and job rating notes into "
+            "reusable repository decision memory rules over chat completions; a hosted one's calls count "
+            "against the budget caps. null: the default; false: automatic distillation is disabled."
         ),
     )
 

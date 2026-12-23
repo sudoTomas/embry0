@@ -237,6 +237,19 @@ async def triage_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
         prompt += f"\n\n{meter_sentence(*reading)}"
     meter_levels = await level_names(config, repo)
 
+    # #897: durable repo-scoped decision memory rules (bounded, fail-open).
+    from embry0.services.decision_memory_distiller import load_decision_memory_block
+
+    triage_memory_cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+    memory_block = await load_decision_memory_block(
+        triage_memory_cfg.get("decision_memories_repo") or triage_memory_cfg.get("db"),
+        repo,
+        scope="triage",
+        area=state.get("area") or None,
+    )
+    if memory_block:
+        prompt += f"\n\n{memory_block}"
+
     # EMB-35: the triage instructions ride as a real system prompt (appended
     # to the CLI's preset system block, which its prompt caching covers)
     # instead of being prepended into the user turn and re-billed uncached

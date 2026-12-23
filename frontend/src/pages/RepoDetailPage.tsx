@@ -14,6 +14,7 @@ import { useQaRunsForRepo } from "@/hooks/useQaDashboard";
 import { QaConfigEditor } from "@/components/qa/QaConfigEditor";
 import { RepoAccountsSection } from "@/components/repos/RepoAccountsSection";
 import { RepoAreasSection } from "@/components/repos/RepoAreasSection";
+import { RepoMemoriesSection } from "@/components/repos/RepoMemoriesSection";
 import { RepoStandardsRow } from "@/components/standards/RepoStandardsRow";
 import { RepoDockerAccessSection } from "@/components/repos/RepoDockerAccessSection";
 import { ReadinessChip, SetupChecklist } from "@/components/repos/SetupChecklist";
@@ -223,6 +224,10 @@ export function RepoDetailPage() {
 
         <AdvancedSection setting="areas">
           <RepoAreasSection repo={full} />
+        </AdvancedSection>
+
+        <AdvancedSection setting="memories">
+          <RepoMemoriesSection repo={full} />
         </AdvancedSection>
 
         {/* Only a repository that holds the grant, or whose stored setup asks for it, has anything to see here. */}

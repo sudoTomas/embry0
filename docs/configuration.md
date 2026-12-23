@@ -591,6 +591,7 @@ The models embry0's background features run on: a default, and each feature's ow
 | `proposal_brief` | text or false or null | `null` | at most 200 characters, matches `^\S+$`, `false` | organization | The model that writes each owner proposal's plain-words brief, asked over chat completions; a hosted one's calls count against the budget caps. null: the default; false: none is written, and the feed shows each proposal's summary. |
 | `job_brief` | text or false or null | `null` | at most 200 characters, matches `^\S+$`, `false` | organization | The model that writes each job's brief, asked over chat completions; a hosted one's calls count against the budget caps. null: the default; false: none is written. |
 | `slop_judge` | text or false or null | `null` | at most 200 characters, matches `^\S+$`, `false` | organization | The model the Slop-O-Meter asks whether an outlier commit is slop, over chat completions; a hosted one's calls count against the budget caps. null: the default; false: outliers stay unjudged and the score provisional. |
+| `decision_memory` | text or false or null | `null` | at most 200 characters, matches `^\S+$`, `false` | organization | The model that distills human decline reasons, send-back notes, and job rating notes into reusable repository decision memory rules over chat completions; a hosted one's calls count against the budget caps. null: the default; false: automatic distillation is disabled. |
 
 #### `budget`
 

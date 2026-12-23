@@ -118,6 +118,7 @@ def ids(repo: str) -> dict[str, str]:
         "kind": "design",
         "key": "API_URL",
         "revision_id": f"rev-{tag}",
+        "memory_id": f"mem-{tag}",
         "slug": f"map-{tag}",
         "proposal_id": f"issue:iss-{tag}",
         "setup_proposal_id": f"setup-{tag}",
@@ -230,6 +231,14 @@ async def seed(db: DatabasePool, repos: Sequence[str] = (COVERED, UNCOVERED)) ->
             values["areas_proposal_id"],
             repo,
             f"areas:\n  - name: {tag.title()}\n    paths: [src/**]\n",
+        )
+        # #897: a repo decision memory row to test PATCH/DELETE allowlist enforcement.
+        await db.execute(
+            "INSERT INTO repo_decision_memories (id, repo, scope, rule, source_kind, created_by) "
+            "VALUES ($1, $2, 'all', $3, 'operator', 'ada')",
+            values["memory_id"],
+            repo,
+            f"Keep {tag} tests deterministic.",
         )
         revision = await db.fetchval(
             "INSERT INTO repo_config_revisions (repo, surface, before, after, actor) "

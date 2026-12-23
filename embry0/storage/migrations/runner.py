@@ -5874,6 +5874,34 @@ deliverable under an "Assumptions" heading.$seed$
          WHERE event_type = '';
         """,
     ),
+    (
+        182,
+        "repo_decision_memories: durable repo-scoped engineering rules distilled from human feedback (#897)",
+        # #897: stores concise, human-editable repository rules distilled from
+        # proposal decline reasons, PR send-back critiques, job rating notes,
+        # durable ask_user answers, or explicit operator entries. Injected into
+        # triage, developer, review, and scout prompts (bounded to <=12 rules /
+        # <=1,500 chars).
+        """
+        CREATE TABLE IF NOT EXISTS repo_decision_memories (
+            id              TEXT PRIMARY KEY,
+            repo            TEXT NOT NULL,
+            area            TEXT,
+            scope           TEXT NOT NULL CHECK (scope IN ('triage', 'developer', 'review', 'scout', 'all')),
+            rule            TEXT NOT NULL CHECK (char_length(rule) BETWEEN 1 AND 240),
+            source_kind     TEXT NOT NULL CHECK (source_kind IN ('decline_reason', 'send_back', 'ask_answer', 'job_rating', 'operator')),
+            source_id       TEXT NOT NULL DEFAULT '',
+            created_by      TEXT,
+            confirmed_count INTEGER NOT NULL DEFAULT 1 CHECK (confirmed_count >= 1),
+            status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'dismissed')),
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_applied_at TIMESTAMPTZ
+        );
+        CREATE INDEX IF NOT EXISTS idx_repo_decision_memories_repo_active
+            ON repo_decision_memories (lower(repo), status, scope);
+        """,
+    ),
 ]
 
 

@@ -1188,6 +1188,17 @@ async def developer_node(state: dict[str, Any], config: RunnableConfig) -> Comma
         prompt = _build_developer_full_prompt(
             state, branch_name, configurable.get("embry0_config"), taken_branch=taken_branch
         )
+        # #897: durable repo-scoped decision memory rules (bounded, fail-open).
+        from embry0.services.decision_memory_distiller import load_decision_memory_block
+
+        memory_block = await load_decision_memory_block(
+            configurable.get("decision_memories_repo") or configurable.get("db"),
+            str(state.get("repo") or ""),
+            scope="developer",
+            area=state.get("area") or None,
+        )
+        if memory_block:
+            prompt = f"{prompt}\n\n{memory_block}"
     if coding_agent == SLOPMASTER:
         from embry0.services.slop import slop_brief
         from embry0.services.slop_meter.context import job_meter, meter_sentence

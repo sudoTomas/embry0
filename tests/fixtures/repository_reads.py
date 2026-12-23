@@ -163,6 +163,13 @@ async def _seed_repository(app: FastAPI, db: DatabasePool, repo: str) -> None:
         repo,
         mark,
     )
+    await db.execute(
+        "INSERT INTO repo_decision_memories (id, repo, scope, rule, source_kind, created_by) "
+        "VALUES ($1, $2, 'all', $3, 'operator', 'ada')",
+        f"mem-{mark}",
+        repo,
+        f"Rule for {mark}",
+    )
     forge = await _credential(app, f"{mark}-forge")
     llm = await _credential(app, f"{mark}-llm", kind="llm_api_key", provider="anthropic")
     # The forge token is the repository's verify credential too (spec 2026-12-10, section 6): one token may be both.

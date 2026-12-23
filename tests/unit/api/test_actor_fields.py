@@ -211,6 +211,26 @@ def _areas_proposal(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) -
     mp.setattr(areas, "proposal_view", AsyncMock(return_value=view))
 
 
+def _decision_memories(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) -> None:
+    row = {
+        "id": "mem-1",
+        "repo": "acme/widgets",
+        "area": None,
+        "scope": "all",
+        "rule": "Keep migrations idempotent.",
+        "source_kind": "operator",
+        "source_id": "",
+        "created_by": actors[0],
+        "confirmed_count": 1,
+        "status": "active",
+        "created_at": NOW,
+        "updated_at": NOW,
+        "last_applied_at": None,
+    }
+    app.state.repos_repo = SimpleNamespace(registered_as=AsyncMock(return_value="acme/widgets"))
+    app.state.decision_memories_repo = SimpleNamespace(list_for_repo=AsyncMock(return_value=[row]))
+
+
 def _repo_detail(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) -> None:
     app.state.repos_repo = SimpleNamespace(get=AsyncMock(return_value={"repo": "acme/widgets", "active": True}))
     config_row = {"repo": "acme/widgets", "yaml_text": "x", "updated_by": actors[0], "updated_at": NOW}
@@ -375,6 +395,13 @@ CASES: list[Case] = [
         _areas_proposal,
         lambda body: [body["created_by"], body["decided_by"]],
         actors=(EMBRY0, OTHER),
+    ),
+    Case(
+        "/api/v1/repos/{full_repo:repo}/-/memories",
+        "/api/v1/repos/acme/widgets/-/memories",
+        _decision_memories,
+        lambda body: [body["memories"][0]["created_by"]],
+        actors=(OTHER,),
     ),
     Case(
         "/api/v1/credentials/bindings",
