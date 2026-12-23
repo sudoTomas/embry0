@@ -11,6 +11,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -228,6 +229,19 @@ def _assignments(fields: dict[str, Any], allowed: frozenset[str], table: str) ->
         raise ValueError(f"not updatable {table} columns: {sorted(unknown)}")
     names = list(fields)
     return ", ".join(f"{name} = ${i}" for i, name in enumerate(names, start=2)), [fields[n] for n in names]
+
+
+@dataclass(frozen=True)
+class HeldFix:
+    """An earlier fix of a line that held (#838): its case read ``healed``. A silence of the line that spans
+    ``deployed_at`` and ends at or after ``held_from`` is the fix holding after the deploy, not the line's own
+    (:meth:`HealingCasesRepository.held_fixes`). ``signature_ids``: the ids the case was keyed on, now and before a
+    move."""
+
+    case_id: str
+    deployed_at: datetime
+    held_from: datetime
+    signature_ids: frozenset[str]
 
 
 class LockedCase:
@@ -977,6 +991,93 @@ class HealingCasesRepository:
         )
         return [dict(r) for r in rows]
 
+    async def held_fixes(
+        self,
+        *,
+        repo: str | None,
+        signature_ids: Collection[str],
+        case_ids: Collection[str] = (),
+        held_windows: int,
+    ) -> list[HeldFix]:
+        """The earlier fixes of these lines that held (#838): the cases keyed on one of ``signature_ids``, now or
+        before a move, or named in ``case_ids`` (the closed cases a regression links back to by template), whose
+        verdict is ``healed``, with the deploy and the window it was judged over known.
+
+        ``held_from``: when a silence that spans the deploy must last to for
+        the fix to count as having held: ``held_windows`` of its windows after
+        the deploy (once to be confirmed, and again after), and not before the
+        verdict was recorded. A fix that read healed only because its window
+        was shorter than the line's own silence (a history shorter than its
+        cycle) sees the line back soon after its verdict. Only a fix deployed
+        once the stack's ticks had begun to record time (#841's first recorded
+        span): before it, nothing says the watcher read the silence judged.
+        And only a fix judged on the episode rate (its evidence names a
+        ``rate_basis``, which no sweep before #838 wrote): a window sized from
+        the rate of lines is minutes long, so nearly every false ``healed`` of
+        that time would count as held. A quiet tick's sighting of the fix's
+        line (its id, now or before a move) before ``held_from`` means the
+        line was back: a quiet window's lines are never written to the
+        memory, so a silence the store measures would not end there. Quiet
+        sightings are kept for ``confirm.KEPT_FOR``; a fix whose windows are
+        older is judged on what is kept.
+        """
+        ids = sorted({str(sid) for sid in signature_ids if sid})
+        cases = sorted({str(cid) for cid in case_ids if cid})
+        if not ids and not cases:
+            return []
+        rows = await self._db.fetch(
+            """
+            SELECT fix.* FROM (
+            SELECT c.id, c.repo, c.signature_id, c.deployed_at,
+                   GREATEST(
+                       c.verdict_checked_at,
+                       c.deployed_at
+                       + $4::integer * make_interval(secs => (c.verdict_evidence ->> 'window_s')::double precision)
+                   ) AS held_from, """
+            + _REKEYED_FROM
+            + """ AS rekeyed_from
+              FROM healing_cases c
+             WHERE c.healed_verdict = 'healed'
+               AND c.deployed_at IS NOT NULL AND c.verdict_checked_at IS NOT NULL
+               AND jsonb_typeof(c.verdict_evidence -> 'window_s') = 'number'
+               AND c.verdict_evidence ? 'rate_basis'
+               AND ($1::text IS NULL OR c.repo = $1)
+               AND (
+                    c.signature_id = ANY($2::text[]) OR c.id = ANY($3::text[])
+                    OR EXISTS (
+                        SELECT 1 FROM healing_case_events e
+                         WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
+                           AND e.detail ->> 'from_signature_id' = ANY($2::text[])
+                    )
+               )
+               AND c.deployed_at >= (
+                    SELECT r.recorded_from FROM watcher_runs r
+                     WHERE r.repo = c.repo AND r.recorded_to IS NOT NULL
+                     ORDER BY r.recorded_to LIMIT 1
+               )
+            ) AS fix
+             WHERE NOT EXISTS (
+                   SELECT 1 FROM watcher_quiet_sightings q
+                    WHERE q.repo = fix.repo
+                      AND q.signature_id = ANY(fix.signature_id || fix.rekeyed_from)
+                      AND q.seen_at > fix.deployed_at AND q.seen_at < fix.held_from
+             )
+            """,  # noqa: S608 - _REKEYED_FROM is a module constant, never input
+            repo,
+            ids,
+            cases,
+            held_windows,
+        )
+        return [
+            HeldFix(
+                case_id=str(row["id"]),
+                deployed_at=row["deployed_at"],
+                held_from=row["held_from"],
+                signature_ids=frozenset(str(sid) for sid in (row["signature_id"], *(row["rekeyed_from"] or ())) if sid),
+            )
+            for row in rows
+        ]
+
     async def closed_watcher_cases_with_signatures(self, *, repo: str | None, limit: int) -> list[dict[str, Any]]:
         """The watcher's closed cases of ``repo`` that carry a signature template, the most recently closed first.
 
@@ -1040,7 +1141,7 @@ class HealingCasesRepository:
         rows = await self._db.fetch(
             f"""
             SELECT c.id, c.repo, c.title, c.origin, c.signature_id, c.signature, c.signature_source, c.tracker, c.tracker_key,
-                   c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at,
+                   c.tracker_url, c.stage, c.merge_sha, c.merged_at, c.deployed_at, c.parent_case_id,
                    c.deploy_sha, c.deploy_marker_at, c.healed_verdict, c.occurrence_count,
                    {_REOPENS} AS reopens, {_REKEYED_FROM} AS rekeyed_from,
                    {_REKEYED_SIGNATURES} AS rekeyed_signatures, {_MOVED_ON_LINE_TODAY} AS moved_on_line_today

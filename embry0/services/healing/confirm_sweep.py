@@ -43,6 +43,7 @@ import structlog
 
 from embry0.services.healing.confirm import (
     EPISODE,
+    HELD_WINDOWS,
     KEPT_FOR,
     MIN_JUDGEABLE_RATE_PER_HOUR,
     Judgement,
@@ -65,7 +66,8 @@ from embry0.services.log_signatures import (
     with_learned,
 )
 from embry0.services.loop_schedule import seconds_until_next_run
-from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES, SimilarAsk
+from embry0.storage.repositories.healing_cases import HeldFix
+from embry0.storage.repositories.log_signatures import HELD_SEEN_FOR, MAX_STORED_SERVICES, SimilarAsk
 from embry0.storage.repositories.watcher_runs import RecordedTime
 
 logger = structlog.get_logger(__name__)
@@ -126,11 +128,17 @@ class PriorRate:
     longest_silence: timedelta | None = None
 
 
-def _longest_silence(rows: Sequence[Any]) -> timedelta | None:
+def _longest_silence(rows: Sequence[Any], held: Sequence[HeldFix] = ()) -> timedelta | None:
     """The longest the line went unseen before the fix: the longest silence each row keeps between two of its
     recordings, and between rows (a moved case's earlier ids and its live one). Every row's, an earlier id's
     included: a line moved this morning has shown its nights under its old id. None when no row keeps one: rows
-    older than ``log_signatures.longest_silence``."""
+    older than ``log_signatures.longest_silence``.
+
+    A gap between rows ends at the deploy of an earlier fix of the line that held (``held``), the first one in it
+    the gap outlasted (:data:`~embry0.services.healing.confirm.HELD_WINDOWS`), on a line seen for
+    :data:`~embry0.storage.repositories.log_signatures.HELD_SEEN_FOR` before it, as a row's own silence does in the
+    store: the quiet after it is the fix holding. The gap has no read time, so the next row's first sighting is
+    where the line came back."""
     kept: list[timedelta] = [
         silence for each in rows if (silence := getattr(each, "longest_silence", None)) is not None
     ]
@@ -140,12 +148,24 @@ def _longest_silence(rows: Sequence[Any]) -> timedelta | None:
     reach = spans[0][1]
     for start, stop in spans[1:]:
         if start > reach:
-            kept.append(start - reach)
+            end = min(
+                (
+                    fix.deployed_at
+                    for fix in held
+                    if reach < fix.deployed_at < start
+                    and fix.held_from <= start
+                    and fix.deployed_at >= spans[0][0] + HELD_SEEN_FOR
+                ),
+                default=start,
+            )
+            kept.append(end - reach)
         reach = max(reach, stop)
     return max(kept)
 
 
-def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> PriorRate:
+def _prior_rate(
+    row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime, held: Sequence[HeldFix] = ()
+) -> PriorRate:
     """The rate the window is sized from: the line's episodes before the fix, over the time from the first of them
     to the deploy (#838).
 
@@ -205,7 +225,7 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     silence_hours = (deployed_at - last).total_seconds() / 3600.0
     if silence_hours > 0 and 1.0 / silence_hours < rate:
         rate, basis = 1.0 / silence_hours, "silence_before_fix"
-    longest = _longest_silence(rows)
+    longest = _longest_silence(rows, held)
     longest_hours = longest.total_seconds() / 3600.0 if longest is not None else 0.0
     if longest_hours > 0 and 1.0 / longest_hours < rate:
         rate, basis = 1.0 / longest_hours, "longest_silence"
@@ -709,6 +729,28 @@ class ConfirmHealedSweep:
                 found[repo] = None
         return found
 
+    async def _held_fixes(self, case: dict[str, Any], signature_ids: list[str]) -> list[HeldFix]:
+        """The earlier fixes of a moved case's line that held (#838): keyed on one of its ids, now or before a move,
+        or the case its regression links back to (``parent_case_id``); never the case itself. None read, which keeps
+        the gaps between its ids whole, when they cannot be read."""
+        reader = getattr(self._repo, "held_fixes", None)
+        if reader is None:
+            return []
+        parent = case.get("parent_case_id")
+        try:
+            fixes = await reader(
+                repo=case.get("repo"),
+                signature_ids=signature_ids,
+                case_ids=[str(parent)] if parent else [],
+                held_windows=HELD_WINDOWS,
+            )
+        except Exception:
+            logger.warning("confirm_healed_held_fixes_unreadable", case_id=case.get("id"), exc_info=True)
+            return []
+        if not isinstance(fixes, list):
+            return []
+        return [fix for fix in fixes if isinstance(fix, HeldFix) and fix.case_id != str(case.get("id"))]
+
     async def _read_masks(self, repo: str) -> SignatureMasks:
         """The stack's own signature masks (#172), compiled, as the watcher reads them: none when it has no row.
 
@@ -810,7 +852,8 @@ class ConfirmHealedSweep:
         everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
+        held = await self._held_fixes(case, [str(signature_id), *earlier_ids]) if earlier else []
+        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at, held=held)
         prior_rate = prior.per_hour
         unsettled_by = _unsettled_by(case, stack.masks if stack is not None else (), today, has_row)
         settled = not unsettled_by

@@ -45,11 +45,15 @@ async def _rec(
     last: datetime | None = None,
     *,
     read: list[tuple[datetime, datetime]] | None = None,
+    held: list[tuple[datetime, datetime]] | None = None,
 ) -> None:
-    """One tick's record of the line, from ``first`` to ``last``, with the stack's read time when given. On a tree that
+    """One tick's record of the line, from ``first`` to ``last``, with the stack's read time when given, and the held
+    fixes of the line (each its deploy and when a silence must last to) where the store takes them. On a tree that
     takes only where the read time begins (#838's round 3), the start of its last span."""
     params = inspect.signature(LogSignaturesRepository.record_window).parameters
     extra: dict[str, object] = {}
+    if held is not None and "held_fixes" in params:
+        extra["held_fixes"] = {SID: held}
     if read is not None and "read_time" in params:
         extra["read_time"] = read
     elif read is not None and "read_since" in params:
@@ -318,3 +322,177 @@ async def test_a_late_line_on_a_row_older_than_the_columns_keeps_no_negative_sil
     await db.execute("UPDATE log_signatures SET longest_silence = NULL, longest_silence_before = NULL")
     await _rec(db, T0 + 2 * HOUR)
     assert await _kept(db) == timedelta(0), f"a late line left a negative silence: {await _kept(db)}"
+
+
+# ---- an earlier fix that held ------------------------------------------------------------------------------------
+
+READ = [(T0 - 26 * HOUR, T0 + 97 * HOUR)]
+
+
+async def _a_day_hourly(db: DatabasePool) -> None:
+    """The line hourly for the day before T0, last seen at T0: a line seen for a day before any fix after T0, whose
+    own longest silence is the hour."""
+    for hour in range(25, -1, -1):
+        await _rec(db, T0 - hour * HOUR)
+
+
+async def test_a_silence_ends_at_the_deploy_of_an_earlier_fix_that_held(db_with_migrations: DatabasePool) -> None:
+    """Hourly for a day to T0; a fix deployed half an hour later held (it read healed, the line stayed away twice its
+    window); the line is back four days on. The four days are the fix holding: the line's own silence is the hour."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    assert await _kept(db) == HOUR, f"the days an earlier fix held were kept as the line's: {await _kept(db)}"
+
+
+async def test_a_fix_on_a_line_seen_for_less_than_a_day_cuts_nothing(db_with_migrations: DatabasePool) -> None:
+    """The fourth review's guard (a): a line first seen at T0 and fixed half an hour later was judged on a history
+    shorter than the line's day (#870); its silence may be the line's night or week, not the fix holding."""
+    db = db_with_migrations
+    await _rec(db, T0)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    assert await _kept(db) == 96 * HOUR, f"a fix on a line seen for half an hour cut its silence: {await _kept(db)}"
+
+
+async def test_a_fix_on_a_line_seen_for_exactly_a_day_cuts(db_with_migrations: DatabasePool) -> None:
+    """The bound of guard (a): first seen a day before the fix's deploy, again at T0."""
+    db = db_with_migrations
+    await _rec(db, T0 + 30 * MINUTE - DAY)
+    await _rec(db, T0)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    kept = await _kept(db)
+    assert kept == 23 * HOUR + 30 * MINUTE, f"a fix on a line seen for exactly a day did not cut: {kept}"
+
+
+async def test_read_time_that_starts_at_the_last_sighting_reaches_back_to_it(db_with_migrations: DatabasePool) -> None:
+    """The bound of the earliest return: the read stretch that holds the sighting starts at the last one."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, read=[(T0, T0 + 97 * HOUR)], held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    assert await _kept(db) == HOUR, f"read time from the last sighting on read as a hole: {await _kept(db)}"
+
+
+async def test_a_fix_the_line_came_back_before_it_counted_as_held_cuts_nothing(
+    db_with_migrations: DatabasePool,
+) -> None:
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 96 * HOUR + MINUTE)])
+    assert await _kept(db) == 96 * HOUR, f"a fix that had not held when the line came back cut it: {await _kept(db)}"
+
+
+async def test_a_fix_that_counts_as_held_at_the_line_s_return_cuts(db_with_migrations: DatabasePool) -> None:
+    """The boundary: the line back at the very moment the fix counts as held."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(T0 + 30 * MINUTE, T0 + 96 * HOUR)])
+    assert await _kept(db) == HOUR, f"a fix that held up to the line's return did not cut: {await _kept(db)}"
+
+
+@pytest.mark.parametrize(
+    ("held_from", "cut"),
+    [(T0 + 94 * HOUR, True), (T0 + 95 * HOUR + 20 * MINUTE, False)],
+    ids=["held-before-the-hole", "held-inside-the-hole"],
+)
+async def test_a_hole_before_the_line_s_first_sighting_may_hide_an_earlier_return(
+    db_with_migrations: DatabasePool, held_from: datetime, cut: bool
+) -> None:
+    """The fourth review's nit: Loki cut the window the line came back in, so the 40 minutes before its first fetched
+    sighting were never read, and it may have come back at their start. A fix counts as held only if it held to
+    there."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    read = [(T0 - 26 * HOUR, T0 + 95 * HOUR), (T0 + 95 * HOUR + 40 * MINUTE, T0 + 97 * HOUR)]
+    await _rec(db, T0 + 96 * HOUR, read=read, held=[(T0 + 30 * MINUTE, held_from)])
+    expected = HOUR if cut else 95 * HOUR + 20 * MINUTE
+    assert await _kept(db) == expected, (
+        f"a fix that held {'to' if cut else 'only into'} the unread time before the line's return kept "
+        f"{await _kept(db)}, not {expected}"
+    )
+
+
+async def test_a_hole_before_the_fix_s_deploy_does_not_hide_the_line_s_return(db_with_migrations: DatabasePool) -> None:
+    """Two holes: one before the fix's deploy, one just before the line's return. The earliest the line can have come
+    back is the start of the hole just before its sighting; the one before the deploy says nothing of the fix."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    read = [
+        (T0 - 26 * HOUR, T0 + 10 * MINUTE),
+        (T0 + 20 * MINUTE, T0 + 95 * HOUR),
+        (T0 + 95 * HOUR + 40 * MINUTE, T0 + 97 * HOUR),
+    ]
+    await _rec(db, T0 + 96 * HOUR, read=read, held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    assert await _kept(db) == HOUR, f"a hole before the fix's deploy kept its days as the line's: {await _kept(db)}"
+
+
+async def test_the_first_of_several_held_fixes_ends_the_silence(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(
+        db, T0 + 96 * HOUR, read=READ, held=[(T0 + 2 * HOUR, T0 + 20 * HOUR), (T0 + 30 * MINUTE, T0 + 10 * HOUR)]
+    )
+    assert await _kept(db) == HOUR, f"the silence did not end at the first held fix: {await _kept(db)}"
+
+
+@pytest.mark.parametrize(
+    "deployed",
+    [T0 - HOUR, T0, T0 + 96 * HOUR, T0 + 97 * HOUR],
+    ids=["before", "at-the-last-sighting", "at-return", "after"],
+)
+async def test_a_held_fix_outside_the_silence_cuts_nothing(
+    db_with_migrations: DatabasePool, deployed: datetime
+) -> None:
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, read=READ, held=[(deployed, T0)])
+    assert await _kept(db) == 96 * HOUR, f"a fix deployed outside the silence cut it: {await _kept(db)}"
+
+
+async def test_without_read_time_a_held_fix_cuts_nothing(db_with_migrations: DatabasePool) -> None:
+    """Where the watcher could not say which time its ticks read, the whole silence counts, as before."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    await _rec(db, T0 + 96 * HOUR, held=[(T0 + 30 * MINUTE, T0 + 10 * HOUR)])
+    assert await _kept(db) == 96 * HOUR, f"a held fix cut a silence written with no read time: {await _kept(db)}"
+
+
+async def test_a_held_fix_of_another_line_cuts_nothing(db_with_migrations: DatabasePool) -> None:
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    params = inspect.signature(LogSignaturesRepository.record_window).parameters
+    extra = {"held_fixes": {"another-line": [(T0 + 30 * MINUTE, T0 + 10 * HOUR)]}} if "held_fixes" in params else {}
+    await LogSignaturesRepository(db).record_window(
+        [LogCluster(signature_id=SID, template=TEMPLATE, count=1, first_seen=T0 + 96 * HOUR, last_seen=T0 + 96 * HOUR)],
+        repo=REPO,
+        observed_at=T0 + 96 * HOUR,
+        read_time=READ,
+        **extra,
+    )
+    assert await _kept(db) == 96 * HOUR, f"another line's held fix cut this one's silence: {await _kept(db)}"
+
+
+async def test_a_window_that_starts_before_a_fix_counted_as_held_is_not_cut(db_with_migrations: DatabasePool) -> None:
+    """The fourth review's M2: the window that writes the line back holds a sighting three minutes before the fix
+    counts as held and one half an hour after. The line came back inside the fix's second window: its first
+    sighting, not its last, is the one that counts."""
+    db = db_with_migrations
+    await _a_day_hourly(db)
+    held_from = T0 + 7 * HOUR
+    params = inspect.signature(LogSignaturesRepository.record_window).parameters
+    extra = {"read_time": READ, "held_fixes": {SID: [(T0 + HOUR, held_from)]}} if "held_fixes" in params else {}
+    await LogSignaturesRepository(db).record_window(
+        [
+            LogCluster(
+                signature_id=SID,
+                template=TEMPLATE,
+                count=2,
+                first_seen=held_from - 3 * MINUTE,
+                last_seen=held_from + 30 * MINUTE,
+            )
+        ],
+        repo=REPO,
+        observed_at=held_from - 3 * MINUTE,
+        **extra,
+    )
+    kept = await _kept(db)
+    assert kept == 7 * HOUR - 3 * MINUTE, f"a line back three minutes before its fix held had its silence cut: {kept}"

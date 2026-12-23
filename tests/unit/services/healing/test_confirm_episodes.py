@@ -13,10 +13,13 @@ Pure: the rate on rows and the plan it gives. The database half is
 
 from __future__ import annotations
 
+import inspect
 import random
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from embry0.services.healing import confirm, confirm_sweep
 from embry0.services.healing.confirm import MIN_JUDGEABLE_RATE_PER_HOUR, Readiness, judge, plan_verification
@@ -187,6 +190,68 @@ def test_a_silence_an_earlier_id_keeps_counts_though_the_live_one_keeps_a_short_
     assert rate.basis == "longest_silence" and abs(rate.per_hour - 1 / 15) < 1e-9, (
         f"the fifteen hours the earlier id kept were dropped for the live id's hour: {rate.per_hour}/h ({rate.basis})"
     )
+
+
+def _fix(deployed: timedelta, held_from: timedelta) -> Any:
+    """An earlier fix of the line that held, deployed and holding from these offsets before the deploy."""
+    held_fix = getattr(confirm_sweep, "HeldFix", None)
+    assert held_fix is not None, "the sweep knows no earlier fix that held"
+    return held_fix(
+        case_id="case-earlier",
+        deployed_at=DEPLOY - deployed,
+        held_from=DEPLOY - held_from,
+        signature_ids=frozenset({"old"}),
+    )
+
+
+def _gap_rate(held: list[Any], *, seen_from: timedelta = 100 * HOUR) -> Any:
+    """A moved case seen under the old id from ``seen_from`` (more than a day before the fixes here, unless the test
+    says otherwise) until 60 h before the fix, and under the new one from 12 h before: a gap of two days."""
+    before = _row(lines=40, ticks=20, first=seen_from, last=60 * HOUR, silence=HOUR)
+    after = _row(lines=40, ticks=10, first=12 * HOUR, last=timedelta(minutes=5), silence=HOUR)
+    parameters = inspect.signature(confirm_sweep._prior_rate).parameters
+    extra = {"held": held} if "held" in parameters else {}
+    return confirm_sweep._prior_rate(after, [before], rekeyed=True, deployed_at=DEPLOY, **extra)
+
+
+@pytest.mark.parametrize(
+    ("held_from", "seen_from"),
+    [(50 * HOUR, 100 * HOUR), (12 * HOUR, 100 * HOUR), (50 * HOUR, 83 * HOUR)],
+    ids=["held-long-before", "held-as-the-line-came-back", "seen-for-exactly-a-day"],
+)
+def test_a_gap_between_ids_ends_at_an_earlier_fix_that_held_in_it(held_from: timedelta, seen_from: timedelta) -> None:
+    """The third review's (c): an earlier fix deployed an hour into the gap held (the line stayed away twice its
+    window before it came back): the gap is the fix holding. The longest silence is the rows' hour. The bounds: the
+    fix counts as held at the very moment the line came back, or its line was first seen exactly a day before it."""
+    rate = _gap_rate([_fix(59 * HOUR, held_from)], seen_from=seen_from)
+    assert rate.longest_silence == HOUR, f"a gap an earlier fix held was kept as the line's: {rate.longest_silence}"
+
+
+@pytest.mark.parametrize(
+    ("deployed", "held_from"),
+    [(59 * HOUR, 11 * HOUR), (61 * HOUR, 50 * HOUR), (60 * HOUR, 50 * HOUR), (11 * HOUR, 5 * HOUR)],
+    ids=[
+        "held-only-after-the-line-came-back",
+        "deployed-before-the-gap",
+        "at-the-gap-s-start",
+        "deployed-after-the-gap",
+    ],
+)
+def test_a_fix_that_did_not_hold_in_the_gap_leaves_it_whole(deployed: timedelta, held_from: timedelta) -> None:
+    rate = _gap_rate([_fix(deployed, held_from)])
+    assert rate.longest_silence == 48 * HOUR, f"a fix that did not hold in the gap cut it: {rate.longest_silence}"
+
+
+def test_a_fix_on_a_line_seen_for_less_than_a_day_leaves_a_gap_whole() -> None:
+    """The fourth review's guard (a), in the sweep: the old id was first seen 20 hours before the fix, a history
+    shorter than the line's day, so its fix's quiet may be the line's own."""
+    rate = _gap_rate([_fix(59 * HOUR, 50 * HOUR)], seen_from=79 * HOUR)
+    assert rate.longest_silence == 48 * HOUR, f"a fix on a line seen for 20 h cut the gap: {rate.longest_silence}"
+
+
+def test_the_first_fix_that_held_in_a_gap_ends_it() -> None:
+    rate = _gap_rate([_fix(50 * HOUR, 40 * HOUR), _fix(58 * HOUR, 50 * HOUR)])
+    assert rate.longest_silence == 2 * HOUR, f"the gap did not end at the first fix that held: {rate.longest_silence}"
 
 
 def test_a_moved_case_with_no_earlier_row_is_at_most_the_longest_window() -> None:

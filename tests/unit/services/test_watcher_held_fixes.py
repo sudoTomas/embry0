@@ -1,0 +1,84 @@
+"""Which earlier fixes that held a tick passes with each line it writes (#838): ``WatcherService._held_fixes``.
+
+A fix is linked to a line as a regression is: keyed on its id, now or before a move, or a closed case whose
+template is the line's under today's rules. The query is ``tests/unit/storage/test_healing_cases_held_fixes.py``'s;
+a real tick passing it is ``tests/unit/services/healing/test_confirm_episodes_db.py``'s.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from embry0.services import watcher
+from embry0.services.healing import confirm
+from embry0.services.log_signatures import LogCluster
+from embry0.storage.repositories import healing_cases
+
+T0 = datetime(2026, 11, 2, tzinfo=UTC)
+LINE = LogCluster(signature_id="line", template="ERROR the line", count=1, first_seen=T0, last_seen=T0)
+OTHER = LogCluster(signature_id="other", template="ERROR another line", count=1, first_seen=T0, last_seen=T0)
+
+
+def _fix(case_id: str, *ids: str) -> Any:
+    held_fix = getattr(healing_cases, "HeldFix", None)
+    assert held_fix is not None, "the cases know no earlier fix that held"
+    return held_fix(case_id=case_id, deployed_at=T0, held_from=T0 + timedelta(hours=6), signature_ids=frozenset(ids))
+
+
+async def _held_fixes(cases: Any, clusters: list[LogCluster]) -> Any:
+    method = getattr(watcher.WatcherService, "_held_fixes", None)
+    assert method is not None, "the watcher passes no earlier fix that held with its lines"
+    return await method(SimpleNamespace(_cases=cases, _repo="owner/repo"), clusters, ())
+
+
+class _Holds:
+    """An earlier template that holds exactly one line's template."""
+
+    def __init__(self, template: str) -> None:
+        self.template = template
+
+    def holds(self, template: str) -> bool:
+        return template == self.template
+
+
+async def test_a_fix_keyed_on_a_line_is_passed_with_that_line_only() -> None:
+    cases = SimpleNamespace(
+        closed_watcher_cases_with_signatures=AsyncMock(return_value=[]),
+        held_fixes=AsyncMock(return_value=[_fix("case-1", "line", "old")]),
+    )
+    held = await _held_fixes(cases, [LINE, OTHER])
+    assert held == {"line": [(T0, T0 + timedelta(hours=6))]}, f"the line's held fix was passed as {held}"
+    kwargs = cases.held_fixes.await_args.kwargs
+    assert (sorted(kwargs["signature_ids"]), kwargs["held_windows"]) == (["line", "other"], confirm.HELD_WINDOWS), (
+        kwargs
+    )
+
+
+async def test_a_closed_case_whose_template_holds_a_line_is_passed_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The regression path's link: a closed case frozen on another id, whose template is this line's today."""
+    closed = [{"id": "case-closed", "origin": "watcher", "signature": "ERROR the line, before a rule"}]
+    monkeypatch.setattr(watcher, "_earlier_templates", lambda cases, masks: [(cases[0], _Holds("ERROR the line"))])
+    cases = SimpleNamespace(
+        closed_watcher_cases_with_signatures=AsyncMock(return_value=closed),
+        held_fixes=AsyncMock(return_value=[_fix("case-closed", "frozen-id")]),
+    )
+    held = await _held_fixes(cases, [LINE, OTHER])
+    assert held == {"line": [(T0, T0 + timedelta(hours=6))]}, f"a fix linked by its template was passed as {held}"
+    assert cases.held_fixes.await_args.kwargs["case_ids"] == {"case-closed"}, cases.held_fixes.await_args.kwargs
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [RuntimeError("database gone"), "not a list", [object()]],
+    ids=["the-read-fails", "a-non-list", "a-non-fix"],
+)
+async def test_a_read_that_fails_or_answers_no_fixes_passes_none(answer: Any) -> None:
+    """Nothing passed keeps every silence whole: the safe side."""
+    held_fixes = AsyncMock(side_effect=answer) if isinstance(answer, Exception) else AsyncMock(return_value=answer)
+    cases = SimpleNamespace(closed_watcher_cases_with_signatures=AsyncMock(return_value=[]), held_fixes=held_fixes)
+    assert await _held_fixes(cases, [LINE]) == {}, f"{answer!r} passed held fixes"

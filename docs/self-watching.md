@@ -314,8 +314,13 @@ failed for record <record>: upstream timeout`.
   lines a tick could not keep are not the line's silence, and read time on
   either side of them still is; and it counts for 15 to 30 days after the sighting
   that ended it (kept per 15-day period, the current one and the one
-  before), so the days an earlier fix held do not keep a regression's next
-  fix from being confirmed for good. A weekday-only line whose last 15 to
+  before). A silence that spans the deploy of an earlier fix of the same
+  line ends there if that fix held: its case read healed on the episode
+  rate (a verdict from before #838 never counts), on a line seen for at
+  least a day before the deploy, before the line came back, at least twice
+  its window after the deploy, with no quiet tick seeing the line in
+  between. So the days an earlier fix held are not the line's, and its
+  re-fix is judged like a loud line. A weekday-only line whose last 15 to
   30 days hold a weekend is too rare to judge. A history of
   one episode (a burst, or a line seen once) has at most the longest
   window's rate, so it waits seven days, or is too rare to judge when it

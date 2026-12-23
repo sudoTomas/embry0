@@ -65,6 +65,14 @@ MIN_JUDGEABLE_RATE_PER_HOUR = EXPECTED_OCCURRENCES / MAX_WINDOW.total_seconds() 
 #: longest silence keeps those from shortening its window.
 EPISODE = timedelta(hours=1)
 
+#: How many of its own windows a fix's line must stay away after the deploy for the fix to count as having held
+#: (#838): once to read healed, and again after. A silence of the line that spans such a deploy ends there: the quiet
+#: after it is the fix holding, not the line's own rhythm. A fix that read healed only because its window was shorter
+#: than the line's own silence (a history shorter than the line's cycle) sees the line back within its second window.
+#: Wall time: a line back inside a hole of those windows is unread however they are counted, and the store holds the
+#: fix to the hole before the line's next sighting (spec 2026-12-15, section 2).
+HELD_WINDOWS = 2
+
 #: How long after its deploy a case waits for the watcher to have recorded its
 #: window (#841). The window is counted in recorded time only, which runs
 #: behind the clock by up to a tick and stops while the watcher is down; a case

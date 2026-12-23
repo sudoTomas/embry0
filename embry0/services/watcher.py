@@ -54,7 +54,7 @@ from embry0.json_text import json_objects_in
 from embry0.metrics import NULL_METRICS, LoopMetrics
 from embry0.orchestration import dispatch_actors
 from embry0.safety.redaction import redact_bounded, redact_log_text
-from embry0.services.healing.confirm import KEPT_FOR
+from embry0.services.healing.confirm import HELD_WINDOWS, KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
@@ -103,6 +103,7 @@ from embry0.services.watcher_recursion import drop_own_lines
 from embry0.services.watcher_stacks import StackConfig, WatcherStack
 from embry0.settings.sections.slop_policy import DEFAULT_KINDS, SLOP_POLICY, SlopPolicySettings
 from embry0.settings.sections.watcher import WATCHER, WatcherSettings
+from embry0.storage.repositories.healing_cases import HeldFix
 from embry0.storage.repositories.jobs import OrganizationRemoved
 from embry0.storage.repositories.log_signatures import SILENCE_PERIOD
 from embry0.storage.repositories.watcher_runs import ANALYSED_ACTIONS, UNPARSEABLE_DETAIL_PREFIX, QuietSighting
@@ -991,6 +992,51 @@ class WatcherService:
         own = max(recorded_from or window_start, window_start)
         return [*spans, (own, window_end)] if own < window_end else list(spans)
 
+    async def _held_fixes(
+        self, clusters: Sequence[LogCluster], masks: SignatureMasks
+    ) -> dict[str, list[tuple[datetime, datetime]]]:
+        """Per signature id of ``clusters``, the earlier fixes of its line that held (#838): each fix's deploy, which
+        ends a silence of the line that spans it, and when the silence must last to for the fix to count.
+
+        A fix of the line is a case linked to it as a regression is: keyed on
+        its id, now or before a move, or a closed case whose template is the
+        line's under today's rules (:meth:`_closed_case_holding`'s link), and
+        it held when it read ``healed`` and the line stayed away
+        :data:`~embry0.services.healing.confirm.HELD_WINDOWS` of its windows
+        (``HealingCasesRepository.held_fixes``).
+        Nothing, which keeps the whole silence, when the cases cannot be read.
+        """
+        ids = {cluster.signature_id for cluster in clusters}
+        try:
+            by_template: dict[str, set[str]] = {}
+            closed = await self._cases.closed_watcher_cases_with_signatures(
+                repo=self._repo or None, limit=_REGRESSION_SCAN_LIMIT
+            )
+            earlier = _earlier_templates(closed if isinstance(closed, list) else [], masks)
+            for cluster in clusters:
+                for case, template in earlier:
+                    if template.holds(cluster.template):
+                        by_template.setdefault(cluster.signature_id, set()).add(str(case["id"]))
+            fixes = await self._cases.held_fixes(
+                repo=self._repo or None,
+                signature_ids=ids,
+                case_ids={case_id for linked in by_template.values() for case_id in linked},
+                held_windows=HELD_WINDOWS,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("watcher_held_fixes_unreadable", stack=self._repo, exc_info=True)
+            return {}
+        if not isinstance(fixes, list):
+            return {}
+        held: dict[str, list[tuple[datetime, datetime]]] = {}
+        for fix in fixes:
+            if not isinstance(fix, HeldFix):
+                continue
+            for signature in ids:
+                if signature in fix.signature_ids or fix.case_id in by_template.get(signature, ()):
+                    held.setdefault(signature, []).append((fix.deployed_at, fix.held_from))
+        return held
+
     def _records_windows(self) -> bool:
         """Whether a tick writes its window's lines to the signature memory at all: it has one, and clustering is on."""
         return self._signatures is not None and self._clustering_mode() != "off"
@@ -1581,12 +1627,14 @@ class WatcherService:
                 # from every line read, fresh or not: a window read again may hold a late line of another template
                 # in a row that moved on with a later line. Keeping no count, they only move a time forward.
                 if fresh or any(c.shapes or c.frames for c in clusters):
+                    fresh_clusters = cluster_entries(fresh, masks=masks) if fresh else []
                     await self._signatures.record_window(
-                        cluster_entries(fresh, masks=masks) if fresh else [],
+                        fresh_clusters,
                         repo=repo,
                         observed_at=window_start,
                         read_time=await self._read_time(window_start, window_end or window_start, recorded_from),
                         read=clusters,
+                        held_fixes=await self._held_fixes(fresh_clusters, masks) if fresh_clusters else None,
                     )
                 recorded = True
             except Exception:

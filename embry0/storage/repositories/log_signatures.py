@@ -55,28 +55,64 @@ MAX_STORED_SERVICES = 12
 #: again. Two periods, not one value with a date: one value dropped when old
 #: would forget every shorter silence of the same days with it.
 SILENCE_PERIOD = timedelta(days=15)
+#: How long a line must have been seen before an earlier fix's deploy for that fix to end the line's silence (#838).
+#: A fix judged on a history shorter than the line's day can read healed only because its window was shorter than the
+#: line's night (#870); the night it then appears to hold is the line's own.
+HELD_SEEN_FOR = timedelta(days=1)
 #: Where the periods start counting (a Monday). Any fixed instant would do.
 _SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
 
 
-#: #838: a line's silence between its last recording and this one: the read time between them (``$12``, ``$13``, the
-#: starts and stops of the stack's read spans) summed, or all of it where the write names no read time. The two
-#: sightings' range is empty, not inverted, when a late line comes before the last one.
+#: #838: a line's silence between its last recording and this one: the read time between them (``read``, from
+#: ``$12`` and ``$13``, the starts and stops of the stack's read spans) summed, or all of it where the write names
+#: no read time. The two sightings' range is empty, not inverted, when a late line comes before the last one. It ends
+#: at the deploy of an earlier fix of the line that held (``$14``, the deploys; ``$15``, when a silence must last to
+#: for each to count): the first one between the two sightings, on a line seen for :data:`HELD_SEEN_FOR` before it,
+#: that the line stayed away past (:data:`_BACK_FROM`). The quiet after it is the fix holding.
 _SILENCE = """CASE
         WHEN $12::timestamptz[] IS NULL THEN EXCLUDED.first_seen_at - log_signatures.last_seen_at
         ELSE COALESCE((
             SELECT sum(upper(piece) - lower(piece))
               FROM unnest(
-                   (SELECT range_agg(tstzrange(read.start, read.stop))
-                      FROM unnest($12::timestamptz[], $13::timestamptz[]) AS read(start, stop))
+                   (SELECT spans FROM read)
                    * tstzmultirange(tstzrange(
-                       LEAST(log_signatures.last_seen_at, EXCLUDED.first_seen_at), EXCLUDED.first_seen_at))
+                       LEAST(log_signatures.last_seen_at, EXCLUDED.first_seen_at),
+                       COALESCE((
+                           SELECT min(held.deployed_at)
+                             FROM unnest($14::timestamptz[], $15::timestamptz[]) AS held(deployed_at, held_from)
+                            WHERE held.deployed_at > log_signatures.last_seen_at
+                              AND held.deployed_at < EXCLUDED.first_seen_at
+                              AND held.deployed_at >= log_signatures.first_seen_at + $16::interval
+                              AND held.held_from <= {back_from}
+                       ), EXCLUDED.first_seen_at)))
               ) AS piece
         ), INTERVAL '0')
     END"""
 
+#: #838: the earliest the line can have come back before this recording's first sighting. Read time with no sighting
+#: back from it says the line was away; a hole right before that read stretch (a window Loki cut, the watcher down)
+#: may hide an earlier return, from the hole's start. The sighting itself when read time reaches back to the last
+#: one; none (no cut) when the sighting lies in no read span.
+_BACK_FROM = """(
+                                  SELECT CASE
+                                      WHEN lower(found.span) <= log_signatures.last_seen_at THEN EXCLUDED.first_seen_at
+                                      ELSE GREATEST(
+                                          log_signatures.last_seen_at,
+                                          (SELECT max(upper(before.span))
+                                             FROM unnest((SELECT spans FROM read)) AS before(span)
+                                            WHERE upper(before.span) < lower(found.span))
+                                      )
+                                  END
+                                    FROM unnest((SELECT spans FROM read)) AS found(span)
+                                   WHERE found.span @> EXCLUDED.first_seen_at
+                              )"""
+
 _UPSERT = (
     """
+    WITH read AS (
+        SELECT range_agg(tstzrange(span.start, span.stop)) AS spans
+          FROM unnest($12::timestamptz[], $13::timestamptz[]) AS span(start, stop)
+    )
     INSERT INTO log_signatures (
         signature_id, repo, template, first_seen_at, last_seen_at,
         occurrence_count, ticks_seen, last_window_count, services, sample_lines, longest_silence
@@ -134,7 +170,7 @@ _UPSERT = (
         END,
         updated_at        = NOW()
 """
-).replace("{silence}", _SILENCE)
+).replace("{silence}", _SILENCE.replace("{back_from}", _BACK_FROM))
 
 
 #: #832: the templates the shape rule alone makes of a row's lines where they are not its own, each at its latest
@@ -277,6 +313,7 @@ class LogSignaturesRepository:
         observed_at: datetime | None = None,
         read_time: Sequence[tuple[datetime, datetime]] | None = None,
         read: Sequence[LogCluster] | None = None,
+        held_fixes: Mapping[str, Sequence[tuple[datetime, datetime]]] | None = None,
     ) -> int:
         """Fold one tick's clusters into the table. Returns rows written.
 
@@ -313,17 +350,27 @@ class LogSignaturesRepository:
         is not the line's silence, and read time on either side of such a hole
         is. None counts all the time between the two sightings. The longest
         silence is kept per :data:`SILENCE_PERIOD`.
+
+        ``held_fixes`` (#838): per signature id, the earlier fixes of its line
+        that held (``HealingCasesRepository.held_fixes``), each its deploy and
+        when a silence must last to for it to count. With read time, a
+        silence that spans such a deploy and lasts that long ends at the
+        deploy: the quiet after it is the fix holding, not the line's own
+        rhythm.
         """
         shapes, frames = _kept_beside(clusters if read is None else read, observed_at)
         if not clusters and not shapes[0] and not frames[0]:
             return 0
         scope = repo or ""
         written = 0
+        held = held_fixes or {}
         starts = None if read_time is None else [start for start, stop in read_time if start < stop]
         stops = None if read_time is None else [stop for start, stop in read_time if start < stop]
         async with self._db.transaction() as conn:
             for cluster in sorted(clusters, key=lambda c: c.signature_id):
-                written += await self._record_row(conn, cluster, scope, observed_at, starts, stops)
+                written += await self._record_row(
+                    conn, cluster, scope, observed_at, starts, stops, held.get(cluster.signature_id, ())
+                )
             if shapes[0]:
                 # #832: after the rows they belong to (each references its row, and goes when it does).
                 await conn.execute(_SHAPES_UPSERT, scope, *shapes)
@@ -339,6 +386,7 @@ class LogSignaturesRepository:
         observed_at: datetime | None,
         starts: list[datetime] | None,
         stops: list[datetime] | None,
+        held: Sequence[tuple[datetime, datetime]],
     ) -> int:
         """Upsert one cluster's row on ``conn``: 1 when written, 0 when it has no time to write."""
         first_seen = cluster.first_seen or observed_at
@@ -374,6 +422,9 @@ class LogSignaturesRepository:
             _SILENCE_EPOCH,
             starts,
             stops,
+            [deployed for deployed, _ in held],
+            [held_from for _, held_from in held],
+            HELD_SEEN_FOR,
         )
         return 1
 

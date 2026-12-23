@@ -423,13 +423,19 @@ async def test_a_moved_business_hours_line_is_not_healed_on_its_new_id_s_short_s
 LOOKBACK = 6 * HOUR
 
 
-async def _watcher_read(db: DatabasePool, start: datetime, end: datetime, recorded_from: datetime) -> dict[str, Any]:
-    """What the watcher's own read passes to the store for a window (``WatcherService._read_time``). On the tree
-    before #838's fourth round, where the read time began (``_read_since``); before its second, nothing."""
-    watcher = SimpleNamespace(_runs=WatcherRunsRepository(db), _repo=REPO)
+async def _watcher_read(
+    db: DatabasePool, start: datetime, end: datetime, recorded_from: datetime, clusters: list[LogCluster]
+) -> dict[str, Any]:
+    """What the watcher's own reads pass to the store for a window: its read time (``WatcherService._read_time``)
+    and its lines' held fixes (``_held_fixes``), as the tree has them. On the tree before #838's fourth round, where
+    the read time began (``_read_since``); before its second, nothing."""
+    watcher = SimpleNamespace(_runs=WatcherRunsRepository(db), _cases=HealingCasesRepository(db), _repo=REPO)
     params = inspect.signature(LogSignaturesRepository.record_window).parameters
+    held: dict[str, Any] = {}
+    if "held_fixes" in params:
+        held["held_fixes"] = await WatcherService._held_fixes(watcher, clusters, ())  # type: ignore[arg-type]
     if "read_time" in params:
-        return {"read_time": await WatcherService._read_time(watcher, start, end, recorded_from)}  # type: ignore[arg-type]
+        return {"read_time": await WatcherService._read_time(watcher, start, end, recorded_from), **held}  # type: ignore[arg-type]
     if "read_since" in params:
         return {"read_since": await WatcherService._read_since(watcher, start, recorded_from)}  # type: ignore[attr-defined]
     return {}
@@ -442,14 +448,15 @@ async def _watched(
     *,
     cut: Callable[[datetime, datetime], datetime | None] | None = None,
     busy: bool = False,
-) -> None:
+    analysed_end: datetime | None = None,
+) -> datetime | None:
     """The line as a watcher ticking at ``ticks`` records it. A tick reads from where the last analysed window ended,
     at most the look-back back. ``cut``: where Loki cut a window at the line cap, if it did; the line's sightings
     before it are not fetched. A tick that holds lines writes the line's, with the read time the watcher passes, and
     claims its window from the cut; one that holds none is quiet and reads its window without moving the next one's
-    start, unless the stack is ``busy`` (other lines in every window)."""
+    start, unless the stack is ``busy`` (other lines in every window). ``analysed_end`` carries a watcher on from
+    an earlier call; returns where its last analysed window ended."""
     runs = WatcherRunsRepository(db)
-    analysed_end: datetime | None = None
     for tick in ticks:
         start = tick - LOOKBACK if analysed_end is None or analysed_end < tick - LOOKBACK else analysed_end
         cut_at = cut(start, tick) if cut is not None else None
@@ -459,19 +466,17 @@ async def _watched(
             await runs.create(window_start=start, window_end=tick, action="skipped_quiet", log_lines=0, repo=REPO)
             continue
         if seen:
+            clusters = [
+                LogCluster(
+                    signature_id=signature_id(TEMPLATE),
+                    template=TEMPLATE,
+                    count=len(seen),
+                    first_seen=seen[0],
+                    last_seen=seen[-1],
+                )
+            ]
             await LogSignaturesRepository(db).record_window(
-                [
-                    LogCluster(
-                        signature_id=signature_id(TEMPLATE),
-                        template=TEMPLATE,
-                        count=len(seen),
-                        first_seen=seen[0],
-                        last_seen=seen[-1],
-                    )
-                ],
-                repo=REPO,
-                observed_at=start,
-                **await _watcher_read(db, start, tick, recorded_from),
+                clusters, repo=REPO, observed_at=start, **await _watcher_read(db, start, tick, recorded_from, clusters)
             )
         await runs.create(
             window_start=start,
@@ -483,6 +488,7 @@ async def _watched(
             recorded_to=tick - 2 * MINUTE,
         )
         analysed_end = tick
+    return analysed_end
 
 
 def _hourly(hours: int, *, ending: datetime) -> list[datetime]:
@@ -778,3 +784,364 @@ async def test_a_case_too_rare_to_judge_with_no_recorded_time_is_inconclusive_af
         f"a case too rare to judge, with no recorded time after its deploy, read {case and case['healed_verdict']!r} "
         "a week and an hour after it"
     )
+
+
+# ---- an earlier fix that held -------------------------------------------------------------------------------------
+
+
+async def _open(
+    db: DatabasePool,
+    *,
+    opened: datetime,
+    deployed: datetime,
+    key: str,
+    parent: str | None = None,
+    sid: str | None = None,
+) -> str:
+    service = _service(db)
+    case = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Order export fails",
+        signature=TEMPLATE,
+        signature_id=sid or signature_id(TEMPLATE),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", key, f"https://linear.test/{key}"),
+        parent_case_id=parent,
+        at=opened,
+    )
+    case_id = str(case["id"])
+    await service.record_merge(case_id, merge_sha=f"m-{key}", resolution_path=ResolutionPath.EMBRY0, at=deployed - HOUR)
+    await service.record_deploy(case_id, sha=f"d-{key}", marker_at=deployed)
+    return case_id
+
+
+async def _verdict_of(db: DatabasePool, case_id: str, *, at: datetime) -> str:
+    """Sweep once at ``at``; the case's last recorded verdict then (a ``not_healed`` case is reopened at once)."""
+    await ConfirmHealedSweep(
+        cases_repo=HealingCasesRepository(db),
+        cases_service=_service(db),
+        signatures_repo=LogSignaturesRepository(db),
+        config=SimpleNamespace(watcher_repo=REPO),
+        commenter=AsyncMock(),
+        clock=lambda: at,
+    ).run_once()
+    case = await _service(db).get(case_id)
+    assert case is not None
+    verdicts = [e["detail"]["updates"]["healed_verdict"] for e in case["events"] if e["event"] == "verdict_recorded"]
+    # The ledger stamps a verdict with the wall clock, weeks after this sweep's own: stamp it with the sweep's, as a
+    # sweep running at that time would have.
+    await db.execute(
+        "UPDATE healing_cases SET verdict_checked_at = $2 WHERE id = $1 AND verdict_checked_at IS NOT NULL", case_id, at
+    )
+    return str(verdicts[-1]) if verdicts else str(case["healed_verdict"])
+
+
+def _main_window(lines: list[datetime]) -> timedelta:
+    """The window main sizes for these lines, one per tick: three of them at their rate up to the deploy."""
+    rate = len(lines) / ((DEPLOY - min(lines)) / HOUR)
+    return max(timedelta(hours=3 / rate), 15 * MINUTE)
+
+
+async def _first_verdict(
+    db: DatabasePool, case_id: str, *, deployed: datetime, until: timedelta
+) -> tuple[str, timedelta]:
+    """Sweep every half hour after ``deployed`` until the case is decided, or ``until``."""
+    after = timedelta(minutes=30)
+    while True:
+        verdict = await _verdict_of(db, case_id, at=deployed + after)
+        if verdict != "pending" or after >= until:
+            return verdict, after
+        after += timedelta(minutes=30)
+
+
+@pytest.mark.parametrize(
+    ("regressed", "busy"),
+    [(10 * DAY, False), (2 * DAY, False), (2 * DAY, True)],
+    ids=["regressed-10d-before", "regressed-2d-before", "regressed-2d-before-busy-stack"],
+)
+async def test_a_re_fix_after_an_earlier_fix_held_is_judged_like_a_loud_line(
+    db_with_migrations: DatabasePool, regressed: timedelta, busy: bool
+) -> None:
+    """O1's held-fix row, and the third review's re-fix within days of the regression: hourly for three days, a fix
+    that holds (it reads healed, the line away four days), the line back hourly for ``regressed``, then a fix that
+    works. The four days are the earlier fix holding, not the line's rhythm: like main, the re-fix heals within
+    about four hours. Round 4 kept them, and read the re-fix too rare to judge. On a busy stack (the fourth review's
+    S3) every tick claims its window, the held days included."""
+    db = db_with_migrations
+    held_deploy = DEPLOY - regressed - 4 * DAY
+    before = _hourly(72, ending=held_deploy - 5 * MINUTE)
+    back = _hourly(int(regressed / HOUR), ending=DEPLOY - 5 * MINUTE)
+    ticks = _hourly(int((DEPLOY - before[0]) / HOUR) + 2, ending=DEPLOY)
+    earlier = await _open(db, opened=before[0], deployed=held_deploy, key="ENG-1")
+    end = await _watched(db, before, [tick for tick in ticks if tick <= held_deploy + 4 * HOUR], busy=busy)
+    assert await _verdict_of(db, earlier, at=held_deploy + 4 * HOUR) == "healed", "the fixture: the earlier fix held"
+    await _service(db).close(earlier, at=held_deploy + 5 * HOUR)
+    later = await _open(db, opened=back[0], deployed=DEPLOY, key="ENG-2", parent=earlier)
+    await _watched(db, back, [tick for tick in ticks if tick > held_deploy + 4 * HOUR], analysed_end=end, busy=busy)
+    like_main = _main_window(before + back)
+    verdict, after = await _first_verdict(db, later, deployed=DEPLOY, until=like_main + 30 * MINUTE)
+    assert verdict == "healed" and after <= like_main + 30 * MINUTE, (
+        f"a fix of a line loud for {regressed} since an earlier fix held read {verdict!r} {after} after it; main "
+        f"heals it after {like_main}"
+    )
+
+
+@pytest.mark.parametrize("weeks", [2, 1], ids=["a-weekend-before", "first-week-only"])
+async def test_an_ineffective_friday_fix_leaves_a_weekday_line_its_weekend(
+    db_with_migrations: DatabasePool, weeks: int
+) -> None:
+    """The third review's (a): a weekday line (every ten minutes, 08:00 to 17:00, Monday to Friday), a fix on Friday
+    at 17:05 that does nothing; the line is back on Monday at 08:00. With a weekend in its history the fix is too
+    rare to judge and never reads healed. With the first week only (#870), it reads healed at +45 h, but the line is
+    back at +62 h 55, inside its second window: it did not hold. Either way the weekend stays the line's own, and a
+    fix on the next Friday must not read healed before the line is back."""
+    db = db_with_migrations
+    monday = DEPLOY - 7 * DAY - 4 * DAY - 9 * HOUR - 5 * MINUTE  # 08:00 on the Monday ten days before the re-fix
+    first = monday - 7 * (weeks - 1) * DAY
+    days = [first + 7 * week * DAY + day * DAY for week in range(weeks + 1) for day in range(5)]
+    lines = [at for day in days for at in _bursts(day, DAY, 9 * HOUR, 10 * MINUTE, 1)]
+    useless = monday + 4 * DAY + 9 * HOUR + 5 * MINUTE  # Friday 17:05
+    ticks = [first - 8 * HOUR + k * HOUR for k in range(1, int((DEPLOY - first) / HOUR) + 9)]
+    earlier = await _open(db, opened=first, deployed=useless, key="ENG-1")
+    end = await _watched(db, lines, [tick for tick in ticks if tick <= useless + 46 * HOUR])
+    first_verdict = await _verdict_of(db, earlier, at=useless + 46 * HOUR)
+    assert first_verdict == ("pending" if weeks > 1 else "healed"), (
+        f"the fixture: with {weeks} week(s) of history the useless fix read {first_verdict!r} at +46 h"
+    )
+    later = await _open(db, opened=monday + 7 * DAY, deployed=DEPLOY, key="ENG-2", parent=earlier)
+    await _watched(db, lines, [tick for tick in ticks if useless + 46 * HOUR < tick <= DEPLOY], analysed_end=end)
+    row = await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)
+    assert row is not None and row.longest_silence is not None and row.longest_silence >= 60 * HOUR, (
+        f"the weekend an ineffective fix was deployed in was cut from the line's silence: {row and row.longest_silence}"
+    )
+    healed = await _first_healed(db, later, 63 * HOUR - 5 * MINUTE)
+    assert healed is None, f"the next Friday's fix read healed {healed} after it; the line is back on Monday"
+
+
+async def test_a_fix_that_reads_healed_after_its_line_came_back_never_cuts_the_silence_later(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The third review's (d): the line is back, and written, before the earlier fix's verdict is recorded (a late
+    sweep, a link made a tick later). The silence it ended was written whole and stays whole: nothing cuts it after
+    the fact, though the fix reads healed since."""
+    db = db_with_migrations
+    held_deploy = DEPLOY - 6 * DAY
+    before = _hourly(72, ending=held_deploy - 5 * MINUTE)
+    back = _hourly(24, ending=DEPLOY - DAY)
+    ticks = _hourly(int((DEPLOY - DAY - before[0]) / HOUR) + 2, ending=DEPLOY - DAY + HOUR)
+    earlier = await _open(db, opened=before[0], deployed=held_deploy, key="ENG-1")
+    end = await _watched(db, before + back, [tick for tick in ticks if tick <= back[0] + 2 * HOUR])
+    kept = (await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)).longest_silence  # type: ignore[union-attr]
+    assert kept is not None and kept >= DAY, f"the fixture: the silence was not written whole: {kept}"
+    await _service(db).record_verdict(
+        earlier, "healed", evidence={"window_s": 3 * 3600, "rate_basis": "episodes"}, checked_at=back[0] + 3 * HOUR
+    )
+    await _watched(db, before + back, [tick for tick in ticks if tick > back[0] + 2 * HOUR], analysed_end=end)
+    row = await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)
+    assert row is not None and row.longest_silence == kept, (
+        f"a verdict recorded after the line came back cut its silence after the fact: {kept} became "
+        f"{row and row.longest_silence}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("held", "link"),
+    [(True, "old-id"), (False, "old-id"), (True, "regression")],
+    ids=["read-healed-before-the-line-came-back", "read-healed-after", "linked-by-its-regression"],
+)
+async def test_a_moved_case_s_gap_between_ids_ends_at_an_earlier_fix_that_held(
+    db_with_migrations: DatabasePool, held: bool, link: str
+) -> None:
+    """The third review's (c) and (d): the line moved to a new id, and an earlier fix of it was deployed in the gap
+    between them (the line away four days), keyed on the old id, or on another id its regression links back to (the
+    case's parent). If the fix read healed before the line came back, the gap is the fix holding, and the moved
+    case's fix of a line loud for two days since is judged like a loud line. If it read healed only after (linked
+    late), the gap stays the line's: too rare to judge yet."""
+    db = db_with_migrations
+    moved = normalize_line(f"{LINE} for tenant acme")
+    held_deploy = DEPLOY - 6 * DAY
+    for hour in range(72):
+        at = held_deploy - 5 * MINUTE - (71 - hour) * HOUR
+        await _tick(db, lines=3, first=at)
+    service = _service(db)
+    earlier = await _open(
+        db,
+        opened=held_deploy - 3 * DAY,
+        deployed=held_deploy,
+        key="ENG-1",
+        sid=signature_id(TEMPLATE) if link == "old-id" else signature_id("a line its regression links back to"),
+    )
+    checked = held_deploy + 4 * HOUR if held else DEPLOY - 2 * DAY + HOUR
+    await service.record_verdict(
+        earlier, "healed", evidence={"window_s": 3 * 3600, "rate_basis": "episodes"}, checked_at=checked
+    )
+    await service.close(earlier, at=checked + HOUR)
+    await WatcherRunsRepository(db).create(
+        window_start=held_deploy - 4 * DAY,
+        window_end=held_deploy - 4 * DAY + HOUR,
+        action="no_change",
+        log_lines=8,
+        repo=REPO,
+        recorded_from=held_deploy - 4 * DAY,
+        recorded_to=held_deploy - 4 * DAY + 58 * MINUTE,
+    )
+    for hour in range(48):
+        at = DEPLOY - 5 * MINUTE - (47 - hour) * HOUR
+        await LogSignaturesRepository(db).record_window(
+            [LogCluster(signature_id=signature_id(moved), template=moved, count=3, first_seen=at, last_seen=at)],
+            repo=REPO,
+            observed_at=at,
+        )
+    later = await service.open_case(
+        repo=REPO,
+        origin="watcher",
+        title="Order export fails",
+        signature=TEMPLATE,
+        signature_id=signature_id(TEMPLATE),
+        signature_source="evidence",
+        tracker=TrackerRef("linear", "ENG-2", "https://linear.test/ENG-2"),
+        parent_case_id=earlier,
+        at=DEPLOY - 2 * DAY,
+    )
+    later_id = str(later["id"])
+    await service.rekey_signature(later_id, signature_id=signature_id(moved), signature=moved, at=DEPLOY - 2 * DAY)
+    await service.record_merge(later_id, merge_sha="m-2", resolution_path=ResolutionPath.EMBRY0, at=DEPLOY - HOUR)
+    await service.record_deploy(later_id, sha="d-2", marker_at=DEPLOY)
+    like_main = _main_window(
+        [held_deploy - 5 * MINUTE - k * HOUR for k in range(72)] + [DEPLOY - 5 * MINUTE - k * HOUR for k in range(48)]
+    )
+    verdict, after = await _first_verdict(db, later_id, deployed=DEPLOY, until=like_main + 30 * MINUTE)
+    if held:
+        assert verdict == "healed" and after <= like_main + 30 * MINUTE, (
+            f"a moved case whose gap between ids was an earlier fix holding read {verdict!r} {after} after its fix; "
+            f"main heals it after {like_main}"
+        )
+    else:
+        assert verdict == "pending", (
+            f"a fix that read healed only after the line came back cut the gap between the ids: {verdict!r} {after}"
+        )
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held-fix", "no-fix"])
+async def test_a_tick_ends_a_silence_at_the_deploy_of_an_earlier_fix_that_held(
+    db_with_migrations: DatabasePool, held: bool
+) -> None:
+    """A real tick. The line was written hourly for a day, last thirty hours ago, and quiet ticks read every hour since;
+    a fix of it deployed half an hour after that read healed and held. The tick writes the line back: its silence is
+    the half hour before the fix (its longest, the 50 minutes between ticks), not the thirty hours."""
+    db = db_with_migrations
+    now = datetime.now(UTC)
+    last = now - 30 * HOUR
+    runs = WatcherRunsRepository(db)
+    await runs.create(
+        window_start=last - 26 * HOUR,
+        window_end=last + 5 * MINUTE,
+        action="no_change",
+        log_lines=8,
+        repo=REPO,
+        recorded_from=last - 26 * HOUR,
+        recorded_to=last + 3 * MINUTE,
+    )
+    for hour in range(25, -1, -1):
+        await _tick(db, lines=3, first=last - hour * HOUR - 10 * MINUTE, last=last - hour * HOUR)
+    for hour in range(1, 30):
+        tick = last + 5 * MINUTE + hour * HOUR
+        await runs.create(
+            window_start=max(last + 5 * MINUTE, tick - LOOKBACK),
+            window_end=tick,
+            action="skipped_quiet",
+            log_lines=0,
+            repo=REPO,
+        )
+    if held:
+        earlier = await _open(db, opened=last - DAY, deployed=last + 30 * MINUTE, key="ENG-1")
+        await _service(db).record_verdict(
+            earlier, "healed", evidence={"window_s": 3 * 3600, "rate_basis": "episodes"}, checked_at=last + 4 * HOUR
+        )
+    svc, _, _ = build_watcher(db, repo=REPO, deliverables=["NO_ISSUE\nRATIONALE: known"])
+    svc._fetch_log_entries = AsyncMock(  # type: ignore[method-assign]
+        return_value=_as_entries([LINE] * 4, base=now - 30 * MINUTE)
+    )
+    await svc.run_once()
+    row = await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)
+    assert row is not None and row.ticks_seen == 27, f"the tick did not write the line: {row}"
+    if held:
+        assert row.longest_silence == 50 * MINUTE, f"the hours an earlier fix held were kept: {row.longest_silence}"
+    else:
+        assert row.longest_silence is not None and row.longest_silence >= 29 * HOUR, (
+            f"with no fix, the line's thirty hours were not kept: {row.longest_silence}"
+        )
+
+
+@pytest.mark.parametrize("back_after", [7 * HOUR, 5 * HOUR], ids=["twice-its-window", "inside-its-second-window"])
+async def test_a_fix_holds_once_its_line_stayed_away_twice_its_window(
+    db_with_migrations: DatabasePool, back_after: timedelta
+) -> None:
+    """``HELD_WINDOWS``, pinned at two: a steady hourly line, a fix that reads healed on its three-hour window, and the
+    line back seven hours after the deploy (past twice the window: the fix held, the silence ends at its deploy) or
+    five (inside the second window: it did not, the silence stays the line's)."""
+    db = db_with_migrations
+    held_deploy = DEPLOY - 2 * DAY
+    before = _hourly(72, ending=held_deploy - 5 * MINUTE)
+    back = [held_deploy + back_after + k * HOUR for k in range(3)]
+    ticks = _hourly(int((back[-1] + HOUR - before[0]) / HOUR) + 1, ending=back[-1] + HOUR + 5 * MINUTE)
+    earlier = await _open(db, opened=before[0], deployed=held_deploy, key="ENG-1")
+    end = await _watched(db, before, [tick for tick in ticks if tick <= held_deploy + 4 * HOUR])
+    assert await _verdict_of(db, earlier, at=held_deploy + 3 * HOUR + 30 * MINUTE) == "healed", "the fixture"
+    await _watched(db, before + back, [tick for tick in ticks if tick > held_deploy + 4 * HOUR], analysed_end=end)
+    row = await LogSignaturesRepository(db).get(signature_id(TEMPLATE), repo=REPO)
+    assert row is not None and row.longest_silence is not None, "the line has no row"
+    if back_after > 6 * HOUR:
+        assert row.longest_silence <= 2 * HOUR, (
+            f"a fix whose line stayed away twice its window did not end the silence: {row.longest_silence}"
+        )
+    else:
+        assert row.longest_silence >= back_after - 10 * MINUTE, (
+            f"a fix whose line came back inside its second window ended the silence: {row.longest_silence}"
+        )
+
+
+async def test_a_moved_gap_stays_whole_when_the_line_came_back_inside_the_fix_s_second_window(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """The fourth review's M1: hourly under its old id for three days; a fix keyed on it read healed on a three-hour
+    window; the line back five hours after the deploy, under a new id, inside that fix's second window. The fix did
+    not hold: the moved case waits three times the gap between its ids. Pins the sweep's own ``HELD_WINDOWS``."""
+    db = db_with_migrations
+    moved = normalize_line(f"{LINE} for tenant acme")
+    held_deploy = DEPLOY - 7 * DAY
+    for hour in range(71, -1, -1):
+        await _tick(db, lines=3, first=held_deploy - 5 * MINUTE - hour * HOUR)
+    for hour in range(int((DEPLOY - held_deploy - 5 * HOUR) / HOUR)):
+        at = held_deploy + 5 * HOUR + hour * HOUR
+        await LogSignaturesRepository(db).record_window(
+            [LogCluster(signature_id=signature_id(moved), template=moved, count=3, first_seen=at, last_seen=at)],
+            repo=REPO,
+            observed_at=at,
+        )
+    await WatcherRunsRepository(db).create(
+        window_start=held_deploy - 73 * HOUR,
+        window_end=held_deploy - 72 * HOUR,
+        action="no_change",
+        log_lines=8,
+        repo=REPO,
+        recorded_from=held_deploy - 73 * HOUR,
+        recorded_to=held_deploy - 72 * HOUR - 2 * MINUTE,
+    )
+    service = _service(db)
+    earlier = await _open(db, opened=held_deploy - 3 * DAY, deployed=held_deploy, key="ENG-1")
+    await service.record_verdict(
+        earlier,
+        "healed",
+        evidence={"window_s": 3 * 3600, "rate_basis": "episodes"},
+        checked_at=held_deploy + 3 * HOUR + 30 * MINUTE,
+    )
+    await service.close(earlier, at=held_deploy + 4 * HOUR)
+    later = await _open(db, opened=held_deploy + 6 * HOUR, deployed=DEPLOY, key="ENG-2", parent=earlier)
+    await service.rekey_signature(later, signature_id=signature_id(moved), signature=moved, at=held_deploy + 6 * HOUR)
+    for after in (3 * HOUR + 30 * MINUTE, 4 * HOUR, 5 * HOUR):
+        verdict = await _verdict_of(db, later, at=DEPLOY + after)
+        assert verdict == "pending", (
+            f"a moved case whose five-hour gap spans a fix that did not hold read {verdict!r} {after} after its fix"
+        )
