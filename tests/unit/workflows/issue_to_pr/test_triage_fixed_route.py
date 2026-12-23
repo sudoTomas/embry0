@@ -47,7 +47,13 @@ def test_only_a_named_specialist_template_fixes_the_route():
     assert fixed_route_decision(_state(pipeline_template_request="context-audit")) is not None
     assert fixed_route_decision(_state()) is None, "a job that names nothing is triaged"
     assert fixed_route_decision(_state(pipeline_template_request="full-magnum-opus")) is None
-    assert fixed_route_decision(_state(pipeline_template_request="analysis-default")) is None
+    analysis = fixed_route_decision(_state(pipeline_template_request="analysis-default"))
+    assert analysis is not None, "#885: analysis-default must fix its route and skip triage"
+    assert (analysis["action"], analysis["job_kind"], analysis["pipeline_template"]) == (
+        "proceed",
+        "analysis",
+        "analysis-default",
+    )
 
 
 def test_a_reentry_with_something_to_decide_still_asks_the_agent():

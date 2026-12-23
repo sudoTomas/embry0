@@ -162,6 +162,14 @@ DELIVERS_SINCE: dict[str, str] = {
     "map-areas": "the repository's areas, for a person to apply",
 }
 
+#: Built-in templates whose ``fixed_route`` turned on after #167, and why.
+FIXED_ROUTE_SINCE: frozenset[str] = frozenset(
+    {
+        # #885: analysis-default is already pinned by watcher/map jobs; running triage wastes a call and fails.
+        "analysis-default",
+    }
+)
+
 
 def _delivers(name: str, kind: str) -> str:
     return DELIVERS_SINCE.get(name) or before.delivers(name, kind)
@@ -173,7 +181,9 @@ def test_each_builtin_template_says_what_its_name_said(name: str) -> None:
     row = rb.builtin_template(name)
     assert row is not None and row["name"] == name
     old_kind = before.recorded_kind(name, seed["graph_definition"], seed.get("default_for_kind"))
-    assert rb.fixed_route(row) is (name in before.SPECIALIST_TEMPLATE_NAMES), f"{name}: fixed_route"
+    assert rb.fixed_route(row) is (name in before.SPECIALIST_TEMPLATE_NAMES or name in FIXED_ROUTE_SINCE), (
+        f"{name}: fixed_route"
+    )
     assert rb.offered_to_triage(row) is (name not in before.SPECIALIST_TEMPLATE_NAMES), f"{name}: offered_to_triage"
     assert rb.recorded_kind(row) == old_kind, f"{name}: the kind its jobs are recorded as"
     assert rb.leader(row) == before.LEADER_BY_TEMPLATE.get(name), f"{name}: its leader"

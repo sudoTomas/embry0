@@ -194,6 +194,7 @@ BUILTIN_PIPELINE_TEMPLATES: dict[str, dict[str, Any]] = {
             ],
         ),
         "sandbox_profile": "slim",
+        "fixed_route": True,
         "default_for_kind": "analysis",
         "leader_agent": "analysis",
         "delivers": "an analysis of the production logs, and a ticket when it finds a problem worth one",
