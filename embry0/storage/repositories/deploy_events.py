@@ -136,7 +136,7 @@ class DeployEventsRepository:
                        deployed_at, deployed_by, verification_status, verification_summary, created_at
                   FROM deploy_events
                  WHERE lower(repo) = lower($1)
-                 ORDER BY deployed_at DESC, created_at DESC
+                 ORDER BY deployed_at DESC, created_at DESC, id DESC
                  LIMIT 1
                 """,
                 repo,
@@ -148,7 +148,7 @@ class DeployEventsRepository:
                        deployed_at, deployed_by, verification_status, verification_summary, created_at
                   FROM deploy_events
                  WHERE lower(repo) = lower($1) AND lower(environment) = lower($2)
-                 ORDER BY deployed_at DESC, created_at DESC
+                 ORDER BY deployed_at DESC, created_at DESC, id DESC
                  LIMIT 1
                 """,
                 repo,
@@ -171,7 +171,7 @@ class DeployEventsRepository:
                        deployed_at, deployed_by, verification_status, verification_summary, created_at
                   FROM deploy_events
                  WHERE lower(repo) = lower($1)
-                 ORDER BY deployed_at DESC, created_at DESC
+                 ORDER BY deployed_at DESC, created_at DESC, id DESC
                  LIMIT $2
                 """,
                 repo,
@@ -184,7 +184,7 @@ class DeployEventsRepository:
                        deployed_at, deployed_by, verification_status, verification_summary, created_at
                   FROM deploy_events
                  WHERE lower(repo) = lower($1) AND lower(environment) = lower($2)
-                 ORDER BY deployed_at DESC, created_at DESC
+                 ORDER BY deployed_at DESC, created_at DESC, id DESC
                  LIMIT $3
                 """,
                 repo,
@@ -208,7 +208,7 @@ class DeployEventsRepository:
              WHERE verification_status = 'pending'
                AND lower(environment) = lower($1)
                AND deployed_at <= $2
-             ORDER BY deployed_at ASC
+             ORDER BY deployed_at ASC, id ASC
              LIMIT $3
             """,
             environment,

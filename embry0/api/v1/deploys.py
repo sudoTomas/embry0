@@ -20,11 +20,12 @@ from embry0.api.actor_visibility import actor_shown
 from embry0.api.deps import request_actor
 from embry0.api.repo_allowlist import enforce_repo_allowlist, key_covers
 from embry0.api.schemas.repo_path import validate_repo_path
+from embry0.api.served import ServedRoute
 from embry0.audit.helpers import emit_audit
 from embry0.services.deploy_events import DeployEventService
 from embry0.storage.repositories.deploy_events import DeployEventsRepository
 
-router = APIRouter()
+router = APIRouter(route_class=ServedRoute)
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 

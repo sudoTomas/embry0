@@ -836,6 +836,7 @@ CALLS: dict[tuple[str, str], tuple[Call, ...]] = {
         Call("the qa pipeline", body={"repo": UNCOVERED, "pipeline": "qa", "branch": "main"}),
         Call("the onboard pipeline", body={"repo": UNCOVERED, "pipeline": "onboard"}),
     ),
+    ("POST", "/api/v1/deploys"): (Call(body={"repo": UNCOVERED, "sha": "abcdef1", "environment": "production"}),),
     ("POST", "/api/v1/issues"): (Call(body={"title": "Fix it", "repo": UNCOVERED, "auto_triage": True}),),
     ("POST", "/api/v1/issues/{issue_id}/inputs/{input_id}/answer"): (
         Call(body={"answer": "this one"}, setup=_issue_waits),
