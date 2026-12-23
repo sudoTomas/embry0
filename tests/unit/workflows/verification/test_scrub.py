@@ -851,3 +851,18 @@ _NAMES_AS_MAIN_READS_THEM = [
 )
 def test_a_secret_name_is_read_wherever_main_reads_one(line: str, scrubbed: str) -> None:
     assert scrub_output(line) == scrubbed
+
+
+#: Lists, a bash array and a prefixed literal after a bare name, each before a second value: each value goes whole.
+_LISTS_BEFORE_A_VALUE = [
+    (f"DB_PASSWORD=['ab\\', TOKEN='x] {_VALUE}'", f"DB_PASSWORD={REDACTED} TOKEN='{REDACTED}'"),
+    (f"PASSWORD=b'ab\\' TOKEN=') {_VALUE}'", f"PASSWORD={REDACTED} TOKEN='{REDACTED}'"),
+    (f"export DB_PASSWORD=('p@ss\\') API_TOKEN='a) {_VALUE}'", f"export DB_PASSWORD={REDACTED} API_TOKEN='{REDACTED}'"),
+]
+
+
+@pytest.mark.parametrize(
+    ("line", "scrubbed"), _LISTS_BEFORE_A_VALUE, ids=[f"{i}" for i in range(len(_LISTS_BEFORE_A_VALUE))]
+)
+def test_a_bare_list_s_quoted_parts_stop_at_the_next_assignment(line: str, scrubbed: str) -> None:
+    assert scrub_output(line) == scrubbed
