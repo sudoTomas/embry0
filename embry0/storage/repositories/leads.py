@@ -239,6 +239,49 @@ class LeadsRepository:
             or 0
         )
 
+    async def acceptance_counts(
+        self,
+        repos: Sequence[str],
+        *,
+        since: datetime,
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        """Count trailing ``(accepted, declined)`` decisions per ``(lower(repo), kind)`` since ``since`` (#897).
+
+        Uses only the newest decision per ``proposal_id`` in ``proposal_decisions``,
+        counts ``accept`` vs ``decline`` (ignoring ``snooze``), and excludes
+        historical bulk age-out cleanups (``reason ILIKE 'aged out:%'``) so
+        housekeeping purges never masquerade as human rejections.
+        """
+        lowered = sorted({r.lower() for r in repos if r})
+        if not lowered:
+            return {}
+        rows = await self._db.fetch(
+            """
+            WITH latest AS (
+                SELECT DISTINCT ON (d.proposal_id)
+                       d.proposal_id, d.repo, d.kind, d.decision, d.reason, d.created_at
+                FROM proposal_decisions d
+                WHERE lower(d.repo) = ANY($1::text[])
+                  AND d.created_at >= $2
+                ORDER BY d.proposal_id, d.created_at DESC, d.id DESC
+            )
+            SELECT lower(latest.repo) AS repo,
+                   latest.kind,
+                   COUNT(*) FILTER (WHERE latest.decision = 'accept')::int AS accepted,
+                   COUNT(*) FILTER (WHERE latest.decision = 'decline')::int AS declined
+            FROM latest
+            WHERE latest.decision IN ('accept', 'decline')
+              AND NOT (
+                  latest.decision = 'decline'
+                  AND btrim(COALESCE(latest.reason, '')) ILIKE 'aged out:%'
+              )
+            GROUP BY lower(latest.repo), latest.kind
+            """,
+            lowered,
+            since,
+        )
+        return {(str(r["repo"]), str(r["kind"])): (int(r["accepted"]), int(r["declined"])) for r in rows}
+
     async def open_scout_lead_counts(self, repos: Sequence[str], *, templates: Collection[str]) -> dict[str, int]:
         """Count unanswered open scout leads per lowercased repository slug (#899).
 

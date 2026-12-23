@@ -348,11 +348,27 @@ async def leads_policy(request: Request) -> Scoped[LeadsSettings]:
     return (await store.snapshot()).scoped(LEADS)
 
 
+def _throttled_digest_only(request: Request) -> frozenset[tuple[str, str]]:
+    loop = getattr(request.app.state, "leads_loop", None)
+    getter = getattr(loop, "throttled_digest_only", None)
+    if callable(getter):
+        try:
+            result = getter()
+            if isinstance(result, frozenset):
+                return result
+        except Exception:  # noqa: BLE001 - never break proposals feed
+            logger.warning("leads_throttle_read_failed", exc_info=True)
+    return frozenset()
+
+
 async def _shown(
-    request: Request, proposals: list[Proposal], leads: PerRepository[LeadsSettings] | None = None
+    request: Request,
+    proposals: list[Proposal],
+    leads: PerRepository[LeadsSettings] | None = None,
+    throttled: frozenset[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """The proposals as the API shows them: each with its brief (spec 2026-10-25) and whether it is held,
-    by ``leads`` (read now when not given)."""
+    by ``leads`` (read now when not given) and any active ``digest_only`` throttle."""
     briefs = getattr(request.app.state, "proposal_briefs_repo", None)
     stored: dict[str, Any] = {}
     if briefs is not None:
@@ -360,7 +376,12 @@ async def _shown(
             stored = await briefs.all()
         except Exception:  # noqa: BLE001 - the feed never waits on briefs
             logger.warning("proposal_briefs_unread", exc_info=True)
-    return with_briefs(proposals, stored, leads if leads is not None else await leads_policy(request))
+    return with_briefs(
+        proposals,
+        stored,
+        leads if leads is not None else await leads_policy(request),
+        throttled_digest_only=throttled if throttled is not None else _throttled_digest_only(request),
+    )
 
 
 @router.get("/proposals")
@@ -373,7 +394,8 @@ async def list_proposals(
         default=False,
         description=(
             "Also the proposals a chat does not ask: backlog tickets below the readiness floor (leads.ask_min), "
-            "and leads of a severity leads.ask_severities does not ask"
+            "leads of a severity leads.ask_severities does not ask, and finder kinds demoted to digest_only by "
+            "acceptance-rate throttling"
         ),
     ),
 ) -> dict[str, Any]:
@@ -386,9 +408,10 @@ async def list_proposals(
     if since is not None:
         proposals = [p for p in proposals if p.created_at > since]
     leads = await leads_policy(request)
+    throttled = _throttled_digest_only(request)
     if not include_held:
-        proposals = [p for p in proposals if not held_by(p, leads)]
-    shown = await _shown(request, proposals, leads)
+        proposals = [p for p in proposals if not held_by(p, leads, throttled_digest_only=throttled)]
+    shown = await _shown(request, proposals, leads, throttled)
     return {"proposals": shown, "count": len(shown)}
 
 

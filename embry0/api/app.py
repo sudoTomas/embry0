@@ -2850,6 +2850,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             trigger_labels=_lead_triggers,
             # Spec 2026-11-10: the areas embry0 keeps, never a file of the repository.
             areas_for=app.state.areas.areas_for,
+            metrics=getattr(app.state, "loop_metrics", None),
         )
         leads_task = asyncio.create_task(app.state.leads_loop.start())
         app.state.background_tasks.add(leads_task)
@@ -3060,11 +3061,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from embry0.api.v1.proposals import open_proposals
     from embry0.services.proposal_briefs import ProposalBriefWriter, brief_settings
 
+    def _throttled_briefs() -> frozenset[tuple[str, str]]:
+        loop = getattr(app.state, "leads_loop", None)
+        getter = getattr(loop, "throttled_digest_only", None)
+        return getter() if callable(getter) else frozenset()
+
     app.state.proposal_brief_writer = ProposalBriefWriter(
         proposals=lambda: open_proposals(app.state),
         settings=brief_settings(app.state.settings, app.state.agent_defs_repo),
         briefs=app.state.proposal_briefs_repo,
         calls=app.state.background_calls,
+        throttled=_throttled_briefs,
     )
     brief_task = asyncio.create_task(app.state.proposal_brief_writer.start())
     app.state.background_tasks.add(brief_task)

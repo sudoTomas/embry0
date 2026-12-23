@@ -125,6 +125,7 @@ async def test_the_lifespan_hands_the_facade_to_every_producer(booted: Any) -> N
     for service in booted.state.watcher_services.values():
         assert service._metrics is metrics
     assert booted.state.linear_reconciler._metrics is metrics
+    assert booted.state.leads_loop is not None and booted.state.leads_loop.metrics is metrics
     assert booted.state.agent_runner._on_stale_image == metrics.sandbox_runner_stale_image
     assert channels._fold_observer is not None
     assert sandbox_git._refusal_observer == metrics.sandbox_git_refused, "refused sandbox git steps are counted"

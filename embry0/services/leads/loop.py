@@ -36,12 +36,16 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from embry0.services.areas import Area, area_of_labels, area_of_logs, area_of_paths
+from embry0.services.decision_memory import ThrottleDecision, evaluate_discovery_throttle
 from embry0.services.leads import FinderResult, Lead, by_severity, skipped
+
+if TYPE_CHECKING:
+    from embry0.metrics.loop import LoopMetrics
 from embry0.services.leads.alerts import find_alerts
 from embry0.services.leads.backlog import Tracked, backlog_leads
 from embry0.services.leads.ci import find_failing_checks
@@ -123,6 +127,7 @@ class LeadsLoop:
     trigger_labels: Callable[[], Awaitable[Iterable[str]]]
     #: A repository's areas as embry0 keeps them (``AreasStore.areas_for`` in production), read once per store.
     areas_for: Callable[[str], Awaitable[list[Area]]]
+    metrics: LoopMetrics | None = None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     startup_delay: float = STARTUP_DELAY_SECONDS
@@ -137,6 +142,69 @@ class LeadsLoop:
     #: What the last pass did on each repository, by kind, and when (the leads status).
     _status: dict[str, dict[str, Any]] = field(default_factory=dict)
     _status_at: datetime | None = None
+    #: Active discovery-throttle decisions keyed by ``(repo.lower(), kind)`` (#897).
+    _throttled: dict[tuple[str, str], ThrottleDecision] = field(default_factory=dict)
+
+    def throttled_digest_only(self) -> frozenset[tuple[str, str]]:
+        """``(repo.lower(), kind)`` pairs currently demoted to ``digest_only`` by acceptance-rate throttling (#897)."""
+        return frozenset(key for key, dec in self._throttled.items() if dec.throttled and dec.action == "digest_only")
+
+    async def _load_acceptance_counts(
+        self, targets: Sequence[str], policies: Mapping[str, LeadsSettings], now: datetime
+    ) -> dict[tuple[str, str], tuple[int, int]]:
+        """Fetch trailing acceptance counts once per distinct ``acceptance_window_days`` across ``targets``."""
+        reader = getattr(self.leads, "acceptance_counts", None)
+        if not callable(reader) or not targets:
+            return {}
+        by_window: dict[int, list[str]] = {}
+        for repo in targets:
+            by_window.setdefault(policies[repo].acceptance_window_days, []).append(repo)
+        combined: dict[tuple[str, str], tuple[int, int]] = {}
+        for window_days, repos in by_window.items():
+            try:
+                counts = await reader(repos, since=now - timedelta(days=window_days))
+            except Exception:  # noqa: BLE001 - fail-open so a metrics query never breaks a leads pass
+                logger.warning("leads_acceptance_counts_unread", window_days=window_days, exc_info=True)
+                continue
+            if isinstance(counts, Mapping):
+                combined.update(counts)
+        return combined
+
+    def _clear_throttle(self, key: tuple[str, str]) -> None:
+        """Drop a standing throttle entry, reset its gauge to 0, and clear its standing log note."""
+        dec = self._throttled.pop(key, None)
+        if dec is not None:
+            if self.metrics is not None:
+                self.metrics.discovery_throttled(repo=dec.repo, kind=dec.kind, throttled=False)
+            self._note(dec.repo, dec.kind, None, event="leads_finder_throttled")
+
+    def _check_throttle(
+        self,
+        repo: str,
+        kind: str,
+        policy: LeadsSettings,
+        acceptance_counts: Mapping[tuple[str, str], tuple[int, int]],
+    ) -> ThrottleDecision:
+        key = (repo.lower(), kind)
+        accepted, declined = acceptance_counts.get(key, (0, 0))
+        decision = evaluate_discovery_throttle(
+            repo=repo,
+            kind=kind,
+            accepted=accepted,
+            declined=declined,
+            min_acceptance_rate=policy.min_acceptance_rate,
+            min_samples=policy.acceptance_min_samples,
+            throttle_action=policy.throttle_action,
+            metrics=self.metrics,
+        )
+        if decision.throttled:
+            self._throttled[key] = decision
+            if decision.action != "pause":
+                self._note(repo, kind, None, event="leads_finder_throttled")
+        else:
+            self._throttled.pop(key, None)
+            self._note(repo, kind, None, event="leads_finder_throttled")
+        return decision
 
     def _note(self, repo: str, kind: str, reason: str | None, *, event: str = "leads_finder_skipped") -> None:
         """One log line per standing reason a finder read nothing (or a backlog was not read whole), not one per
@@ -203,18 +271,36 @@ class LeadsLoop:
         now = self.clock()
         targets = list(repos) if repos is not None else await self.targets(section)
         policies = {repo: section.repo(repo) for repo in targets}
+        acceptance_counts = await self._load_acceptance_counts(targets, policies, now)
         forges = {repo: await self._forge(repo) for repo in targets}
-        wanted = [repo for repo in targets if "ticket" in policies[repo].finders]
-        run_backlog = bool(wanted) and (self.backlog_due(now, section.deployment()) if backlog is None else backlog)
+        ticket_throttles = {
+            repo: self._check_throttle(repo, "ticket", policies[repo], acceptance_counts)
+            for repo in targets
+            if "ticket" in policies[repo].finders
+        }
+        wanted = [
+            repo
+            for repo in targets
+            if "ticket" in policies[repo].finders
+            and not (ticket_throttles[repo].throttled and ticket_throttles[repo].action == "pause")
+        ]
+        run_backlog = bool(any("ticket" in policies[repo].finders for repo in targets)) and (
+            self.backlog_due(now, section.deployment()) if backlog is None else backlog
+        )
         read: dict[str, BacklogRead] = {}
-        if run_backlog:
+        if run_backlog and wanted:
             self._last_backlog = now
             read = await self._backlogs(wanted, forges)
-        triggers = list(await self.trigger_labels()) if run_backlog else []
+        elif run_backlog:
+            self._last_backlog = now
+        triggers = list(await self.trigger_labels()) if (run_backlog and wanted) else []
         summary: dict[str, Any] = {}
         for repo in targets:
             policy = policies[repo]
             forge = forges[repo]
+            repo_lower = repo.lower()
+            for key in [k for k in self._throttled if k[0] == repo_lower and k[1] not in policy.finders]:
+                self._clear_throttle(key)
             try:
                 client = await self.client_for(repo)
             except Exception as exc:  # noqa: BLE001 - one repository's credential is its own problem
@@ -222,13 +308,56 @@ class LeadsLoop:
                 client = None
             done: dict[str, Any] = {}
             if run_backlog and "ticket" in policy.finders:
-                result, keep, unread = await self._tickets(repo, read, triggers, policy)
-                done["ticket"] = await self._store(repo, "ticket", result, now, policy, keep_open=keep)
-                self._note(repo, "ticket", unread, event="leads_backlog_not_whole")
-                if unread:
-                    done["ticket"]["unread"] = unread
+                t_dec = ticket_throttles[repo]
+                if t_dec.throttled and t_dec.action == "pause":
+                    rate_pct = f"{(t_dec.acceptance_rate or 0.0):.0%}"
+                    reason = (
+                        f"throttled: acceptance rate {rate_pct} ({t_dec.accepted}/{t_dec.total}) "
+                        f"below {policy.min_acceptance_rate:.0%}"
+                    )
+                    self._note(repo, "ticket", reason, event="leads_finder_throttled")
+                    done["ticket"] = {
+                        **_Pass(skipped=reason).to_dict(),
+                        "throttled": {
+                            "action": "pause",
+                            "accepted": t_dec.accepted,
+                            "declined": t_dec.declined,
+                            "acceptance_rate": t_dec.acceptance_rate,
+                        },
+                    }
+                else:
+                    result, keep, unread = await self._tickets(repo, read, triggers, policy)
+                    done["ticket"] = await self._store(repo, "ticket", result, now, policy, keep_open=keep)
+                    self._note(repo, "ticket", unread, event="leads_backlog_not_whole")
+                    if unread:
+                        done["ticket"]["unread"] = unread
+                    if t_dec.throttled:
+                        done["ticket"]["throttled"] = {
+                            "action": t_dec.action,
+                            "accepted": t_dec.accepted,
+                            "declined": t_dec.declined,
+                            "acceptance_rate": t_dec.acceptance_rate,
+                        }
             for kind, by_forge in self._finders(repo, now, policy).items():
                 if kind not in policy.finders:
+                    continue
+                k_dec = self._check_throttle(repo, kind, policy, acceptance_counts)
+                if k_dec.throttled and k_dec.action == "pause":
+                    rate_pct = f"{(k_dec.acceptance_rate or 0.0):.0%}"
+                    reason = (
+                        f"throttled: acceptance rate {rate_pct} ({k_dec.accepted}/{k_dec.total}) "
+                        f"below {policy.min_acceptance_rate:.0%}"
+                    )
+                    self._note(repo, kind, reason, event="leads_finder_throttled")
+                    done[kind] = {
+                        **_Pass(skipped=reason).to_dict(),
+                        "throttled": {
+                            "action": "pause",
+                            "accepted": k_dec.accepted,
+                            "declined": k_dec.declined,
+                            "acceptance_rate": k_dec.acceptance_rate,
+                        },
+                    }
                     continue
                 find = by_forge.get(forge or "")
                 if find is None:
@@ -247,11 +376,21 @@ class LeadsLoop:
                     # Skipped with why, so the pass and the status say it; nothing of it closes.
                     result = skipped(read_failed(exc))
                 done[kind] = await self._store(repo, kind, result, now, policy)
+                if k_dec.throttled:
+                    done[kind]["throttled"] = {
+                        "action": k_dec.action,
+                        "accepted": k_dec.accepted,
+                        "declined": k_dec.declined,
+                        "acceptance_rate": k_dec.acceptance_rate,
+                    }
             summary[repo] = done
             self._status[repo] = {"forge": forge, "at": now.isoformat(), "kinds": done}
         if repos is None:
-            # A whole pass: a repository that left the leads leaves the status too.
+            # A whole pass: a repository that left the leads leaves the status and throttle state too.
             self._status = {repo: entry for repo, entry in self._status.items() if repo in policies}
+            active_repos = {repo.lower() for repo in policies}
+            for key in [k for k in self._throttled if k[0] not in active_repos]:
+                self._clear_throttle(key)
         self._status_at = now
         logger.info("leads_pass", repos=len(targets), backlog=run_backlog)
         return summary

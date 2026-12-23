@@ -25,6 +25,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -193,11 +194,19 @@ def parse_brief(text: str) -> Brief:
     )
 
 
-def held(p: Proposal, policy: LeadsSettings) -> bool:
+def held(
+    p: Proposal,
+    policy: LeadsSettings,
+    *,
+    throttled_digest_only: AbstractSet[tuple[str, str]] = frozenset(),
+) -> bool:
     """Shown on the page, not asked in chat, by the ``leads`` section of the proposal's repository: a
     proposal of a kind ``ask_severities`` names whose severity it does not list (by default a weed, and a
-    crack below ``break``: spec 2026-10-27, a scout running all day must not fill the chat), or a backlog
-    ticket whose readiness is below ``ask_min``."""
+    crack below ``break``: spec 2026-10-27, a scout running all day must not fill the chat), a backlog
+    ticket whose readiness is below ``ask_min``, or a ``(repo, kind)`` demoted to ``digest_only`` by
+    acceptance-rate throttling (#897)."""
+    if p.repo and (p.repo.lower(), p.kind) in throttled_digest_only:
+        return True
     asked = policy.ask_severities.get(p.kind)
     if asked is not None and str(p.extra.get("severity") or "") not in asked:
         return True
@@ -207,9 +216,14 @@ def held(p: Proposal, policy: LeadsSettings) -> bool:
     return isinstance(readiness, int | float) and readiness < policy.ask_min
 
 
-def held_by(p: Proposal, leads: PerRepository[LeadsSettings]) -> bool:
+def held_by(
+    p: Proposal,
+    leads: PerRepository[LeadsSettings],
+    *,
+    throttled_digest_only: AbstractSet[tuple[str, str]] = frozenset(),
+) -> bool:
     """:func:`held`, by the ``leads`` section of the proposal's repository, as its organization's layer sets it."""
-    return held(p, leads.repo(p.repo or None))
+    return held(p, leads.repo(p.repo or None), throttled_digest_only=throttled_digest_only)
 
 
 def _order(p: Proposal) -> tuple[int, float]:
@@ -259,6 +273,7 @@ class ProposalBriefs:
 
     proposals: Callable[[], Awaitable[list[Proposal]]]
     store: Any
+    throttled: Callable[[], AbstractSet[tuple[str, str]]] | None = None
     feature: str = FEATURE
     id_field: str = "proposal_id"
     schema_name: str = "brief"
@@ -270,7 +285,11 @@ class ProposalBriefs:
         proposals = await self.proposals()
         await self.store.prune({p.id for p in proposals})
         stored = await self.store.all()
-        ordered = sorted(proposals, key=lambda p: (held_by(p, settings.leads), *_order(p)))
+        throttled_set = self.throttled() if self.throttled is not None else frozenset()
+        ordered = sorted(
+            proposals,
+            key=lambda p: (held_by(p, settings.leads, throttled_digest_only=throttled_set), *_order(p)),
+        )
         rows = [stored.get(p.id) or {} for p in ordered]
         return [(p, row.get("input_hash"), row.get("prompt_hash")) for p, row in zip(ordered, rows, strict=True)]
 
@@ -312,13 +331,14 @@ class ProposalBriefWriter(BriefWriter[Proposal, BriefSettings, Brief]):
         settings: Callable[[], Awaitable[BriefSettings]],
         briefs: Any,
         calls: BackgroundCalls,
+        throttled: Callable[[], AbstractSet[tuple[str, str]]] | None = None,
         per_tick: int = PER_TICK,
         interval_seconds: float = INTERVAL_SECONDS,
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__(
-            briefs=ProposalBriefs(proposals=proposals, store=briefs),
+            briefs=ProposalBriefs(proposals=proposals, store=briefs, throttled=throttled),
             settings=settings,
             calls=calls,
             per_tick=per_tick,
@@ -329,10 +349,14 @@ class ProposalBriefWriter(BriefWriter[Proposal, BriefSettings, Brief]):
 
 
 def with_briefs(
-    proposals: Iterable[Proposal], stored: Mapping[str, Mapping[str, Any]], leads: PerRepository[LeadsSettings]
+    proposals: Iterable[Proposal],
+    stored: Mapping[str, Mapping[str, Any]],
+    leads: PerRepository[LeadsSettings],
+    *,
+    throttled_digest_only: AbstractSet[tuple[str, str]] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Each proposal as the API shows it: its brief when one matches what it is now, and whether it is
-    held, by its repository's ``leads.ask_min``."""
+    held, by its repository's ``leads`` policy and active acceptance-rate throttling."""
     out = []
     for p in proposals:
         row = stored.get(p.id)
@@ -347,5 +371,7 @@ def with_briefs(
                 "model": row.get("model") or "",
                 "written_at": written_at.astimezone(UTC).isoformat() if isinstance(written_at, datetime) else None,
             }
-        out.append({**p.to_dict(), "brief": brief, "held": held_by(p, leads)})
+        out.append(
+            {**p.to_dict(), "brief": brief, "held": held_by(p, leads, throttled_digest_only=throttled_digest_only)}
+        )
     return out
