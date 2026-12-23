@@ -14,10 +14,8 @@ from embry0.storage.migrations.runner import MIGRATIONS, run_migrations
 VERSION = 180
 
 
-def test_the_analysis_default_fixed_route_migration_is_the_last_entry() -> None:
-    """The newest migration owns this assertion; it passes to the next one
-    (it came from tests/unit/storage/test_migration_179.py)."""
-    assert MIGRATIONS[-1][0] == VERSION, f"migration {VERSION} must backfill analysis-default fixed_route"
+def test_the_analysis_default_fixed_route_migration_is_listed_once() -> None:
+    """The newest-migration assertion passed to tests/unit/storage/test_migration_181.py."""
     assert [v for v, _, _ in MIGRATIONS].count(VERSION) == 1, f"migration {VERSION} must be listed once"
 
 

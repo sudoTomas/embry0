@@ -5856,6 +5856,24 @@ deliverable under an "Assumptions" heading.$seed$
            AND fixed_route IS DISTINCT FROM true;
         """,
     ),
+    (
+        181,
+        "job_logs empty event_type backfill and redundant prefix index cleanup (#894)",
+        # #894: normalize legacy empty-string event_type rows to NULL so
+        # retention and query filters never treat '' as a populated type, and
+        # drop two strictly redundant single-column prefix indexes whose
+        # composite covering indexes already serve every (job_id) lookup:
+        #   - idx_job_logs_job_id     -> covered by idx_job_logs_job_id_id (job_id, id)
+        #   - ix_qa_app_results_job   -> covered by uq_qa_app_results_job_app (job_id, app_name)
+        """
+        DROP INDEX IF EXISTS idx_job_logs_job_id;
+        DROP INDEX IF EXISTS ix_qa_app_results_job;
+
+        UPDATE job_logs
+           SET event_type = NULL
+         WHERE event_type = '';
+        """,
+    ),
 ]
 
 
