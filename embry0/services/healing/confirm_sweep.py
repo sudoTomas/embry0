@@ -53,10 +53,12 @@ from embry0.services.healing.confirm import (
 from embry0.services.healing.lifecycle import Stage, Verdict
 from embry0.services.log_signatures import (
     EarlierTemplate,
+    FoldedPlaces,
     LearnedIds,
     LineToday,
     SignatureMasks,
     compile_masks,
+    learned_folded,
     learned_matcher,
     learned_of,
     learned_tokens,
@@ -109,7 +111,12 @@ class _Signatures(Protocol):
     ) -> list[Any]: ...
 
     async def templates_of_shapes(
-        self, shape_ids: Sequence[str], *, repo: str | None = ..., tokens: Sequence[tuple[str, str]] | None = ...
+        self,
+        shape_ids: Sequence[str],
+        *,
+        repo: str | None = ...,
+        tokens: Sequence[tuple[str, str]] | None = ...,
+        beside: Sequence[str] = ...,
     ) -> dict[str, str]: ...
 
 
@@ -444,11 +451,13 @@ def _unsettled_by(case: dict[str, Any], masks: SignatureMasks, today: LineToday 
 @dataclass(frozen=True)
 class _LearnedAsk:
     """A case's line as the sweep looks for its rows under its stack's other decisions (#931): its raw samples and
-    templates, their shape-rule templates' ids, and the tokens a row must hold (None: any)."""
+    templates, their shape-rule templates' ids, the tokens a row must hold (None: any), and the places at which the
+    row it is keyed on holds every value (:func:`~embry0.services.log_signatures.learned_folded`)."""
 
     texts: list[str]
     shapes: list[str]
     tokens: list[tuple[str, str]] | None
+    folded: FoldedPlaces = field(default_factory=FoldedPlaces)
 
 
 @dataclass(frozen=True)
@@ -498,20 +507,40 @@ class _StackLines:
         has."""
         if not self.decided:
             return None
-        texts = [
-            *(line for each in _ids_of(case) for line in self.samples.get(each, ())),
-            *_templates_of(case, self.line_today(case)[0]),
-        ]
+        today = self.line_today(case)[0]
+        templates = _templates_of(case, today)
+        texts = [*(line for each in _ids_of(case) for line in self.samples.get(each, ())), *templates]
         shapes = list(dict.fromkeys(signature_id(read_line(text, self.masks).shape) for text in texts))
-        return _LearnedAsk(texts, shapes, learned_tokens(texts, self.masks, self.decided))
+        # The row the case is keyed on defines its line (its stored template, not one it had before a move): where
+        # that row holds every value, its samples may be another value's line.
+        folded = learned_folded(_templates_of(case)[:1])
+        return _LearnedAsk(texts, shapes, learned_tokens(texts, self.masks, self.decided, folded), folded)
 
-    def learned_ids_of(self, case: dict[str, Any], ask: _LearnedAsk, found: Mapping[str, str]) -> list[str]:
-        """Of the rows ``found`` by its line's shapes (id to template), those whose template one of its raw samples or
-        templates may have had under its stack's decisions (:func:`learned_matcher`), none of the case's own. Twins a
-        name keeps apart share a shape but not a template: they are not read as each other's."""
+    def learned_ids_of(
+        self, case: dict[str, Any], ask: _LearnedAsk, found: Mapping[str, str]
+    ) -> tuple[list[str], list[str]]:
+        """Of the rows ``found`` by its line's shapes (id to template), none of the case's own: those whose template one
+        of its raw samples or templates may have had under its stack's decisions (:func:`learned_matcher`), and those
+        it may have had only with another value at a place the row it is keyed on folds (``ask.folded``). Twins a name
+        keeps apart share a shape but not a template: they are not read as each other's.
+
+        The second hold its line's history, since the case's samples may be another value's line, but a line in them
+        may be another value's too: their silences count, and a line since the deploy is a similar line (#833)."""
         own = set(_ids_of(case))
-        matchers = [learned_matcher(text, self.masks, self.decided) for text in ask.texts]
-        return [sid for sid, template in found.items() if sid not in own and any(match(template) for match in matchers)]
+        plain = [learned_matcher(text, self.masks, self.decided) for text in ask.texts]
+        folding = (
+            [learned_matcher(text, self.masks, self.decided, ask.folded) for text in ask.texts] if ask.folded else []
+        )
+        lines: list[str] = []
+        history: list[str] = []
+        for sid, template in found.items():
+            if sid in own:
+                continue
+            if any(match(template) for match in plain):
+                lines.append(sid)
+            elif any(match(template) for match in folding):
+                history.append(sid)
+        return lines, history
 
     def reads(self, case: dict[str, Any], since: datetime) -> tuple[list[str], list[str], list[Any]]:
         """What the sweep reads of a case: its templates (its stored one, each it had before a move, its line today),
@@ -843,8 +872,11 @@ class ConfirmHealedSweep:
             dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
         )
         # #931: the ids its line had under its stack's other decisions, which a case opened after a move was never keyed
-        # on: their sightings count, and the silences they show set the longest silence with its own.
+        # on: their sightings count, and the silences they show set the longest silence with its own. Those it had only
+        # with another value at a place its row folds hold its history, but their lines may be another value's: their
+        # silences count, and their lines since the deploy are similar lines.
         learned_ids: list[str] = []
+        folded_rows: list[Any] = []
         try:
             row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
             earlier = [
@@ -852,8 +884,18 @@ class ConfirmHealedSweep:
             ]
             ask = stack.learned_ask(case) if stack is not None else None
             if stack is not None and ask is not None and ask.shapes:
-                found_shapes = await self._signatures.templates_of_shapes(ask.shapes, repo=repo, tokens=ask.tokens)
-                learned_ids = stack.learned_ids_of(case, ask, found_shapes)
+                found_shapes = await self._signatures.templates_of_shapes(
+                    ask.shapes, repo=repo, tokens=ask.tokens, beside=_ids_of(case)
+                )
+                learned_ids, history_ids = stack.learned_ids_of(case, ask, found_shapes)
+                # Only a row quiet since the deploy: one seen since holds a similar line (#833), so the case is not
+                # read healed whatever its history, and the silence its row keeps may have ended after the fix.
+                folded_rows = [
+                    found
+                    for sid in history_ids
+                    if (found := await self._signatures.get(sid, repo=repo)) is not None
+                    and found.last_seen_at <= deployed_at
+                ]
             moved = [found for sid in learned_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
         except Exception:
             # Unreadable is not the same as absent: the counter may be back
@@ -899,7 +941,9 @@ class ConfirmHealedSweep:
         everything = [each for each in (row, *earlier, *moved, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at, beside=moved)
+        prior = _prior_rate(
+            row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at, beside=[*moved, *folded_rows]
+        )
         prior_rate = prior.per_hour
         unsettled_by = _unsettled_by(case, stack.masks if stack is not None else (), today, has_row)
         settled = not unsettled_by
@@ -953,6 +997,9 @@ class ConfirmHealedSweep:
             # The ids its line had under its stack's other decisions, with a row (#931): their sightings count, and
             # their silences set the longest one with its own.
             evidence["learned_signature_ids"] = [each.signature_id for each in moved]
+        if folded_rows:
+            # Its line's rows only with another value where its row folds (#931): their silences count, not their lines.
+            evidence["learned_history_signature_ids"] = [each.signature_id for each in folded_rows]
         if similar and similar.lines:
             # Lines like its own, seen since the deploy (#833): the first of them and how many.
             evidence["similar_signature_ids"] = list(similar.signature_ids[:_HELD_IDS_KEPT])

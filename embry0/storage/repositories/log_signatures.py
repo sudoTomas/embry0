@@ -441,26 +441,38 @@ class LogSignaturesRepository:
         *,
         repo: str | None = None,
         tokens: Sequence[tuple[str, str]] | None = None,
+        beside: Sequence[str] = (),
     ) -> dict[str, str]:
         """Every row of this repo that is one of ``shape_ids`` or held a line whose shape-rule template is one of them
         (``signature_shapes``, #832): its id and template. A stack's decisions move a line between templates, and
         every row it was written under keeps its shape here, so these are its rows under any decision, read by an
-        index, however many decisions its frame has (#931). ``tokens``: pairs of which a row's template must hold
-        one each (a decided token whole or as its ``<name>-<id>``, ``log_signatures.learned_tokens``), so that the
-        rows of another value of a name are not read; None reads them all."""
-        if not shape_ids:
+        index, however many decisions its frame has (#931). ``beside``: rows (a case's own) whose lines' shapes are
+        read too: a row that folds a place holds the lines of every value there, each with its own shape. ``tokens``:
+        pairs of which a row's template must hold one each (a decided token whole or as its ``<name>-<id>``,
+        ``log_signatures.learned_tokens``), so that the rows of another value of a name are not read; None reads them
+        all."""
+        if not shape_ids and not beside:
             return {}
         wholes = [whole for whole, _ in tokens or ()]
         written = [written_id for _, written_id in tokens or ()]
         rows = await self._db.fetch(
             """
-            WITH token AS (SELECT * FROM unnest($3::text[], $4::text[]) AS token(whole, written_id))
+            WITH token AS (SELECT * FROM unnest($3::text[], $4::text[]) AS token(whole, written_id)),
+            shape AS (
+                SELECT unnest($2::text[]) AS shape_id
+                UNION
+                SELECT sh.shape_id FROM signature_shapes sh WHERE sh.repo = $1 AND sh.signature_id = ANY($5::text[])
+            )
             SELECT s.signature_id, s.template FROM log_signatures s
-             WHERE s.repo = $1 AND s.signature_id = ANY($2::text[])
+             WHERE s.repo = $1 AND s.signature_id IN (SELECT shape_id FROM shape)
+               AND NOT EXISTS (
+                   SELECT 1 FROM token
+                    WHERE strpos(s.template, token.whole) = 0 AND strpos(s.template, token.written_id) = 0
+               )
             UNION
             SELECT s.signature_id, s.template FROM signature_shapes sh
               JOIN log_signatures s ON s.repo = sh.repo AND s.signature_id = sh.signature_id
-             WHERE sh.repo = $1 AND sh.shape_id = ANY($2::text[])
+             WHERE sh.repo = $1 AND sh.shape_id IN (SELECT shape_id FROM shape)
                AND NOT EXISTS (
                    SELECT 1 FROM token
                     WHERE strpos(s.template, token.whole) = 0 AND strpos(s.template, token.written_id) = 0
@@ -470,6 +482,7 @@ class LogSignaturesRepository:
             list(shape_ids),
             wholes,
             written,
+            list(beside),
         )
         return {str(r["signature_id"]): str(r["template"]) for r in rows}
 

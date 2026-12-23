@@ -690,8 +690,77 @@ def _learned_places(reading: LineReading, decided: Mapping[str, Mapping[int, str
     return found
 
 
+def _token_name(token: re.Match[str]) -> str:
+    """The name of a correlation-id token, raw (``inst-lq3k9z2a-x81fp0ce``) or written (``inst-<id>``): ``inst``."""
+    return token.group(1) if token.group(2) is not None else token.group(0)[: -len("-<id>")]
+
+
+#: The longest a correlation-id token of a name can be past its name: two hyphens and two parts of at most 24
+#: characters (a folded part, :data:`_FOLDED_PART`, is shorter).
+_TOKEN_TAIL_MAX = 2 + 24 + 24
+#: A part of a correlation id, whole (:data:`_CORRELATION_ID`), and every folded one there is.
+_TOKEN_PART = re.compile(rf"[a-z0-9]{{6,24}}|{_FOLDED_PART}")
+_FOLDED_PARTS = tuple(
+    fold + unit
+    for fold in ("<hex>", "<n>")
+    for unit in ("", "ms", "s", "m", "h", "ns", "us", "µs", "KB", "MB", "GB", "kB", "B")
+)
+
+
+def _starts_a_part(visible: str) -> bool:
+    """Whether ``visible`` may be the start of a part of a correlation id."""
+    return bool(re.fullmatch(r"[a-z0-9]{0,24}", visible)) or any(part.startswith(visible) for part in _FOLDED_PARTS)
+
+
+def _starts_a_token(visible: str, name: str) -> bool:
+    """Whether ``visible``, what a template's cut kept of a token, may be the start of a raw token of ``name``."""
+    if len(visible) <= len(name):
+        return name.startswith(visible)
+    if not visible.startswith(name + "-"):
+        return False
+    parts = visible[len(name) + 1 :].split("-")
+    if len(parts) == 1:
+        return _starts_a_part(parts[0])
+    return len(parts) == 2 and bool(_TOKEN_PART.fullmatch(parts[0])) and _starts_a_part(parts[1])
+
+
+@dataclass(frozen=True)
+class FoldedPlaces:
+    """The places of a line at which a row holds every value (#931, :func:`learned_folded`)."""
+
+    places: frozenset[int] = frozenset()
+    #: Every place from this one on: a template cut before or inside its token.
+    beyond: int | None = None
+
+    def __contains__(self, place: object) -> bool:
+        return isinstance(place, int) and (place in self.places or (self.beyond is not None and place >= self.beyond))
+
+    def __bool__(self) -> bool:
+        return bool(self.places) or self.beyond is not None
+
+
+def learned_folded(templates: Iterable[str]) -> FoldedPlaces:
+    """The places at which the rows of ``templates`` hold every value (#931): a template writes its token
+    ``<name>-<id>`` there (an id decision, or a shape that writes it so), or is cut before or inside it. A row keeps
+    the samples of its first window only, so its samples may be another value's line there, and the line's rows
+    under other templates may hold any value of its name."""
+    places: set[int] = set()
+    beyond: int | None = None
+    for template in templates:
+        tokens = list(_FRAME_TOKEN.finditer(template))
+        cut = template.endswith(CUT_MARK)
+        readable = len(tokens) - 1 if cut else len(tokens)
+        places.update(place for place, token in enumerate(tokens[: max(readable, 0)]) if token.group(2) is None)
+        if cut:
+            beyond = max(readable, 0) if beyond is None else min(beyond, max(readable, 0))
+    return FoldedPlaces(frozenset(places), beyond)
+
+
 def learned_matcher(
-    line: str, masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]
+    line: str,
+    masks: SignatureMasks,
+    decided: Mapping[str, Mapping[int, str]],
+    folded: FoldedPlaces | None = None,
 ) -> Callable[[str], bool]:
     """``template -> whether line may have had it`` under what its stack decided of its correlation-id tokens (#931).
 
@@ -705,30 +774,61 @@ def learned_matcher(
     place is written by its shape. The template says which: a token neither
     the line's whole one nor its ``<name>-<id>`` is another line's (a twin a
     name keeps apart), and otherwise the line is written that way, as the
-    watcher writes it, and compared. Where the template is cut, the places
-    from its last token on cannot be read off it, so each way they may be
-    written is tried: at most two places, since every later one lies past
-    the cut and changes nothing of it. One template is a check, whatever the
+    watcher writes it, and compared. At a place ``folded``, where the row
+    the line's case is keyed on holds every value (:func:`learned_folded`),
+    the line's rows may hold any value of its name, since a row keeps the
+    samples of its first window only, which may be another value's: the
+    template's value is written in its place before comparing. Elsewhere
+    twins a name keeps apart stay apart.
+
+    Where the template is cut, the places from its last token on cannot be
+    read off it, so each way they may be written is tried: at most two
+    places, since every later one lies past the cut and changes nothing of
+    it. A folded place there is read off the template as far as the cut
+    leaves it: whole, and written in, where its token ends before the cut;
+    the start of one of its name's tokens where the cut falls inside it, and
+    nothing past it can then be read. One template is a check, whatever the
     number of decided places.
     """
     reading = read_line(line, masks)
     places = _learned_places(reading, decided)
-    if not places:
+    line_tokens = list(_FRAME_TOKEN.finditer(reading.text))
+    wild = {place: _token_name(token) for place, token in enumerate(line_tokens) if folded and place in folded}
+    if not places and not wild:
         return lambda template: template == reading.shape
+    _, _, after = _split_rules()
 
-    def written_as(template: str) -> Iterator[dict[int, str]]:
-        tokens = [found.group(0) for found in _FRAME_TOKEN.finditer(template)]
-        # A token the cut may have shortened, and every one past it, are read by trying each way they may be written.
-        readable = len(tokens) - 1 if template.endswith(CUT_MARK) else len(tokens)
+    def with_values(values: Mapping[int, str]) -> str:
+        text = reading.text
+        for place in sorted(values, reverse=True):
+            start, end = line_tokens[place].span()
+            text = text[:start] + values[place] + text[end:]
+        return text
+
+    def written_as(template: str) -> Iterator[tuple[dict[int, str], dict[int, str], list[int]]]:
+        found_tokens = list(_FRAME_TOKEN.finditer(template))
+        readable = len(found_tokens) - 1 if template.endswith(CUT_MARK) else len(found_tokens)
         fixed: dict[int, str] = {}
+        values: dict[int, str] = {}
+        open_wild: list[int] = []
+        for place, name in sorted(wild.items()):
+            if place >= readable:
+                open_wild.append(place)
+                continue
+            if _token_name(found_tokens[place]) != name:
+                return
+            values[place] = found_tokens[place].group(0)
+            fixed[place] = VARIABLE if found_tokens[place].group(2) is None else NAME
         open_places: list[int] = []
         for place, learned in sorted(places.items()):
+            if place in wild:
+                continue
             if place >= readable:
                 open_places.append(place)
                 continue
-            if tokens[place] == learned.whole:
+            if found_tokens[place].group(0) == learned.whole:
                 form = NAME
-            elif tokens[place] == learned.written_id:
+            elif found_tokens[place].group(0) == learned.written_id:
                 form = VARIABLE
             else:
                 return
@@ -737,24 +837,64 @@ def learned_matcher(
             fixed[place] = form
         tried = [sorted(places[place].forms & {NAME, VARIABLE}) for place in open_places[:2]]
         for forms in itertools.product(*tried):
-            yield {**fixed, **dict(zip(open_places, forms, strict=False))}
+            yield {**fixed, **dict(zip(open_places, forms, strict=False))}, values, open_wild
+
+    def compare(text: str, applied: Mapping[int, str], template: str) -> bool:
+        written = LineReading.of(text) if text != reading.text else reading
+        # The decisions by the place, not by the frame: a written-in token may move a long line's frame cut.
+        return written.template(LearnedIds({written.frame: applied})) == template
+
+    def cut_inside(template: str, applied: dict[int, str], values: dict[int, str], open_wild: list[int]) -> bool:
+        """A cut template whose folded places from its last token on are read off it as far as the cut leaves them."""
+        body = template[: -len(CUT_MARK)]
+        for place in open_wild:
+            text = with_values(values)
+            full = _finish_uncut(_written(text, {**applied, place: NAME}), after)
+            tokens = list(_FRAME_TOKEN.finditer(full))
+            start = tokens[place].start() if place < len(tokens) else len(full)
+            if start >= len(body):
+                break  # past the cut: its value changes nothing of the template
+            if full[:start] != body[:start]:
+                return False
+            visible = body[start:]
+            token = _FRAME_TOKEN.match(visible)
+            if token is not None and token.end() < len(visible):
+                # Whole before the cut: written in, as a value read off the template.
+                if _token_name(token) != wild[place]:
+                    return False
+                values[place] = token.group(0)
+                applied[place] = VARIABLE if token.group(2) is None else NAME
+                continue
+            if f"{wild[place]}-<id>".startswith(visible) and compare(text, {**applied, place: VARIABLE}, template):
+                return True
+            # The cut falls inside its token: nothing past it can be read.
+            return _starts_a_token(visible, wild[place])
+        return compare(with_values(values), applied, template)
 
     def matches(template: str) -> bool:
-        return any(
-            reading.template(LearnedIds({reading.frame: applied})) == template for applied in written_as(template)
-        )
+        for applied, values, open_wild in written_as(template):
+            if open_wild and template.endswith(CUT_MARK):
+                if cut_inside(template, dict(applied), dict(values), open_wild):
+                    return True
+            elif compare(with_values(values), applied, template):
+                return True
+        return False
 
     return matches
 
 
 def learned_tokens(
-    texts: Iterable[str], masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]
+    texts: Iterable[str],
+    masks: SignatureMasks,
+    decided: Mapping[str, Mapping[int, str]],
+    folded: FoldedPlaces | None = None,
 ) -> list[tuple[str, str]] | None:
     """What every template the line of ``texts`` may have had under ``decided`` holds (#931, :func:`learned_matcher`):
     for each decided place, its token whole or its ``<name>-<id>``. A store reads only the rows that hold one of each
-    pair, before the line is written to compare. A place the texts read otherwise is left out. None, so that nothing
-    is left unread, when the texts are of different frames, or the line written its longest way would be cut: a
-    place past the cut is in no template."""
+    pair, before the line is written to compare. A place the texts read otherwise is left out, and so is a place
+    ``folded``, where any value of its name is the line's. None, so that nothing is left unread, when the texts are of
+    different frames, or the line written its longest way, any value at a folded place as long as one can be, would
+    be cut: a place past the cut is in no template."""
     _, _, after = _split_rules()
     agreed: dict[int, tuple[str, str] | None] = {}
     frames: set[str] = set()
@@ -766,9 +906,17 @@ def learned_tokens(
             place: NAME if len(learned.whole) >= len(learned.written_id) else VARIABLE
             for place, learned in places.items()
         }
-        if len(_finish_uncut(_written(reading.text, longest), after)) > TEMPLATE_MAX_CHARS:
+        tokens = list(_FRAME_TOKEN.finditer(reading.text))
+        any_value = [place for place in range(len(tokens)) if folded and place in folded]
+        longer = sum(
+            len(_token_name(tokens[place])) + _TOKEN_TAIL_MAX - len(tokens[place].group(0)) for place in any_value
+        )
+        if len(_finish_uncut(_written(reading.text, longest), after)) + max(longer, 0) > TEMPLATE_MAX_CHARS:
             return None
         for place, learned in places.items():
+            if place in any_value:
+                agreed[place] = None  # any value of its name
+                continue
             pair = (learned.whole, learned.written_id)
             agreed[place] = pair if agreed.get(place, pair) == pair else None
     if len(frames) > 1:

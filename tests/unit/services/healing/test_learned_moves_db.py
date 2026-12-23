@@ -13,6 +13,7 @@ to a template that keeps the id whole. Every fix is useless: the line comes back
 from __future__ import annotations
 
 import inspect
+import itertools
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -274,7 +275,12 @@ async def _row(db: DatabasePool, template: str, days: list[int], *, raw: str | N
     rule's keeps the shape-rule template of its lines beside it (``signature_shapes``), as the watcher writes it."""
     store = LogSignaturesRepository(db)
     line = read_line(raw if raw is not None else LINE)
-    decided = template != line.shape and read_line(template).frame == line.frame
+    places = [place for _, place, _ in line.observations()]
+    under = {
+        line.template(LearnedIds({line.frame: dict(zip(places, states, strict=True))}))
+        for states in itertools.product((NAME, VARIABLE), repeat=len(places))
+    }
+    decided = template != line.shape and template in under
     for day in days:
         for hour in range(8, 18):
             at = MONDAY + day * DAY + hour * HOUR
@@ -482,8 +488,10 @@ async def test_a_twin_a_name_keeps_apart_is_not_the_case_s_line(db_with_migratio
     real = store.templates_of_shapes
     found: dict[str, str] = {}
 
-    async def templates_of_shapes(shape_ids: Any, *, repo: str | None = None, tokens: Any = None) -> Any:
-        found.update(await real(shape_ids, repo=repo, tokens=tokens))
+    async def templates_of_shapes(
+        shape_ids: Any, *, repo: str | None = None, tokens: Any = None, beside: Any = ()
+    ) -> Any:
+        found.update(await real(shape_ids, repo=repo, tokens=tokens, beside=beside))
         return found
 
     store.templates_of_shapes = templates_of_shapes  # type: ignore[method-assign]
@@ -537,9 +545,11 @@ async def test_a_stack_that_moved_no_line_is_judged_as_before(db_with_migrations
     real = store.templates_of_shapes
     asked: list[str | None] = []
 
-    async def templates_of_shapes(shape_ids: Any, *, repo: str | None = None, tokens: Any = None) -> Any:
+    async def templates_of_shapes(
+        shape_ids: Any, *, repo: str | None = None, tokens: Any = None, beside: Any = ()
+    ) -> Any:
         asked.append(repo)
-        return await real(shape_ids, repo=repo, tokens=tokens)
+        return await real(shape_ids, repo=repo, tokens=tokens, beside=beside)
 
     store.templates_of_shapes = templates_of_shapes  # type: ignore[method-assign]
     judged = await _judged(db, DEPLOY + 3 * DAY, decided=decided, applied=False, store=store)
@@ -619,13 +629,17 @@ async def test_a_case_opened_after_an_intermediate_state_reads_that_state_s_row(
 class _WideStack(Stack):
     """A frame whose places are decided from other lines of it first (tenant globex, in week 0), so the case's line
     (tenant acme) is written under a decided template from its first tick: every place a name. On the Saturday of
-    week 1 a third worker id arrives on a globex line, so the worker place is decided an id and acme's line moves."""
+    week 1 a third worker id arrives on a globex line, so the worker place is decided an id and acme's line moves.
+    ``third_tenant`` acme: the third worker's line is acme's, so it is written first into acme's folded row, whose
+    samples (its first window's) are then that worker's line, not the case's."""
 
-    def __init__(self, db: DatabasePool, mode: str, lines: list[datetime], places: int) -> None:
+    def __init__(
+        self, db: DatabasePool, mode: str, lines: list[datetime], places: int, third_tenant: str = "globex"
+    ) -> None:
         super().__init__(db, mode, lines)
         self.ours = _wide(places)
         first = _wide(places, "globex-invoices-2026q4", "inst-lkjhgfdz-mnbvcxzq")
-        third = _wide(places, "globex-invoices-2026q4", "inst-wqrtzpxc-vbnmlkjh")
+        third = _wide(places, f"{third_tenant}-invoices-2026q4", "inst-wqrtzpxc-vbnmlkjh")
         # Five past the hour: the learning step reads only lines after the last window's end.
         self.siblings = [
             *((first, at + 5 * MINUTE) for at in _days({2, 3, 4}, 8 * HOUR, 9, 1, first=MONDAY - 7 * DAY)),
@@ -665,6 +679,206 @@ async def test_a_re_fix_after_an_intermediate_state_is_not_healed_in_any_mode(
         f"{refix.get('after')} after it; the line is back at {back - refix['deployed']} (evidence "
         f"{refix.get('evidence')})"
     )
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("places", [2, 3, 6])
+async def test_a_re_fix_whose_folded_row_began_with_another_worker_is_not_healed_in_any_mode(
+    db_with_migrations: DatabasePool, places: int, mode: str
+) -> None:
+    """The third worker id, the one whose arrival decides the worker place an id, comes on the case's own tenant: it
+    is written first into the folded row the case is opened on, whose samples are that worker's line. The case's
+    line's week-1 row, under the template before the fold, holds the worker whole: another value than the samples',
+    which the fold makes the line's. The week-2 useless fix reads not healed when the line is back, in every mode."""
+    lines = _days({0, 1}, 8 * HOUR, 9, 3)
+    fixes = [(MONDAY + (7 * week + 1) * DAY + 17 * HOUR + 5 * MINUTE, f"week-{week + 1}") for week in range(2)]
+    stack = _WideStack(db_with_migrations, mode, lines, places, third_tenant="acme")
+    state = await stack.run(fixes, end=MONDAY + 14 * DAY + 12 * HOUR)
+    refix = state[1]
+    back = min(each for each in lines if each > refix["deployed"])
+    assert refix["verdict"] == "not_healed", (
+        f"{places} decided places, learned ids {mode!r}: the useless week-2 fix read {refix['verdict']!r} "
+        f"{refix.get('after')} after it; the line is back at {back - refix['deployed']} (evidence "
+        f"{refix.get('evidence')})"
+    )
+
+
+THEIRS = "inst-wqrtzpxc-vbnmlkjh"
+
+
+def _folded_line(
+    tenant: str = "acme-invoices-2026q4", job: str | None = None, worker: str = "inst-qwrtzpkd-hjkdfxvm", pad: int = 0
+) -> str:
+    job_part = f',"job":"{job}"' if job else ""
+    return (
+        '{"level":50,"msg":"order export failed'
+        + (" " + "w" * pad if pad else "")
+        + '","tenant":"'
+        + tenant
+        + '"'
+        + job_part
+        + ',"worker":"'
+        + worker
+        + '"}'
+    )
+
+
+async def _folded(
+    db: DatabasePool, ours: str, theirs: str, before: dict[int, str], now: dict[int, str], *, moved: bool = False
+) -> tuple[str | None, dict[str, Any]]:
+    """The case's line's row before a fold (``before``, day 0) and its folded row now (``now``), whose first window
+    (day 5) held ``theirs``: another line its fold makes the case's. A useless fix on day 8, judged 5 days on, before
+    the line is back."""
+    reading = read_line(ours)
+    earlier = normalize_line(ours, with_learned((), LearnedIds({reading.frame: before})))
+    current = normalize_line(ours, with_learned((), LearnedIds({reading.frame: now})))
+    assert current == normalize_line(theirs, with_learned((), LearnedIds({reading.frame: now}))), "the fixture: one row"
+    assert earlier != current, "the fixture: the line moved"
+
+    async def decided(repo: str) -> Any:
+        return {reading.frame: now}
+
+    await _row(db, earlier, [0], raw=ours)
+    await _row(db, current, [5], raw=theirs)
+    await _row(db, current, [7, 8], raw=ours)
+    if moved:  # opened on another template of its line (a rule since changed), whose row's samples are its own
+        other = '{"level":<n>,"msg":"order export failed","worker":"<masked>"}'
+        await _row(db, other, [6], raw=ours)
+        case_id = await _case(db, other)
+        await HealingCaseService(HealingCasesRepository(db)).rekey_signature(
+            case_id, signature_id=signature_id(current), signature=current
+        )
+    else:
+        case_id = await _case(db, current)
+    return (await _judged(db, DEPLOY + 5 * DAY, decided=decided))[case_id]
+
+
+@pytest.mark.parametrize("places", [3, 6])
+async def test_a_folded_row_whose_samples_are_another_value_s_reads_the_line_s_rows(
+    db_with_migrations: DatabasePool, places: int
+) -> None:
+    """A row keeps its first window's samples only. The case's row folds the worker (decided an id), and its first
+    window held another worker's line; the case's line's row before the fold, the worker whole, holds its quiet
+    days."""
+    ours, theirs = _wide(places), _wide(places, worker=THEIRS)
+    found = [place for _, place, _ in read_line(ours).observations()]
+    before = {place: NAME for place in found}
+    verdict, evidence = await _folded(db_with_migrations, ours, theirs, before, {**before, found[-1]: VARIABLE})
+    assert verdict != "healed", (
+        f"{places} places: the case's line's row before the fold was not read, as its folded row's samples are "
+        f"another worker's: {verdict!r} (learned ids {evidence.get('learned_signature_ids')}, longest silence "
+        f"{evidence.get('longest_silence_s')} s, window {evidence.get('window_s')} s)"
+    )
+
+
+@pytest.mark.parametrize(
+    "variant", ["two-folded-places", "a-folded-tenant-its-shape-keeps-whole", "texts-of-its-line-and-another"]
+)
+async def test_a_folded_row_s_other_values_in_every_shape(db_with_migrations: DatabasePool, variant: str) -> None:
+    """The same class: the case's texts come from another line its fold makes its own. Two places folded, the line
+    and the samples differing at both; a folded tenant, whose shape keeps each value whole, so the line's earlier row
+    has another shape than the samples' (found by the shapes kept beside the case's own row); a moved case whose
+    earlier row's samples are the line's own."""
+    db = db_with_migrations
+    if variant == "two-folded-places":
+        ours, theirs = (
+            _folded_line(job="job-qwrtzpkd-hjkdfxvm"),
+            _folded_line(job="job-mnbvcxzl-kjhgfdsq", worker=THEIRS),
+        )
+        tenant, job, worker = (place for _, place, _ in read_line(ours).observations())
+        before, now = {tenant: NAME, job: NAME, worker: NAME}, {tenant: NAME, job: VARIABLE, worker: VARIABLE}
+    elif variant == "a-folded-tenant-its-shape-keeps-whole":
+        ours, theirs = _folded_line(), _folded_line(tenant="acme-payments-2026q4")
+        tenant, worker = (place for _, place, _ in read_line(ours).observations())
+        before, now = {tenant: NAME, worker: NAME}, {tenant: VARIABLE, worker: NAME}
+    else:
+        ours, theirs = _folded_line(), _folded_line(worker=THEIRS)
+        tenant, worker = (place for _, place, _ in read_line(ours).observations())
+        before, now = {tenant: NAME, worker: NAME}, {tenant: NAME, worker: VARIABLE}
+    verdict, evidence = await _folded(db, ours, theirs, before, now, moved=variant == "texts-of-its-line-and-another")
+    assert verdict != "healed", (
+        f"{variant}: the case's line's row before the fold was not read: {verdict!r} ({evidence})"
+    )
+
+
+@pytest.mark.parametrize("twin_is", ["going-on", "quiet-since"])
+async def test_a_row_the_case_left_never_folds_its_line(db_with_migrations: DatabasePool, twin_is: str) -> None:
+    """The row a case is keyed on now defines its line. A case moved while open from the shape rule's row, which holds
+    every worker, to its worker's row under a name decision: another worker's row is a twin, not its line, though the
+    row it left held both. A working fix while the twin goes on is not read ``not_healed`` from the twin's lines, and
+    the twin's silences, longer than the line's, do not hold its fix back once the twin is quiet."""
+    db = db_with_migrations
+    ours, twin = LINE, LINE.replace("inst-qwrtzpkd-hjkdfxvm", THEIRS)
+    reading = read_line(ours)
+    [worker] = [place for _, place, _ in reading.observations()]
+    now = {worker: NAME}
+    current = normalize_line(ours, with_learned((), LearnedIds({reading.frame: now})))
+    twin_row = normalize_line(twin, with_learned((), LearnedIds({reading.frame: now})))
+    assert reading.shape == read_line(twin).shape != current != twin_row, "the fixture: one shape row, two name rows"
+
+    async def decided(repo: str) -> Any:
+        return {reading.frame: now}
+
+    await _row(db, reading.shape, [3, 4], raw=ours)
+    await _row(db, current, [5, 6, 7, 8], raw=ours)
+    await _row(db, twin_row, [5, 6, 9] if twin_is == "going-on" else [1, 5, 6], raw=twin)
+    case_id = await _case(db, reading.shape)
+    await HealingCaseService(HealingCasesRepository(db)).rekey_signature(
+        case_id, signature_id=signature_id(current), signature=current
+    )
+    verdict, evidence = (await _judged(db, DEPLOY + 2 * DAY, decided=decided))[case_id]
+    read = [*(evidence.get("learned_signature_ids") or []), *(evidence.get("learned_history_signature_ids") or [])]
+    assert signature_id(twin_row) not in read, (
+        f"the twin's row was read as the line's, as the row the case left held every worker: {evidence}"
+    )
+    if twin_is == "going-on":
+        assert verdict != "not_healed", f"the twin's lines read as the line's: {verdict!r} ({evidence})"
+    else:
+        assert verdict == "healed", f"the twin's silences held the line's working fix back: {verdict!r} ({evidence})"
+
+
+@pytest.mark.parametrize("who", ["another-tenant", "its-own-tenant"])
+async def test_a_line_since_the_deploy_in_a_row_only_the_fold_reads_is_similar(
+    db_with_migrations: DatabasePool, who: str
+) -> None:
+    """The case's row folds the tenant (decided an id; the shape keeps each tenant whole), and its samples are another
+    tenant's line. A tenant's row under the shape rule is the line's only through the fold: its lines may be another
+    tenant's, so a line there since the deploy is a similar line, not a sighting. Another tenant failing on reads
+    ``inconclusive``, not ``not_healed``; the case's own tenant back there is never healed."""
+    db = db_with_migrations
+    ours, theirs = _folded_line(), _folded_line(tenant="acme-payments-2026q4")
+    other = _folded_line(tenant="acme-refunds-2026q4") if who == "another-tenant" else ours
+    reading = read_line(ours)
+    tenant, worker = (place for _, place, _ in reading.observations())
+    now = {tenant: VARIABLE, worker: NAME}
+    folded = normalize_line(ours, with_learned((), LearnedIds({reading.frame: now})))
+    assert folded == normalize_line(theirs, with_learned((), LearnedIds({reading.frame: now}))), "the fixture: one row"
+    main_row = read_line(other).shape
+
+    async def decided(repo: str) -> Any:
+        return {reading.frame: now}
+
+    await _row(db, folded, [5], raw=theirs)
+    await _row(db, folded, [6, 7, 8], raw=other)
+    await _row(db, main_row, [1, 9] if who == "another-tenant" else [9], raw=other)
+    case_id = await _case(db, folded)
+    verdict, evidence = (await _judged(db, DEPLOY + 2 * DAY, decided=decided))[case_id]
+    assert signature_id(main_row) not in (evidence.get("learned_signature_ids") or []), (
+        f"{who}: a row only the fold reads counted its lines as the line's: {evidence}"
+    )
+    assert verdict == "inconclusive", f"{who}: a line in a row only the fold reads, since the deploy: {verdict!r}"
+
+
+@pytest.mark.parametrize("pad", [215, 222, 228, 230])
+async def test_a_folded_place_the_earlier_row_s_cut_shortens(db_with_migrations: DatabasePool, pad: int) -> None:
+    """The case's line's row before the fold wrote the worker whole, in a template cut inside the worker's token (and
+    the case's own template may be cut inside its ``inst-<id>``): read as far as the cut leaves it."""
+    ours, theirs = _folded_line(pad=pad), _folded_line(pad=pad, worker=THEIRS)
+    tenant, worker = (place for _, place, _ in read_line(ours).observations())
+    verdict, evidence = await _folded(
+        db_with_migrations, ours, theirs, {tenant: NAME, worker: NAME}, {tenant: NAME, worker: VARIABLE}
+    )
+    assert verdict != "healed", f"pad {pad}: a folded place the earlier row's cut shortens: {verdict!r} ({evidence})"
 
 
 async def test_merging_the_line_s_other_rows_never_shortens_its_longest_silence(
