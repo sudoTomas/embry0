@@ -678,6 +678,21 @@ async def _is_verify_repository_delivery(state: Any, payload: dict[str, Any], re
     return bool(await engine.repo.is_verify_repository_id((payload.get("repository") or {}).get("id"), names))
 
 
+async def _resolve_registered_deploy_repo(request: Request, raw_repo: str) -> str | None:
+    """Validate a webhook repo slug and confirm it is registered when ``repos_repo`` is wired."""
+    from embry0.api.schemas.repo_path import validate_repo_path
+
+    try:
+        cleaned = validate_repo_path(raw_repo)
+    except ValueError:
+        return None
+    repos_repo = getattr(request.app.state, "repos_repo", None)
+    if repos_repo is None:
+        return cleaned
+    registered = await repos_repo.registered_as(cleaned)
+    return str(registered) if registered is not None else None
+
+
 async def _handle_github_deployment_status(
     request: Request,
     payload: dict[str, Any],
@@ -692,10 +707,13 @@ async def _handle_github_deployment_status(
     state = str(status_obj.get("state") or "").strip().lower()
     if state != "success":
         return {"status": "ignored", "reason": f"deployment state is {state or 'unknown'}"}
-    repo = str(repo_obj.get("full_name") or "").strip()
+    raw_repo = str(repo_obj.get("full_name") or "").strip()
     sha = str(deployment.get("sha") or "").strip().lower()
-    if not repo or not sha:
+    if not raw_repo or not sha:
         return {"status": "ignored", "reason": "missing repo or sha"}
+    repo = await _resolve_registered_deploy_repo(request, raw_repo)
+    if repo is None:
+        return {"status": "ignored", "reason": "repository not registered"}
     svc = getattr(request.app.state, "deploy_events_service", None)
     if svc is None:
         return {"status": "ignored", "reason": "deploy_events_service not configured"}
@@ -808,10 +826,13 @@ async def _handle_gitlab_deployment(request: Request, payload: dict[str, Any]) -
         return {"status": "ignored", "reason": f"deployment status is {status or 'unknown'}"}
     project_raw = payload.get("project")
     project: dict[str, Any] = project_raw if isinstance(project_raw, dict) else {}
-    repo = str(project.get("path_with_namespace") or "").strip()
+    raw_repo = str(project.get("path_with_namespace") or "").strip()
     sha = str(payload.get("commit_sha") or payload.get("sha") or "").strip().lower()
-    if not repo or not sha:
+    if not raw_repo or not sha:
         return {"status": "ignored", "reason": "missing repo or sha"}
+    repo = await _resolve_registered_deploy_repo(request, raw_repo)
+    if repo is None:
+        return {"status": "ignored", "reason": "repository not registered"}
     svc = getattr(request.app.state, "deploy_events_service", None)
     if svc is None:
         return {"status": "ignored", "reason": "deploy_events_service not configured"}
@@ -884,7 +905,7 @@ async def alertmanager_webhook(
 
     from embry0.services.healing.alert_promoter import AlertEventRecord, evaluate_alert_promotion
     from embry0.services.healing.lifecycle import Origin
-    from embry0.services.healing.signals import parse_repo_map, signals_from_alertmanager
+    from embry0.services.healing.signals import parse_repo_map, signal_from_alert
 
     config = request.app.state.config
     body = await request.body()
@@ -901,99 +922,80 @@ async def alertmanager_webhook(
     payload = parse_webhook_body(body)
 
     repo_map = parse_repo_map(getattr(config, "alertmanager_repo_map", "") or "")
-    # #898: never fall back silently to legacy WATCHER_REPO; explicit mapping only.
-    signals, skipped = signals_from_alertmanager(payload, repo_map=repo_map, default_repo=None)
-
     alert_events_repo = getattr(request.app.state, "alert_events_repo", None)
     metrics = getattr(request.app.state, "loop_metrics", None)
     cases = getattr(request.app.state, "healing_cases", None)
     policy = await _alert_promotion_policy(request)
     now = datetime.now(UTC)
+    group_status = str(payload.get("status") or "firing").strip().lower()
 
-    # Persist unmapped alerts into alert_events and increment embry0_alert_unmapped_total.
     raw_alerts = payload.get("alerts")
-    if isinstance(raw_alerts, list):
-        mapped_fingerprints = {s.fingerprint for s in signals}
-        for raw in raw_alerts:
-            if not isinstance(raw, dict):
-                continue
-            raw_labels = raw.get("labels")
-            labels: dict[str, str] = (
-                {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
-            )
-            raw_annotations = raw.get("annotations")
-            annotations: dict[str, str] = (
-                {str(k): str(v) for k, v in raw_annotations.items()} if isinstance(raw_annotations, dict) else {}
-            )
-            alertname = str(labels.get("alertname") or "Alert")
-            fingerprint = str(raw.get("fingerprint") or "")
-            raw_status = str(raw.get("status") or payload.get("status") or "firing").strip().lower()
-            if fingerprint and fingerprint in mapped_fingerprints:
-                continue
-            if raw_status not in ("firing", "resolved"):
-                continue
-            starts_at = _parse_alert_iso(raw.get("startsAt"))
-            ends_at = _parse_alert_iso(raw.get("endsAt"))
-            if alert_events_repo is not None:
-                try:
-                    await alert_events_repo.record(
-                        fingerprint=fingerprint or f"unmapped:{alertname}",
+    if not isinstance(raw_alerts, list):
+        raw_alerts = []
+
+    skipped: list[str] = []
+    results: list[dict[str, Any]] = []
+    held = 0
+    mapped_count = 0
+
+    # Single 1:1 pass over raw alerts so missing or duplicate fingerprints can never cross-wire
+    # mapped and unmapped alerts or drop startsAt/labels/annotations.
+    for raw in raw_alerts:
+        if not isinstance(raw, dict):
+            skipped.append("malformed alert entry")
+            continue
+        raw_labels = raw.get("labels")
+        labels: dict[str, str] = {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+        raw_annotations = raw.get("annotations")
+        annotations: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_annotations.items()} if isinstance(raw_annotations, dict) else {}
+        )
+        alertname = str(labels.get("alertname") or "Alert")
+        starts_at = _parse_alert_iso(raw.get("startsAt"))
+        ends_at = _parse_alert_iso(raw.get("endsAt"))
+        raw_status = str(raw.get("status") or group_status or "firing").strip().lower()
+
+        # #898: never fall back silently to legacy WATCHER_REPO; explicit mapping only.
+        signal = signal_from_alert(raw, repo_map=repo_map, default_repo=None)
+        if signal is None:
+            has_alertname = bool((labels.get("alertname") or "").strip())
+            skipped.append(f"{alertname}: unmapped repo" if has_alertname else "missing alertname")
+            if has_alertname and raw_status in ("firing", "resolved"):
+                unmapped_fp = str(raw.get("fingerprint") or "").strip() or f"unmapped:{alertname}"
+                if alert_events_repo is not None:
+                    try:
+                        await alert_events_repo.record(
+                            fingerprint=unmapped_fp,
+                            alertname=alertname,
+                            status=raw_status,
+                            severity=str(labels.get("severity") or "") or None,
+                            repo=None,
+                            labels=labels,
+                            annotations=annotations,
+                            starts_at=starts_at,
+                            ends_at=ends_at,
+                        )
+                    except Exception:  # noqa: BLE001 - raw ledger write never fails webhook
+                        logger.warning("alert_event_unmapped_record_failed", alertname=alertname, exc_info=True)
+                evaluate_alert_promotion(
+                    AlertEventRecord(
+                        fingerprint=unmapped_fp,
                         alertname=alertname,
                         status=raw_status,
                         severity=str(labels.get("severity") or "") or None,
                         repo=None,
-                        labels=labels,
-                        annotations=annotations,
                         starts_at=starts_at,
                         ends_at=ends_at,
-                    )
-                except Exception:  # noqa: BLE001 - raw ledger write never fails webhook
-                    logger.warning("alert_event_unmapped_record_failed", alertname=alertname, exc_info=True)
-            evaluate_alert_promotion(
-                AlertEventRecord(
-                    fingerprint=fingerprint or f"unmapped:{alertname}",
-                    alertname=alertname,
-                    status=raw_status,
-                    severity=str(labels.get("severity") or "") or None,
-                    repo=None,
-                    starts_at=starts_at,
-                    ends_at=ends_at,
-                ),
-                now=now,
-                policy=policy,
-                metrics=metrics,
-            )
+                    ),
+                    now=now,
+                    policy=policy,
+                    metrics=metrics,
+                )
+            continue
 
-    logger.info(
-        "alertmanager_webhook_received",
-        status=payload.get("status"),
-        group_key=str(payload.get("groupKey", ""))[:120],
-        alerts=len(signals),
-        skipped=len(skipped),
-    )
-    if skipped:
-        logger.warning("alertmanager_alerts_skipped", reasons=skipped[:10])
-
-    # Index raw alerts by fingerprint so we preserve startsAt/endsAt/labels/annotations on alert_events.
-    raw_by_fp: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_alerts, list):
-        for raw in raw_alerts:
-            if isinstance(raw, dict) and raw.get("fingerprint"):
-                raw_by_fp[str(raw["fingerprint"])] = raw
-
-    results: list[dict[str, Any]] = []
-    held = 0
-    for signal in signals:
-        raw = raw_by_fp.get(signal.fingerprint, {})
-        raw_labels = raw.get("labels")
-        labels = {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
-        raw_annotations = raw.get("annotations")
-        annotations = {str(k): str(v) for k, v in raw_annotations.items()} if isinstance(raw_annotations, dict) else {}
-        alertname = str(labels.get("alertname") or signal.title)
-        starts_at = _parse_alert_iso(raw.get("startsAt")) or getattr(signal, "at", None)
-        ends_at = _parse_alert_iso(raw.get("endsAt"))
+        mapped_count += 1
         event_status = "resolved" if signal.resolved else "firing"
-
+        effective_starts_at = starts_at or getattr(signal, "at", None)
         event_row: dict[str, Any] | None = None
         if alert_events_repo is not None:
             try:
@@ -1005,7 +1007,7 @@ async def alertmanager_webhook(
                     repo=signal.repo,
                     labels=labels,
                     annotations=annotations,
-                    starts_at=starts_at,
+                    starts_at=effective_starts_at,
                     ends_at=ends_at,
                 )
             except Exception:  # noqa: BLE001 - raw ledger write never fails webhook
@@ -1023,7 +1025,10 @@ async def alertmanager_webhook(
         if existing_open:
             res = await _record_signal(request, signal)
             if event_row is not None and alert_events_repo is not None and res.get("case_id"):
-                await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+                try:
+                    await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+                except Exception:  # noqa: BLE001 - case already recorded; never 500 Alertmanager
+                    logger.warning("alert_event_link_case_failed", event_id=event_row["id"], exc_info=True)
             results.append(res)
             continue
 
@@ -1047,7 +1052,7 @@ async def alertmanager_webhook(
                 status="firing",
                 severity=signal.severity,
                 repo=signal.repo,
-                starts_at=starts_at,
+                starts_at=effective_starts_at,
                 ends_at=ends_at,
                 labels=labels,
                 annotations=annotations,
@@ -1065,8 +1070,22 @@ async def alertmanager_webhook(
 
         res = await _record_signal(request, signal)
         if event_row is not None and alert_events_repo is not None and res.get("case_id"):
-            await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+            try:
+                await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+            except Exception:  # noqa: BLE001 - case already opened; never 500 Alertmanager
+                logger.warning("alert_event_link_case_failed", event_id=event_row["id"], exc_info=True)
         results.append(res)
+
+    logger.info(
+        "alertmanager_webhook_received",
+        status=payload.get("status"),
+        group_key=str(payload.get("groupKey", ""))[:120],
+        alerts=mapped_count,
+        held=held,
+        skipped=len(skipped),
+    )
+    if skipped:
+        logger.warning("alertmanager_alerts_skipped", reasons=skipped[:10])
 
     return {
         "status": "accepted" if results else "ignored",

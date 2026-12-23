@@ -2280,8 +2280,11 @@ class WatcherService:
             if self._deploy_events is not None:
                 try:
                     latest_deploy = await self._deploy_events.latest_for_repo(self._repo, environment="production")
-                    if latest_deploy and latest_deploy.get("sha"):
-                        context["ref"] = str(latest_deploy["sha"])
+                    sha = str((latest_deploy or {}).get("sha") or "").strip().lower()
+                    # git upload-pack rejects abbreviated SHAs (e.g. 12-char Loki markers); only pass
+                    # full 40-char commit SHAs to `git fetch origin -- <ref>`.
+                    if len(sha) == 40:
+                        context["ref"] = sha
                 except Exception:  # noqa: BLE001 - fall back to default branch
                     logger.warning("watcher_stage2_deploy_sha_lookup_failed", repo=self._repo, exc_info=True)
         else:
@@ -2723,8 +2726,6 @@ class WatcherService:
                                 f"run under a full cap is spent ({spent}/{budget})"
                             ),
                         )
-                    # Every row this tick writes from here on says it paid.
-                    tick_fields["analysed_under_full_cap"] = True
 
                 # An errored tick does not advance the window, so output that
                 # stays unparseable would cost two jobs on every tick. Leave
@@ -2825,6 +2826,10 @@ class WatcherService:
                     return await record(
                         "skipped_account_paused", log_lines=len(lines), detail=_account_wait_detail(waiting)
                     )
+                if cap_full:
+                    # Only Stage 2 paid analyses consume the daily full-cap analysis budget
+                    # (Stage 1 classified_no_issue drops do not spawn a sandbox).
+                    tick_fields["analysed_under_full_cap"] = True
                 analysis = await self._analyse(
                     task, kinds=policy.kinds, log_containers=log_containers, clone_repo=stage2_clone
                 )

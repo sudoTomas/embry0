@@ -120,6 +120,18 @@ async def test_alertmanager_decouples_transient_and_unmapped_alerts_from_healing
         assert len(rows_unmapped) == 1 and rows_unmapped[0]["repo"] is None
         assert metrics._alert_unmapped.labels(alertname="orphanalert")._value.get() == 1.0
 
+        # 1b. Mapped alert WITHOUT a fingerprint field must NOT be misclassified as unmapped.
+        no_fp_payload = alertmanager_alert(
+            alertname="MissingFpAlert",
+            fingerprint="",
+            labels={"name": "acme-api", "severity": "critical"},
+            starts_at=(now - timedelta(minutes=1)).isoformat(),
+        )
+        r_no_fp = await client.post("/api/v1/webhook/alertmanager", json=no_fp_payload)
+        assert r_no_fp.status_code == 200
+        assert r_no_fp.json()["held"] == 1
+        assert metrics._alert_unmapped.labels(alertname="missingfpalert")._value.get() == 0.0
+
         # 2. Brand-new critical alert (1 min old): held in alert_events, NOT promoted yet.
         fresh_crit = alertmanager_alert(
             alertname="FreshCrash",
@@ -199,7 +211,8 @@ async def test_deploy_api_and_forge_webhooks_record_and_anchor_immediately(
         )
         assert gh_resp.status_code == 200 and gh_resp.json()["status"] == "accepted"
 
-        # GitLab deployment webhook (status=success) records deploy.
+        # GitLab deployment webhook (status=success) for staging records deploy WITHOUT anchoring prod cases.
+        anchored_before_staging = len(anchored_calls)
         gl_resp = await client.post(
             "/api/v1/webhook/gitlab",
             json={
@@ -213,6 +226,20 @@ async def test_deploy_api_and_forge_webhooks_record_and_anchor_immediately(
             },
         )
         assert gl_resp.status_code == 200 and gl_resp.json()["status"] == "accepted"
+        assert len(anchored_calls) == anchored_before_staging
+
+        # Unregistered repo in GitHub deployment_status is ignored cleanly.
+        unreg_resp = await client.post(
+            "/api/v1/webhook",
+            headers={"X-GitHub-Event": "deployment_status"},
+            json={
+                "deployment_status": {"state": "success", "environment": "production", "id": 99},
+                "deployment": {"sha": "111111111111", "environment": "production"},
+                "repository": {"full_name": "stranger/unregistered"},
+            },
+        )
+        assert unreg_resp.status_code == 200 and unreg_resp.json()["status"] == "ignored"
+        assert await app.state.deploy_events_repo.list_for_repo("stranger/unregistered") == []
 
         # GET /api/v1/repos/{repo}/-/deploys lists all 3 deploys.
         listed = await client.get("/api/v1/repos/acme/widgets/-/deploys")
@@ -257,6 +284,10 @@ async def test_deploy_event_service_verify_due_flags_regression_and_sends_card(
         environment="production",
         deployed_at=now - timedelta(minutes=20),
     )
+    # Unwired signature_reader must leave pending deploys untouched (never rubber-stamp 'passed').
+    unwired_svc = DeployEventService(repo)
+    assert await unwired_svc.verify_due(now=now) == []
+
     outcomes = await svc.verify_due(now=now)
     assert len(outcomes) == 1
     assert outcomes[0]["id"] == dep["id"]
@@ -335,12 +366,17 @@ async def test_watcher_two_stage_drops_noise_without_stage2_and_clones_repo_on_e
         async def endpoint(self, feature: str, model: str, repo: str | None) -> object:
             return SimpleNamespace(model=model)
 
+    full_sha = "deadbeef" * 5  # 40-char full SHA
+
     class _FakeDeployEvents:
+        def __init__(self, sha: str = full_sha) -> None:
+            self.sha = sha
+
         async def list_for_repo(self, repo: str, limit: int = 3) -> list[dict[str, object]]:
-            return [{"sha": "deadbeef1234", "environment": "production", "services": ["api"]}]
+            return [{"sha": self.sha, "environment": "production", "services": ["api"]}]
 
         async def latest_for_repo(self, repo: str, environment: str | None = None) -> dict[str, object]:
-            return {"sha": "deadbeef1234", "environment": "production"}
+            return {"sha": self.sha, "environment": "production"}
 
     cfg = Embry0Config(
         _env_file=None,
@@ -352,7 +388,7 @@ async def test_watcher_two_stage_drops_noise_without_stage2_and_clones_repo_on_e
         log_clustering_mode="on",
     )
 
-    def _build_svc() -> WatcherService:
+    def _build_svc(deploy_sha: str = full_sha) -> WatcherService:
         svc = WatcherService(
             config=cfg,
             jobs_repo=_FakeJobs(),
@@ -363,7 +399,7 @@ async def test_watcher_two_stage_drops_noise_without_stage2_and_clones_repo_on_e
             watcher_settings=AsyncMock(return_value=WATCHER.defaults()),
             background_calls=_FakeCalls(),
             stage1_model_reader=AsyncMock(return_value="custom/qwen3-32b"),
-            deploy_events_repo=_FakeDeployEvents(),
+            deploy_events_repo=_FakeDeployEvents(deploy_sha),
         )
         svc._fetch_log_entries = AsyncMock(  # type: ignore[method-assign]
             return_value=[LogEntry(line="ERROR ConnectionResetError on /health", timestamp=now, service="api")]
@@ -422,8 +458,14 @@ async def test_watcher_two_stage_drops_noise_without_stage2_and_clones_repo_on_e
             )
         ),
     )
-    svc2 = _build_svc()
+    svc2 = _build_svc(full_sha)
     await svc2.run_once()
     assert len(created_jobs) == 1
-    assert created_jobs[0]["context"] == {"type": "git", "repo": "acme/widgets", "ref": "deadbeef1234"}
+    assert created_jobs[0]["context"] == {"type": "git", "repo": "acme/widgets", "ref": full_sha}
     assert "sig-1" in str(created_jobs[0]["task"])
+
+    # Case 3: Short 12-char SHA (e.g. Loki deploy marker) omits context["ref"] so git fetch never fails.
+    svc3 = _build_svc("deadbeef1234")
+    await svc3.run_once()
+    assert len(created_jobs) == 2
+    assert created_jobs[1]["context"] == {"type": "git", "repo": "acme/widgets"}

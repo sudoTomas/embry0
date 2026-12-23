@@ -94,7 +94,7 @@ class AlertEventsRepository:
                AND status = 'firing'
                AND created_at >= $2
             """,
-            fingerprint,
+            fingerprint[:200],
             since,
         )
         return int(val or 0)

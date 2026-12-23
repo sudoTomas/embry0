@@ -4,6 +4,8 @@ and deterministic post-deploy regression verification (#898).
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -25,6 +27,66 @@ logger = structlog.get_logger(__name__)
 
 SignatureReader = Callable[[str, datetime, datetime], Awaitable[Sequence[SignatureObservation]]]
 CardSender = Callable[[dict[str, Any], Card], Awaitable[None]]
+
+_LEVEL_HINT_RE = re.compile(r"\b(FATAL|CRITICAL|CRIT|ERROR|ERR|WARN|WARNING|INFO)\b", re.IGNORECASE)
+
+
+def _infer_level(template: str) -> str:
+    m = _LEVEL_HINT_RE.search(template or "")
+    if m is None:
+        return "ERROR"
+    return m.group(1).upper()
+
+
+async def read_log_signature_observations(
+    db: Any,
+    repo: str,
+    deployed_at: datetime,
+    window_end: datetime,
+) -> list[SignatureObservation]:
+    """Build deterministic post-deploy :class:`SignatureObservation` rows from ``log_signatures``."""
+    rows = await db.fetch(
+        """
+        SELECT signature_id, template, first_seen_at, last_seen_at,
+               occurrence_count, last_window_count, services
+          FROM log_signatures
+         WHERE lower(repo) = lower($1)
+           AND last_seen_at >= $2
+           AND last_seen_at <= $3
+         ORDER BY last_window_count DESC
+         LIMIT 200
+        """,
+        repo,
+        deployed_at,
+        window_end + timedelta(minutes=2),
+    )
+    observations: list[SignatureObservation] = []
+    for row in rows:
+        first_seen = row["first_seen_at"]
+        is_new = first_seen is not None and first_seen >= deployed_at
+        post_count = max(0, int(row["last_window_count"] or 0))
+        total_count = max(post_count, int(row["occurrence_count"] or 0))
+        prior_count = max(0, total_count - post_count)
+        if is_new or first_seen is None or first_seen >= deployed_at:
+            baseline_rate = 0.0
+        else:
+            prior_hours = max(1.0, min(24.0, (deployed_at - first_seen).total_seconds() / 3600.0))
+            baseline_rate = prior_count / prior_hours
+        services = row["services"] or []
+        service = str(services[0]) if services else None
+        template = str(row["template"] or "")
+        observations.append(
+            SignatureObservation(
+                signature_id=str(row["signature_id"]),
+                level=_infer_level(template),
+                template=template,
+                service=service,
+                post_deploy_count=post_count,
+                baseline_hourly_rate=baseline_rate,
+                is_new=is_new,
+            )
+        )
+    return observations
 
 
 class DeployEventService:
@@ -76,7 +138,8 @@ class DeployEventService:
         )
 
         anchored: dict[str, int] = {"recorded": 0, "undetermined": 0}
-        if self._deploy_sync_for is not None:
+        # Only production deploys anchor production healing cases (never staging/preview).
+        if norm_env == "production" and self._deploy_sync_for is not None:
             try:
                 sync = self._deploy_sync_for(row["repo"])
                 if sync is not None:
@@ -99,6 +162,9 @@ class DeployEventService:
 
     async def verify_due(self, *, now: datetime | None = None, limit: int = 25) -> list[dict[str, Any]]:
         """Evaluate all pending production deploys whose verification window has elapsed."""
+        if self._signature_reader is None:
+            # Never rubber-stamp pending deploys as 'passed' when no signature reader is wired.
+            return []
         current = now if now is not None else datetime.now(UTC)
         if current.tzinfo is None:
             current = current.replace(tzinfo=UTC)
@@ -129,18 +195,16 @@ class DeployEventService:
             if current < window_end:
                 continue
 
-            observations: Sequence[SignatureObservation] = ()
-            if self._signature_reader is not None:
-                try:
-                    observations = await self._signature_reader(deploy["repo"], deploy["deployed_at"], window_end)
-                except Exception:  # noqa: BLE001 - leave pending for next sweep on transient DB error
-                    logger.warning(
-                        "post_deploy_signatures_read_failed",
-                        deploy_id=deploy["id"],
-                        repo=deploy["repo"],
-                        exc_info=True,
-                    )
-                    continue
+            try:
+                observations = await self._signature_reader(deploy["repo"], deploy["deployed_at"], window_end)
+            except Exception:  # noqa: BLE001 - leave pending for next sweep on transient DB error
+                logger.warning(
+                    "post_deploy_signatures_read_failed",
+                    deploy_id=deploy["id"],
+                    repo=deploy["repo"],
+                    exc_info=True,
+                )
+                continue
 
             result = evaluate_post_deploy_regression(observations, policy=policy)
             summary = {
@@ -180,3 +244,15 @@ class DeployEventService:
                         exc_info=True,
                     )
         return outcomes
+
+    async def start(self, *, interval_seconds: float = 120.0) -> None:
+        """Periodic background loop evaluating due production deploy verifications."""
+        interval = max(10.0, float(interval_seconds))
+        while True:
+            try:
+                await self.verify_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - never kill background verification loop
+                logger.warning("post_deploy_verify_loop_failed", exc_info=True)
+            await asyncio.sleep(interval)

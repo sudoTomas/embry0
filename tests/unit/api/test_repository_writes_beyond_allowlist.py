@@ -268,6 +268,13 @@ SETTING_CHANGES: dict[str, tuple[str, Any]] = {
     "learned_ids": ("deployment", "on"),
     "learned_ids_min_values": ("deployment", 5),
     "learned_ids_min_ticks": ("deployment", 7),
+    # #898: two-stage watcher, alert promotion, and post-deploy verification controls are deployment policy.
+    "two_stage_mode": ("deployment", "off"),
+    "stage1_min_confidence": ("deployment", 0.5),
+    "alert_promote_min_minutes": ("deployment", 10.0),
+    "alert_promote_warning_repeats": ("deployment", 5),
+    "post_deploy_verify_enabled": ("deployment", False),
+    "post_deploy_verify_window_minutes": ("deployment", 30),
     "min_log_lines": ("repository", 5),
     "max_open_proposals": ("repository", 3),
     "max_deferred_findings": ("repository", 4),

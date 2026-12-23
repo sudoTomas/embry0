@@ -2548,10 +2548,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             credential_resolver=app.state.credential_resolver,
         )
 
-    from embry0.services.deploy_events import DeployEventService
+    from embry0.services.deploy_events import DeployEventService, read_log_signature_observations
     from embry0.services.post_deploy_verify import RegressionPolicy
 
-    def _deploy_sync_for(_repo: str) -> DeployLedgerSync:
+    def _deploy_sync_for(_repo: str, *, mirror_to_deploy_events: bool = False) -> DeployLedgerSync:
         return DeployLedgerSync(
             app.state.healing_cases,
             app.state.healing_cases_repo,
@@ -2561,7 +2561,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     credential_resolver=app.state.credential_resolver,
                 )
             ),
-            deploy_events=app.state.deploy_events_repo,
+            deploy_events=app.state.deploy_events_repo if mirror_to_deploy_events else None,
         )
 
     async def _post_deploy_policy_for(_repo: str) -> tuple[bool, RegressionPolicy]:
@@ -2574,11 +2574,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             RegressionPolicy(verify_window_minutes=int(sec.post_deploy_verify_window_minutes)),
         )
 
+    async def _read_deploy_signatures(repo_slug: str, deployed_at: Any, window_end: Any) -> list[Any]:
+        return await read_log_signature_observations(db, repo_slug, deployed_at, window_end)
+
     app.state.deploy_events_service = DeployEventService(
         app.state.deploy_events_repo,
-        deploy_sync_for=_deploy_sync_for,
+        deploy_sync_for=lambda repo_slug: _deploy_sync_for(repo_slug, mirror_to_deploy_events=False),
+        signature_reader=_read_deploy_signatures,
         policy_for=_post_deploy_policy_for,
     )
+    deploy_verify_task = asyncio.create_task(app.state.deploy_events_service.start())
+    app.state.background_tasks.add(deploy_verify_task)
+    deploy_verify_task.add_done_callback(app.state.background_tasks.discard)
 
     def _watcher_stage1_model(repo_slug: str) -> Any:
         async def _read() -> str:
@@ -2602,7 +2609,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             case_recorder=app.state.case_recorder,
             # #278: a deploy marker is reported on a case only after the forge
             # confirms the deployed commit contains the case's merge.
-            deploy_sync=_deploy_sync_for(stack.repo),
+            deploy_sync=_deploy_sync_for(stack.repo, mirror_to_deploy_events=True),
             background_calls=lambda: getattr(app.state, "background_calls", None),
             stage1_model_reader=_watcher_stage1_model(stack.repo),
             deploy_events_repo=app.state.deploy_events_repo,

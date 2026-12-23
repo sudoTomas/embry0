@@ -10,7 +10,7 @@ deployment's value is the section's (#738): an operator writes::
       auto_accept_min_severity: high    # low, medium, high or critical
       auto_accept_min_occurrences: 10   # how often its signature must have been seen
       auto_accept_max_per_day: 2        # most drafts a stack accepts in any 24 hours
-      skip_unchanged_mode: shadow       # off, shadow or on: whether a window with nothing new is analysed
+      skip_unchanged_mode: "on"         # off, shadow or on: whether a window with nothing new is analysed
       skip_known_hours: 24              # 0: a signature found clean is analysed again on its return
       learned_ids: shadow               # off, shadow or on: whether a stack learns which of its tokens are ids (#832)
       learned_ids_min_values: 3         # distinct values that make a part of a correlation id an id
