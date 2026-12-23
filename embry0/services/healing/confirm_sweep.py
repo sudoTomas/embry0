@@ -877,6 +877,8 @@ class ConfirmHealedSweep:
         # silences count, and their lines since the deploy are similar lines.
         learned_ids: list[str] = []
         folded_rows: list[Any] = []
+        fold_seen: list[Any] = []
+        ask = None
         try:
             row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
             earlier = [
@@ -890,12 +892,12 @@ class ConfirmHealedSweep:
                 learned_ids, history_ids = stack.learned_ids_of(case, ask, found_shapes)
                 # Only a row quiet since the deploy: one seen since holds a similar line (#833), so the case is not
                 # read healed whatever its history, and the silence its row keeps may have ended after the fix.
-                folded_rows = [
-                    found
-                    for sid in history_ids
-                    if (found := await self._signatures.get(sid, repo=repo)) is not None
-                    and found.last_seen_at <= deployed_at
+                history_rows = [
+                    found for sid in history_ids if (found := await self._signatures.get(sid, repo=repo)) is not None
                 ]
+                folded_rows = [each for each in history_rows if each.last_seen_at <= deployed_at]
+                # A line since the deploy in one is a similar line by construction, not only where #833 finds it.
+                fold_seen = [each for each in history_rows if each.last_seen_at > deployed_at]
             moved = [found for sid in learned_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
         except Exception:
             # Unreadable is not the same as absent: the counter may be back
@@ -934,6 +936,19 @@ class ConfirmHealedSweep:
             if recorded_time is not None
             else []
         )
+        # #931: a quiet tick's sightings since the deploy under its line's other templates are never written to a row,
+        # so the shape read does not find them: one its line's matchers read is a similar line, never weighed away.
+        if recorded_time is not None and stack is not None and ask is not None:
+            known_ids = {str(signature_id), *earlier_ids, *learned_ids}
+            late = {
+                each.signature_id: each.template
+                for each in recorded_time.sightings
+                if each.last_seen_at > deployed_at and each.signature_id not in known_ids
+            }
+            if late:
+                quiet_lines, quiet_history = stack.learned_ids_of(case, ask, late)
+                read = {*quiet_lines, *quiet_history}
+                fold_seen = [*fold_seen, *(each for each in recorded_time.sightings if each.signature_id in read)]
 
         # Any sighting since the deploy, under the case's id, an id it had before a re-key or under another of its
         # stack's decisions, or a line one of its templates fits, is not healed: whatever the rate, a sighting is
@@ -970,7 +985,7 @@ class ConfirmHealedSweep:
             deployed_at=deployed_at,
             signature_source=case.get("signature_source"),
             settled=settled,
-            similar_since_deploy=bool(similar and similar.lines),
+            similar_since_deploy=bool(similar and similar.lines) or bool(fold_seen),
         )
 
         # Keyed on the deploy anchor and the verdict, so a second sweep over
@@ -1000,6 +1015,9 @@ class ConfirmHealedSweep:
         if folded_rows:
             # Its line's rows only with another value where its row folds (#931): their silences count, not their lines.
             evidence["learned_history_signature_ids"] = [each.signature_id for each in folded_rows]
+        if fold_seen:
+            # Rows only its fold reads, seen since the deploy (#931): a similar line, whatever #833 finds.
+            evidence["learned_similar_signature_ids"] = [each.signature_id for each in fold_seen]
         if similar and similar.lines:
             # Lines like its own, seen since the deploy (#833): the first of them and how many.
             evidence["similar_signature_ids"] = list(similar.signature_ids[:_HELD_IDS_KEPT])

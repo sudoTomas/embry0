@@ -837,20 +837,31 @@ async def test_a_row_the_case_left_never_folds_its_line(db_with_migrations: Data
         assert verdict == "healed", f"the twin's silences held the line's working fix back: {verdict!r} ({evidence})"
 
 
+#: Tenants the shape rule keeps whole: with a digit (#833's outline folds it) and without one (it does not).
+TENANTS = {
+    "with-digits": ("acme-invoices-2026q4", "acme-payments-2026q4", "acme-refunds-2026q4"),
+    "no-digit": ("acme-invoices-primary", "acme-payments-primary", "acme-refunds-primary"),
+}
+
+
 @pytest.mark.parametrize("who", ["another-tenant", "its-own-tenant"])
+@pytest.mark.parametrize("tenants", sorted(TENANTS))
+@pytest.mark.parametrize("worker_is", ["a-name", "undecided"])
 async def test_a_line_since_the_deploy_in_a_row_only_the_fold_reads_is_similar(
-    db_with_migrations: DatabasePool, who: str
+    db_with_migrations: DatabasePool, who: str, tenants: str, worker_is: str
 ) -> None:
     """The case's row folds the tenant (decided an id; the shape keeps each tenant whole), and its samples are another
     tenant's line. A tenant's row under the shape rule is the line's only through the fold: its lines may be another
     tenant's, so a line there since the deploy is a similar line, not a sighting. Another tenant failing on reads
-    ``inconclusive``, not ``not_healed``; the case's own tenant back there is never healed."""
+    ``inconclusive``, not ``not_healed``; the case's own tenant back there is never healed. By construction: with no
+    digit in the tenant and no name decision in its frame, #833 does not find the line."""
     db = db_with_migrations
-    ours, theirs = _folded_line(), _folded_line(tenant="acme-payments-2026q4")
-    other = _folded_line(tenant="acme-refunds-2026q4") if who == "another-tenant" else ours
+    our_tenant, their_tenant, other_tenant = TENANTS[tenants]
+    ours, theirs = _folded_line(tenant=our_tenant), _folded_line(tenant=their_tenant)
+    other = _folded_line(tenant=other_tenant) if who == "another-tenant" else ours
     reading = read_line(ours)
     tenant, worker = (place for _, place, _ in reading.observations())
-    now = {tenant: VARIABLE, worker: NAME}
+    now = {tenant: VARIABLE, worker: NAME} if worker_is == "a-name" else {tenant: VARIABLE}
     folded = normalize_line(ours, with_learned((), LearnedIds({reading.frame: now})))
     assert folded == normalize_line(theirs, with_learned((), LearnedIds({reading.frame: now}))), "the fixture: one row"
     main_row = read_line(other).shape
@@ -866,7 +877,123 @@ async def test_a_line_since_the_deploy_in_a_row_only_the_fold_reads_is_similar(
     assert signature_id(main_row) not in (evidence.get("learned_signature_ids") or []), (
         f"{who}: a row only the fold reads counted its lines as the line's: {evidence}"
     )
-    assert verdict == "inconclusive", f"{who}: a line in a row only the fold reads, since the deploy: {verdict!r}"
+    assert verdict == "inconclusive", (
+        f"{who}, {tenants}, the worker {worker_is}: a line in a row only the fold reads, since the deploy: {verdict!r} "
+        f"({evidence})"
+    )
+
+
+def _svc_line(value: str) -> str:
+    return '{"level":50,"msg":"order export failed","svc":"' + value + '"}'
+
+
+#: One place, decided an id, whose values the shape rule keeps whole: the case's line's and its samples' values.
+SVC_VALUES = {
+    "words": ("svc-orders-primary", "svc-billing-primary"),
+    "digits": ("svc-orders01-primary", "svc-billing01-primary"),
+}
+
+
+@pytest.mark.parametrize("applied", [False, True], ids=["not-applied", "applied"])
+@pytest.mark.parametrize("values", sorted(SVC_VALUES))
+async def test_a_line_going_on_only_in_a_row_only_the_fold_reads_is_never_healed(
+    db_with_migrations: DatabasePool, values: str, applied: bool
+) -> None:
+    """The case is keyed on a row that folds its one place (decided an id), whose first window, so its only samples,
+    is another value's line. After the deploy the stack wrote the case's line under the shape rule, whole, every day
+    (turned to ``shadow`` for a while): a row only the fold reads, seen since the deploy. Whether the stack applies
+    its decisions when the case is judged or not, and whether the value holds a digit or not, the case is never
+    healed: such a line is a similar line by construction, not only where #833 or #835 find it."""
+    db = db_with_migrations
+    ours, theirs = (_svc_line(value) for value in SVC_VALUES[values])
+    reading = read_line(ours)
+    [place] = [each for _, each, _ in reading.observations()]
+    now = {reading.frame: {place: VARIABLE}}
+    folded = normalize_line(ours, with_learned((), LearnedIds(now)))
+    assert folded == normalize_line(theirs, with_learned((), LearnedIds(now))), "the fixture: one folded row"
+    assert reading.shape != folded and SVC_VALUES[values][0] in reading.shape, "the fixture: the shape keeps it whole"
+
+    async def decided(repo: str) -> Any:
+        return now
+
+    await _row(db, folded, [5], raw=theirs)
+    await _row(db, folded, [7, 8], raw=ours)
+    await _row(db, reading.shape, [9, 10, 11, 12, 13], raw=ours)
+    verdicts = []
+    for days in (3, 5, 6):
+        case_id = await _case(db, folded)
+        verdict, evidence = (await _judged(db, DEPLOY + days * DAY, decided=decided, applied=applied))[case_id]
+        verdicts.append((days, verdict, evidence.get("learned_similar_signature_ids")))
+        await db.execute("DELETE FROM healing_cases")
+    assert all(verdict != "healed" for _, verdict, _ in verdicts), (
+        f"{values}, decisions applied {applied}: the case's line went on every day since the deploy in a row only "
+        f"its fold reads, and the case read healed: {verdicts}"
+    )
+
+
+@pytest.mark.parametrize("with_row", [False, True], ids=["no-row", "a-row-before"])
+async def test_a_quiet_tick_s_line_only_the_fold_reads_is_never_healed(
+    db_with_migrations: DatabasePool, with_row: bool
+) -> None:
+    """The case's line seen since the deploy only by a quiet tick (#841), whose lines are never written to the
+    memory, under the shape rule's template, which only the case's fold reads (a value with no digit, no name
+    decision in its frame): a similar line, never healed. ``with_row``: that template has a row from before the
+    deploy, its history."""
+    from embry0.storage.repositories.watcher_runs import QuietSighting
+
+    db = db_with_migrations
+    ours, theirs = (_svc_line(value) for value in SVC_VALUES["words"])
+    reading = read_line(ours)
+    [place] = [each for _, each, _ in reading.observations()]
+    now = {reading.frame: {place: VARIABLE}}
+    folded = normalize_line(ours, with_learned((), LearnedIds(now)))
+
+    async def decided(repo: str) -> Any:
+        return now
+
+    if with_row:
+        await _row(db, reading.shape, [0], raw=ours)
+    await _row(db, folded, [5], raw=theirs)
+    await _row(db, folded, [7, 8], raw=ours)
+    runs = WatcherRunsRepository(db)
+    start = MONDAY + 5 * DAY
+    await runs.create(
+        window_start=start,
+        window_end=DEPLOY,
+        action="no_change",
+        log_lines=8,
+        repo=REPO,
+        recorded_from=start,
+        recorded_to=DEPLOY,
+    )
+    seen = DEPLOY + 20 * HOUR
+    await runs.create(
+        window_start=DEPLOY,
+        window_end=seen + HOUR,
+        action="skipped_quiet",
+        log_lines=1,
+        repo=REPO,
+        recorded_from=DEPLOY,
+        recorded_to=seen + HOUR,
+        quiet_sightings=[QuietSighting(signature_id(reading.shape), reading.shape, seen)],
+    )
+    await runs.create(
+        window_start=seen + HOUR,
+        window_end=DEPLOY + 6 * DAY,
+        action="no_change",
+        log_lines=8,
+        repo=REPO,
+        recorded_from=seen + HOUR,
+        recorded_to=DEPLOY + 6 * DAY,
+    )
+    case_id = await _case(db, folded)
+    verdict, evidence = (await _judged(db, DEPLOY + 5 * DAY + HOUR, decided=decided, recorded=True))[case_id]
+    assert verdict != "healed", (
+        f"with a row before: {with_row}: the case's line seen by a quiet tick since the deploy, under a template only "
+        f"its fold reads, read healed ({evidence})"
+    )
+    if verdict is not None:  # with a row before, its history may still hold the case back: it waits
+        assert evidence.get("learned_similar_signature_ids") == [signature_id(reading.shape)], evidence
 
 
 @pytest.mark.parametrize("pad", [215, 222, 228, 230])
