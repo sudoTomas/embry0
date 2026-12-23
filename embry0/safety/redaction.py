@@ -65,9 +65,12 @@ _STRING_PREFIX = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
 #: A list, a tuple or a string literal with a prefix (Django's QueryDict, parse_qs, b'...'). The repeats in a list and
 #: a tuple are possessive: one that could give back its turns kept the state to do so for each, about 200 bytes for
 #: each character of a long list.
+#: A quoted part of a list, a tuple or a literal: it stops at the next secret name and its separator, and its repeats
+#: are possessive, as the list's are.
+_LISTED_PART = rf""""(?:(?!{_SECRET_KEY_NAME}["']?\s*(?:=>|[:=]))[^"\n])*+"|'(?:(?!{_SECRET_KEY_NAME}["']?\s*(?:=>|[:=]))[^'\n])*+'"""
 _LISTED = (
-    r"""(?:\[(?:"[^"\n]*"|'[^'\n]*'|[^\[\]"'\n])*+\]|\((?:"[^"\n]*"|'[^'\n]*'|[^()"'\n])*+\)"""
-    r"""|[bBrRuUfF]{1,2}(?:"[^"\n]*"|'[^'\n]*'))"""
+    rf"""(?:\[(?:{_LISTED_PART}|[^\[\]"'\n])*+\]|\((?:{_LISTED_PART}|[^()"'\n])*+\)"""
+    rf"""|[bBrRuUfF]{{1,2}}(?:{_LISTED_PART}))"""
 )
 #: A quoted value. A quoted secret name with its own separator after it (token=>"password": x9...) is taken with the
 #: value after it, as one value, so both go.

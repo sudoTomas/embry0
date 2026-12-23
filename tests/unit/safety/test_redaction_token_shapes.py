@@ -592,3 +592,23 @@ def test_overlapping_known_values_of_one_length_go_in_one_order_under_any_hash_s
         for seed in range(8)
     }
     assert outputs == {f"x {REDACTED}XY y|x {REDACTED}XY y"}
+
+
+#: A value that starts like a list or a string literal, before a second assignment on the line: each value goes.
+_STARTS_LIKE_A_LITERAL = [
+    (f"credentials=R'x9 \\ -e DB_PASSWORD=' {PASSWORD}'", f"credentials={REDACTED}'x9 \\ -e DB_PASSWORD='{REDACTED}'"),
+    (f"token=b'ab DB_PASSWORD=' {PASSWORD}'", f"token={REDACTED}'ab DB_PASSWORD='{REDACTED}'"),
+    (f"token=rb'ab PASSWORD=' {PASSWORD}'", f"token={REDACTED}'ab PASSWORD='{REDACTED}'"),
+    (f'api_key=u"ab PASSWORD=" {PASSWORD}"', f'api_key={REDACTED}"ab PASSWORD="{REDACTED}"'),
+    (f"credentials=[a'b DB_PASSWORD=' x] {PASSWORD}'", f"credentials={REDACTED}'b DB_PASSWORD='{REDACTED}'"),
+]
+
+
+@pytest.mark.parametrize(("name", "function"), ALL_FOUR[:2], ids=[name for name, _ in ALL_FOUR[:2]])
+@pytest.mark.parametrize(
+    ("line", "redacted"), _STARTS_LIKE_A_LITERAL, ids=[f"{i}" for i in range(len(_STARTS_LIKE_A_LITERAL))]
+)
+def test_a_listed_or_literal_value_s_quoted_part_stops_at_the_next_secret_name(
+    line: str, redacted: str, name: str, function: Redactor
+) -> None:
+    assert function(line) == redacted, f"{name}: {function(line)!r}"
