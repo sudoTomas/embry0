@@ -20,7 +20,16 @@ from embry0.settings.registry import Section
 from embry0.settings.sections import CATALOG
 from tests.fixtures.provider_catalogue import LOCAL_SERVER, enable_providers
 
-FEATURES = ("watcher", "watcher_classifier", "context_audit", "scout", "proposal_brief", "job_brief", "slop_judge")
+FEATURES = (
+    "watcher",
+    "watcher_classifier",
+    "context_audit",
+    "scout",
+    "proposal_brief",
+    "job_brief",
+    "slop_judge",
+    "decision_memory",
+)
 
 
 def _section() -> Section[Any]:
@@ -86,6 +95,7 @@ def test_null_runs_a_feature_on_the_default_false_on_none_and_no_feature_falls_b
         "proposal_brief": "gpt-6-luna",
         "job_brief": "custom/local",
         "slop_judge": "custom/local",
+        "decision_memory": "custom/local",
     }, "the job briefs and the judge read the default, never the proposal briefs' model (the retired chain)"
     assert {feature: _model_of({}, feature) for feature in FEATURES} == dict.fromkeys(FEATURES, ""), (
         "nothing written: every feature runs on no model, as nothing set ran on none before"

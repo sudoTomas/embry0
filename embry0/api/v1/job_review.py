@@ -212,10 +212,23 @@ async def evaluate_job(job_id: str, body: EvaluationBody, request: Request) -> d
     """A person's rating of the work (good, needs work, bad, with a note), or that they merged it."""
     if body.rating is None and body.verdict is None and not body.note:
         raise HTTPException(status_code=422, detail="give a rating, a verdict or a note")
-    _refuse_unfinished(await _job_or_404(request, job_id), "evaluate")
-    return await _audit(
+    job = await _job_or_404(request, job_id)
+    _refuse_unfinished(job, "evaluate")
+    evaluation = await _audit(
         request, "job.review.evaluated", job_id, rating=body.rating, verdict=body.verdict, note=body.note
     )
+    distiller = getattr(request.app.state, "decision_memory_distiller", None)
+    repo = str(job_repository(job) or "")
+    if distiller is not None and repo and body.note.strip():
+        distiller.schedule(
+            repo=repo,
+            source_kind="job_rating",
+            source_id=job_id,
+            feedback_text=body.note,
+            context_summary=f"Job {job_id} evaluation (rating={body.rating or 'none'}, verdict={body.verdict or 'none'})",
+            actor=request_actor(request),
+        )
+    return evaluation
 
 
 #: Why sending a job back is refused when its pull request is in a repository the key does not cover.
@@ -276,6 +289,16 @@ async def send_back(job_id: str, body: SendBackBody, request: Request) -> dict[s
         note=body.notes,
         followup_job_id=str(result["job_id"]),
     )
+    distiller = getattr(request.app.state, "decision_memory_distiller", None)
+    if distiller is not None and body.notes.strip():
+        distiller.schedule(
+            repo=pr.repo,
+            source_kind="send_back",
+            source_id=job_id,
+            feedback_text=body.notes,
+            context_summary=f"Sent back PR {pr.repo}#{pr.number} (job {job_id})",
+            actor=actor,
+        )
     _stats_changed(request)
     return {**evaluation, "followup_job_id": result["job_id"]}
 

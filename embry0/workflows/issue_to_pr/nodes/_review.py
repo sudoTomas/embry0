@@ -263,11 +263,23 @@ async def review_node(state: dict[str, Any], config: RunnableConfig) -> Command[
     )
     slop_section = _slop_review_section(state)
 
+    # #897: durable repo-scoped decision memory rules (bounded, fail-open).
+    from embry0.services.decision_memory_distiller import load_decision_memory_block
+
+    review_cfg = (config or {}).get("configurable", {}) if isinstance(config, dict) else {}
+    memory_block = await load_decision_memory_block(
+        review_cfg.get("decision_memories_repo") or review_cfg.get("db"),
+        str(repo or ""),
+        scope="review",
+        area=state.get("area") or None,
+    )
+    memory_section = f"{memory_block}\n\n" if memory_block else ""
+
     prompt = f"""Repository: {repo}
 Branch: {branch}
 PR: {pr_url or "N/A"}
 
-{task_block}{scope_block}{open_prs_section}{slop_section}
+{task_block}{scope_block}{open_prs_section}{slop_section}{memory_section}
 You are reviewing code changes made by the developer agent against the task above. Your job:
 
 1. Run the tests that cover the change — the test files the diff touches and the tests of

@@ -1110,6 +1110,10 @@ async def _init_app_state(
 
     # ADR 0019: agent-proposed test setups waiting for a person.
     app.state.repo_setup_proposals_repo = RepoSetupProposalsRepository(db)
+    # #897: durable repo-scoped decision memory rules distilled from human feedback.
+    from embry0.storage.repositories.decision_memories import DecisionMemoriesRepository
+
+    app.state.decision_memories_repo = DecisionMemoriesRepository(db)
     # Spec 2026-11-10: each repository's areas, kept in embry0; the area mapper's maps waiting for a person;
     # the ledger of the one-time import of each repository's old areas file.
     from embry0.services.areas_store import AreasStore
@@ -3062,6 +3066,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             cap=local_model_cap,
         ),
     )
+    # #897: single-call background distiller turning human feedback into repo decision memories.
+    from embry0.services.background_models import background_model as _bg_model
+    from embry0.services.decision_memory_distiller import (
+        DecisionMemoryDistiller,
+    )
+    from embry0.services.decision_memory_distiller import (
+        load_decision_memory_block as _load_memory_block,
+    )
+
+    app.state.decision_memory_distiller = DecisionMemoryDistiller(
+        memories=app.state.decision_memories_repo,
+        calls=app.state.background_calls,
+        model_reader=_bg_model(app.state.settings, "decision_memory"),
+    )
 
     # Proposal briefs (spec 2026-10-25): writes each owner proposal in plain
     # words on its model, a few a minute (constants, #168); the feed only reads
@@ -3230,6 +3248,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             job_id, repo=unit.repo, title=text.splitlines()[0][:200], body=text, kind="scout"
         )
 
+    async def _scout_memories_for(repo: str, area: str | None) -> str:
+        return await _load_memory_block(app.state.decision_memories_repo, repo, scope="scout", area=area)
+
     app.state.scout = ScoutLoop(
         settings=tick_settings(app.state.settings),
         runs=ScoutRunsRepository(db),
@@ -3242,6 +3263,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ask_gate=_scout_gate,
         submit=_scout_submit,
         head_sha_for=_scout_head_sha,
+        memories_for=_scout_memories_for,
     )
     scout_task = asyncio.create_task(app.state.scout.start())
     app.state.background_tasks.add(scout_task)
@@ -3364,6 +3386,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 remaining=len([t for t in tasks if not t.done()]),
             )
     await reaper.stop()
+    distiller = getattr(app.state, "decision_memory_distiller", None)
+    if distiller is not None:
+        try:
+            await distiller.close()
+        except Exception:
+            logger.warning("decision_memory_distiller_close_failed", exc_info=True)
     if volume_reaper is not None:
         await volume_reaper.stop()
     # EMB-45: the refresh loop was cancelled with the other background tasks above;
@@ -3569,6 +3597,7 @@ def _register_routers(app: FastAPI) -> None:
         cases,
         config,
         credentials,
+        decision_memories,
         decisions,
         deliverables,
         environment,
@@ -3694,6 +3723,8 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(lead_kinds.router, prefix="/api/v1", tags=["leads"], dependencies=auth_deps)
     # Areas (spec 2026-10-25, 2026-11-10): a repository's areas document, and mapping it with an agent.
     app.include_router(areas.router, prefix="/api/v1", tags=["areas"], dependencies=auth_deps)
+    # #897: durable repo-scoped decision memory rules distilled from human feedback.
+    app.include_router(decision_memories.router, prefix="/api/v1", tags=["decision-memories"], dependencies=auth_deps)
     # The Slop-O-Meter (spec 2026-10-26): a repository's score and weekly series.
     app.include_router(slop_meter.router, prefix="/api/v1", tags=["slop-meter"], dependencies=auth_deps)
     # The world (spec 2026-10-25): the guild hall, the quest board and the quests' scrolls.

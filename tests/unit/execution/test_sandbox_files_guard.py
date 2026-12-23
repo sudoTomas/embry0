@@ -49,6 +49,7 @@ _USER_ALLOWED: dict[str, set[str] | None] = {
     "embry0/services/brief_writer.py": {"tick"},
     "embry0/services/slop_meter/judge.py": {"judge"},
     "embry0/services/watcher_classifier.py": {"classify_window_stage1"},
+    "embry0/services/decision_memory_distiller.py": {"distill_once"},
     # The verification command's credential check reads a command's flags (curl's -u, sudo's -u) to find a password
     # written in; it runs nothing.
     "embry0/command_credentials.py": {"_command_word", "_a_flag_password"},

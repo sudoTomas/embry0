@@ -105,15 +105,16 @@ def _as_utc(dt: datetime | None) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
-def format_decision_memory_block(
+def render_decision_memory_block(
     rules: Sequence[DecisionMemoryRule],
     *,
     scope: MemoryScope,
     area: str | None = None,
     max_rules: int = MAX_INJECTED_RULES,
     max_chars: int = MAX_INJECTED_CHARS,
-) -> str:
-    """Render matching active rules as a bounded ``## Repository Decision Memory`` prompt section.
+) -> tuple[str, list[str]]:
+    """Render matching active rules as a bounded ``## Repository Decision Memory`` prompt section
+    and return ``(rendered_block, applied_rule_ids)``.
 
     Rules are filtered to ``status == 'active'`` and ``rule.scope in (scope, 'all')``,
     then ranked by:
@@ -124,7 +125,7 @@ def format_decision_memory_block(
       4. ``id`` ascending (tie-breaker for deterministic prompt caching).
     """
     if max_rules <= 0 or max_chars <= len(_HEADER):
-        return ""
+        return "", []
     norm_area = normalize_area(area)
     norm_area_key = norm_area.lower() if norm_area is not None else None
 
@@ -148,15 +149,16 @@ def format_decision_memory_block(
         candidates.append((area_rank, item.confirmed_count, created, item.id, item_area, text, item.confirmed_count))
 
     if not candidates:
-        return ""
+        return "", []
 
     # Sort descending on area_rank, confirmed_count, created_at; ascending on id for determinism.
     candidates.sort(key=lambda row: (-row[0], -row[1], -row[2].timestamp(), row[3]))
 
     lines: list[str] = [_HEADER]
+    applied_ids: list[str] = []
     total_len = len(_HEADER)
     included = 0
-    for _, _, _, _, item_area, text, confirmed_count in candidates:
+    for _, _, _, rule_id, item_area, text, confirmed_count in candidates:
         if included >= max_rules:
             break
         prefix = f"- [{item_area}] " if item_area is not None else "- "
@@ -166,12 +168,32 @@ def format_decision_memory_block(
         if projected > max_chars:
             continue
         lines.append(line)
+        applied_ids.append(rule_id)
         total_len = projected
         included += 1
 
     if included == 0:
-        return ""
-    return "\n".join(lines)
+        return "", []
+    return "\n".join(lines), applied_ids
+
+
+def format_decision_memory_block(
+    rules: Sequence[DecisionMemoryRule],
+    *,
+    scope: MemoryScope,
+    area: str | None = None,
+    max_rules: int = MAX_INJECTED_RULES,
+    max_chars: int = MAX_INJECTED_CHARS,
+) -> str:
+    """Render matching active rules as a bounded ``## Repository Decision Memory`` prompt section."""
+    block, _ = render_decision_memory_block(
+        rules,
+        scope=scope,
+        area=area,
+        max_rules=max_rules,
+        max_chars=max_chars,
+    )
+    return block
 
 
 class DistillationVerdict(BaseModel):

@@ -662,7 +662,19 @@ async def accept_proposal(proposal_id: str, body: AcceptBody, request: Request) 
 async def decline_proposal(proposal_id: str, body: AnswerBody, request: Request) -> dict[str, Any]:
     """Not this: recorded with the reason, and not asked again."""
     proposal = await readable_proposal(request, proposal_id, action="decline a proposal")
-    return await _answer(request, proposal, "decline", by=decider(request, body.by), reason=body.reason)
+    actor = decider(request, body.by)
+    result = await _answer(request, proposal, "decline", by=actor, reason=body.reason)
+    distiller = getattr(request.app.state, "decision_memory_distiller", None)
+    if distiller is not None and body.reason.strip():
+        distiller.schedule(
+            repo=proposal.repo,
+            source_kind="decline_reason",
+            source_id=proposal.id,
+            feedback_text=body.reason,
+            context_summary=f"Declined {proposal.kind} proposal: {proposal.title}",
+            actor=actor,
+        )
+    return result
 
 
 @router.post("/proposals/{proposal_id}/snooze")
