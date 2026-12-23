@@ -33,6 +33,7 @@ case stays ``verified`` for a person to decide.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -1001,6 +1002,35 @@ def linear_commenter(linear_sync: Any, team_id: str) -> Any:
     return _comment
 
 
+_GITHUB_ISSUE_KEY_RE = re.compile(r"#?([1-9][0-9]*)")
+_GITHUB_REPO_SLUG_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _validate_repo_slug(repo: str) -> str:
+    if not _GITHUB_REPO_SLUG_RE.fullmatch(repo):
+        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"invalid GitHub repository slug: {repo!r}")
+    return repo
+
+
+async def _lookup_stack(stacks_repo: Any, repo: str) -> Any:
+    """Resolve a stack row by exact slug, falling back to case-insensitive ``list_all`` only on None."""
+    if stacks_repo is None or not repo:
+        return None
+    stack = await stacks_repo.get(repo)
+    if stack is not None:
+        return stack
+    list_all = getattr(stacks_repo, "list_all", None)
+    if callable(list_all):
+        matches = await list_all(repos=[repo.lower()])
+        for candidate in matches or ():
+            if str(getattr(candidate, "repo", "") or "").lower() == repo.lower():
+                return candidate
+    return None
+
+
 def stack_commenter(
     *,
     stacks_repo: Any,
@@ -1008,16 +1038,22 @@ def stack_commenter(
     default_team_id: str = "",
     github_client: Any = None,
 ) -> Callable[[dict[str, Any], str], Awaitable[None]]:
-    """Route confirm-healed comments through each case's stack tracker (#890).
+    """Route confirm-healed comments through each case's tracker and stack config (#890).
 
-    Resolves the case's ``watcher_stacks`` row by ``case["repo"]``:
-    - ``linear`` stacks comment via ``linear_commenter(linear_sync, team_id)``
-      using that stack's configured ``tracker_target.team_id``;
-    - ``github`` stacks comment via ``github_client.create_issue_comment(...)``
-      using ``tracker_target.repo`` (or ``stack.repo``);
-    - When no ``watcher_stacks`` row exists (legacy env-only single stack),
-      falls back to ``linear_commenter(linear_sync, default_team_id)`` when
-      configured.
+    Resolves the case's ``watcher_stacks`` row by ``case["repo"]`` (with
+    case-insensitive fallback on miss; errors like ``StoredValueTooDeep``
+    propagate fail-closed) and honors ``case["tracker"]`` over the stack's
+    current tracker so unstacked GitHub/GitLab cases and re-pointed stacks
+    never misroute comments:
+    - ``linear``: uses ``stack.tracker_target.team_id`` when the stack's
+      tracker is Linear (failing closed if missing), otherwise falls back to
+      ``default_team_id`` when configured;
+    - ``github``: uses ``stack.tracker_target.repo`` when the stack's tracker
+      is GitHub (else ``stack.repo`` or ``case["repo"]``), validates both the
+      two-segment repo slug and strict ASCII issue number, and posts via
+      ``github_client.create_issue_comment(...)``;
+    - unsupported trackers (such as ``gitlab``): logs
+      ``confirm_healed_tracker_unsupported`` and returns without posting.
     """
 
     async def _comment(case: dict[str, Any], body: str) -> None:
@@ -1025,32 +1061,42 @@ def stack_commenter(
         if not tracker_key:
             return
         repo = str(case.get("repo") or "").strip()
-        stack = await stacks_repo.get(repo) if (stacks_repo is not None and repo) else None
-        if stack is None:
+        stack = await _lookup_stack(stacks_repo, repo)
+        stack_tracker = str(getattr(stack, "tracker", "") or "").strip().lower() if stack is not None else ""
+        target = (getattr(stack, "tracker_target", None) or {}) if stack is not None else {}
+        case_tracker = str(case.get("tracker") or "").strip().lower()
+        effective_tracker = case_tracker or stack_tracker or "linear"
+
+        if effective_tracker == "linear":
+            if stack is not None and stack_tracker == "linear":
+                team_id = str(target.get("team_id") or "").strip()
+                if not team_id:
+                    raise LookupError(f"no Linear team_id configured for stack {repo}")
+                if linear_sync is None:
+                    raise LookupError(f"no Linear client configured for stack {repo}")
+                await linear_commenter(linear_sync, team_id)(tracker_key, body)
+                return
             if linear_sync is not None and default_team_id:
                 await linear_commenter(linear_sync, default_team_id)(tracker_key, body)
             return
 
-        tracker = str(getattr(stack, "tracker", "") or "").strip().lower()
-        target = getattr(stack, "tracker_target", None) or {}
-        if tracker == "linear":
-            team_id = str(target.get("team_id") or "").strip()
-            if linear_sync is None or not team_id:
-                raise LookupError(f"no Linear team_id configured for stack {repo}")
-            await linear_commenter(linear_sync, team_id)(tracker_key, body)
-            return
-
-        if tracker == "github":
+        if effective_tracker == "github":
             if github_client is None:
                 raise LookupError(f"no GitHub client configured for stack {repo}")
-            target_repo = str(target.get("repo") or getattr(stack, "repo", "") or repo).strip()
-            raw_num = tracker_key.lstrip("#")
-            if not raw_num.isdigit() or int(raw_num) <= 0:
+            raw_target = (
+                str(target.get("repo") or getattr(stack, "repo", "") or repo).strip()
+                if (stack is not None and stack_tracker == "github")
+                else str((getattr(stack, "repo", "") if stack is not None else "") or repo).strip()
+            )
+            target_repo = _validate_repo_slug(raw_target)
+            match = _GITHUB_ISSUE_KEY_RE.fullmatch(tracker_key)
+            if match is None:
                 raise ValueError(f"invalid GitHub issue key {tracker_key!r} for stack {repo}")
-            if not await github_client.create_issue_comment(target_repo, int(raw_num), body):
-                raise RuntimeError(f"GitHub rejected the comment on {target_repo}#{raw_num}")
+            issue_num = int(match.group(1))
+            if not await github_client.create_issue_comment(target_repo, issue_num, body):
+                raise RuntimeError(f"GitHub rejected the comment on {target_repo}#{issue_num}")
             return
 
-        logger.warning("confirm_healed_tracker_unsupported", repo=repo, tracker=tracker)
+        logger.warning("confirm_healed_tracker_unsupported", repo=repo, tracker=effective_tracker)
 
     return _comment

@@ -408,7 +408,7 @@ async def test_the_linear_commenter_raises_when_it_cannot_post() -> None:
         await linear_commenter(_LinearSync(accept=False), "t")("ENG-7", "x")
 
 
-def test_production_wires_the_linear_commenter() -> None:
+def test_production_wires_the_stack_commenter() -> None:
     """Pinned at the source, like #369: app.py wires stack_commenter for multi-stack tracker routing (#890)."""
     import ast
     import pathlib
@@ -425,10 +425,22 @@ def test_production_wires_the_linear_commenter() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sweep_ignores_legacy_watcher_repo_and_sweeps_all_stacks() -> None:
-    """#890: setting legacy WATCHER_REPO must not filter out other stacks from confirm-healed or retries."""
+async def test_sweep_ignores_legacy_watcher_repo_and_uses_case_commenter_over_legacy() -> None:
+    """#890: setting legacy WATCHER_REPO must not filter out other stacks; case_commenter takes precedence over legacy commenter."""
     seen_verdict_repos: list[object] = []
     seen_retry_repos: list[object] = []
+    case_comments: list[tuple[str, str, str]] = []
+    legacy_comments: list[tuple[str, str]] = []
+
+    not_healed_case = _case(
+        id="case-b",
+        repo="acme/stack-b",
+        tracker="github",
+        tracker_key="42",
+        stage="verified",
+        healed_verdict="not_healed",
+        reopens=0,
+    )
 
     async def _awaiting(*, repo: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         seen_verdict_repos.append(repo)
@@ -436,26 +448,38 @@ async def test_sweep_ignores_legacy_watcher_repo_and_sweeps_all_stacks() -> None
 
     async def _retries(*, max_reopens: int, repo: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         seen_retry_repos.append(repo)
-        return []
+        return [not_healed_case]
+
+    async def _case_comment(case: dict[str, Any], body: str) -> None:
+        case_comments.append((str(case["repo"]), str(case["tracker_key"]), body))
+
+    async def _legacy_comment(key: str, body: str) -> None:
+        legacy_comments.append((key, body))
 
     sweep = ConfirmHealedSweep(
         cases_repo=SimpleNamespace(awaiting_verdict=_awaiting, not_healed_awaiting_retry=_retries),
-        cases_service=SimpleNamespace(record_verdict=_async(None), reopen=_async(None)),
+        cases_service=SimpleNamespace(record_verdict=_async(None), reopen=_async({"stage": "tracked"})),
         signatures_repo=SimpleNamespace(
             get=_async(None), samples_of=_async({}), lines_like=_async([]), similar_lines=_async({})
         ),
         config=SimpleNamespace(watcher_repo="acme/stack-a"),
+        commenter=_legacy_comment,
+        case_commenter=_case_comment,
     )
-    await sweep.run_once()
+    tally = await sweep.run_once()
     assert seen_verdict_repos == [None], f"legacy watcher_repo filtered awaiting_verdict: {seen_verdict_repos}"
     assert seen_retry_repos == [None], f"legacy watcher_repo filtered not_healed_awaiting_retry: {seen_retry_repos}"
+    assert tally["reopened"] == 1
+    assert len(case_comments) == 1 and case_comments[0][:2] == ("acme/stack-b", "42")
+    assert legacy_comments == [], "case_commenter must take precedence over legacy commenter"
 
 
 @pytest.mark.asyncio
-async def test_stack_commenter_routes_each_stack_to_its_own_tracker() -> None:
-    """#890: stack_commenter routes Linear teams per stack, GitHub stacks to GitHub issues, and falls back when no stack row exists."""
+async def test_stack_commenter_routes_each_stack_case_tracker_and_guards_errors() -> None:
+    """#890: stack_commenter honors case['tracker'], case-insensitive repo lookup, fail-closed errors, and strict GitHub key/repo validation."""
     from embry0.services.healing.confirm_sweep import stack_commenter
     from embry0.services.watcher_stacks import WatcherStack
+    from embry0.storage.database import StoredValueTooDeep
 
     stacks = {
         "acme/stack-a": WatcherStack(
@@ -467,11 +491,26 @@ async def test_stack_commenter_routes_each_stack_to_its_own_tracker() -> None:
         "acme/stack-c": WatcherStack(
             repo="acme/stack-c", logql="{app='c'}", tracker="github", tracker_target={"repo": "acme/tracker-c"}
         ),
+        "acme/stack-no-team": WatcherStack(
+            repo="acme/stack-no-team", logql="{app='d'}", tracker="linear", tracker_target={}
+        ),
+        "acme/stack-bad-repo": WatcherStack(
+            repo="acme/stack-bad-repo",
+            logql="{app='e'}",
+            tracker="github",
+            tracker_target={"repo": "acme/app/../../orgs/other"},
+        ),
     }
 
     class _StacksRepo:
         async def get(self, repo: str) -> WatcherStack | None:
+            if repo == "acme/too-deep":
+                raise StoredValueTooDeep("stack row too deep")
             return stacks.get(repo)
+
+        async def list_all(self, *, repos: list[str] | None = None) -> list[WatcherStack]:
+            wanted = {r.lower() for r in (repos or [])}
+            return [s for s in stacks.values() if s.repo.lower() in wanted]
 
     class _MultiLinear:
         def __init__(self) -> None:
@@ -486,12 +525,13 @@ async def test_stack_commenter_routes_each_stack_to_its_own_tracker() -> None:
             return True
 
     class _FakeGitHub:
-        def __init__(self) -> None:
+        def __init__(self, accept: bool = True) -> None:
+            self.accept = accept
             self.calls: list[tuple[str, int, str]] = []
 
         async def create_issue_comment(self, repo: str, number: int, body: str) -> bool:
             self.calls.append((repo, number, body))
-            return True
+            return self.accept
 
     linear = _MultiLinear()
     gh = _FakeGitHub()
@@ -502,17 +542,56 @@ async def test_stack_commenter_routes_each_stack_to_its_own_tracker() -> None:
         github_client=gh,
     )
 
-    await comment({"repo": "acme/stack-a", "tracker_key": "A-1"}, "healed A")
-    await comment({"repo": "acme/stack-b", "tracker_key": "B-2"}, "healed B")
-    await comment({"repo": "acme/stack-c", "tracker_key": "#42"}, "healed C")
+    # Multi-stack Linear, case-insensitive repo lookup, GitHub stack, unstacked GitHub case,
+    # GitHub case on Linear stack, Linear case on re-pointed GitHub stack, and unstacked legacy Linear.
+    await comment({"repo": "acme/stack-a", "tracker": "linear", "tracker_key": "A-1"}, "healed A")
+    await comment({"repo": "Acme/Stack-B", "tracker": "linear", "tracker_key": "B-2"}, "healed B")
+    await comment({"repo": "acme/stack-c", "tracker": "github", "tracker_key": "#42"}, "healed C")
+    await comment({"repo": "acme/unstacked", "tracker": "github", "tracker_key": "19"}, "healed unstacked GH")
+    await comment({"repo": "acme/stack-a", "tracker": "github", "tracker_key": "77"}, "GH issue on Linear stack")
+    await comment({"repo": "acme/stack-c", "tracker": "linear", "tracker_key": "ENG-5"}, "Linear on GH stack")
     await comment({"repo": "acme/legacy", "tracker_key": "L-9"}, "healed legacy")
+    # Unstacked GitLab case logs warning and does NOT misroute to Linear or GitHub.
+    await comment({"repo": "acme/unstacked", "tracker": "gitlab", "tracker_key": "17"}, "healed GL")
 
     assert linear.calls == [
         ("team-a", "A-1", "healed A"),
         ("team-b", "B-2", "healed B"),
+        ("legacy-team", "ENG-5", "Linear on GH stack"),
         ("legacy-team", "L-9", "healed legacy"),
     ]
-    assert gh.calls == [("acme/tracker-c", 42, "healed C")]
+    assert gh.calls == [
+        ("acme/tracker-c", 42, "healed C"),
+        ("acme/unstacked", 19, "healed unstacked GH"),
+        ("acme/stack-a", 77, "GH issue on Linear stack"),
+    ]
+
+    # StoredValueTooDeep propagates fail-closed (must NOT fall back to default_team_id).
+    with pytest.raises(StoredValueTooDeep):
+        await comment({"repo": "acme/too-deep", "tracker": "linear", "tracker_key": "X-1"}, "x")
+
+    # Misconfigured Linear stack without team_id fails closed (must NOT fall back to default_team_id).
+    with pytest.raises(LookupError, match="no Linear team_id"):
+        await comment({"repo": "acme/stack-no-team", "tracker": "linear", "tracker_key": "D-1"}, "x")
+
+    # Missing linear_sync gives distinct message.
+    no_lin = stack_commenter(stacks_repo=_StacksRepo(), linear_sync=None, default_team_id="t", github_client=gh)
+    with pytest.raises(LookupError, match="no Linear client"):
+        await no_lin({"repo": "acme/stack-a", "tracker": "linear", "tracker_key": "A-1"}, "x")
+
+    # Path traversal target_repo is refused.
+    with pytest.raises(ValueError, match="invalid GitHub repository slug"):
+        await comment({"repo": "acme/stack-bad-repo", "tracker": "github", "tracker_key": "12"}, "x")
+
+    # Strict ASCII GitHub issue keys reject malformed, zero, leading-zero, multi-hash, and non-ASCII digits.
+    for bad_key in ("ENG-123", "0", "042", "##42", "²", "٤٢", "owner/repo#42"):
+        with pytest.raises(ValueError, match="invalid GitHub issue key"):
+            await comment({"repo": "acme/stack-c", "tracker": "github", "tracker_key": bad_key}, "x")
+
+    # GitHub rejection raises RuntimeError so _post logs confirm_healed_comment_failed.
+    gh_fail = stack_commenter(stacks_repo=_StacksRepo(), linear_sync=linear, github_client=_FakeGitHub(accept=False))
+    with pytest.raises(RuntimeError, match="GitHub rejected"):
+        await gh_fail({"repo": "acme/stack-c", "tracker": "github", "tracker_key": "42"}, "x")
 
 
 # ---- #451: a not_healed verdict earns a retry ------------------------------

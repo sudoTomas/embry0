@@ -2637,10 +2637,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # it ships on rather than in shadow. Optional like merge sync — whatever
     # goes wrong building it is logged and the orchestrator starts without it.
     try:
+        from embry0.execution.github_client import GitHubClient as _ConfirmGitHubClient
         from embry0.services.healing.confirm_sweep import ConfirmHealedSweep, stack_commenter
 
         team_id = getattr(config, "watcher_linear_team_id", "") or ""
-        confirm_github_client = GitHubClient(
+        confirm_github_client = _ConfirmGitHubClient(
             default_token=getattr(config, "github_token", "") or "",
             credential_resolver=app.state.credential_resolver,
         )
