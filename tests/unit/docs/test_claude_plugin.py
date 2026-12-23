@@ -511,9 +511,9 @@ def test_the_key_and_health_routes_are_where_the_scripts_call() -> None:
     assert '@router.delete("/apikeys/{key_id}")' in routes
     health = (ROOT / "embry0" / "api" / "v1" / "health.py").read_text()
     assert '@router.get("/health/ready")' in health
-    app = (ROOT / "embry0" / "api" / "app.py").read_text()
-    assert 'app.include_router(api_keys.router, prefix="/api/v1"' in app
-    assert 'app.include_router(health.router, prefix="/api/v1"' in app
+    routers = (ROOT / "embry0" / "api" / "_routers.py").read_text()
+    assert 'app.include_router(api_keys.router, prefix="/api/v1"' in routers
+    assert 'app.include_router(health.router, prefix="/api/v1"' in routers
 
 
 def _ready_script() -> str:

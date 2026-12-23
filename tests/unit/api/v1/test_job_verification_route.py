@@ -73,7 +73,7 @@ async def test_production_wires_the_repository_on_app_state():
 
     from embry0.api import app as app_module
 
-    src = inspect.getsource(app_module)
+    src = inspect.getsource(app_module._init_app_state)
     assert "app.state.job_verifications_repo = JobVerificationsRepository(db)" in src, (
         "app.py must assign app.state.job_verifications_repo next to agent_sessions_repo"
     )

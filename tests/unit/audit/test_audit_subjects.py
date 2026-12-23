@@ -187,7 +187,7 @@ OPAQUE: dict[tuple[str, str], frozenset[str]] = {
     ("embry0/api/v1/handoffs.py", "handoff.returned"): frozenset({"handoff_id", "decision_id"}),
     ("embry0/api/v1/handoffs.py", "handoff.cancelled"): frozenset({"handoff_id", "decision_id"}),
     # embry0.services.watcher_stacks.audit_refused_signature_masks's write({...}).
-    ("embry0/api/app.py", "watcher_signature_masks_refused"): frozenset({"repo", "kept", "refused"}),
+    ("embry0/api/_watcher_helpers.py", "watcher_signature_masks_refused"): frozenset({"repo", "kept", "refused"}),
     # embry0.api.answers.audit_answer: its keyword arguments, beside how the answer came and on which card.
     ("embry0/api/v1/issues.py", "job.question.answered"): frozenset(
         {"job_id", "issue_id", "input_id", "via", "card_id"}

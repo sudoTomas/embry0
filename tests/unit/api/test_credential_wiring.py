@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import embry0.api.app as app_module
 from embry0.services.credentials.resolver import CredentialResolver
 from embry0.storage.repositories.credentials import CredentialsRepository
+from tests.fixtures.app_ast import app_source_text
 
 
 def _state():
@@ -83,9 +84,10 @@ def test_init_app_state_reuses_objects_the_lifespan_built():
 def test_lifespan_passes_resolver_to_every_forge_consumer():
     """Source-level pin: every SandboxManager(, GitHubClient(, make_gitlab_client(, IssueExecutor(,
     GitHubSyncService(, CommentDispatchService(, WatcherService(, build_filer( and proxy_mgr.start(
-    call in app.py passes the app.state resolver / has_*_credential, as its own argument. The lifespan needs
-    Docker, so the construction sites are checked by reading the source, not by running it."""
-    src = _src()
+    call in app.py (or its split wiring helpers) passes the app.state resolver / has_*_credential,
+    as its own argument. The lifespan needs Docker, so the construction sites are checked by
+    reading the source, not by running it."""
+    src = app_source_text()
     resolver = "credential_resolver=app.state.credential_resolver"
     expectations = {
         # #522: without the registry no repo ever gets Docker (closed), so a
@@ -212,8 +214,9 @@ def test_xai_refresh_loop_uses_the_registry():
     """The loop must push every registered account. A file-backed ensure_fresh beside it
     rotates the same lineage and kills the row the registry just refreshed."""
     src = _src()
-    loop = _function_body(src, "_xai_token_refresh_loop")
-    initial = _function_body(src, "_push_initial_xai_token")
+    all_src = app_source_text()
+    loop = _function_body(all_src, "_xai_token_refresh_loop")
+    initial = _function_body(all_src, "_push_initial_xai_token")
     assert "refresh_all()" in loop, "the refresh loop still drives the single file-backed token"
     assert "xai_proxy_health()" in loop, "the loop never reads per-credential 401/429 counts"
     # What the counts do is pinned by behaviour in tests/unit/api/test_xai_proxy_health.py.

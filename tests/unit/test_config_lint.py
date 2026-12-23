@@ -286,6 +286,7 @@ def test_startup_survives_a_scan_failure():
 
 def test_startup_survives_a_logging_failure():
     """The per-finding logging loop sits inside the try too."""
+    from embry0.api import _startup_checks as startup_checks
     from embry0.api import app as app_module
 
     seen: list[str] = []
@@ -295,7 +296,7 @@ def test_startup_survives_a_logging_failure():
         if event == "unknown_env_var":
             raise RuntimeError("log sink is down")
 
-    with patch.object(app_module.logger, "warning", _warning):
+    with patch.object(startup_checks.logger, "warning", _warning):
         app_module._warn_unknown_env_vars({"AUTH_DEV_MOD": "true"})
 
     assert seen == ["unknown_env_var", "unknown_env_var_scan_failed"]

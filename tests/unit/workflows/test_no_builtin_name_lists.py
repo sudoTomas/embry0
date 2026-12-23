@@ -41,7 +41,7 @@ def test_no_module_names_the_coding_agents_by_a_list() -> None:
         str(path.relative_to(REPO))
         for path in sorted((REPO / "embry0").rglob("*.py"))
         if "CODING_AGENT_TYPES" in path.read_text(encoding="utf-8")
-        and path.relative_to(REPO).as_posix() != "embry0/storage/migrations/runner.py"
+        and not path.relative_to(REPO).as_posix().startswith("embry0/storage/migrations/")
     ]
     assert hits == [], hits
 

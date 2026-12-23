@@ -7,12 +7,11 @@ database; see test_merge_approvals_wiring.py for the same approach.
 from __future__ import annotations
 
 import ast
-import pathlib
 
-import embry0.api.app as app_module
+from tests.fixtures.app_ast import app_combined_module, app_source_text
 
-SOURCE = pathlib.Path(app_module.__file__).read_text()
-TREE = ast.parse(SOURCE)
+SOURCE = app_source_text()
+TREE = app_combined_module()
 
 
 def _assigned(target: str) -> set[str]:
