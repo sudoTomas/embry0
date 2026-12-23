@@ -12,6 +12,7 @@ same problem, again" means.
 """
 
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -109,6 +110,8 @@ async def gitlab_webhook(
     # Routed ahead of the sync check: reviews are gated on registration and
     # pr_review.enabled, not on the issue integration being wired.
     kind = payload.get("object_kind")
+    if kind == "deployment":
+        return await _handle_gitlab_deployment(request, payload)
     if kind in ("merge_request", "note"):
         method = "handle_gitlab_merge_request" if kind == "merge_request" else "handle_gitlab_note"
         review = await _pr_review(request, method, payload)
@@ -675,11 +678,52 @@ async def _is_verify_repository_delivery(state: Any, payload: dict[str, Any], re
     return bool(await engine.repo.is_verify_repository_id((payload.get("repository") or {}).get("id"), names))
 
 
+async def _handle_github_deployment_status(
+    request: Request,
+    payload: dict[str, Any],
+    action: str,
+) -> dict[str, Any]:
+    """GitHub ``deployment_status`` webhook -> first-class ``deploy_events`` (#898)."""
+    status_obj = payload.get("deployment_status")
+    deployment = payload.get("deployment")
+    repo_obj = payload.get("repository")
+    if not isinstance(status_obj, dict) or not isinstance(deployment, dict) or not isinstance(repo_obj, dict):
+        return {"status": "ignored", "reason": "malformed deployment_status payload"}
+    state = str(status_obj.get("state") or "").strip().lower()
+    if state != "success":
+        return {"status": "ignored", "reason": f"deployment state is {state or 'unknown'}"}
+    repo = str(repo_obj.get("full_name") or "").strip()
+    sha = str(deployment.get("sha") or "").strip().lower()
+    if not repo or not sha:
+        return {"status": "ignored", "reason": "missing repo or sha"}
+    svc = getattr(request.app.state, "deploy_events_service", None)
+    if svc is None:
+        return {"status": "ignored", "reason": "deploy_events_service not configured"}
+    environment = str(status_obj.get("environment") or deployment.get("environment") or "production").strip()
+    creator_raw = deployment.get("creator")
+    creator: dict[str, Any] = creator_raw if isinstance(creator_raw, dict) else {}
+    deployed_by = str(creator.get("login") or "").strip() or None
+    external_id = str(deployment.get("id") or status_obj.get("id") or "").strip() or None
+    try:
+        recorded = await svc.record(
+            repo=repo,
+            sha=sha,
+            environment=environment,
+            source="github_deployment",
+            external_id=external_id,
+            deployed_by=deployed_by,
+        )
+    except ValueError as exc:
+        return {"status": "ignored", "reason": str(exc)}
+    return {"status": "accepted", "deploy_id": recorded["id"], "created": recorded.get("created", True)}
+
+
 _GITHUB_EVENT_HANDLERS: dict[str, Callable[[Request, dict[str, Any], str], Awaitable[dict[str, Any]]]] = {
     "issues": _handle_issues,
     "issue_comment": _handle_issue_comment,
     "pull_request": _handle_pull_request,
     "workflow_run": _handle_workflow_run,
+    "deployment_status": _handle_github_deployment_status,
 }
 
 
@@ -757,17 +801,89 @@ async def _record_signal(request: Request, signal: Any, *, delivery_id: str | No
     return {"status": "accepted", "case_id": case_id, "action": "opened"}
 
 
+async def _handle_gitlab_deployment(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """GitLab ``deployment`` webhook -> first-class ``deploy_events`` (#898)."""
+    status = str(payload.get("status") or "").strip().lower()
+    if status != "success":
+        return {"status": "ignored", "reason": f"deployment status is {status or 'unknown'}"}
+    project_raw = payload.get("project")
+    project: dict[str, Any] = project_raw if isinstance(project_raw, dict) else {}
+    repo = str(project.get("path_with_namespace") or "").strip()
+    sha = str(payload.get("commit_sha") or payload.get("sha") or "").strip().lower()
+    if not repo or not sha:
+        return {"status": "ignored", "reason": "missing repo or sha"}
+    svc = getattr(request.app.state, "deploy_events_service", None)
+    if svc is None:
+        return {"status": "ignored", "reason": "deploy_events_service not configured"}
+    environment = str(payload.get("environment") or "production").strip()
+    user_raw = payload.get("user")
+    user: dict[str, Any] = user_raw if isinstance(user_raw, dict) else {}
+    deployed_by = str(user.get("username") or user.get("name") or "").strip() or None
+    external_id = str(payload.get("deployment_id") or "").strip() or None
+    try:
+        recorded = await svc.record(
+            repo=repo,
+            sha=sha,
+            environment=environment,
+            source="gitlab_deployment",
+            external_id=external_id,
+            deployed_by=deployed_by,
+        )
+    except ValueError as exc:
+        return {"status": "ignored", "reason": str(exc)}
+    return {"status": "accepted", "deploy_id": recorded["id"], "created": recorded.get("created", True)}
+
+
+def _parse_alert_iso(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.year <= 1:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+async def _alert_promotion_policy(request: Request) -> Any:
+    from embry0.services.healing.alert_promoter import AlertPromotionPolicy
+    from embry0.settings.sections.watcher import WATCHER
+
+    settings_store = getattr(request.app.state, "settings", None)
+    if settings_store is None:
+        return AlertPromotionPolicy()
+    try:
+        snap = await settings_store.snapshot()
+        section = snap.get(WATCHER)
+        return AlertPromotionPolicy(
+            critical_min_minutes=float(section.alert_promote_min_minutes),
+            warning_min_repeats_24h=int(section.alert_promote_warning_repeats),
+        )
+    except Exception:  # noqa: BLE001 - fail open to default policy
+        return AlertPromotionPolicy()
+
+
 @router.post("/webhook/alertmanager")
 async def alertmanager_webhook(
     request: Request,
     authorization: str = Header(default=""),
 ) -> dict[str, Any]:
-    """Alertmanager v4 webhook -> healing cases.
+    """Alertmanager v4 webhook -> decoupled ``alert_events`` ledger + policy-gated promotion (#898).
 
     Alertmanager cannot sign a body, so the shared secret is presented whole as
     a bearer token and compared constant-time — the same scheme as GitLab's
     token, and the same 503/401 policy as every other receiver here.
+
+    Raw alerts are persisted to ``alert_events`` first. Unmapped alerts never
+    fall back to ``WATCHER_REPO``; they are recorded with ``repo=NULL`` and
+    counted via ``embry0_alert_unmapped_total``. New ``healing_cases`` drafts
+    are opened only when :func:`evaluate_alert_promotion` approves promotion.
     """
+    from datetime import timedelta
+
+    from embry0.services.healing.alert_promoter import AlertEventRecord, evaluate_alert_promotion
+    from embry0.services.healing.lifecycle import Origin
     from embry0.services.healing.signals import parse_repo_map, signals_from_alertmanager
 
     config = request.app.state.config
@@ -784,11 +900,70 @@ async def alertmanager_webhook(
     )
     payload = parse_webhook_body(body)
 
-    signals, skipped = signals_from_alertmanager(
-        payload,
-        repo_map=parse_repo_map(getattr(config, "alertmanager_repo_map", "") or ""),
-        default_repo=getattr(config, "watcher_repo", "") or None,
-    )
+    repo_map = parse_repo_map(getattr(config, "alertmanager_repo_map", "") or "")
+    # #898: never fall back silently to legacy WATCHER_REPO; explicit mapping only.
+    signals, skipped = signals_from_alertmanager(payload, repo_map=repo_map, default_repo=None)
+
+    alert_events_repo = getattr(request.app.state, "alert_events_repo", None)
+    metrics = getattr(request.app.state, "loop_metrics", None)
+    cases = getattr(request.app.state, "healing_cases", None)
+    policy = await _alert_promotion_policy(request)
+    now = datetime.now(UTC)
+
+    # Persist unmapped alerts into alert_events and increment embry0_alert_unmapped_total.
+    raw_alerts = payload.get("alerts")
+    if isinstance(raw_alerts, list):
+        mapped_fingerprints = {s.fingerprint for s in signals}
+        for raw in raw_alerts:
+            if not isinstance(raw, dict):
+                continue
+            raw_labels = raw.get("labels")
+            labels: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+            )
+            raw_annotations = raw.get("annotations")
+            annotations: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_annotations.items()} if isinstance(raw_annotations, dict) else {}
+            )
+            alertname = str(labels.get("alertname") or "Alert")
+            fingerprint = str(raw.get("fingerprint") or "")
+            raw_status = str(raw.get("status") or payload.get("status") or "firing").strip().lower()
+            if fingerprint and fingerprint in mapped_fingerprints:
+                continue
+            if raw_status not in ("firing", "resolved"):
+                continue
+            starts_at = _parse_alert_iso(raw.get("startsAt"))
+            ends_at = _parse_alert_iso(raw.get("endsAt"))
+            if alert_events_repo is not None:
+                try:
+                    await alert_events_repo.record(
+                        fingerprint=fingerprint or f"unmapped:{alertname}",
+                        alertname=alertname,
+                        status=raw_status,
+                        severity=str(labels.get("severity") or "") or None,
+                        repo=None,
+                        labels=labels,
+                        annotations=annotations,
+                        starts_at=starts_at,
+                        ends_at=ends_at,
+                    )
+                except Exception:  # noqa: BLE001 - raw ledger write never fails webhook
+                    logger.warning("alert_event_unmapped_record_failed", alertname=alertname, exc_info=True)
+            evaluate_alert_promotion(
+                AlertEventRecord(
+                    fingerprint=fingerprint or f"unmapped:{alertname}",
+                    alertname=alertname,
+                    status=raw_status,
+                    severity=str(labels.get("severity") or "") or None,
+                    repo=None,
+                    starts_at=starts_at,
+                    ends_at=ends_at,
+                ),
+                now=now,
+                policy=policy,
+                metrics=metrics,
+            )
+
     logger.info(
         "alertmanager_webhook_received",
         status=payload.get("status"),
@@ -797,13 +972,105 @@ async def alertmanager_webhook(
         skipped=len(skipped),
     )
     if skipped:
-        # Never silent: an alert that maps to no repo is a configuration gap,
-        # and the whole point of #296 is that these stop going nowhere.
         logger.warning("alertmanager_alerts_skipped", reasons=skipped[:10])
 
-    results = [await _record_signal(request, signal) for signal in signals]
+    # Index raw alerts by fingerprint so we preserve startsAt/endsAt/labels/annotations on alert_events.
+    raw_by_fp: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_alerts, list):
+        for raw in raw_alerts:
+            if isinstance(raw, dict) and raw.get("fingerprint"):
+                raw_by_fp[str(raw["fingerprint"])] = raw
+
+    results: list[dict[str, Any]] = []
+    held = 0
+    for signal in signals:
+        raw = raw_by_fp.get(signal.fingerprint, {})
+        raw_labels = raw.get("labels")
+        labels = {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
+        raw_annotations = raw.get("annotations")
+        annotations = {str(k): str(v) for k, v in raw_annotations.items()} if isinstance(raw_annotations, dict) else {}
+        alertname = str(labels.get("alertname") or signal.title)
+        starts_at = _parse_alert_iso(raw.get("startsAt")) or getattr(signal, "at", None)
+        ends_at = _parse_alert_iso(raw.get("endsAt"))
+        event_status = "resolved" if signal.resolved else "firing"
+
+        event_row: dict[str, Any] | None = None
+        if alert_events_repo is not None:
+            try:
+                event_row = await alert_events_repo.record(
+                    fingerprint=signal.fingerprint,
+                    alertname=alertname,
+                    status=event_status,
+                    severity=signal.severity,
+                    repo=signal.repo,
+                    labels=labels,
+                    annotations=annotations,
+                    starts_at=starts_at,
+                    ends_at=ends_at,
+                )
+            except Exception:  # noqa: BLE001 - raw ledger write never fails webhook
+                logger.warning("alert_event_record_failed", fingerprint=signal.fingerprint, exc_info=True)
+
+        if signal.resolved:
+            results.append(await _record_signal(request, signal))
+            continue
+
+        # If an open healing case already exists for this alert, record its recurrence immediately.
+        existing_open = False
+        if cases is not None:
+            existing = await cases.find_by_fingerprint(signal.fingerprint, origin=Origin.ALERT, repo=signal.repo)
+            existing_open = existing is not None and existing.get("stage") != "closed"
+        if existing_open:
+            res = await _record_signal(request, signal)
+            if event_row is not None and alert_events_repo is not None and res.get("case_id"):
+                await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+            results.append(res)
+            continue
+
+        # New alert: gate promotion through evaluate_alert_promotion.
+        recent_count = 1
+        if alert_events_repo is not None:
+            try:
+                recent_count = max(
+                    1,
+                    await alert_events_repo.count_recent_firings(
+                        signal.fingerprint,
+                        since=now - timedelta(hours=24),
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - fail safe to 1
+                recent_count = 1
+        verdict = evaluate_alert_promotion(
+            AlertEventRecord(
+                fingerprint=signal.fingerprint,
+                alertname=alertname,
+                status="firing",
+                severity=signal.severity,
+                repo=signal.repo,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                labels=labels,
+                annotations=annotations,
+            ),
+            recent_firing_count_24h=recent_count,
+            has_open_case=False,
+            now=now,
+            policy=policy,
+            metrics=metrics,
+        )
+        if not verdict.promote:
+            held += 1
+            results.append({"status": "held", "reason": verdict.reason, "event_id": (event_row or {}).get("id")})
+            continue
+
+        res = await _record_signal(request, signal)
+        if event_row is not None and alert_events_repo is not None and res.get("case_id"):
+            await alert_events_repo.link_case(event_row["id"], str(res["case_id"]))
+        results.append(res)
+
     return {
         "status": "accepted" if results else "ignored",
         "recorded": len([r for r in results if r.get("status") == "accepted"]),
+        "held": held,
         "skipped": skipped,
     }

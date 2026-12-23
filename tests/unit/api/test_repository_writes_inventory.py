@@ -370,6 +370,10 @@ BODY_TARGETS: dict[tuple[str, str], tuple[Callable[[Mapping[str, str]], str], An
         lambda v: {"repo": v["full_repo"], "forge": "github", "notes": "Again"},
     ),
     ("POST", "/api/v1/leads/run"): (lambda v: "/api/v1/leads/run", lambda v: {"repo": v["full_repo"]}),
+    ("POST", "/api/v1/deploys"): (
+        lambda v: "/api/v1/deploys",
+        lambda v: {"repo": v["full_repo"], "sha": "abcdef1234567", "environment": "production"},
+    ),
 }
 
 #: Write routes whose body or query names a repository or an owner, held to the list elsewhere, and where.

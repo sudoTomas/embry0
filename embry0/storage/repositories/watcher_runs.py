@@ -40,6 +40,10 @@ WATCHER_ACTIONS = frozenset(
         # skipped_quiet (too few lines to judge) and from no_issue (a model did
         # read it and found nothing).
         "no_change",
+        # #898: Stage 1 sandbox-free cluster classifier determined every notable
+        # cluster in this window was noise, external transient, or known open —
+        # no sandbox or Stage 2 job was spawned. Consumes its window like no_change.
+        "classified_no_issue",
         # Spec 2026-10-25: every notable signature in the window was read by an
         # analysis within the stack's skip_known_hours that found no issue (or
         # has an open case), and none outgrew what that analysis read. No model
@@ -77,7 +81,9 @@ WATCHER_ACTIONS = frozenset(
 # keep the dead-man quiet — is covered by Embry0WatcherNeverAnalyses24h in
 # ~/containers/monitoring, which watches for no PAID analysis at all.
 # skipped_known consumes its window for the same reasons as no_change.
-ANALYSED_ACTIONS = frozenset({"no_issue", "proposed", "deferred", "skipped_duplicate", "no_change", "skipped_known"})
+ANALYSED_ACTIONS = frozenset(
+    {"no_issue", "proposed", "deferred", "skipped_duplicate", "no_change", "skipped_known", "classified_no_issue"}
+)
 # Ticks on which the loop REACHED A VERDICT about its stack — the set the
 # dead-man gauge (embry0_watcher_last_verdict_tick_timestamp_seconds, hence
 # Embry0WatcherNoVerdict3h) and its startup seed advance on. A superset of

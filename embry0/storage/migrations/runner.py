@@ -5902,6 +5902,56 @@ deliverable under an "Assumptions" heading.$seed$
             ON repo_decision_memories (lower(repo), status, scope);
         """,
     ),
+    (
+        183,
+        "alert_events and deploy_events: decoupled alert ledger and first-class deploy events (#898)",
+        # #898: separates raw Alertmanager alert ingestion from healing_cases
+        # promotion (alert_events) and introduces first-class deploy tracking
+        # for immediate healing-case anchoring and automated post-deploy
+        # regression verification (deploy_events).
+        """
+        CREATE TABLE IF NOT EXISTS alert_events (
+            id              TEXT PRIMARY KEY,
+            fingerprint     TEXT NOT NULL,
+            alertname       TEXT NOT NULL,
+            status          TEXT NOT NULL CHECK (status IN ('firing', 'resolved')),
+            severity        TEXT,
+            repo            TEXT,
+            labels          JSONB NOT NULL DEFAULT '{}'::jsonb,
+            annotations     JSONB NOT NULL DEFAULT '{}'::jsonb,
+            starts_at       TIMESTAMPTZ,
+            ends_at         TIMESTAMPTZ,
+            healing_case_id TEXT,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_events_fingerprint_time
+            ON alert_events (fingerprint, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_alert_events_repo_status
+            ON alert_events (lower(repo), status, created_at DESC)
+            WHERE repo IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS deploy_events (
+            id                   TEXT PRIMARY KEY,
+            repo                 TEXT NOT NULL,
+            environment          TEXT NOT NULL DEFAULT 'production',
+            sha                  TEXT NOT NULL CHECK (sha ~ '^[0-9a-f]{7,40}$'),
+            services             TEXT[] NOT NULL DEFAULT '{}',
+            source               TEXT NOT NULL CHECK (source IN ('github_deployment', 'gitlab_deployment', 'api_marker', 'loki_marker')),
+            external_id          TEXT,
+            deployed_at          TIMESTAMPTZ NOT NULL,
+            deployed_by          TEXT,
+            verification_status  TEXT NOT NULL DEFAULT 'pending' CHECK (verification_status IN ('pending', 'passed', 'regressed', 'skipped')),
+            verification_summary JSONB,
+            created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (repo, environment, sha, source)
+        );
+        CREATE INDEX IF NOT EXISTS idx_deploy_events_repo_time
+            ON deploy_events (lower(repo), deployed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_deploy_events_pending_verify
+            ON deploy_events (deployed_at ASC)
+            WHERE verification_status = 'pending';
+        """,
+    ),
 ]
 
 

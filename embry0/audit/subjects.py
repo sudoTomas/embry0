@@ -125,6 +125,7 @@ AUDIT_ACTION_SUBJECTS: Final[dict[AuditAction, Subject]] = {
     "repo.decision_memory.created": _REPO,
     "repo.decision_memory.updated": _REPO,
     "repo.decision_memory.deleted": _REPO,
+    "deploy.recorded": _REPO,
     "repo.preferences_cleared": _REPO,
     "repo.change_undone": _REPO,
     "repo.setup_applied": _REPO,

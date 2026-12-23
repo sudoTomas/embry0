@@ -1114,6 +1114,12 @@ async def _init_app_state(
     from embry0.storage.repositories.decision_memories import DecisionMemoriesRepository
 
     app.state.decision_memories_repo = DecisionMemoriesRepository(db)
+    # #898: decoupled Alertmanager event ledger and first-class deploy events.
+    from embry0.storage.repositories.alert_events import AlertEventsRepository
+    from embry0.storage.repositories.deploy_events import DeployEventsRepository
+
+    app.state.alert_events_repo = AlertEventsRepository(db)
+    app.state.deploy_events_repo = DeployEventsRepository(db)
     # Spec 2026-11-10: each repository's areas, kept in embry0; the area mapper's maps waiting for a person;
     # the ledger of the one-time import of each repository's old areas file.
     from embry0.services.areas_store import AreasStore
@@ -2542,6 +2548,47 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             credential_resolver=app.state.credential_resolver,
         )
 
+    from embry0.services.deploy_events import DeployEventService
+    from embry0.services.post_deploy_verify import RegressionPolicy
+
+    def _deploy_sync_for(_repo: str) -> DeployLedgerSync:
+        return DeployLedgerSync(
+            app.state.healing_cases,
+            app.state.healing_cases_repo,
+            GitHubAncestry(
+                GitHubClient(
+                    default_token=getattr(config, "github_token", "") or "",
+                    credential_resolver=app.state.credential_resolver,
+                )
+            ),
+            deploy_events=app.state.deploy_events_repo,
+        )
+
+    async def _post_deploy_policy_for(_repo: str) -> tuple[bool, RegressionPolicy]:
+        from embry0.settings.sections.watcher import WATCHER as _WATCHER_SECTION
+
+        snap = await app.state.settings.snapshot()
+        sec = snap.get(_WATCHER_SECTION)
+        return (
+            bool(sec.post_deploy_verify_enabled),
+            RegressionPolicy(verify_window_minutes=int(sec.post_deploy_verify_window_minutes)),
+        )
+
+    app.state.deploy_events_service = DeployEventService(
+        app.state.deploy_events_repo,
+        deploy_sync_for=_deploy_sync_for,
+        policy_for=_post_deploy_policy_for,
+    )
+
+    def _watcher_stage1_model(repo_slug: str) -> Any:
+        async def _read() -> str:
+            from embry0.services.background_models import background_model as _stage1_bg_model
+
+            lookup = await _stage1_bg_model(app.state.settings, "watcher_classifier")()
+            return lookup(repo_slug)
+
+        return _read
+
     def _watcher_for(stack: WatcherStack) -> WatcherService:
         return WatcherService(
             auto_acceptor=auto_acceptor,
@@ -2555,16 +2602,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             case_recorder=app.state.case_recorder,
             # #278: a deploy marker is reported on a case only after the forge
             # confirms the deployed commit contains the case's merge.
-            deploy_sync=DeployLedgerSync(
-                app.state.healing_cases,
-                app.state.healing_cases_repo,
-                GitHubAncestry(
-                    GitHubClient(
-                        default_token=getattr(config, "github_token", "") or "",
-                        credential_resolver=app.state.credential_resolver,
-                    )
-                ),
-            ),
+            deploy_sync=_deploy_sync_for(stack.repo),
+            background_calls=lambda: getattr(app.state, "background_calls", None),
+            stage1_model_reader=_watcher_stage1_model(stack.repo),
+            deploy_events_repo=app.state.deploy_events_repo,
             config=StackConfig(config, stack),
             jobs_repo=app.state.jobs_repo,
             watcher_runs_repo=app.state.watcher_runs_repo,
@@ -3600,6 +3641,7 @@ def _register_routers(app: FastAPI) -> None:
         decision_memories,
         decisions,
         deliverables,
+        deploys,
         environment,
         github,
         gitlab,
@@ -3725,6 +3767,8 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(areas.router, prefix="/api/v1", tags=["areas"], dependencies=auth_deps)
     # #897: durable repo-scoped decision memory rules distilled from human feedback.
     app.include_router(decision_memories.router, prefix="/api/v1", tags=["decision-memories"], dependencies=auth_deps)
+    # #898: first-class deploy events and post-deploy verification timeline.
+    app.include_router(deploys.router, prefix="/api/v1", tags=["deploys"], dependencies=auth_deps)
     # The Slop-O-Meter (spec 2026-10-26): a repository's score and weekly series.
     app.include_router(slop_meter.router, prefix="/api/v1", tags=["slop-meter"], dependencies=auth_deps)
     # The world (spec 2026-10-25): the guild hall, the quest board and the quests' scrolls.

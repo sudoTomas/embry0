@@ -105,6 +105,9 @@ def build_watcher(
     fault, which is what the dedupe tests are about."""
     cases_repo = HealingCasesRepository(db)
     linear, jobs = linear or FakeLinear(first_ticket), ScriptedJobs(deliverables)
+    # #898 flipped the production watcher default of skip_unchanged_mode to "on";
+    # this harness models repeated re-detection ticks unless a test overrides it.
+    overrides = {"skip_unchanged_mode": "shadow", **dict(config.pop("section_overrides", None) or {})}
     settings = {
         "watcher_interval_seconds": 3600,
         "watcher_loki_url": "http://loki.invalid",
@@ -119,6 +122,7 @@ def build_watcher(
         "watcher_linear_team_id": "team-1",
         "watcher_linear_project_id": "",
         "watcher_repo": repo,
+        "section_overrides": overrides,
         **config,
     }
     svc = WatcherService(
