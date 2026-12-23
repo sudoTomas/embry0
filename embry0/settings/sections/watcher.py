@@ -10,7 +10,7 @@ deployment's value is the section's (#738): an operator writes::
       auto_accept_min_severity: high    # low, medium, high or critical
       auto_accept_min_occurrences: 10   # how often its signature must have been seen
       auto_accept_max_per_day: 2        # most drafts a stack accepts in any 24 hours
-      skip_unchanged_mode: shadow       # off, shadow or on: whether a window with nothing new is analysed
+      skip_unchanged_mode: "on"         # off, shadow or on: whether a window with nothing new is analysed
       skip_known_hours: 24              # 0: a signature found clean is analysed again on its return
       learned_ids: shadow               # off, shadow or on: whether a stack learns which of its tokens are ids (#832)
       learned_ids_min_values: 3         # distinct values that make a part of a correlation id an id
@@ -93,7 +93,7 @@ class WatcherSettings(SectionModel):
         description="The most drafts a stack accepts in any 24 hours; 0 accepts none.",
     )
     skip_unchanged_mode: Annotated[SkipMode, BeforeValidator(_lower)] = Field(
-        default="shadow",
+        default="on",
         description=(
             "Whether a window with nothing new, spiking or regressed is analysed (#291). off: every window with "
             "enough lines is. shadow: every window is, and one that would have been skipped is logged "
@@ -143,6 +143,58 @@ class WatcherSettings(SectionModel):
         description=(
             "How many ticks must show a part of a correlation-id token, with fewer than learned_ids_min_values "
             "distinct values, for it to be a name: kept whole, even where its shape reads as an id."
+        ),
+    )
+    two_stage_mode: Annotated[SkipMode, BeforeValidator(_lower)] = Field(
+        default="on",
+        description=(
+            "Whether notable log windows run through the sandbox-free Stage 1 cluster classifier before "
+            "spawning a Stage 2 investigation sandbox (#898). off: always run Stage 2 directly. shadow: run "
+            "Stage 1 and log its verdict without skipping Stage 2. on: drop non-actionable noise windows as "
+            "classified_no_issue and escalate only actionable clusters to Stage 2. Write on and off in quotes."
+        ),
+    )
+    stage1_min_confidence: float = Field(
+        default=0.65,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Minimum Stage 1 classifier confidence required for an actionable_code_bug or "
+            "needs_deep_investigation verdict to escalate to Stage 2 (#898)."
+        ),
+    )
+    alert_promote_min_minutes: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=1440.0,
+        description=(
+            "Minutes a critical Alertmanager alert must fire continuously before promoting from alert_events "
+            "into healing_cases (#898)."
+        ),
+    )
+    alert_promote_warning_repeats: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        description=(
+            "Minimum firing occurrences within 24 hours required for a warning Alertmanager alert to promote "
+            "from alert_events into healing_cases (#898)."
+        ),
+    )
+    post_deploy_verify_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether production deploy events automatically run deterministic post-deploy log signature "
+            "regression checks after post_deploy_verify_window_minutes (#898)."
+        ),
+    )
+    post_deploy_verify_window_minutes: int = Field(
+        default=15,
+        ge=5,
+        le=60,
+        description=(
+            "Minutes after a production deploy before comparing post-deploy log_signatures against the "
+            "trailing 24-hour baseline (#898)."
         ),
     )
 

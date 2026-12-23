@@ -97,6 +97,7 @@ READ_ROUTES: dict[str, str] = {
     "/api/v1/repos/{full_repo:repo}/-/areas": f"{_UNREGISTERED} (404), no longer 403",
     "/api/v1/repos/{full_repo:repo}/-/areas/proposal": f"{_UNREGISTERED}: no map (404), no job",
     "/api/v1/repos/{full_repo:repo}/-/memories": f"{_UNREGISTERED} (404)",
+    "/api/v1/repos/{full_repo:repo}/-/deploys": f"{_UNREGISTERED} (404)",
     "/api/v1/repos/{full_repo:repo}/-/credentials": f"{_UNREGISTERED}: nothing bound, nothing resolved",
     "/api/v1/repos/{full_repo:repo}/-/environment": f"{_UNREGISTERED}: no variables",
     "/api/v1/repos/{full_repo:repo}/-/environment/resolve": f"{_UNREGISTERED}: the global variables alone",

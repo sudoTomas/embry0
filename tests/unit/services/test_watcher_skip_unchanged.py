@@ -299,7 +299,7 @@ def test_config_exposes_the_thresholds() -> None:
 
     config = Embry0Config(_env_file=None, database_url="postgresql://unused")
     assert not hasattr(config, "watcher_skip_unchanged_mode"), "the mode is the watcher section's, not a variable"
-    assert _section().skip_unchanged_mode == "shadow", "#291 must ship in shadow, like every other new decider"
+    assert _section().skip_unchanged_mode == "on", "#898 flipped verified skip_unchanged_mode default to on"
     assert config.watcher_spike_factor == 3.0
     assert config.watcher_spike_min_count == 10
     assert config.watcher_regression_silence_seconds == 21600

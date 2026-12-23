@@ -256,6 +256,7 @@ ACTOR_COLUMNS: dict[str, tuple[str, str | tuple[str, ...]]] = {
     "repo_setup_proposals.created_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/setup/proposal",)),
     "repo_areas.updated_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/areas",)),
     "repo_decision_memories.created_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/memories",)),
+    "deploy_events.deployed_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/deploys",)),
     "repo_areas_proposals.created_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/areas/proposal",)),
     "repo_areas_proposals.decided_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/areas/proposal",)),
     "repo_setup_proposals.decided_by": (_HISTORY, ("/api/v1/repos/{full_repo:repo}/-/setup/proposal",)),

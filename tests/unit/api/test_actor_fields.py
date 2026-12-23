@@ -231,6 +231,25 @@ def _decision_memories(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]
     app.state.decision_memories_repo = SimpleNamespace(list_for_repo=AsyncMock(return_value=[row]))
 
 
+def _repo_deploys(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) -> None:
+    row = {
+        "id": "dep-1",
+        "repo": "acme/widgets",
+        "environment": "production",
+        "sha": "abcdef1234567",
+        "services": ["api"],
+        "source": "api_marker",
+        "external_id": None,
+        "deployed_at": NOW,
+        "deployed_by": actors[0],
+        "verification_status": "passed",
+        "verification_summary": None,
+        "created_at": NOW,
+    }
+    app.state.repos_repo = SimpleNamespace(registered_as=AsyncMock(return_value="acme/widgets"))
+    app.state.deploy_events_repo = SimpleNamespace(list_for_repo=AsyncMock(return_value=[row]))
+
+
 def _repo_detail(app: Any, mp: pytest.MonkeyPatch, actors: tuple[str, ...]) -> None:
     app.state.repos_repo = SimpleNamespace(get=AsyncMock(return_value={"repo": "acme/widgets", "active": True}))
     config_row = {"repo": "acme/widgets", "yaml_text": "x", "updated_by": actors[0], "updated_at": NOW}
@@ -401,6 +420,13 @@ CASES: list[Case] = [
         "/api/v1/repos/acme/widgets/-/memories",
         _decision_memories,
         lambda body: [body["memories"][0]["created_by"]],
+        actors=(OTHER,),
+    ),
+    Case(
+        "/api/v1/repos/{full_repo:repo}/-/deploys",
+        "/api/v1/repos/acme/widgets/-/deploys",
+        _repo_deploys,
+        lambda body: [body["deploys"][0]["deployed_by"]],
         actors=(OTHER,),
     ),
     Case(

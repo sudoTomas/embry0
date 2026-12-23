@@ -229,7 +229,7 @@ class Embry0Config(BaseSettings):
     #   on     : the ranked cluster table replaces the raw tail in the prompt
     # Defaults to shadow, matching MERGE_SYNC_MODE / VERIFICATION_MODE: a new
     # detector observes before it decides anything.
-    log_clustering_mode: str = "shadow"
+    log_clustering_mode: str = "on"
     # Whether an unchanged window is analysed (skip_unchanged_mode, #291), the
     # novelty gate's memory (skip_known_hours) and auto-accept of watcher
     # drafts are the settings document's watcher section (#738).

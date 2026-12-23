@@ -1488,7 +1488,7 @@ watcher:
   # the skips can be checked against what the analyses found. on: such a
   # window is recorded as no_change or skipped_known, with no analysis to pay
   # for. Write on and off in quotes: YAML reads them bare as true and false.
-  # skip_unchanged_mode: shadow
+  # skip_unchanged_mode: 'on'
 
   # Read while a stack skips unchanged windows (its skip_unchanged_mode): how
   # long a log signature that an analysis found no issue in is held. A window
@@ -1518,3 +1518,32 @@ watcher:
   # learned_ids_min_values distinct values, for it to be a name: kept whole,
   # even where its shape reads as an id.
   # learned_ids_min_ticks: 3
+
+  # Whether notable log windows run through the sandbox-free Stage 1 cluster
+  # classifier before spawning a Stage 2 investigation sandbox (#898). off:
+  # always run Stage 2 directly. shadow: run Stage 1 and log its verdict
+  # without skipping Stage 2. on: drop non-actionable noise windows as
+  # classified_no_issue and escalate only actionable clusters to Stage 2.
+  # Write on and off in quotes.
+  # two_stage_mode: 'on'
+
+  # Minimum Stage 1 classifier confidence required for an actionable_code_bug
+  # or needs_deep_investigation verdict to escalate to Stage 2 (#898).
+  # stage1_min_confidence: 0.65
+
+  # Minutes a critical Alertmanager alert must fire continuously before
+  # promoting from alert_events into healing_cases (#898).
+  # alert_promote_min_minutes: 5.0
+
+  # Minimum firing occurrences within 24 hours required for a warning
+  # Alertmanager alert to promote from alert_events into healing_cases (#898).
+  # alert_promote_warning_repeats: 3
+
+  # Whether production deploy events automatically run deterministic
+  # post-deploy log signature regression checks after
+  # post_deploy_verify_window_minutes (#898).
+  # post_deploy_verify_enabled: true
+
+  # Minutes after a production deploy before comparing post-deploy
+  # log_signatures against the trailing 24-hour baseline (#898).
+  # post_deploy_verify_window_minutes: 15

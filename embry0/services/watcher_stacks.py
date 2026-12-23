@@ -96,6 +96,12 @@ DEPLOYMENT_SETTINGS: frozenset[str] = frozenset(
         "learned_ids",
         "learned_ids_min_values",
         "learned_ids_min_ticks",
+        "two_stage_mode",
+        "stage1_min_confidence",
+        "alert_promote_min_minutes",
+        "alert_promote_warning_repeats",
+        "post_deploy_verify_enabled",
+        "post_deploy_verify_window_minutes",
     }
 )
 

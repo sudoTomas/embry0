@@ -24,12 +24,21 @@ BEFORE = {
     "auto_accept_min_severity": "high",
     "auto_accept_min_occurrences": 10,
     "auto_accept_max_per_day": 2,
-    "skip_unchanged_mode": "shadow",
+    "skip_unchanged_mode": "on",
     "skip_known_hours": 24,
 }
 #: Keys added to the section later, never variables: whether and how a stack learns which of its correlation-id
 #: tokens are ids (#832), and their defaults. In shadow by default, so nothing written changes no template.
 LEARNED = {"learned_ids": "shadow", "learned_ids_min_values": 3, "learned_ids_min_ticks": 3}
+#: Keys added in #898 for two-stage watcher classification, alert promotion thresholds, and post-deploy verification.
+TWO_STAGE_AND_ALERTS = {
+    "two_stage_mode": "on",
+    "stage1_min_confidence": 0.65,
+    "alert_promote_min_minutes": 5.0,
+    "alert_promote_warning_repeats": 3,
+    "post_deploy_verify_enabled": True,
+    "post_deploy_verify_window_minutes": 15,
+}
 #: The variable each key was before the section.
 VARIABLES = {
     "auto_accept": "WATCHER_AUTO_ACCEPT",
@@ -65,9 +74,9 @@ def _read(data: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def test_nothing_written_runs_the_watcher_as_the_variables_defaults_did() -> None:
-    assert _section().defaults().model_dump(mode="json") == {**BEFORE, **LEARNED}, (
-        "a deployment that writes nothing must auto-accept nothing, hold a clean signature 24 hours and skip an "
-        "unchanged window in shadow only, as before"
+    assert _section().defaults().model_dump(mode="json") == {**BEFORE, **LEARNED, **TWO_STAGE_AND_ALERTS}, (
+        "a deployment that writes nothing must auto-accept nothing, hold a clean signature 24 hours, and run "
+        "skip_unchanged and two-stage watcher defaults"
     )
 
 
@@ -93,6 +102,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         "skip_unchanged_mode": "on",
         "skip_known_hours": 0,
         **LEARNED,
+        **TWO_STAGE_AND_ALERTS,
     }, "each key reads as written, the severity and the mode without regard to case"
 
 
@@ -156,6 +166,6 @@ def test_each_variable_no_longer_read_names_the_key_that_holds_what_it_set() -> 
     assert {key: MOVED_TO_DOCUMENTS.get(name) for key, name in VARIABLES.items()} == {
         key: f"the settings document's watcher.{key}" for key in VARIABLES
     }, "the seven WATCHER_* policy variables no longer read name the key that holds what each set"
-    assert set(VARIABLES) == set(_section().fields) - set(LEARNED), (
-        "every key of the section but the learned-ids ones was one of the seven variables"
+    assert set(VARIABLES) == set(_section().fields) - set(LEARNED) - set(TWO_STAGE_AND_ALERTS), (
+        "every key of the section but the learned-ids and #898 ones was one of the seven variables"
     )

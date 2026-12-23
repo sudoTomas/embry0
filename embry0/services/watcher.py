@@ -656,10 +656,18 @@ class WatcherService:
         # #746: ``stack -> filer``, the draft filer a stack's tracker and target build, for a row whose tracker
         # changed. None: the filer this watcher was built with, for good.
         filer_for: Callable[[WatcherStack], Any] | None = None,
+        # #898: Stage 1 sandbox-free cluster classifier dependencies and first-class deploy ledger.
+        # All optional (None disables Stage 1 classification and keeps existing single-stage behavior).
+        background_calls: Any = None,
+        stage1_model_reader: Callable[[], Awaitable[str]] | None = None,
+        deploy_events_repo: Any = None,
     ) -> None:
         self._config = config
         self._stack_reader = stack_reader
         self._filer_for = filer_for
+        self._background_calls = background_calls
+        self._stage1_model_reader = stage1_model_reader
+        self._deploy_events = deploy_events_repo
         # #746: stopped by the fleet. No tick starts from then on, one started by hand included; a tick under way
         # finishes.
         self._retired = False
@@ -2184,7 +2192,76 @@ class WatcherService:
             logger.warning("watcher_local_first_read_failed", exc_info=True)
             return ""
 
-    async def _run_analysis_job(self, task: str, log_containers: Sequence[str] = ()) -> dict[str, Any] | None:
+    async def _run_stage1(
+        self,
+        delta: Any,
+        clusters: Sequence[Any],
+        settings: WatcherSettings,
+        *,
+        known_titles: Sequence[str] = (),
+    ) -> Any:
+        """Run Stage 1 sandbox-free cluster classification (#898).
+
+        Returns a :class:`Stage1Decision` when Stage 1 ran (or fell back on error),
+        or ``None`` when Stage 1 is off, unconfigured, or has no notable changes.
+        """
+        if settings.two_stage_mode == "off":
+            return None
+        calls = self._background_calls() if callable(self._background_calls) else self._background_calls
+        if calls is None or self._stage1_model_reader is None:
+            return None
+        if delta is None or not getattr(delta, "notable_changes", None):
+            return None
+        try:
+            model = (await self._stage1_model_reader()).strip()
+        except Exception:  # noqa: BLE001 - fail open to Stage 2
+            logger.warning("watcher_stage1_model_read_failed", repo=self._repo, exc_info=True)
+            return None
+        if not model:
+            return None
+        endpoint = await calls.endpoint("watcher_classifier", model, self._repo or None)
+        if endpoint is None:
+            return None
+
+        from embry0.services.watcher_classifier import classify_window_stage1
+
+        recent_deploys: list[str] = []
+        if self._deploy_events is not None and self._repo:
+            try:
+                deploys = await self._deploy_events.list_for_repo(self._repo, limit=3)
+                recent_deploys = [
+                    f"{d['sha'][:12]} ({d['environment']}) {', '.join(d.get('services') or ())}".strip()
+                    for d in deploys
+                ]
+            except Exception:  # noqa: BLE001 - optional context
+                logger.warning("watcher_stage1_deploys_read_failed", repo=self._repo, exc_info=True)
+
+        own_client = self._http is None
+        client = self._http or httpx.AsyncClient(timeout=90.0)
+        try:
+            return await classify_window_stage1(
+                stack_name=self._repo or "watched",
+                repo=self._repo or "",
+                window_delta=delta,
+                clusters=clusters,
+                endpoint=endpoint,
+                client=client,
+                calls=calls,
+                recent_deploys=recent_deploys,
+                open_issues=list(known_titles)[:15],
+                min_confidence=settings.stage1_min_confidence,
+            )
+        finally:
+            if own_client:
+                await client.aclose()
+
+    async def _run_analysis_job(
+        self,
+        task: str,
+        log_containers: Sequence[str] = (),
+        *,
+        clone_repo: bool = False,
+    ) -> dict[str, Any] | None:
         """Dispatch an issue-less analysis job and poll it to a terminal state."""
         # #294: this text is the prompt, and the job row stores it. The items
         # cut to a length were redacted before the cut; this pass covers the
@@ -2198,7 +2275,20 @@ class WatcherService:
         # so POST /jobs with this key 422s; this repository-layer create bypasses
         # the schema deliberately). init_node reads the flag to provision the
         # mediated log tool.
-        context: dict[str, Any] = {"type": "none"}
+        if clone_repo and self._repo:
+            context: dict[str, Any] = {"type": "git", "repo": self._repo}
+            if self._deploy_events is not None:
+                try:
+                    latest_deploy = await self._deploy_events.latest_for_repo(self._repo, environment="production")
+                    sha = str((latest_deploy or {}).get("sha") or "").strip().lower()
+                    # git upload-pack rejects abbreviated SHAs (e.g. 12-char Loki markers); only pass
+                    # full 40-char commit SHAs to `git fetch origin -- <ref>`.
+                    if len(sha) == 40:
+                        context["ref"] = sha
+                except Exception:  # noqa: BLE001 - fall back to default branch
+                    logger.warning("watcher_stage2_deploy_sha_lookup_failed", repo=self._repo, exc_info=True)
+        else:
+            context = {"type": "none"}
         if self._context_proxy_on() and log_containers:
             context["watcher_log_access"] = True
             # The containers its log tool may query (_log_scope), not the proxy's whole allowlist. A ceiling: a job
@@ -2297,7 +2387,12 @@ class WatcherService:
         return wait.record() if isinstance(wait, AccountWait) else None
 
     async def _analyse(
-        self, task: str, *, kinds: Collection[str] = DEFAULT_KINDS, log_containers: Sequence[str] = ()
+        self,
+        task: str,
+        *,
+        kinds: Collection[str] = DEFAULT_KINDS,
+        log_containers: Sequence[str] = (),
+        clone_repo: bool = False,
     ) -> dict[str, Any]:
         """Run the analysis to a parsed verdict, re-running it ONCE on garbage.
 
@@ -2315,7 +2410,9 @@ class WatcherService:
         failure: str | None = None
         for attempt in range(1 + _MAX_PARSE_RETRIES):
             job = await self._run_analysis_job(
-                task if attempt == 0 else _RETRY_NOTE.format(reason=failure) + task, log_containers
+                task if attempt == 0 else _RETRY_NOTE.format(reason=failure) + task,
+                log_containers,
+                clone_repo=clone_repo,
             )
             job_ids.append((job or {}).get("job_id"))
             cost += float((job or {}).get("total_cost_usd") or 0.0)
@@ -2629,8 +2726,6 @@ class WatcherService:
                                 f"run under a full cap is spent ({spent}/{budget})"
                             ),
                         )
-                    # Every row this tick writes from here on says it paid.
-                    tick_fields["analysed_under_full_cap"] = True
 
                 # An errored tick does not advance the window, so output that
                 # stays unparseable would cost two jobs on every tick. Leave
@@ -2666,6 +2761,39 @@ class WatcherService:
                 # after the ledger's open findings, which have no age bound.
                 known_titles = await self._runs.recent_proposal_titles(days=window_days, repo=self._repo)
 
+                # #898: Stage 1 sandbox-free structured cluster classifier.
+                # Runs strictly AFTER log_signatures upsert & skip_unchanged so
+                # confirm-healed recorded-time accounting is completely untouched.
+                stage1 = await self._run_stage1(delta, clusters, settings, known_titles=known_titles)
+                stage1_context = ""
+                stage2_clone = False
+                if stage1 is not None:
+                    if settings.two_stage_mode == "shadow":
+                        logger.info(
+                            "watcher_stage1_shadow",
+                            repo=self._repo,
+                            escalate=stage1.escalate,
+                            reason=stage1.reason,
+                            primary_signature_id=stage1.primary_signature_id,
+                        )
+                    elif not stage1.escalate:
+                        await self._remember_analysed(clusters, "no_issue")
+                        return await record(
+                            "classified_no_issue",
+                            log_lines=len(lines),
+                            rationale=stage1.rationale or stage1.reason,
+                            detail=f"stage1: {stage1.reason}",
+                        )
+                    else:
+                        stage2_clone = bool(self._repo)
+                        if stage1.primary_signature_id:
+                            stage1_context = (
+                                f"\n\n## Stage 1 Classifier Escalation\n"
+                                f"- Reason: {stage1.reason}\n"
+                                f"- Primary signature_id: {stage1.primary_signature_id}\n"
+                                f"- Rationale: {stage1.rationale or 'actionable cluster detected'}\n"
+                            )
+
                 sections, briefing_failures = await self._assemble_briefing_sections(window_days, known_titles)
                 tick_fields["briefing_failures"] = briefing_failures
 
@@ -2677,16 +2805,19 @@ class WatcherService:
                 # stack's repository's slop_policy, read for this analysis.
                 policy = await self._policy()
                 log_containers = self._log_scope(entries)
-                task = _ANALYSIS_TASK_TEMPLATE.format(
-                    window_start=window_start.strftime("%Y-%m-%d %H:%M"),
-                    window_end=window_end.strftime("%Y-%m-%d %H:%M"),
-                    stack=self._repo or "watched",
-                    line_count=len(lines),
-                    excerpts=excerpt_block,
-                    drilldown=self._drilldown_section(log_containers),
-                    slop_guide=policy.classifier_guide,
-                    slop_lines=WATCHER_CONTRACT_LINES,
-                    **sections,
+                task = (
+                    _ANALYSIS_TASK_TEMPLATE.format(
+                        window_start=window_start.strftime("%Y-%m-%d %H:%M"),
+                        window_end=window_end.strftime("%Y-%m-%d %H:%M"),
+                        stack=self._repo or "watched",
+                        line_count=len(lines),
+                        excerpts=excerpt_block,
+                        drilldown=self._drilldown_section(log_containers),
+                        slop_guide=policy.classifier_guide,
+                        slop_lines=WATCHER_CONTRACT_LINES,
+                        **sections,
+                    )
+                    + stage1_context
                 )
                 # Spent account waits: an analysis that would only wait for an
                 # account is not started. The window stays for the next tick.
@@ -2695,7 +2826,13 @@ class WatcherService:
                     return await record(
                         "skipped_account_paused", log_lines=len(lines), detail=_account_wait_detail(waiting)
                     )
-                analysis = await self._analyse(task, kinds=policy.kinds, log_containers=log_containers)
+                if cap_full:
+                    # Only Stage 2 paid analyses consume the daily full-cap analysis budget
+                    # (Stage 1 classified_no_issue drops do not spawn a sandbox).
+                    tick_fields["analysed_under_full_cap"] = True
+                analysis = await self._analyse(
+                    task, kinds=policy.kinds, log_containers=log_containers, clone_repo=stage2_clone
+                )
                 tick_fields.update(analysis["run_fields"])
                 if analysis.get("account_wait"):
                     return await record(

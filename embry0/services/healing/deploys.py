@@ -141,10 +141,18 @@ def ancestry_from_compare(body: Any, *, ancestor: str) -> bool | None:
 class DeployLedgerSync:
     """Reports the watched stack's deploys on the cases they can anchor."""
 
-    def __init__(self, cases: HealingCaseService, repo: HealingCasesRepository, ancestry: Ancestry) -> None:
+    def __init__(
+        self,
+        cases: HealingCaseService,
+        repo: HealingCasesRepository,
+        ancestry: Ancestry,
+        *,
+        deploy_events: Any | None = None,
+    ) -> None:
         self._cases = cases
         self._repo = repo
         self._ancestry = ancestry
+        self._deploy_events = deploy_events
 
     async def lookback_hours(self, repo: str) -> int:
         """How far back this repo's markers must be read to anchor every case.
@@ -185,6 +193,19 @@ class DeployLedgerSync:
         if not markers:
             return counts
         ordered = sorted(markers, key=lambda m: m.at)
+        if self._deploy_events is not None:
+            for marker in ordered:
+                try:
+                    await self._deploy_events.record(
+                        repo=repo,
+                        sha=marker.sha,
+                        environment="production",
+                        services=marker.services,
+                        source="loki_marker",
+                        deployed_at=marker.at,
+                    )
+                except Exception:  # noqa: BLE001 - best-effort deploy ledger mirror
+                    logger.warning("loki_deploy_event_persist_failed", repo=repo, sha=marker.sha, exc_info=True)
         for case in await self._repo.awaiting_deploy(repo=repo):
             for marker in ordered:
                 if marker.at < case["merged_at"]:
