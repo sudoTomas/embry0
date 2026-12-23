@@ -29,6 +29,13 @@ from tests.unit.metrics.test_lifespan_wiring import booted, stub_container_runti
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 #: The migrations, which are history, may name the old file. The import is gone (#175).
 MIGRATIONS = "embry0/storage/migrations/runner.py"
+MIGRATIONS_PREFIX = "embry0/storage/migrations/versions/"
+
+
+def _is_migration(name: str) -> bool:
+    return name == MIGRATIONS or name.startswith(MIGRATIONS_PREFIX)
+
+
 #: A module that may spell an areas file's name, with why: never the repository's.
 MAY_SPELL_AN_AREAS_FILE = {
     MIGRATIONS: "history",
@@ -93,19 +100,21 @@ def test_no_code_names_the_repository_s_old_areas_file() -> None:
     named = [
         name
         for name, path in _modules()
-        if name != MIGRATIONS and spells(path.read_text(), ".embry0/areas", tree=tree, path=path)
+        if not _is_migration(name) and spells(path.read_text(), ".embry0/areas", tree=tree, path=path)
     ]
     assert named == [], f"code that names the repository's old areas file: {named}"
     made = [
         name
         for name, path in _modules()
-        if name != MIGRATIONS and spells(path.read_text(), ".embry0/" + UNKNOWN, tree=tree, path=path)
+        if not _is_migration(name) and spells(path.read_text(), ".embry0/" + UNKNOWN, tree=tree, path=path)
     ]
     assert made == [], f"code that makes a path under .embry0/ from a part it does not spell: {made}"
     spelled = [
         name
         for name, path in _modules()
-        if name not in MAY_SPELL_AN_AREAS_FILE and spells(path.read_text(), "areas.y", tree=tree, path=path)
+        if not _is_migration(name)
+        and name not in MAY_SPELL_AN_AREAS_FILE
+        and spells(path.read_text(), "areas.y", tree=tree, path=path)
     ]
     assert spelled == [], f"code that spells an areas file's name: {spelled}"
 

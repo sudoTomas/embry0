@@ -183,11 +183,10 @@ def test_production_wires_the_registry_into_the_executor_and_the_watcher() -> No
     """The refusal reads IssueExecutor._repos; without it every repo passes
     silently (CLAUDE.md, #369). The watcher asks the same executor."""
     import ast
-    import pathlib
 
-    import embry0.api.app as app_module
+    from tests.fixtures.app_ast import app_combined_module
 
-    tree = ast.parse(pathlib.Path(app_module.__file__).read_text())
+    tree = app_combined_module()
     calls = {
         node.func.id: node
         for node in ast.walk(tree)

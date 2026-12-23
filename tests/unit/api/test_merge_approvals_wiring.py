@@ -55,7 +55,9 @@ def test_the_executor_is_handed_the_service() -> None:
 
 
 def test_the_router_is_mounted_behind_auth() -> None:
-    source = pathlib.Path(app_module.__file__).read_text()
+    from tests.fixtures.app_ast import app_source_text
+
+    source = app_source_text()
     assert (
         'app.include_router(merge_approvals.router, prefix="/api/v1", tags=["merge-approvals"], '
         "dependencies=auth_deps)" in source

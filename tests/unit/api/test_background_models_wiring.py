@@ -17,8 +17,6 @@ import pathlib
 
 import pytest
 
-import embry0.api.app as app_module
-
 #: The scout reads its model with its own section, from one snapshot a tick: ``tick_settings`` reads
 #: ``background_models.scout`` (``tests/unit/api/test_scout_per_organization.py`` runs it).
 SCOUT_READER = ("settings", "tick_settings(app.state.settings)")
@@ -33,7 +31,9 @@ RETIRED = ("proposal_brief_model", "job_brief_model", "scout_model", "context_au
 
 
 def _tree() -> ast.Module:
-    return ast.parse(pathlib.Path(app_module.__file__).read_text())
+    from tests.fixtures.app_ast import app_combined_module
+
+    return app_combined_module()
 
 
 def _construction(name: str) -> ast.Call:
