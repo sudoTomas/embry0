@@ -318,3 +318,26 @@ async def test_a_late_line_on_a_row_older_than_the_columns_keeps_no_negative_sil
     await db.execute("UPDATE log_signatures SET longest_silence = NULL, longest_silence_before = NULL")
     await _rec(db, T0 + 2 * HOUR)
     assert await _kept(db) == timedelta(0), f"a late line left a negative silence: {await _kept(db)}"
+
+
+@pytest.mark.parametrize(
+    ("last_seen", "kept"),
+    [
+        (timedelta(0), True),
+        (timedelta(days=15), True),
+        (timedelta(days=30) - timedelta(microseconds=1), True),
+        (timedelta(days=30), False),
+    ],
+    ids=["the-same-instant", "the-next-period", "the-end-of-the-next-period", "two-periods-on"],
+)
+def test_a_silence_is_kept_through_the_period_after_the_sighting_that_ended_it(
+    last_seen: timedelta, kept: bool
+) -> None:
+    """#931: ``silence_kept`` is the upsert's own rule: a silence that ended at a period's start is kept while the
+    row's last sighting is in that period or the next."""
+    from embry0.storage.repositories import log_signatures as store
+
+    rule = getattr(store, "silence_kept", None)
+    assert rule is not None, "the store says nothing of how long it keeps a silence"
+    ended = store._SILENCE_EPOCH + 100 * store.SILENCE_PERIOD
+    assert rule(ended, ended + last_seen) is kept, f"a silence {last_seen} before the last sighting: kept {not kept}"

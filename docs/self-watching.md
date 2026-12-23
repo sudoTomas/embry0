@@ -461,6 +461,21 @@ the same (#832):
   case's own raw line, read under the decisions, moves the case to its twin's
   line (see *A case's line today* above). Each split line is new to the
   signature memory, so one analysis is paid for it.
+- **A case opened after its line moved** (#931). A decision applied, the
+  stack turned `on`, or turned `off` or `shadow` again moves a line to
+  another template, and a case open then moves with it. One opened
+  afterwards is keyed on the new template only, whose row starts at the
+  move, so the silence between the line's old row and its new one would
+  be in neither. Confirm-healed reads every decision the stack made,
+  whatever it applies now, and the case's raw samples and templates under
+  each state their decided places passed (none, a name, an id): the rows
+  under those templates are the line's. A sighting there since the deploy
+  is one, and their silences and the gaps between them and the case's
+  rows count toward its longest silence (never toward its episodes, so
+  the window only grows), for 15 to 30 days after the line came back, as
+  the store counts any silence. The shape rule's row holds every value of
+  a name, so a value first seen long after its frame's first lines waits
+  out that gap too, for those days.
 - **A name keeps its token whole**, so another value of it is another
   template: the other twin's line, or the same instance id after a deploy
   restarted it, and on a long line one cut elsewhere. `main` masks both

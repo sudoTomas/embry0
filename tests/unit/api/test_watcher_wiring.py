@@ -136,6 +136,32 @@ def test_confirm_healed_reads_each_stack_s_learned_ids() -> None:
     )
 
 
+def test_confirm_healed_reads_every_decision_a_stack_made() -> None:
+    """#931: a case opened on a line its stack's decisions moved reads the line's rows under its other templates,
+    which only every decision gives, whatever the stack applies now. Built without them, such a case reads its line's
+    history since the move only, and a useless re-fix can read healed while the error goes on."""
+    passed = {kw.arg: ast.unparse(kw.value) for kw in _confirm_sweep_call().keywords if kw.arg}
+    assert passed.get("decided_ids") == "_stack_decided_ids(app)", (
+        f"ConfirmHealedSweep must read every decision of each stack, not {passed.get('decided_ids')!r}"
+    )
+
+
+async def test_every_decision_is_read_whatever_the_stack_applies() -> None:
+    """Turned off again, a stack's lines move back: the decisions that moved them still say where they were. The
+    reader never asks what the stack applies (its ``learned_ids``), as ``_stack_learned_ids`` does."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    reader_for = getattr(app_module, "_stack_decided_ids", None)
+    assert reader_for is not None, "the app reads no stack's every decision"
+    decisions = {"frame": {0: "name"}}
+    parts = SimpleNamespace(decisions=AsyncMock(return_value=(decisions, None)))
+    stacks = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("the stack's mode was read")))
+    state = SimpleNamespace(signature_parts_repo=parts, watcher_stacks_repo=stacks)
+    assert await reader_for(SimpleNamespace(state=state))("owner/repo") == decisions
+    assert parts.decisions.await_args.kwargs == {"repo": "owner/repo"}, parts.decisions.await_args
+
+
 def test_each_watcher_learns_its_ids() -> None:
     """#832: without the store, a watcher learns nothing, whatever its stack's learned_ids says."""
     source = pathlib.Path(app_module.__file__).read_text()

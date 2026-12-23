@@ -82,6 +82,9 @@ from embry0.api._watcher_helpers import (
     _build_credential_registry as _build_credential_registry,
 )
 from embry0.api._watcher_helpers import (
+    _stack_decided_ids as _stack_decided_ids,
+)
+from embry0.api._watcher_helpers import (
     _stack_learned_ids as _stack_learned_ids,
 )
 from embry0.api._watcher_helpers import (
@@ -1533,6 +1536,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             metrics=loop_metrics,
             signature_masks=_stack_signature_masks(app),
             learned_ids=_stack_learned_ids(app),
+            decided_ids=_stack_decided_ids(app),
             recorded_spans=app.state.watcher_runs_repo.recorded_spans,
         )
         if app.state.confirm_healed.enabled:

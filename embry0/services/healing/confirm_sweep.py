@@ -34,7 +34,7 @@ case stays ``verified`` for a person to decide.
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -58,6 +58,7 @@ from embry0.services.log_signatures import (
     SignatureMasks,
     compile_masks,
     learned_of,
+    learned_templates,
     line_today,
     read_line,
     rules_change_beyond_stored_pods,
@@ -65,7 +66,7 @@ from embry0.services.log_signatures import (
     with_learned,
 )
 from embry0.services.loop_schedule import seconds_until_next_run
-from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES, SimilarAsk
+from embry0.storage.repositories.log_signatures import MAX_STORED_SERVICES, SimilarAsk, silence_kept
 from embry0.storage.repositories.watcher_runs import RecordedTime
 
 logger = structlog.get_logger(__name__)
@@ -145,7 +146,9 @@ def _longest_silence(rows: Sequence[Any]) -> timedelta | None:
     return max(kept)
 
 
-def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime) -> PriorRate:
+def _prior_rate(
+    row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: datetime, beside: Sequence[Any] = ()
+) -> PriorRate:
     """The rate the window is sized from: the line's episodes before the fix, over the time from the first of them
     to the deploy (#838).
 
@@ -188,6 +191,20 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     window's. A lower rate makes a silent case wait longer or read as too rare
     to judge, never healed sooner; a sighting since the deploy is decided
     before the rate is read (:func:`~embry0.services.healing.confirm.judge`).
+
+    ``beside`` (#931): the line's rows under the other templates its stack's
+    decisions gave it, which the case was never keyed on. They count for the
+    longest silence only, their own and the gaps between them and the case's
+    rows: a longer silence only lowers the rate. Their episodes and their
+    last sighting are left out, so they never raise it. They count as long as
+    the store keeps a silence that ended at the case's rows' first sighting
+    (:func:`~embry0.storage.repositories.log_signatures.silence_kept`): a
+    silence counts for 15 to 30 days after the sighting that ended it, and
+    then the line is judged by the silences its own rows show since. The
+    shape rule's row may hold other lines than the case's, which it folds
+    with it (main's own view of them): a line a name keeps apart and first
+    seen long after its frame's first lines then waits out that gap too, for
+    15 to 30 days.
     """
     rows = [*earlier, *([row] if row is not None else [])]
     if not rows:
@@ -206,6 +223,10 @@ def _prior_rate(row: Any, earlier: list[Any], *, rekeyed: bool, deployed_at: dat
     if silence_hours > 0 and 1.0 / silence_hours < rate:
         rate, basis = 1.0 / silence_hours, "silence_before_fix"
     longest = _longest_silence(rows)
+    if beside and silence_kept(min(each.first_seen_at for each in rows), max(each.last_seen_at for each in rows)):
+        moved = _longest_silence([*rows, *beside])
+        if moved is not None and (longest is None or moved > longest):
+            longest = moved
     longest_hours = longest.total_seconds() / 3600.0 if longest is not None else 0.0
     if longest_hours > 0 and 1.0 / longest_hours < rate:
         rate, basis = 1.0 / longest_hours, "longest_silence"
@@ -424,6 +445,8 @@ class _StackLines:
     masks: SignatureMasks
     lines: list[Any]
     samples: dict[str, list[str]]
+    #: #931: every decision the stack made of its correlation-id tokens, by frame and place, applied now or not.
+    decided: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
     #: #833: by case id, how many lines differ from one of its templates only in id-like tokens since its deploy,
     #: other than the ids it reads, and the first of their ids (``LogSignaturesRepository.similar_lines``).
     similar: dict[str, Any] = field(default_factory=dict)
@@ -443,6 +466,32 @@ class _StackLines:
             today = line_today(str(case.get("signature") or ""), [line for each in kept for line in each], self.masks)
             self.read[key] = (today, bool(kept))
         return self.read[key]
+
+    def learned_ids_of(self, case: dict[str, Any]) -> list[str]:
+        """The other ids a case's line may have had under its stack's decisions (#931), none of the case's own: its
+        raw samples' and its templates' every template under them (:func:`learned_templates`).
+
+        A line a decision moved has a row under each template it had, and a
+        case opened after the move is keyed on the new one only: unlike a case
+        moved while open, it has no ``rekeyed_from``. Its own row starts at the
+        move, so its history alone may be shorter than its line's cycle (#870),
+        and the silence between its old row and its new one is in neither.
+        Every template here is one the line's own text gives: twins a name
+        keeps apart are not read as each other's, though the shape rule's row
+        holds both, as main reads them. Nothing when the stack decided nothing,
+        as it never moved a line.
+        """
+        if not self.decided:
+            return []
+        own = _ids_of(case)
+        texts = [
+            *(line for each in own for line in self.samples.get(each, ())),
+            *_templates_of(case, self.line_today(case)[0]),
+        ]
+        found = (
+            signature_id(template) for text in texts for template in learned_templates(text, self.masks, self.decided)
+        )
+        return [each for each in dict.fromkeys(found) if each not in own]
 
     def reads(self, case: dict[str, Any], since: datetime) -> tuple[list[str], list[str], list[Any]]:
         """What the sweep reads of a case: its templates (its stored one, each it had before a move, its line today),
@@ -493,6 +542,7 @@ class ConfirmHealedSweep:
         signature_masks: Callable[[str], Awaitable[Any]] | None = None,
         recorded_spans: RecordedSpans | None = None,
         learned_ids: Callable[[str], Awaitable[Any]] | None = None,
+        decided_ids: Callable[[str], Awaitable[Any]] | None = None,
     ) -> None:
         self._repo = cases_repo
         self._cases = cases_service
@@ -514,6 +564,10 @@ class ConfirmHealedSweep:
         # when it does not). Its watcher makes the lines' templates with them, so a case's templates are read with
         # them too; without a reader (a test) there are none.
         self._learned_ids = learned_ids
+        # #931: ``(repo) -> decisions``, every decision a stack made of its correlation-id tokens, whether it applies
+        # them now or not. A case opened on a line its decisions moved has had other ids, whose rows hold the line's
+        # history before the move (:meth:`_StackLines.learned_ids_of`); without a reader (a test) it has none.
+        self._decided_ids = decided_ids
         # When a case is judged: the wall clock, or a test's fixed instant, so
         # a window is measured from the same now the test's times are.
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -633,6 +687,7 @@ class ConfirmHealedSweep:
         for repo, of_repo in waiting.items():
             try:
                 masks = await self._read_masks(repo)
+                decided = (await self._decided_ids(repo) or {}) if self._decided_ids is not None else {}
                 samples = await self._signatures.samples_of(
                     [each for case in of_repo for each in _ids_of(case)], repo=repo or None
                 )
@@ -678,7 +733,7 @@ class ConfirmHealedSweep:
                 logger.warning("confirm_healed_lines_unreadable", repo=repo or None, exc_info=True)
                 stacks[repo] = None
                 continue
-            stacks[repo] = _StackLines(masks, list(lines), samples, dict(similar), partial.read)
+            stacks[repo] = _StackLines(masks, list(lines), samples, dict(decided), dict(similar), partial.read)
         return stacks
 
     async def _read_recorded(self, cases: list[dict[str, Any]]) -> dict[str, RecordedTime | None]:
@@ -762,11 +817,15 @@ class ConfirmHealedSweep:
         earlier_ids = list(
             dict.fromkeys(str(sid) for sid in case.get("rekeyed_from") or () if sid and sid != signature_id)
         )
+        # #931: the ids its line had under its stack's other decisions, which a case opened after a move was never keyed
+        # on: their sightings count, and the silences they show set the longest silence with its own.
+        learned_ids = stack.learned_ids_of(case) if stack is not None else []
         try:
             row = await self._signatures.get(str(signature_id), repo=repo) if signature_id else None
             earlier = [
                 found for sid in earlier_ids if (found := await self._signatures.get(sid, repo=repo)) is not None
             ]
+            moved = [found for sid in learned_ids if (found := await self._signatures.get(sid, repo=repo)) is not None]
         except Exception:
             # Unreadable is not the same as absent: the counter may be back
             # next pass, so wait rather than record a verdict on nothing.
@@ -798,19 +857,20 @@ class ConfirmHealedSweep:
                 recorded_time.sightings,
                 templates,
                 stack.masks if stack is not None else (),
-                known={str(signature_id), *earlier_ids},
+                known={str(signature_id), *earlier_ids, *learned_ids},
                 plain=_plain(case, today),
             )
             if recorded_time is not None
             else []
         )
 
-        # Any sighting since the deploy, under the case's id, an id it had before a re-key, or a line one of its
-        # templates fits, is not healed: whatever the rate, a sighting is never weighed away.
-        everything = [each for each in (row, *earlier, *competing, *quiet) if each is not None]
+        # Any sighting since the deploy, under the case's id, an id it had before a re-key or under another of its
+        # stack's decisions, or a line one of its templates fits, is not healed: whatever the rate, a sighting is
+        # never weighed away.
+        everything = [each for each in (row, *earlier, *moved, *competing, *quiet) if each is not None]
         seen = [each for each in everything if each.last_seen_at > deployed_at]
         last_seen = max((each.last_seen_at for each in everything), default=None)
-        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at)
+        prior = _prior_rate(row, earlier, rekeyed=bool(earlier_ids), deployed_at=deployed_at, beside=moved)
         prior_rate = prior.per_hour
         unsettled_by = _unsettled_by(case, stack.masks if stack is not None else (), today, has_row)
         settled = not unsettled_by
@@ -860,6 +920,10 @@ class ConfirmHealedSweep:
             # The ids the case had before a rule change moved it: their sightings count, and their history sizes
             # the window with the live id's.
             evidence["earlier_signature_ids"] = earlier_ids
+        if moved:
+            # The ids its line had under its stack's other decisions, with a row (#931): their sightings count, and
+            # their silences set the longest one with its own.
+            evidence["learned_signature_ids"] = [each.signature_id for each in moved]
         if similar and similar.lines:
             # Lines like its own, seen since the deploy (#833): the first of them and how many.
             evidence["similar_signature_ids"] = list(similar.signature_ids[:_HELD_IDS_KEPT])

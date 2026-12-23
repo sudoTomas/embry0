@@ -80,6 +80,25 @@ def _stack_signature_masks(app: FastAPI) -> Any:
     return read
 
 
+def _stack_decided_ids(app: FastAPI) -> Any:
+    """``(repo) -> decisions``: every decision a stack made of its correlation-id tokens (#931), whatever its
+    ``learned_ids`` says now.
+
+    The confirm-healed sweep reads with them the other templates a case's
+    line had, before or after a decision was applied, turned on or turned off:
+    a case opened on the new one would otherwise read its line's history only
+    since the move (:func:`_stack_learned_ids` gives them only while the stack
+    applies them, to read lines as its watcher makes them).
+    """
+
+    async def read(repo: str) -> dict[str, dict[int, str]]:
+        decisions: dict[str, dict[int, str]]
+        decisions, _ = await app.state.signature_parts_repo.decisions(repo=repo or None)
+        return decisions
+
+    return read
+
+
 def _stack_learned_ids(app: FastAPI) -> Any:
     """``(repo) -> decisions``: what a stack learned of its correlation-id tokens (#832), when it applies them.
 

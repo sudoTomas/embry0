@@ -51,6 +51,7 @@ Design notes worth keeping:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -664,6 +665,48 @@ class LineReading:
             return self.shape
         _, _, after = _split_rules()
         return _finish(_written(self.text, decided), after)
+
+
+#: The most decided places of one frame whose every past state :func:`learned_templates` reads (3 ** 6 templates);
+#: past it, the line's templates under no decision and under every one as decided now.
+LEARNED_PLACES_READ_MAX = 6
+
+
+def learned_templates(line: str, masks: SignatureMasks, decided: Mapping[str, Mapping[int, str]]) -> list[str]:
+    """Every template ``line`` may have had under what its stack decided of its correlation-id tokens (#931), the
+    shape rule's first.
+
+    A stack's line moves to another template when a decision on its frame is
+    applied: when it is made on a stack that applies them, when the stack
+    turns them on, and back when it turns them off. Each decided place of the
+    frame is read as the shape rule reads it, as a name, and, where it is
+    decided an id now, as an id: a decision only moves from none to a name to
+    an id, so the place was each of those at most, in that order. ``decided``
+    is every decision the stack made, whether it applies them or not; a frame
+    with none has one template, the shape rule's. So every template here is
+    one the line's own text gives: a row under it holds the line's history
+    under that template, never another line's that the line's own does not
+    hold (twins a name keeps apart stay apart; under the shape rule they were
+    one line). A frame with more than :data:`LEARNED_PLACES_READ_MAX` decided
+    places is read with none and with every one as decided now.
+    """
+    reading = read_line(line, masks)
+    places = decided.get(reading.frame) or {}
+    if not places:
+        return [reading.shape]
+    order = sorted(places)
+    combos: Iterable[tuple[str | None, ...]]
+    if len(order) > LEARNED_PLACES_READ_MAX:
+        combos = [tuple(None for _ in order), tuple(places[place] for place in order)]
+    else:
+        combos = itertools.product(
+            *([None, NAME] if places[place] == NAME else [None, NAME, VARIABLE] for place in order)
+        )
+    found = [reading.shape]
+    for combo in combos:
+        applied = {place: state for place, state in zip(order, combo, strict=True) if state is not None}
+        found.append(reading.template(LearnedIds({reading.frame: applied})) if applied else reading.shape)
+    return list(dict.fromkeys(found))
 
 
 def _finish_uncut(text: str, after: Sequence[Callable[[str], str]]) -> str:

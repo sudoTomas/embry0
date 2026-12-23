@@ -59,6 +59,13 @@ SILENCE_PERIOD = timedelta(days=15)
 _SILENCE_EPOCH = datetime(2000, 1, 3, tzinfo=UTC)
 
 
+def silence_kept(ended_at: datetime, last_seen_at: datetime) -> bool:
+    """Whether a row last seen at ``last_seen_at`` still keeps a silence that ended at ``ended_at``, as the upsert
+    keeps them (:data:`SILENCE_PERIOD`): while its last sighting is in the period of the sighting that ended it or
+    the next one."""
+    return (last_seen_at - _SILENCE_EPOCH) // SILENCE_PERIOD - (ended_at - _SILENCE_EPOCH) // SILENCE_PERIOD <= 1
+
+
 #: #838: a line's silence between its last recording and this one: the read time between them (``$12``, ``$13``, the
 #: starts and stops of the stack's read spans) summed, or all of it where the write names no read time. The two
 #: sightings' range is empty, not inverted, when a late line comes before the last one.
