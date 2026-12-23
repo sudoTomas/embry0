@@ -295,6 +295,43 @@ async def test_deploy_event_service_verify_due_flags_regression_and_sends_card(
     assert len(sent_cards) == 1
 
 
+@pytest.mark.requires_postgres
+async def test_read_log_signature_observations_keeps_ongoing_crashes_and_uses_full_lifetime_baseline(
+    db_with_migrations: DatabasePool,
+) -> None:
+    """Ongoing crash loops past window_end stay included and lifetime occurrence_count divides by full span."""
+    from embry0.services.deploy_events import read_log_signature_observations
+
+    now = datetime.now(UTC)
+    deployed_at = now - timedelta(minutes=30)
+    window_end = deployed_at + timedelta(minutes=15)
+    # 30-day-old signature (720h) with 720 prior occurrences (~1.0/h baseline) now spiking to 30
+    # and still actively crashing right now (past window_end + 2m).
+    await db_with_migrations.execute(
+        """
+        INSERT INTO log_signatures (
+            signature_id, repo, template, first_seen_at, last_seen_at,
+            occurrence_count, ticks_seen, last_window_count, services
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 100, $7, $8::text[])
+        """,
+        "sig-ongoing",
+        "acme/widgets",
+        "ERROR timeout calling payment gateway",
+        deployed_at - timedelta(days=30),
+        now,
+        750,
+        30,
+        ["payments"],
+    )
+    obs = await read_log_signature_observations(db_with_migrations, "acme/widgets", deployed_at, window_end)
+    assert len(obs) == 1
+    assert obs[0].signature_id == "sig-ongoing"
+    assert obs[0].is_new is False
+    assert obs[0].post_deploy_count == 30
+    assert obs[0].baseline_hourly_rate == pytest.approx(1.0, rel=0.05)
+
+
 @pytest.mark.asyncio
 async def test_watcher_two_stage_drops_noise_without_stage2_and_clones_repo_on_escalation(
     monkeypatch: pytest.MonkeyPatch,

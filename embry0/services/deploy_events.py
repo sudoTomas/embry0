@@ -42,9 +42,15 @@ async def read_log_signature_observations(
     db: Any,
     repo: str,
     deployed_at: datetime,
-    window_end: datetime,
+    _window_end: datetime | None = None,
 ) -> list[SignatureObservation]:
-    """Build deterministic post-deploy :class:`SignatureObservation` rows from ``log_signatures``."""
+    """Build deterministic post-deploy :class:`SignatureObservation` rows from ``log_signatures``.
+
+    Filters strictly by ``last_seen_at >= deployed_at`` (no upper cutoff) so
+    ongoing crash loops continuing past the verification window are never
+    excluded, and computes the historical baseline rate over the full span
+    ``deployed_at - first_seen_at`` matching ``occurrence_count``'s lifetime scope.
+    """
     rows = await db.fetch(
         """
         SELECT signature_id, template, first_seen_at, last_seen_at,
@@ -52,13 +58,11 @@ async def read_log_signature_observations(
           FROM log_signatures
          WHERE lower(repo) = lower($1)
            AND last_seen_at >= $2
-           AND last_seen_at <= $3
          ORDER BY last_window_count DESC
          LIMIT 200
         """,
         repo,
         deployed_at,
-        window_end + timedelta(minutes=2),
     )
     observations: list[SignatureObservation] = []
     for row in rows:
@@ -70,7 +74,7 @@ async def read_log_signature_observations(
         if is_new or first_seen is None or first_seen >= deployed_at:
             baseline_rate = 0.0
         else:
-            prior_hours = max(1.0, min(24.0, (deployed_at - first_seen).total_seconds() / 3600.0))
+            prior_hours = max(1.0, (deployed_at - first_seen).total_seconds() / 3600.0)
             baseline_rate = prior_count / prior_hours
         services = row["services"] or []
         service = str(services[0]) if services else None
