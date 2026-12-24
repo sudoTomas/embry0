@@ -323,9 +323,11 @@ def test_no_redactor_leaks_more_of_a_secret_than_main(name: str) -> None:
 def test_the_frozen_copy_is_mains_redactors_not_these() -> None:
     """The leak gate's floor is main's code: were the frozen copy these redactors, the gate would compare them with
     themselves and pass whatever they leaked."""
-    # Two shapes this PR adds: an empty user's URL password and a Stripe key.
-    text = "redis://:" + "Zq8Vw2xKp9" + "@db:6379 " + TOKEN_FORMATS["stripe"](random.Random(826))
-    same = [name for name in HERE if HERE[name](text, ()) == MAIN[name](text, ())]
+    # A shape these read differently from the frozen copy: a word value that stops at an escaped line break before a
+    # secret name and its separator. redact_secrets reads it, and redact_log_text through it; the token rules and the
+    # scrubber are the frozen copy's own.
+    text = "token => abc\\npassword: " + "Zq8Vw2xKp9"
+    same = [name for name in ("redact_secrets", "redact_log_text") if HERE[name](text, ()) == MAIN[name](text, ())]
     assert not same, f"the frozen copy redacts {text!r} as these do, in {same}: it is not main's"
     frozen = (main_redaction.redact_secrets, main_redaction.redact_log_text, main_redaction.redact_token_shapes)
     imported = [f.__qualname__ for f in (*frozen, main_scrub.scrub_output) if not f.__module__.startswith("tests.")]
