@@ -612,3 +612,62 @@ def test_a_listed_or_literal_value_s_quoted_part_stops_at_the_next_secret_name(
     line: str, redacted: str, name: str, function: Redactor
 ) -> None:
     assert function(line) == redacted, f"{name}: {function(line)!r}"
+
+
+#: A word value before an escaped line break or tab where a secret name and its separator start: each value goes.
+_ESCAPED_BREAKS = [
+    (f'{{"msg": "token => abc\\npassword: {PASSWORD}"}}', f'{{"msg": "token => {REDACTED}\\npassword: {REDACTED}"}}'),
+    (f"token: abc\\npassword: {PASSWORD}", f"token: {REDACTED}\\npassword: {REDACTED}"),
+    (f"token => abc\\r\\nDB_PASSWORD = {PASSWORD}", f"token => {REDACTED}\\nDB_PASSWORD = {REDACTED}"),
+    (f"token => abc\\tapi_key: {PASSWORD}", f"token => {REDACTED}\\tapi_key: {REDACTED}"),
+    (f"token: abc\\rsecret: {PASSWORD}", f"token: {REDACTED}\\rsecret: {REDACTED}"),
+    (f'token => abc\\npassword": {PASSWORD}', f'token => {REDACTED}\\npassword": {REDACTED}'),
+    (f'token=>"password": abc\\napi_key: {PASSWORD}', f'token=>"{REDACTED}"\\napi_key: {REDACTED}'),
+    (f'token: abc\\npassword="{PASSWORD}"', f'token: {REDACTED}\\npassword="{REDACTED}"'),
+    (f"token: abc\\npassword => {PASSWORD}", f"token: {REDACTED}\\npassword => {REDACTED}"),
+]
+
+
+@pytest.mark.parametrize(("name", "function"), ALL_FOUR[:2], ids=[name for name, _ in ALL_FOUR[:2]])
+@pytest.mark.parametrize(("line", "redacted"), _ESCAPED_BREAKS, ids=[f"{i}" for i in range(len(_ESCAPED_BREAKS))])
+def test_a_word_value_stops_at_an_escaped_line_break_before_a_secret_name(
+    line: str, redacted: str, name: str, function: Redactor
+) -> None:
+    assert function(line) == redacted, f"{name}: {function(line)!r}"
+
+
+#: A word value holding a backslash where no escaped line break starts an assignment with a value after its separator:
+#: it goes whole, up to the space, the quote or the separator that ends it.
+_WHOLE_WORDS = [
+    ('password=x9\\pwd:""', f'password={REDACTED}""'),
+    ("password=ab\\ntoken9 x", f"password={REDACTED} x"),
+    ("password=ab\\ntoken=x9", f"password={REDACTED}"),
+    ("token: abc\\npassword:", f"token: {REDACTED}"),
+    ("token: abc\\npassword: ;", f"token: {REDACTED} ;"),
+]
+
+
+@pytest.mark.parametrize(("name", "function"), ALL_FOUR[:2], ids=[name for name, _ in ALL_FOUR[:2]])
+@pytest.mark.parametrize(("line", "redacted"), _WHOLE_WORDS, ids=[f"{i}" for i in range(len(_WHOLE_WORDS))])
+def test_a_word_value_goes_whole_past_a_backslash_that_starts_no_assignment_with_a_value(
+    line: str, redacted: str, name: str, function: Redactor
+) -> None:
+    assert function(line) == redacted, f"{name}: {function(line)!r}"
+
+
+#: A word value holding an escape, a secret name and its separator, then a space and the next assignment: the next
+#: assignment's value goes.
+_NEXT_ASSIGNMENTS = [
+    (f"secret => C:\\network\\token.txt:  token: {PASSWORD}", f"secret => {REDACTED}  token: {REDACTED}"),
+    (f"password=C:\\keys\\token.json: api_key: {PASSWORD}", f"password={REDACTED} api_key: {REDACTED}"),
+    (f"token: abc\\npassword: api_key: {PASSWORD}", f"token: {REDACTED} api_key: {REDACTED}"),
+    (f'token: abc\\npassword: "api_key": {PASSWORD}', f'token: {REDACTED} "api_key": {REDACTED}'),
+]
+
+
+@pytest.mark.parametrize(("name", "function"), ALL_FOUR[:2], ids=[name for name, _ in ALL_FOUR[:2]])
+@pytest.mark.parametrize(("line", "redacted"), _NEXT_ASSIGNMENTS, ids=[f"{i}" for i in range(len(_NEXT_ASSIGNMENTS))])
+def test_the_next_assignment_s_value_goes_after_a_word_holding_a_name_and_its_separator(
+    line: str, redacted: str, name: str, function: Redactor
+) -> None:
+    assert function(line) == redacted, f"{name}: {function(line)!r}"
