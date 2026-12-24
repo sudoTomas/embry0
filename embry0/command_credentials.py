@@ -15,14 +15,18 @@ refuses:
 
 - **a token**: a known token shape anywhere in the text, glued to a word or
   not. The shapes are :mod:`embry0.safety.redaction`'s (GitHub, GitLab,
-  Slack and its webhook URLs, Linear, AWS key ids, JWTs, Telegram bot tokens,
-  ``sk-``, ``rk-`` and ``xai-`` keys) and these: Stripe ``sk_live_``,
-  ``rk_live_`` and their ``_test_`` kin, Google ``AIza``, npm ``npm_``,
+  Slack with its webhook URLs and ``xapp-`` app-level tokens, Linear, AWS key
+  ids, JWTs, Telegram bot tokens, ``sk-``, ``rk-`` and ``xai-`` keys, Stripe
+  and Google API keys holding a digit, npm tokens, and a 40-character AWS
+  secret after an AWS secret name or flag, such as
+  ``--s3-secret-access-key``, ``aws_secret_key`` or ``SecretAccessKey:``)
+  and these, looser: Stripe ``sk_live_``, ``rk_live_`` and their ``_test_``
+  kin from 16 characters, Google ``AIza`` and npm ``npm_`` with no digit,
   Slack ``xapp-``, a legacy OpenAI ``sk-`` key glued to a word, an AWS key id
-  glued to a word on either side, and a 40-character AWS secret after an
-  AWS secret name. A match is no token when it is a name: parts joined by
-  ``-`` or ``_``, each lowercase letters or a number of at most four digits
-  (``sk-worker-integration-tests``);
+  glued to a word on either side, and a 40-character AWS secret after
+  ``aws_secret_access_key``. A match is no token when it is a name: parts
+  joined by ``-`` or ``_``, each lowercase letters or a number of at most
+  four digits (``sk-worker-integration-tests``);
 - **a private key block**;
 - **a URL with a password**, its user empty or not (``redis://:pw@host``);
 - **a header with a value written in**: ``Authorization`` (and
@@ -84,7 +88,10 @@ from embry0.safety.redaction import _TOKEN_SHAPES, PRIVATE_KEY_BLOCK
 #: How deep an ``sh -c`` script inside an ``sh -c`` script is read.
 _INNER_DEPTH: Final = 3
 
-#: Token shapes beyond the redactor's, each matched anywhere, glued to a word or not.
+#: This check's own token shapes, each matched anywhere, glued to a word or not. They overlap the redactor's
+#: (:data:`embry0.safety.redaction._TOKEN_SHAPES`, which :func:`_a_token` matches too) and are looser than its versions
+#: of the same tokens: a Stripe key from 16 characters, a Google key or an npm token with no digit, a Stripe key glued
+#: to any word. A word the redactor must leave readable may be refused here, as the module says.
 _MORE_SHAPES: Final = (
     re.compile(r"(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}"),  # Stripe
     re.compile(r"AIza[0-9A-Za-z_\-]{35}"),  # Google

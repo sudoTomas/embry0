@@ -60,10 +60,53 @@ _SECRET_KEY_NAME = (
 )
 
 
+#: A string literal's prefix and quote: b'...', r"...".
+_STRING_PREFIX = re.compile(r"""([bBrRuUfF]{1,2})(["'])""")
+#: A list, a tuple or a string literal with a prefix (Django's QueryDict, parse_qs, b'...'). The repeats in a list and
+#: a tuple are possessive: one that could give back its turns kept the state to do so for each, about 200 bytes for
+#: each character of a long list.
+#: A quoted part of a list, a tuple or a literal: it stops at the next secret name and its separator, and its repeats
+#: are possessive, as the list's are.
+_LISTED_PART = rf""""(?:(?!{_SECRET_KEY_NAME}["']?\s*(?:=>|[:=]))[^"\n])*+"|'(?:(?!{_SECRET_KEY_NAME}["']?\s*(?:=>|[:=]))[^'\n])*+'"""
+_LISTED = (
+    rf"""(?:\[(?:{_LISTED_PART}|[^\[\]"'\n])*+\]|\((?:{_LISTED_PART}|[^()"'\n])*+\)"""
+    rf"""|[bBrRuUfF]{{1,2}}(?:{_LISTED_PART}))"""
+)
+#: A quoted value. A quoted secret name with its own separator after it (token=>"password": x9...) is taken with the
+#: value after it, as one value, so both go.
+_QUOTED_VALUE = (
+    rf""""(?!{_SECRET_KEY_NAME}"\s*(?:=>|[:=]))[^"\n]*"|'(?!{_SECRET_KEY_NAME}'\s*(?:=>|[:=]))[^'\n]*'"""
+    rf"""|(?:["']{_SECRET_KEY_NAME}["']\s*(?:=>|[:=])\s*)++(?:{_LISTED}[)\]}}>]*(?=[\s,;&]|$)|"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)?"""
+)
+#: The end of a quoted name's prefix: the name's closing quote, then the separator. A quote before the name alone is
+#: no quoted name's: it may open the string the assignment stands in ({"cmd": "DB_PASSWORD=[x] ./run.sh"}).
+_QUOTED_NAME_END = re.compile(r"""["']\s*(?:=>|[:=])\s*$""")
+
+
 def _keep_quotes(match: re.Match[str]) -> str:
     """``key=<value>`` -> ``key=REDACTED``, keeping a quoted value's quotes so
-    a JSON line still reads as JSON."""
+    a JSON line still reads as JSON. After a quoted name (JSON, a repr), a
+    list's or a tuple's brackets and a string literal's prefix (b'...') are
+    kept too, where the rule read one (its group 3): a word such as "(]]" is a
+    word, and keeping its brackets made the next pass read it differently.
+    After a bare name (an env line) the whole value goes, brackets and all,
+    since there they may be the secret's own characters."""
     prefix, value = match.group(1), match.group(2)
+    listed = match.group(3) if match.re.groups >= 3 else None
+    if listed is not None:
+        # The value is the list or the literal and the closing brackets after it, up to a separator.
+        if not _QUOTED_NAME_END.search(prefix):
+            return f"{prefix}{REDACTED}"
+        closers = value[len(listed) :]
+        literal = _STRING_PREFIX.match(listed)
+        if literal:
+            return f"{prefix}{literal.group(1)}{literal.group(2)}{REDACTED}{literal.group(2)}{closers}"
+        inner = listed[1:-1]
+        if not inner.strip(" \t\"',"):
+            return match.group(0)  # an empty list holds nothing
+        # The marker takes a string's quote, or the name's when the list holds none ([true] after "token":).
+        mark = next((c for c in inner if c in "'\""), "") or next((c for c in prefix if c in "'\""), "")
+        return f"{prefix}{listed[0]}{mark}{REDACTED}{mark}{listed[-1]}{closers}"
     if value[:1] in "\"'":
         return f"{prefix}{value[0]}{REDACTED}{value[0]}"
     return f"{prefix}{REDACTED}"
@@ -102,6 +145,42 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     (re.compile(r"\b(?:sk|xai|rk)-[A-Za-z0-9_\-]{12,}"), REDACTED),
     (re.compile(r"\blin_(?:api|oauth)_[A-Za-z0-9]{16,}"), REDACTED),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), REDACTED),
+    # A Stripe secret or restricted key, live or test (#826): "sk_live_", "rk_test_" and their kin, then 20 or more
+    # letters and digits (24 in older keys, 99 in newer ones), holding a digit. A name made of words holds none
+    # ("sk_test_" and then "parsesConfigFromTheEnvironment"), and the verification scrubber reads test names. A key
+    # of 99 random letters and digits always holds one in practice; one of 24 holds none about once in 70
+    # ((52/62)**24), and only such a key is left to the name rules. A publishable key ("pk_live_") is public.
+    (re.compile(r"\b(?:sk|rk)_(?:live|test)_(?=[A-Za-z0-9]{0,255}[0-9])[A-Za-z0-9]{20,}"), REDACTED),
+    # A Google API key: "AIza" and exactly 35 more characters, holding a digit, so a name made of words is left
+    # alone ("AIza" and then "ConfigurationHandlerForTheQueueXYZW"). Keys begin "AIzaSy", so 33 of the 35 are random,
+    # and they hold no digit about once in 270 ((54/64)**33).
+    # Matched glued to a word too: the digit and the exact length are its shape.
+    (re.compile(r"AIza(?=[A-Za-z0-9_\-]{0,34}[0-9])[A-Za-z0-9_\-]{35}(?![A-Za-z0-9_\-])"), REDACTED),
+    # An npm token: "npm_" and exactly 36 letters and digits. npm's own variables ("npm_config_registry",
+    # "npm_package_version") hold an underscore within those 36.
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36}(?![A-Za-z0-9])"), REDACTED),
+    # A Slack app-level token, in its four parts: "xapp-1-A0123456789-1234567890123-<secret>". The shape is its own,
+    # so it is matched glued to a word too; "xapp-production-server-01" is not it.
+    (re.compile(r"xapp-[0-9]{1,4}-[A-Za-z0-9]{6,64}-[0-9]{6,64}-[A-Za-z0-9]{16,}"), REDACTED),
+    # An AWS secret access key: 40 characters of base64 after an AWS secret name or flag ("aws_secret_access_key",
+    # "--aws-secret-access-key", "SecretAccessKey", "AWS_SECRET_KEY"), whatever separates them: "=", ":", "=>", ",",
+    # "|", spaces, quotes, the escaped quotes of JSON inside a string, a line break before an indented value, after
+    # one of those or not, or the ">" that ends an XML tag, straight after the name (STS answers
+    # "<SecretAccessKey>...", which botocore's debug log prints; a ">" after a space is a shell's redirect). No
+    # format puts a value at column 0 under its name. A commit hash is 40 characters too, so the name is what tells
+    # them apart. The name and what separates it stay, so the line still reads. Each run of spaces is bounded, so a
+    # name is read at most about 800 characters on.
+    (
+        re.compile(
+            r"(?i)((?<![A-Za-z0-9])(?:aws[_\-]?secret[_\-]?(?:access[_\-]?)?key|secret[_\-]?access[_\-]?key)"
+            r"(?:\\{0,2}[\"'])?"
+            r"(?:[ \t]{0,256}(?:=>|[:=,|])[ \t]{0,256}(?:\r?\n[ \t]{1,256})?"
+            r"|>|[ \t]{1,256}|[ \t]{0,256}\r?\n[ \t]{1,256})"
+            r"(?:\\{0,2}[\"'])?)"
+            r"[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])"
+        ),
+        rf"\1{REDACTED}",
+    ),
     # An AWS key id: its 20 characters. Glued to a lowercase word or a "_" on its right ("...MNOP2key",
     # "...MNOP2_x"), it is matched when its 16 hold a digit, as nearly every key id's do (they are base32): an
     # uppercase word of 20 letters glued to a lowercase one ("ASIAN" and "DEVELOPMENTBANKreports" as one word) is
@@ -133,9 +212,14 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     # - a GitHub token: its exact 36 characters, then no letter or digit; or, glued on both sides too, 36
     #   characters holding a digit;
     # - github_pat_, sk-ant-/-proj-/-svcacct-/-admin-/-or-v1-: 40 or more characters, holding a digit;
-    # - glpat-: 20 or more; xai-, lin_api_/lin_oauth_: 40 or more; xox?-: 10 or more; a JWT: its own shape.
-    # Not matched glued: a bare "sk-" or "rk-" ("disk-...", "network-...") and an AWS key id ("ASIA..." inside an
-    # uppercase word).
+    # - glpat-: 20 or more; xai-, lin_api_/lin_oauth_: 40 or more; xox?-: 10 or more; a JWT: its own shape;
+    # - a Stripe key: after a "_", a digit or a letter of another script, not an ASCII letter ("framework_test_...",
+    #   "network_test_...", "task_live_..." end in "rk" or "sk"), or after an escape that ends in one (a backslash and
+    #   a letter, as JSON's "\n" and "\b"; "\x", "\u" or "\U" and their hex digits; a URL's "%3D"), then 24 or
+    #   more, holding a digit; an npm token: its exact 36, holding a digit. A Google API key's rule above takes it
+    #   glued already.
+    # Not matched glued: a bare "sk-" or "rk-" ("disk-...", "network-..."), a Stripe key after an ASCII letter, and an
+    # AWS key id ("ASIA..." inside an uppercase word).
     (
         re.compile(
             r"(?<=\w)(?:gh[pousr]_(?:[A-Za-z0-9]{36}(?![A-Za-z0-9])|(?=[A-Za-z0-9]{0,35}[0-9])[A-Za-z0-9]{36})"
@@ -154,6 +238,15 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     (re.compile(r"(?<=\w)lin_(?:api|oauth)_[A-Za-z0-9]{40,}"), REDACTED),
     (re.compile(r"(?<=\w)xox[abprs]-[A-Za-z0-9\-]{10,}"), REDACTED),
     (re.compile(rf"(?<=\w){_JWT}"), REDACTED),
+    (
+        re.compile(
+            r"(?:(?<=[^\WA-Za-z])|(?<=\\[A-Za-z])|(?<=%[0-9A-Fa-f]{2})|(?<=\\x[0-9A-Fa-f]{2})"
+            r"|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\U[0-9A-Fa-f]{8}))"
+            r"(?:sk|rk)_(?:live|test)_(?=[A-Za-z0-9]{0,255}[0-9])[A-Za-z0-9]{24,}"
+        ),
+        REDACTED,
+    ),
+    (re.compile(r"(?<=\w)npm_(?=[A-Za-z0-9]{0,35}[0-9])[A-Za-z0-9]{36}(?![A-Za-z0-9])"), REDACTED),
 )
 
 _PATTERNS: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
@@ -169,16 +262,26 @@ _PATTERNS: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
         rf"\1\2{REDACTED}",
     ),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), rf"\1 {REDACTED}"),
-    # Credentials in a URL: scheme://user:pass@host. Every repetition is
+    # Credentials in a URL: scheme://user:pass@host, the user possibly empty
+    # (redis://:pass@host, #826). Every repetition is
     # BOUNDED: with an open-ended scheme class the engine rescans the whole
     # remaining text from each starting position looking for "://", which is
     # quadratic — a 200 KiB unbroken word (a base64 blob in a traceback is
     # exactly that) took 16s. A scheme is a handful of characters and neither
     # a userinfo nor a password runs to 256.
-    (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^/\s:@]{1,256}:[^/\s@]{1,256}@"), rf"\1{REDACTED}@"),
-    # KEY=value / KEY: value / "key": "value" with a secret-looking key name.
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^/\s:@]{0,256}:[^/\s@]{1,256}@"), rf"\1{REDACTED}@"),
+    # KEY=value / KEY: value / "key": "value" / key => value with a secret-looking key name. "=>" is one
+    # separator: read as "=", its ">" was taken for the value and the value after it stayed (#826). A list, a tuple
+    # or a string literal with a prefix (Django's QueryDict, parse_qs, b'...') is taken whole when the word ends with
+    # it, with only closing brackets (a repr's ">" too) and then a separator or the line's end after it: read as a
+    # word, only its "[" or "b" went, and the marker stood before the secret (#826). A word that only starts with
+    # one ("[Ab3]x9...", "[ab]}cd", a password that begins with a bracket) is a word, taken as main takes it. The
+    # closing brackets go with the value after a bare name (an env line), where they may be the secret's own.
     (
-        re.compile(rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&\"']+)"),
+        re.compile(
+            rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*(?:=>|[:=])\s*)"
+            rf"""(({_LISTED})[)\]}}>]*(?=[\s,;&]|$)|{_QUOTED_VALUE}|[^\s,;&"']+)"""
+        ),
         _keep_quotes,
     ),
     *_TOKEN_SHAPES,
@@ -273,12 +376,15 @@ def job_secret_values(env_vars: Iterable[Mapping[str, Any]] | Mapping[str, Any] 
 
 def redact_secrets(text: str, known_values: Iterable[str] = ()) -> str:
     """``text`` with secrets replaced by ``***REDACTED***``. Exact known
-    values go first (a pattern could otherwise leave half of one behind)."""
+    values go first (a pattern could otherwise leave half of one behind),
+    the longest first, so a value never survives as the tail of a shorter
+    one's redaction, and two of one length in their own order, so the result
+    never depends on a set's."""
     if not text:
         return text
-    for value in known_values:
-        if value and len(value) >= _MIN_KNOWN_VALUE_LEN:
-            text = text.replace(value, REDACTED)
+    values = sorted({v for v in known_values if v and len(v) >= _MIN_KNOWN_VALUE_LEN}, key=_scrub_order)
+    for value in values:
+        text = text.replace(value, REDACTED)
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text

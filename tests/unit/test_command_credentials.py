@@ -37,6 +37,7 @@ STRIPE, STRIPE_RESTRICTED = "sk" + "_live_" + "4eC39HqLyjWDarjtT1zdp7dc", "rk" +
 GOOGLE = "AI" + "za" + "SyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY"
 NPM = "npm" + "_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 XAPP = "xapp" + "-1-A0123456789-1234567890123-" + "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+XAPP_TWO_DIGITS = "xapp" + "-12-A0123456789-1234567890123-" + "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 LEGACY_OPENAI = "sk" + "-" + "Ab12Cd34Ef56Gh78Ij90" + "T3BlbkFJ" + "Kl12Mn34Op56Qr78St90"
 #: Forty characters in an AWS secret access key's alphabet: AWS's documentation example, in pieces.
 AWS_FORTY = "wJalrXUtn" + "FEMI/K7MD" + "ENG/bPxRfiCY" + "EXAMPLEKEY"
@@ -103,6 +104,13 @@ GO_ON = " \\\n  "
         f"aws s3 ls --aws-secret-access-key {AWS_FORTY}",
         f'echo \'{{"aws_secret_access_key": "{AWS_FORTY}"}}\' > credentials.json',
         f"redis-cli -u redis://:{PASSWORD}@cache:6379 ping",
+        # The redactor's AWS secret rule (#826) takes these names and flags, which this check's own shape did not.
+        f"rclone copy --s3-secret-access-key {AWS_FORTY} src dst",
+        f"aws configure set aws_secret_key {AWS_FORTY}",
+        f"echo SecretAccessKey: {AWS_FORTY}",
+        f"echo secret_access_key {AWS_FORTY}",
+        f"echo '<SecretAccessKey>{AWS_FORTY}</SecretAccessKey>'",  # the STS answer
+        f"./notify.sh {XAPP_TWO_DIGITS}",  # an app-level token whose first part has two digits
         # Flags, headers and names.
         f"codecov --token {VALUE}",
         f"tool --api-key {VALUE}",
@@ -136,6 +144,12 @@ def test_a_command_that_carries_a_credential_is_refused(command: str) -> None:
         "GH_TOKEN=$GH_TOKEN gh run list",
         'export TOKEN="" && make',
         "psql postgres://app:${PGPASSWORD}@localhost/app",
+        # An AWS secret name or flag, and a URL password, given a reference.
+        "aws configure set aws_secret_access_key $AWS_SECRET_ACCESS_KEY",
+        'aws configure set aws_secret_access_key "${AWS_SECRET_ACCESS_KEY}"',
+        "rclone copy --s3-secret-access-key $S3_SECRET src dst",
+        "redis-cli -u redis://:$REDIS_PASSWORD@cache:6379 ping",
+        'redis-cli -u "redis://:${REDIS_PASSWORD}@cache:6379" ping',
         "git clone ssh://git@git.example.com/acme/backend.git",
         "curl https://host.example.com:8443/path",
         f'curl -H "{AUTH}: Bearer ${{API_TOKEN}}" https://api.example.com',
