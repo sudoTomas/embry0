@@ -72,11 +72,20 @@ _LISTED = (
     rf"""(?:\[(?:{_LISTED_PART}|[^\[\]"'\n])*+\]|\((?:{_LISTED_PART}|[^()"'\n])*+\)"""
     rf"""|[bBrRuUfF]{{1,2}}(?:{_LISTED_PART}))"""
 )
+#: A word value. It stops at an escaped line break or tab (\n, \r, \t) where a secret name and its separator start,
+#: as the name rule reads them, and a quote, or a space and then a value, follows the separator: in a JSON-escaped log
+#: line ("token => abc\npassword: x9...") the name after the escape starts the next assignment, read with its own
+#: value. A secret name and its separator after the space start an assignment, not a value, so there the word goes on,
+#: as it does where more of the word follows the separator. Its repeats are possessive, as the list's are.
+_WORD = (
+    rf"""(?:(?!\\(?=[nrt]){_SECRET_KEY_NAME}["']?\s*(?:=>|[:=])"""
+    rf"""(?=["']|\s++(?!["']?{_SECRET_KEY_NAME}["']?\s*(?:=>|[:=]))[^\s,;&]))[^\s,;&"'])++"""
+)
 #: A quoted value. A quoted secret name with its own separator after it (token=>"password": x9...) is taken with the
 #: value after it, as one value, so both go.
 _QUOTED_VALUE = (
     rf""""(?!{_SECRET_KEY_NAME}"\s*(?:=>|[:=]))[^"\n]*"|'(?!{_SECRET_KEY_NAME}'\s*(?:=>|[:=]))[^'\n]*'"""
-    rf"""|(?:["']{_SECRET_KEY_NAME}["']\s*(?:=>|[:=])\s*)++(?:{_LISTED}[)\]}}>]*(?=[\s,;&]|$)|"[^"\n]*"|'[^'\n]*'|[^\s,;&"']+)?"""
+    rf"""|(?:["']{_SECRET_KEY_NAME}["']\s*(?:=>|[:=])\s*)++(?:{_LISTED}[)\]}}>]*(?=[\s,;&]|$)|"[^"\n]*"|'[^'\n]*'|{_WORD})?"""
 )
 #: The end of a quoted name's prefix: the name's closing quote, then the separator. A quote before the name alone is
 #: no quoted name's: it may open the string the assignment stands in ({"cmd": "DB_PASSWORD=[x] ./run.sh"}).
@@ -280,7 +289,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], _Replacement], ...] = (
     (
         re.compile(
             rf"(?i)([\"']?{_SECRET_KEY_NAME}[\"']?\s*(?:=>|[:=])\s*)"
-            rf"""(({_LISTED})[)\]}}>]*(?=[\s,;&]|$)|{_QUOTED_VALUE}|[^\s,;&"']+)"""
+            rf"""(({_LISTED})[)\]}}>]*(?=[\s,;&]|$)|{_QUOTED_VALUE}|{_WORD})"""
         ),
         _keep_quotes,
     ),
