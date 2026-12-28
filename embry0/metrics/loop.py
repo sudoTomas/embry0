@@ -519,6 +519,18 @@ class LoopMetrics:
             ["backend"],
             registry=r,
         )
+        self.verification_egress_selftest_ok = Gauge(
+            "embry0_verification_egress_selftest_ok",
+            "The verify daemon's last egress self-test: 1 passed, 0 failed or tested nothing, -1 none was made "
+            "(no verify daemon, no answer from it, or no runner image on it).",
+            registry=r,
+        )
+        self.verification_backend_paused = Gauge(
+            "embry0_verification_backend_paused",
+            "1 while the backend starts no run because its last sweep left something behind.",
+            ["backend"],
+            registry=r,
+        )
         self._verification_status_posts = Counter(
             "embry0_verification_status_posts_total",
             "Commit statuses embry0 posted for verification runs, by forge and result (posted; refused: the forge "
@@ -532,7 +544,9 @@ class LoopMetrics:
                 self._verification_status_posts.labels(forge=forge, result=result)
         from embry0.workflows.verification_runs.backend import BACKENDS, ENDED_STATUSES, ErrorReason
 
+        self.verification_egress_selftest_ok.set(-1)
         for backend in BACKENDS:
+            self.verification_backend_paused.labels(backend=backend).set(0)
             for outcome in ENDED_STATUSES:
                 self._verification_runs.labels(backend=backend, outcome=outcome)
             for reason in ErrorReason.__args__:  # type: ignore[attr-defined]
@@ -615,17 +629,22 @@ class LoopMetrics:
         overdue: Mapping[str, int],
         in_use: Iterable[str],
         up: Iterable[str],
+        paused: Iterable[str] = (),
+        egress: bool | None = None,
     ) -> None:
-        """The state gauges from one snapshot read: every backend's series written, 0 where nothing counts."""
+        """The state gauges from one snapshot read: every backend's series written, 0 where nothing counts.
+        ``egress`` is the last egress self-test's answer, None when none was made."""
         from embry0.workflows.verification_runs.backend import BACKENDS
 
-        used, running = set(in_use), set(up)
+        used, running, stopped = set(in_use), set(up), set(paused)
+        self.verification_egress_selftest_ok.set(-1 if egress is None else int(egress))
         for backend in BACKENDS:
             for state in ("queued", "running"):
                 self.verification_runs_active.labels(backend=backend, state=state).set(active.get((backend, state), 0))
             self.verification_runs_overdue.labels(backend=backend).set(overdue.get(backend, 0))
             self.verification_backend_in_use.labels(backend=backend).set(1 if backend in used else 0)
             self.verification_backend_up.labels(backend=backend).set(1 if backend in running else 0)
+            self.verification_backend_paused.labels(backend=backend).set(1 if backend in stopped else 0)
 
     # ---- watcher ------------------------------------------------------------
 

@@ -94,6 +94,13 @@ class _NoFollowUps:
         return {"dispatched": False, "reason": "no_jobs_in_tests"}
 
 
+class _NoCaches:
+    """The local runner with no verify daemon to ask: it removed the cache it was named."""
+
+    async def drop_cache(self, _repo: str) -> bool:
+        return True
+
+
 class _NoDueAudits:
     """The context-audit schedule, with nothing due: ``run`` starts nothing and says so."""
 
@@ -356,6 +363,7 @@ async def repository_writes_app(
         app.state.github_issues_client = _NoForge()
         app.state.github_sync = _NoForge()
         app.state.leads_loop = _NoFinders()
+        app.state.verification_backends = {**app.state.verification_backends, "local_runner": _NoCaches()}
         try:
             yield
         finally:

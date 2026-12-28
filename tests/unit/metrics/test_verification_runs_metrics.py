@@ -33,9 +33,11 @@ def test_every_series_an_alert_reads_exists_from_the_start() -> None:
             "embry0_verification_runs_overdue",
             "embry0_verification_backend_in_use",
             "embry0_verification_backend_up",
+            "embry0_verification_backend_paused",
         ):
             assert sample(r, name, {"backend": backend}) == 0, f"{name}{{{backend}}} must be seeded"
         assert sample(r, "embry0_verification_backend_errors_total", {"backend": backend, "reason": "head_moved"}) == 0
+    assert sample(r, "embry0_verification_egress_selftest_ok") == -1, "no self-test made yet is neither pass nor fail"
 
 
 def test_the_engine_s_events_are_counted_under_closed_labels() -> None:
@@ -78,6 +80,8 @@ def test_the_backend_down_join_reads_the_backend_label_on_both_sides() -> None:
         "Embry0VerificationBackendDown",
         "Embry0VerificationRunsErroring",
         "Embry0VerificationRunsTimingOut",
+        "Embry0VerificationEgressOpen",
+        "Embry0VerificationSweepFailed",
     }
 
 
@@ -258,3 +262,49 @@ def test_a_github_that_answers_slowly_or_hangs_never_holds_the_snapshot() -> Non
     overdue, up, errors = asyncio.run(refreshes())
     assert overdue == 1, f"a run overdue reads {overdue}: the source waited on GitHub"
     assert (up, errors) == (0, 0), f"a GitHub that hangs reads up {up}, with {errors} source errors"
+
+
+def test_the_local_runner_s_gauges_say_a_failed_self_test_and_a_paused_backend() -> None:
+    metrics = LoopMetrics()
+    r = metrics.registry
+    for answer, value in ((True, 1), (False, 0), (None, -1)):
+        metrics.verification_state(active={}, overdue={}, in_use=[], up=[], paused=["local_runner"], egress=answer)
+        assert sample(r, "embry0_verification_egress_selftest_ok") == value, answer
+        assert sample(r, "embry0_verification_backend_paused", {"backend": "local_runner"}) == 1
+        assert sample(r, "embry0_verification_backend_paused", {"backend": "github_workflow"}) == 0
+    metrics.verification_state(active={}, overdue={}, in_use=[], up=[])
+    assert sample(r, "embry0_verification_backend_paused", {"backend": "local_runner"}) == 0, "it stays paused"
+
+
+def test_the_snapshot_reads_the_self_test_and_the_pause_off_the_backends() -> None:
+    """Without this the two alerts read gauges nothing ever moves."""
+    import asyncio
+    from typing import Any
+
+    from embry0.metrics.wiring import verification_runs_state
+
+    class Nothing:
+        async def snapshot(self) -> Any:
+            return self
+
+        async def list_all(self) -> list[Any]:
+            return []
+
+        async def active_counts(self) -> dict[Any, int]:
+            return {}
+
+        async def overdue_counts(self, *, grace_seconds: int) -> dict[str, int]:
+            return {}
+
+    class Local:
+        paused = True
+
+        def egress_answer(self) -> bool:
+            return False
+
+    nothing: Any = Nothing()
+    state = asyncio.run(verification_runs_state(nothing, {"local_runner": Local()}, nothing, nothing)())
+    assert (state["paused"], state["egress"]) == (["local_runner"], False), state
+    LoopMetrics().verification_state(**state)
+    bare = asyncio.run(verification_runs_state(nothing, {"github_workflow": object()}, nothing, nothing)())
+    assert (bare["paused"], bare["egress"]) == ([], None), bare

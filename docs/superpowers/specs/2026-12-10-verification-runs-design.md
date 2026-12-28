@@ -566,9 +566,12 @@ jobs:
   - `VERIFY_RUNNER_DOCKER_HOST` names the socket. It is an infrastructure address, like `DOCKER_HOST`, not policy.
   - With it unset, `local_runner` runs are `error` (`no_runner_daemon`).
 - **Health probe**, at startup and every 10 minutes:
-  - `docker info` must report rootless, cgroup v2 and memory, CPU and process limits;
+  - `docker info` must report rootless, cgroup v2 and memory, CPU and process limits, and the label `embry0.daemon=verify`, which the provisioning script puts in the daemon's own configuration. Nothing is created or removed on a daemon that fails this: the sweep removes every container it finds, so an address that names the wrong daemon must do nothing;
+  - it must keep images in Docker's own store, not containerd's (`features.containerd-snapshotter: false`): there an image built locally has a `RepoDigests` entry like a pulled one's, and the sweep (8.5) tells the two apart by that entry;
   - the daemon must not be one embry0 runs sandboxes or proxies on: no `embry0.role=proxy` or `embry0.role=sandbox` containers, and not the `AGENT_RUNTIME` daemon's socket;
   - the egress self-test (8.3) must pass.
+
+  All of it is made again before each run too. The self-test runs in a configured `runner_image`; while none is on the daemon it is not made, which refuses no run by itself (each makes its own first) but is not healthy either.
 
   A failure turns the readiness check red, sets `embry0_verification_backend_up{backend="local_runner"}` to 0 and stops new local runs: each is recorded `error` (`backend_down`).
 
@@ -580,12 +583,12 @@ jobs:
    - The orchestrator fetches the target's head and base branch into its bare mirror:
      - the Slop-O-Meter's `GitMirror`, moved to `embry0/services/git_mirror.py` and shared;
      - with the job's forge credential, passed through git's environment config so no token is written to disk;
-     - the fetched branch tip must equal the run's sha.
+     - the fetched branch tip must equal the run's sha (`head_moved` otherwise).
    - It writes a `git bundle` holding the head (as `refs/heads/<branch>`) and the base branch.
-   - The orchestrator writes the bundle into a new work directory, `/var/lib/embry0-verify/work/<run_id>`, through the Docker archive API, owned by the runner image's user.
+   - The orchestrator writes the bundle into a new work directory, `/var/lib/embry0-verify/work/<run_id>`, through the Docker archive API. The daemon makes the directory (`CreateMountpoint` on the helper's bind), so the orchestrator needs no access to the host's path; in it, `w/` has mode 1777, for whatever user the image runs as, and holds `origin.git`, `tree` and `out`.
    - A helper container then runs the runner image as that user, with `--network none` and `--cap-drop ALL`, and builds in the work directory:
      - `origin.git`, a bare repository holding the base branch and the head;
-     - a work tree checked out detached at the sha, whose `HEAD` must equal it.
+     - a work tree checked out detached at the sha, whose `HEAD` must equal it. A checkout that ends any other way is `error` (`checkout_failed`).
    - No credential, network or proxy is involved.
 4. **The runner container.**
    - **Image and mounts:**
@@ -594,23 +597,28 @@ jobs:
      - the working directory set to the work tree.
    - **Docker access:**
      - the daemon's socket mounted at its own path, with `DOCKER_HOST` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` naming that path;
+     - `GroupAdd ["0"]`, since the socket belongs to the account's group, which the user namespace maps to 0, and an image's ordinary user could not open it otherwise;
      - `--network host`, which on this daemon is rootlesskit's own namespace, since the daemon is pinned to `DETACH_NETNS=false`;
      - `TESTCONTAINERS_HOST_OVERRIDE=localhost`, so containers the tests publish are reached on that namespace's loopback.
    - **Limits:** `--cap-drop ALL`, `no-new-privileges`, and `--cpus`, `--memory` and `--pids-limit` from the section.
    - **Labels:** `embry0.managed=true`, `embry0.role=verification_run`, and the run and job ids.
    - **Environment:** `EMBRY0_VERIFY_RUN_ID`, `_HEAD`, `_BRANCH`, `_BASE`, `_PR` and `_OUT`, `CI=true`, and the cache variables (8.4). Nothing else: a test pins that the create payload holds no variable from the job's environment, from the reserved list or from the registry.
-   - **Entry:** an embry0-owned entry script runs `bash -c "$command"` and exits with its status.
+   - **Entry:** an embry0-owned entry script runs `bash -c "$command"` and exits with its status. The script stays process 1: a stop of the container is a signal it never forwards, then a kill, so it cannot reach a command that would answer it with exit 0.
 5. **Wait.**
    - On exit, go on.
    - At `timeout_minutes`, kill the container and sweep: `timed_out`.
    - On supersede or job cancel, kill and sweep: `superseded` or `cancelled`.
 6. **Collect.**
-   - The exit code comes from the container's state, never from its output.
+   - The exit code comes from the container's state, never from its output, and only of the container embry0 created: another image, command or label is `error` (`result_mismatch`), since a run can replace its own container. A container that never started is `runner_lost`.
    - The last `output_tail_kib` of its log is kept.
    - The regular files under `$EMBRY0_VERIFY_OUT` are read through the archive API: at most 1 MiB in all, no links. Everything is scrubbed.
 7. **Clean up.** Sweep, then remove the work directory.
 
-**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`).
+**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`), and so is a run that had none yet.
+
+- The timeout is counted from the container's own `StartedAt`, so a restart does not extend it.
+- Until the engine asks for them, containers of runs still live in the database hold up new runs, and no sweep touches them.
+- A container that cannot be read or killed is followed five minutes past its timeout, then `backend_down`.
 
 **One mechanism to prove.** Step 4's route from the runner to the containers its tests start leans on rootless networking. The provisioning check proves it: a container that a runner on the daemon's network publishes is reached at `localhost`. If it fails there, the fallback is Testcontainers' default, the bridge gateway, proved the same way.
 
@@ -629,12 +637,13 @@ jobs:
 **How: rules on the host, keyed on the account.**
 
 - Every packet a rootless container sends leaves through slirp4netns, a process of the account. So the host's `OUTPUT` chain sees it as the account's.
-- A root-owned unit installs the chain and jumps to it from `OUTPUT` with `-m owner --uid-owner <account>`.
+- A root-owned unit installs the chain and jumps to it from `OUTPUT` with `-m owner --uid-owner`, for the account and for each of its subordinate uid ranges: the account may run a process of the host as any of those.
+- The jumps stay first in `OUTPUT`; a timer runs the unit's script every minute, since another tool can rewrite the host's rules. The chain is replaced in one transaction.
 - The unit is ordered before the account's user manager and required by it (`Before=` and `RequiredBy=user@<uid>.service`): without the rules, the daemon does not start.
 - The chain:
   - accepts DNS (udp and tcp 53) to the host's resolver;
-  - rejects `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` and the host's own addresses;
-  - rejects all IPv6, unless the host has global IPv6, in which case it rejects loopback, ULA, link-local and multicast;
+  - rejects `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`, the host's own addresses and those the operator adds;
+  - rejects all IPv6, unless the host has global IPv6, in which case it rejects loopback, ULA, link-local, multicast, the ranges that carry an IPv4 address (`::ffff:0:0/96`, `64:ff9b::/96`) and the host's own;
   - lets everything else through.
 
 **Why on the host.** Code that holds the socket can start a privileged container on the daemon's host network, with every capability inside the account's user namespace, and rewrite any rule in rootlesskit's namespace. It cannot touch the host's tables.
@@ -651,12 +660,14 @@ jobs:
 - Hosts that can reach the embry0 host can then connect to it. Nothing on the runner is secret, the sweep closes the port, and the host's inbound firewall decides who gets there.
 - The provisioning check reports what a published port reaches.
 
-**Self-test.** On every health probe, a throwaway container on the daemon's default network:
+**Self-test.** On every health probe and before every run, a throwaway container on the daemon's default network, then one on the host network a runner gets:
 
 - tries each `local_egress_blocked_probes` target, each of which must refuse or time out;
-- tries `local_egress_open_probe`, which must connect.
+- tries `local_egress_open_probe`, which must connect; it is someone else's service, so one refusal is tried once more.
 
-The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green.
+Each target must have been answered for, and the container must have said it was done: a container that did not run fails the test.
+
+The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green. So does a target that is a name rather than an address, since a name that does not resolve is as unreachable as a blocked one.
 
 **Allowlist alternative, not built.** An egress proxy that allows only the registries' domains is stricter, but needs upkeep. The maintainer chose the rules above with the public internet open (D16).
 
@@ -672,7 +683,7 @@ The blocked targets are addresses the provisioning check showed reachable withou
   - `XDG_CACHE_HOME=/cache/xdg`.
 - **Poisoning.** The volume is writable, so a run can plant something that a later run of the same repository uses. That can change a verdict but never reveals a secret. Two things bound it:
   - the volume is replaced after `cache_max_age_days`;
-  - `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` (admin) replaces it at once.
+  - `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` (admin) removes it at once, or answers 409 while a run of the repository uses it.
 - **Images.** Images pulled from registries are the daemon's image cache (8.5 keeps them).
 - **One daemon is one trust domain.** A run can reach every volume and image on its daemon, another repository's cache included. Repositories that must not be able to affect each other's verdicts need daemons of their own. In this release every `local_runner` repository uses the deployment's one daemon.
 
@@ -691,11 +702,13 @@ The blocked targets are addresses the provisioning check showed reachable withou
 
 - removes every container, and every network the daemon did not create;
 - removes every volume except the cache volumes;
-- removes every image tag whose image was not pulled from that tag's repository (no matching `RepoDigests` entry), and every image built during a run, so a run cannot plant an image under a name a later run pulls;
+- removes every image tag whose image was not pulled from that tag's repository (no matching `RepoDigests` entry), and every image built during a run, so a run cannot plant an image under a name a later run pulls. A digest of a registry on loopback, which a run can serve itself, is no pull. The runner images stay: those a settings layer or a live run names by id, and those tagged `embry0-verify-runner` before the run began. An image pulled and tagged again within its own repository stays too: an accepted residual;
 - removes every plugin (finding one also raises an alarm) and prunes the build cache;
 - checks that swarm mode is inactive.
 
-It then lists everything again and must find nothing left.
+It then empties the work root and lists everything again, and must find nothing left.
+
+- **A verdict waits for a clean sweep.** With `local_max_concurrent` over 1 the daemon cannot be swept while another run is on it: such a run's verdict does not wait, and no new run starts until the others have ended and a sweep is clean.
 
 - If something is left, the run is `error` (`sweep_failed`) and the backend is paused: new runs are recorded `error` until a sweep comes back clean.
 - That raises `Embry0VerificationSweepFailed`.
@@ -712,7 +725,7 @@ Assume the change under test is hostile: an agent can be steered by what it read
 
 - run containers with every capability inside the account's user namespace;
 - bind-mount any host directory the account can read;
-- reach the account's user manager, and so start host processes as the account.
+- reach the account's user manager, and so start host processes as the account, or as one of its subordinate ids.
 
 The account's own configuration (its user units, `daemon.json`) is therefore **not** a boundary.
 
@@ -723,7 +736,8 @@ The account's own configuration (its user units, `daemon.json`) is therefore **n
 | The account itself: an unprivileged uid, a user namespace, in no group that owns another socket | root on the host; other users' private files; the other daemons' sockets |
 | Mount masks on the account's user manager (`InaccessiblePaths=` on `user@<uid>.service`; masks that a user namespace inherits are locked, so they cannot be unmounted) | reading world-readable trees the daemon does not need: other homes, data disks, backups, overlay-network control sockets |
 | A device policy on `user@<uid>.service` (`DevicePolicy=closed`, with `/dev/net/tun`, `/dev/fuse` and ptys allowed) | world-accessible devices, such as a GPU node of mode 0666 |
-| The host egress chain, by uid | the LAN, overlay networks, the host's loopback and compose networks, cloud metadata |
+| `cron` and `at` refuse the account | host processes outside the user manager, where the masks and the device policy do not hold |
+| The host egress chain, by uid and subordinate uid range | the LAN, overlay networks, the host's loopback and compose networks, cloud metadata |
 | The slices and the fixed-size filesystem | starving the host of CPU, memory, processes or disk |
 | No credential and no route to the proxies | forge tokens, LLM accounts, other repositories' code |
 
@@ -760,13 +774,14 @@ A microVM runner (Kata, Firecracker) would isolate better than either, with a ke
 - `VERIFY_DATA_SIZE`, default `200G`;
 - `VERIFY_MEMORY_MAX`, `VERIFY_CPU_QUOTA` and `VERIFY_TASKS_MAX`;
 - `VERIFY_ADDRESS_POOL`, default `10.214.0.0/16`;
-- `VERIFY_DNS`.
+- `VERIFY_DNS`;
+- `VERIFY_HOST_RESOLVERS`, `VERIFY_BLOCKED_ADDRESSES`, `VERIFY_MASKED_PATHS`, and for `--check` `VERIFY_BLOCKED_PROBES`, `VERIFY_OPEN_PROBE` and `VERIFY_PROBE_IMAGE`. Every value that belongs to one site is a setting; none is in the script.
 
 It:
 
 1. checks the prerequisites: cgroup v2, `newuidmap`, `slirp4netns`, `dockerd-rootless.sh`, iptables, and an AppArmor profile allowing rootlesskit user namespaces where AppArmor restricts them;
 2. creates the account, with no login shell and a home outside `/home`, and refuses one with no subordinate uid and gid range;
-3. creates the data filesystem as a fixed-size image, mounted `nodev,nosuid` at the data root, with a `work/` directory under it;
+3. creates the data filesystem as a fixed-size image, mounted `nodev,nosuid` at the account's home, with the data root and a `work/` directory under it, and refuses the account `cron` and `at`;
 4. installs the egress unit, ordered before and required by `user@<uid>.service`;
 5. installs a `user@<uid>.service` drop-in with:
    - the controller delegation;
@@ -774,14 +789,14 @@ It:
    - `DevicePolicy=closed`, with `DeviceAllow=` for `/dev/net/tun`, `/dev/fuse` and `char-pts`;
 6. caps the user slice, enables lingering, and installs the user unit and the `daemon.json`:
    - slirp4netns, the builtin port driver, host loopback off, `DETACH_NETNS=false`;
-   - socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent` and `data-root`.
+   - socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent`, `data-root`, the label and the image store of 8.1.
 7. with `--check`, runs the probes and refuses to report ready unless each passes. Each probe has its positive control:
 
 | Probe | Must | Positive control, which must succeed (the probe can fail) |
 |---|---|---|
 | `docker info` | rootless, cgroup v2, all limits | — |
 | a probe container's cgroup | under the container slice | — |
-| egress: each blocked target | refused or timed out | the same connect from the host as another user succeeds |
+| egress: each blocked target, from a container on the default and on the host network, and from a host process of the account and of one of its subordinate ids | refused or timed out | the same connect from the host as another user succeeds |
 | egress: the open probe | connects | — |
 | a container bind-mounting `/` reads a masked path | fails | it reads `/usr/bin` |
 | a privileged container opens a GPU node, or another 0666 device the host has | fails | the same open by another user succeeds |
@@ -887,7 +902,7 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
 | `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified. `job_id` references the job, and a row goes with it. `repo` is stored lowercased, so one repository is one branch key. `head_sha` is 40 lowercase hex. `pr_number` is null or 1 or more |
 | `backend`, `command_digest` (sha256, hex), `round` (0 for a first run), `attempt` (1 for a first try) | |
 | `status` | `queued`, `dispatched`, `running` (active: at most one per branch); `stopping` (asked to stop, not seen ended yet: migration 171); `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` (ended) |
-| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_missing`, `result_unreadable`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost`, `run_ambiguous`, `head_unreadable`, `engine_error` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
+| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_missing`, `result_unreadable`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `checkout_failed`, `runner_lost`, `run_ambiguous`, `head_unreadable`, `engine_error` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
 | `exit_code` | 0–255; 0 for `passed`, set and not 0 for `failed` |
 | `external_id`, `external_url` | GitHub run id and URL, or container id; null on a `dispatched` row until the backend's `find` names it |
 | `queued_at`, `started_at`, `finished_at`, `deadline_at` | `finished_at` is set exactly when the run has ended; `deadline_at` is set when the row is written |
@@ -984,7 +999,7 @@ How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "e
 | `embry0_verification_runs_overdue` | state gauge | `backend`. Active runs past `deadline_at` plus 15 minutes |
 | `embry0_verification_backend_in_use` | state gauge | `backend`. 1 when any repository's effective section uses it |
 | `embry0_verification_backend_up` | gauge | `backend`. 1 when this process runs the backend (14.2), and, once a backend's pull request adds one, its last health probe passed (8.1), or a GitHub API reachability probe (14.3: `GET /rate_limit` with no token, which no rate limit counts, any answer but a 5xx within 10 seconds, in the background at most once a minute, and only while a repository uses the backend: the gauge reads the last answer, never waits on it within the snapshot's deadline) |
-| `embry0_verification_egress_selftest_ok` | gauge | none. The local runner's (14.4) |
+| `embry0_verification_egress_selftest_ok` | gauge | none. The local runner's (14.4): 1 passed, 0 failed or tested nothing, -1 none was made (no verify daemon, no answer from it, or no runner image on it) |
 | `embry0_verification_backend_paused` | gauge | `backend`. 1 after a failed sweep. The local runner's (14.4) |
 
 State gauges come from Postgres, through the loop snapshot. The snapshot's existing staleness alert covers a gauge that stops being refreshed.
@@ -1038,7 +1053,7 @@ Every new test is shown failing on the tree before its change, with its own asse
   - the sweep removes each kind of leftover and refuses to pass when one survives;
   - the exit code is taken from container state, never from output.
 
-  Against a real rootless daemon (marked, and skipped when there is none): a probe container cannot read a masked path, and reaches a published container at `localhost`.
+  Against a real rootless daemon, `provision-verify-daemon.sh --check` (8.8), not the test suite: masks, devices and egress need root on the host for their controls.
 - **Egress self-test.** With an empty blocked list it fails. A blocked target that answers fails it. The provisioning `--check` shows each probe's positive control succeeding.
 - **Alerts.** promtool tests for every rule, each shown firing.
 - **The example workflow.** `actionlint` passes on `docs/examples/verify-workflow.yml`, and a test pins that its `run` job has `permissions: {}` and references no `secrets.` expression.
@@ -1062,7 +1077,7 @@ The spec ships on this branch with its implementation; it gets no pull request o
    - **2a, the engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, job events, the metrics and alerts the engine feeds (section 12 but the local runner's), the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the paragraph in `docs/architecture.md`, and section 17's engine items.
    - **2b, what the run shows outside the job.** Merge approvals (9.5, the sweep's run for a head with no run included), the pull request body block and commit statuses (11), and the readiness check of the latest status post (11).
 3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, section 17's `github_workflow` items, `docs/verification-runs.md` and the example workflow.
-4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
+4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11. Proved against a fake daemon and recorded API shapes only: before the first repository turns it on, `provision-verify-daemon.sh --check` passes on the real one, and one real run, one that fails, one that times out and one that leaves containers behind are read end to end.
 5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
 
 `docs/configuration.md` gets the section through the generated settings reference (14.1). `docs/architecture.md` gets one paragraph (14.2).

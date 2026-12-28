@@ -208,3 +208,65 @@ def test_production_refuses_a_verify_repository_wherever_it_registers_or_stores_
                 await store.check_refused("acme/verify")  # what a write on the caller's transaction asks first
 
     asyncio.run(go())
+
+
+def test_production_hands_the_local_runner_what_it_cannot_work_without() -> None:
+    """The #369 class: without the settings store it knows no blocked target and keeps no runner image; without the
+    runs' repository it cannot tell a live run's container from a leftover; without the credential it reads no private
+    repository. It constructs all the same."""
+    from unittest.mock import AsyncMock
+
+    from embry0.api.app import _init_app_state, create_app
+    from embry0.storage.repositories.verification_runs import VerificationRunsRepository
+    from embry0.workflows.verification_runs.local_runner import LocalRunnerBackend
+
+    app = create_app()
+    app.state.config.verify_runner_docker_host = "unix:///run/some-verify/docker.sock"
+    app.state.config.verify_runner_work_path = "/srv/verify/work"
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    backend = app.state.verification_backends["local_runner"]
+    assert isinstance(backend, LocalRunnerBackend) and backend.api is not None and backend.problem == ""
+    assert (backend.paths.socket, backend.paths.work_root) == ("/run/some-verify/docker.sock", "/srv/verify/work")
+    assert backend.settings is app.state.settings and isinstance(backend.runs, VerificationRunsRepository)
+    app.state.credential_resolver = MagicMock(resolve_forge=AsyncMock(return_value=MagicMock(secret="forge-secret")))
+    assert backend.fetcher is not None
+    assert asyncio.run(backend.fetcher.token_for("acme/app", "gitlab")) == "forge-secret"
+    app.state.credential_resolver.resolve_forge.assert_awaited_once_with("acme/app", "gitlab")
+
+
+def test_without_a_verify_daemon_the_local_runner_says_so_and_reaches_none() -> None:
+    from embry0.api.app import _init_app_state, create_app
+
+    app = create_app()
+    app.state.config.verify_runner_docker_host = ""
+    asyncio.run(
+        _init_app_state(
+            app=app,
+            db=MagicMock(),
+            database_url="postgresql://test/test",
+            github_token="test-token-32-characters-or-longer-x",
+        )
+    )
+    backend = app.state.verification_backends["local_runner"]
+    assert backend.api is None and "VERIFY_RUNNER_DOCKER_HOST is not set" in backend.problem
+
+
+def test_production_checks_the_verify_daemon_at_startup_and_every_ten_minutes() -> None:
+    """Built in the lifespan, which a unit test does not run: its source is read instead. Without the loop a paused
+    backend comes back only when a run asks, and the egress alert reads a self-test nobody makes."""
+    import inspect
+
+    from embry0.api import app as app_module
+
+    source = inspect.getsource(app_module.lifespan)
+    assert "async def _check_verify_daemon" in source, "production must check the verify daemon on its own"
+    loop = source[source.index("async def _check_verify_daemon") :][:700]
+    assert 'verification_backends["local_runner"].check()' in loop and "asyncio.sleep(600)" in loop
+    assert "asyncio.create_task(_check_verify_daemon())" in loop

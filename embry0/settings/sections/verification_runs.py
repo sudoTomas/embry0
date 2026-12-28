@@ -397,8 +397,9 @@ class VerificationRunsSettings(SectionModel):
         description=(
             f"local_runner: up to {PROBES_MAX} host:port targets the egress self-test must find unreachable from "
             "a container on the verify daemon, such as the host's LAN address and SSH port: targets the "
-            "provisioning check showed reachable without the egress rules. Empty fails the self-test, so a test "
-            "of nothing never reads as passing."
+            "provisioning check showed reachable without the egress rules. Each names an IP address, never a host "
+            "name: one that does not resolve would read as blocked. A list that is empty, or holds a name, fails "
+            "the self-test, so a test of nothing never reads as passing."
         ),
     )
     local_egress_open_probe: Probe = Field(

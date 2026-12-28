@@ -30,6 +30,17 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 
 ### Added
 
+- **Verification runs on a daemon of your own** (`local_runner`): a
+  repository's command runs in a container on a dedicated rootless Docker
+  daemon of the embry0 host, with that daemon's socket and no credential. Off
+  until an operator provisions the daemon
+  (`infra/rootless/provision-verify-daemon.sh`, docs/ops/provisioning.md §11),
+  adds `infra/docker-compose.verify.yml` and a repository's section names a
+  `runner_image`. New: `DELETE /api/v1/repos/{repo}/-/verification-runs/cache`,
+  the alerts `Embry0VerificationEgressOpen` and
+  `Embry0VerificationSweepFailed`, and the variables
+  `VERIFY_RUNNER_DOCKER_HOST`, `VERIFY_RUNNER_WORK_PATH` and
+  `VERIFICATION_DATA_PATH`.
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
   that is still pending, under the same rule as an answer.
 - `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a

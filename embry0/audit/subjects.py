@@ -129,6 +129,7 @@ AUDIT_ACTION_SUBJECTS: Final[dict[AuditAction, Subject]] = {
     "repo.preferences_cleared": _REPO,
     "repo.change_undone": _REPO,
     "repo.setup_applied": _REPO,
+    "verification_runs.cache_removed": _REPO,
     "repo.setup_rejected": _REPO,
     "organization.register": _OWNER,
     "organization.probe": _OWNER,

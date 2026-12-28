@@ -141,3 +141,21 @@ def test_a_repository_layer_stored_under_an_old_name_reads_its_owner_as_renamed(
         assert verify_repositories(snapshot) == {"acme/checks", "oldco/verify"}
     finally:
         repo_renames.configure_repo_renames("")
+
+
+def test_the_runner_images_are_every_layer_s() -> None:
+    """What the local runner's sweep keeps: an image one layer names is that repository's to run by."""
+    from types import SimpleNamespace
+
+    from embry0.workflows.verification_runs.config import runner_images
+
+    other = "sha256:" + "1" * 64
+    snapshot = SimpleNamespace(
+        data={"verification_runs": {"runner_image": IMAGE}},
+        layers={
+            "acme/app": {"verification_runs": {"runner_image": other}},
+            "acme": {"verification_runs": {"runner_image": ""}},
+            "acme/odd": {"verification_runs": None},
+        },
+    )
+    assert runner_images(snapshot) == {IMAGE, other}

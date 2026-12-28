@@ -767,3 +767,123 @@ start: the daemon is not rootless …`.
 Remove the two lines from `infra/.env` and `docker compose up -d`. The rootless
 daemon can stay; stop it with
 `sudo systemctl --user -M embry0-sandbox@ disable --now docker`.
+
+## 11. A verification runner daemon
+
+The `local_runner` backend of [verification runs](../verification-runs.md#local_runner)
+runs a repository's own command with a Docker socket. That daemon is a third
+one: not the host's, not DinD, not the sandbox daemon of section 10. The
+orchestrator refuses either of the other sockets, and any daemon that does not
+carry the label `embry0.daemon=verify` this script gives it.
+
+It shares section 10's recipe (dockerd under rootlesskit, slirp4netns, one
+network namespace) and its requirements. On top of those it needs `ip6tables`,
+`mkfs.ext4` and `ss`, and, where AppArmor restricts unprivileged user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns=1`), a profile that allows
+rootlesskit.
+
+### Set up the verify daemon
+
+Find two things first:
+
+- **Directories to mask.** `/home`, `/root`, `/srv`, `/mnt`, `/media`, `/opt`,
+  `/var/backups` and `/var/log` are masked already. Name every other mount the
+  host keeps data on.
+- **Targets that must be unreachable**, as `address:port`, each of which answers
+  the host itself: its LAN address and SSH port, its overlay network address, a
+  port a compose service listens on, another machine of the LAN.
+
+```bash
+sudo VERIFY_MASKED_PATHS="/data /backup" infra/rootless/provision-verify-daemon.sh
+sudo VERIFY_MASKED_PATHS="/data /backup" \
+     VERIFY_BLOCKED_PROBES="192.0.2.10:22 172.18.0.1:5432" \
+     infra/rootless/provision-verify-daemon.sh --check
+```
+
+Run it again with the same settings after changing one; it restarts the
+account's user manager and with it the daemon, so do it with no run going on.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `VERIFY_USER` | `embry0-verify` | the account that owns the daemon |
+| `VERIFY_DATA_IMAGE` | `/var/lib/embry0-verify.img` | the file its filesystem is in |
+| `VERIFY_DATA_SIZE` | `200G` | that file's size, allocated at once and kept once made |
+| `VERIFY_MEMORY_MAX` | `24G` | the ceiling on all its containers' memory |
+| `VERIFY_MEMORY_EXTRA` | `4G` | the daemon's room above it |
+| `VERIFY_CPU_QUOTA` | `800%` | the ceiling on their CPU, 100% per core |
+| `VERIFY_TASKS_MAX` | `8192` | the ceiling on their processes and threads |
+| `VERIFY_ADDRESS_POOL` | `10.214.0.0/16` | its containers' networks: a /16 nothing else on the host uses |
+| `VERIFY_DNS` | `1.1.1.1 9.9.9.9` | its containers' resolvers: public ones, since the rules reject private addresses |
+| `VERIFY_HOST_RESOLVERS` | the host's own | the IPv4 resolvers the daemon itself may ask, on port 53 only |
+| `VERIFY_BLOCKED_ADDRESSES` | none | more to reject, such as the public address a router forwards to this host |
+| `VERIFY_MASKED_PATHS` | none | more directories to mask |
+| `VERIFY_BLOCKED_PROBES` | none | `--check` only: the targets above |
+| `VERIFY_OPEN_PROBE` | `registry-1.docker.io:443` | `--check` only: what it must reach |
+| `VERIFY_PROBE_IMAGE` | `debian:bookworm-slim` | `--check` only: an image with bash and perl |
+
+The script:
+
+1. checks the prerequisites and loads the kernel modules, now and at every boot;
+2. creates the account, with no login shell and in no other group, and denies it
+   `cron` and `at`, whose jobs would run outside the masks below;
+3. makes its home, `/var/lib/embry0-verify`, a filesystem of a fixed size
+   (`nodev,nosuid`), which holds the daemon's data and the runs' work directories;
+4. installs the egress rules (`embry0-verify-egress.service`) on the host's
+   `OUTPUT` chain, for the account and its subordinate ids. The account's user
+   manager requires them: with no rules there is no daemon. A timer puts them
+   back every minute if another tool rewrote the chain;
+5. masks the directories and closes the devices for everything the account
+   runs, and caps its slice, with a low CPU and I/O weight;
+6. starts the daemon, and refuses one that is not rootless with every limit.
+
+### Check it
+
+`--check` proves each control with a control of its own, and refuses to say
+ready unless all pass:
+
+- each blocked target answers the host, and neither a container (on the default
+  network and on the host network) nor a process of the account or of one of
+  its subordinate ids;
+- the open probe answers a container on both networks;
+- a container that mounts `/` reads `/usr/bin` and none of the masked
+  directories that hold something;
+- a privileged container opens no world-accessible device that another user can;
+- `cron` and `at` refuse the account;
+- a container can write to the work directory, an ordinary user in group 0 can
+  open the socket, and a runner reaches a published container at `localhost`.
+
+It also reports where a port published on `0.0.0.0` listens: a run can hold one
+open on the host's addresses while it goes on, and the host's inbound firewall
+decides who reaches it.
+
+Run it again after a kernel, Docker, systemd or firewall change.
+
+### Point embry0 at the verify daemon
+
+In `infra/.env`, with the overlay last (after `docker-compose.rootless.yml`
+where section 10 is in use):
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.verify.yml
+VERIFY_RUNNER_GID=997                      # the gid the script printed
+```
+
+`infra/docker-compose.verify.yml` gives the orchestrator, and no other service,
+the socket's directory, its group and `VERIFY_RUNNER_DOCKER_HOST`. Then set
+`local_egress_blocked_probes` to the targets `--check` was given, build a runner
+image on the daemon and turn a repository on:
+[Setting up the daemon](../verification-runs.md#setting-up-the-daemon).
+
+### Take it down
+
+Remove the overlay from `COMPOSE_FILE` and recreate the orchestrator, then:
+
+```bash
+uid=$(id -u embry0-verify)
+sudo loginctl disable-linger embry0-verify
+sudo systemctl disable --now embry0-verify-egress-again.timer
+sudo systemctl stop "user@$uid.service"
+sudo umount /var/lib/embry0-verify          # then its line in /etc/fstab, and the image file
+```
+
+Leave `embry0-verify-egress.service` until the account is gone.

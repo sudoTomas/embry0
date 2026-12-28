@@ -126,16 +126,28 @@ async def _init_app_state(
 
         app.state.settings = SettingsStore(db)
     # Spec 2026-12-10: the verification-run backends this process runs, by name: github_workflow (section 7);
-    # local_runner adds its own. A repository whose section names one this process does not run reads as not ready
-    # (embry0.workflows.verification_runs.readiness).
+    # local_runner (section 8), which says so when no verify daemon is configured. A repository whose section names
+    # one this process does not run reads as not ready (embry0.workflows.verification_runs.readiness).
     if not hasattr(app.state, "verification_backends"):
+        from embry0.storage.repositories.verification_runs import VerificationRunsRepository
         from embry0.workflows.verification_runs.github_workflow import GitHubWorkflowBackend
+        from embry0.workflows.verification_runs.local_runner import local_runner
+
+        async def _head_token(repo: str, forge: str) -> str:
+            # The repository's own forge credential, read at each fetch: the lifespan builds the resolver later.
+            return str((await app.state.credential_resolver.resolve_forge(repo, forge)).secret or "")
 
         app.state.verification_backends = {
             "github_workflow": GitHubWorkflowBackend(
                 credentials=getattr(app.state, "credential_resolver", None),
                 github_token=github_token or "",
-            )
+            ),
+            "local_runner": local_runner(
+                app.state.config,
+                token_for=_head_token,
+                settings=app.state.settings,
+                runs=VerificationRunsRepository(db),
+            ),
         }
     # Spec 2026-12-10, 14.2: the engine the graph's verification_run node and a job's cancel reach a run through,
     # over the same backends (a later backend added to the mapping is the engine's too).

@@ -1148,6 +1148,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.background_tasks.add(verification_reconcile_task)
     verification_reconcile_task.add_done_callback(app.state.background_tasks.discard)
 
+    # Section 8.1: the verify daemon is checked, and its egress rules tested, now and every ten minutes. With none
+    # configured this does nothing.
+    async def _check_verify_daemon() -> None:  # pragma: no cover - the loop is exercised by the app
+        while True:
+            await app.state.verification_backends["local_runner"].check()
+            await asyncio.sleep(600)
+
+    verify_daemon_task = asyncio.create_task(_check_verify_daemon())
+    app.state.background_tasks.add(verify_daemon_task)
+    verify_daemon_task.add_done_callback(app.state.background_tasks.discard)
+
     # ADR 0017: job log retention. The sweep object always exists, so the
     # admin preview can dry-run it at any number of days; its loop runs when
     # either JOB_LOG_RETENTION_DAYS or JOB_LOG_DELETE_AFTER_DAYS is set (one

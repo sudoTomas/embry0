@@ -106,6 +106,17 @@ def verify_repositories(snapshot: Any) -> frozenset[str]:
     return frozenset(names)
 
 
+def runner_images(snapshot: Any) -> frozenset[str]:
+    """Every image id a settings layer names as its ``runner_image``: what the local runner's sweep never removes."""
+    names: set[str] = set()
+    for document in (getattr(snapshot, "data", None) or {}, *(getattr(snapshot, "layers", None) or {}).values()):
+        section = document.get("verification_runs") if isinstance(document, Mapping) else None
+        image = section.get("runner_image") if isinstance(section, Mapping) else None
+        if isinstance(image, str) and image:
+            names.add(image)
+    return frozenset(names)
+
+
 async def is_verify_repository(settings_store: Any, repo: str) -> bool:
     """Whether some settings layer names ``repo`` (under any of its slugs) as a ``workflow_repository``. False when
     there is no settings store to read."""

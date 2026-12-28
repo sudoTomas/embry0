@@ -18,8 +18,11 @@ import pytest
 from httpx import AsyncClient
 
 from embry0.safety.redaction import known_secret_values, register_known_secrets
+from embry0.storage.database import DatabasePool
+from embry0.storage.repositories.api_keys import ApiKeysRepository
 from embry0.workflows.verification_runs.backend import Check
 from embry0.workflows.verification_runs.fake import FakeBackend, fake_backends
+from tests.fixtures.repository_writes import call, repository_writes_app
 
 pytestmark = [pytest.mark.requires_postgres]
 
@@ -312,3 +315,67 @@ async def test_a_verify_repository_set_up_before_a_layer_named_it_takes_no_qa_co
         assert answer.json().get("error_code") == "ERR_REGISTRATION_REFUSED", (path, answer.text)
     assert (await app.state.qa_configs_repo.get("acme/verify"))["yaml_text"] == stored["yaml_text"]
     assert (await proposals.get(proposal_id))["status"] == "pending", "the refused apply decided the proposal"
+
+
+CACHE = f"/api/v1/repos/{REPO}/-/verification-runs/cache"
+
+
+class _Runner:
+    """What the route asks of the local runner."""
+
+    def __init__(self, answer: bool | Exception) -> None:
+        self.answer, self.asked = answer, []  # type: ignore[var-annotated]
+
+    async def drop_cache(self, repo: str) -> bool:
+        self.asked.append(repo)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+async def _drop(client: AsyncClient, answer: bool | Exception, path: str = CACHE) -> tuple[int, list[str]]:
+    runner = _Runner(answer)
+    client.app.state.verification_backends = {"local_runner": runner}  # type: ignore[attr-defined]
+    return (await client.delete(path)).status_code, runner.asked
+
+
+async def _removals(client: AsyncClient) -> int:
+    db = client.app.state.db  # type: ignore[attr-defined]
+    rows = await db.fetch("SELECT 1 FROM audit_log WHERE action = 'verification_runs.cache_removed'")
+    return len(rows)
+
+
+async def test_an_admin_removes_a_repository_s_cache_and_the_audit_log_says_so(client: AsyncClient) -> None:
+    assert await _drop(client, True) == (204, [REPO])
+    assert await _removals(client) == 1
+
+
+async def test_a_cache_in_use_or_out_of_reach_is_not_removed(client: AsyncClient) -> None:
+    from embry0.workflows.verification_runs.local_runner.docker_api import DockerError
+
+    assert (await _drop(client, False))[0] == 409, "a cache a run is using"
+    assert (await _drop(client, DockerError("no daemon")))[0] == 503
+    unregistered = "/api/v1/repos/acme/unregistered/-/verification-runs/cache"
+    assert await _drop(client, True, unregistered) == (404, []), "a repository nobody registered"
+    client.app.state.verification_backends = {}  # type: ignore[attr-defined]
+    assert (await client.delete(CACHE)).status_code == 503
+    assert await _removals(client) == 0, "a removal that was not made is in the audit log"
+
+
+async def test_with_no_verify_daemon_the_cache_route_says_so(client: AsyncClient) -> None:
+    answer = await client.delete(CACHE)
+    assert answer.status_code == 503 and "VERIFY_RUNNER_DOCKER_HOST" in answer.text, answer.text
+
+
+async def test_an_operate_key_removes_no_cache(
+    db_with_migrations: DatabasePool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with repository_writes_app(db_with_migrations, monkeypatch) as (app, _keys, _ids):
+        await app.state.repos_repo.register(REPO, forge="github")
+        runner = _Runner(True)
+        app.state.verification_backends = {"local_runner": runner}
+        _row, operate = await ApiKeysRepository(app.state.db).create(
+            name="operator", scope="operate", user_id=None, created_by="tests"
+        )
+        refused = await call(app, "DELETE", CACHE, operate)
+        assert (refused.status_code, runner.asked) == (403, []), refused.text
