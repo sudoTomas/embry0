@@ -798,6 +798,25 @@ async def test_a_sweep_a_reset_cut_off_is_no_verdict_and_pauses_nothing(cut: str
     assert isinstance(await _run(backend, _request()), Exited)
 
 
+@pytest.mark.parametrize(("code", "reason"), [(0, None), (4, None), (137, "backend_down"), (255, "backend_down")])
+async def test_a_run_that_ends_while_a_reset_waits_for_it_keeps_its_verdict(code: int, reason: str | None) -> None:
+    """The reset stops nothing before the runs going on have ended and been swept. A code the daemon gives a container
+    it stops is no such end."""
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+    resets, request, waiting = Resets(backend), _request(), _request("acme/other")
+    await backend.start(request)
+    await _until(backend, request, Running)
+    resets.on = True
+    await backend.start(waiting)
+    daemon.finish(code)
+    end = await _until(backend, request)
+    assert (end.reason if isinstance(end, NoVerdict) else None) == reason, end
+    assert reason or (isinstance(end, Exited) and end.exit_code == code and daemon.containers == {})
+    for _ in range(100):
+        await asyncio.sleep(0.001)
+    assert isinstance(await _step(backend, waiting), Queued), "a run was started during a reset"
+
+
 async def test_a_run_whose_output_a_reset_took_is_the_daemon_s_failure() -> None:
     backend, daemon, _ = _backend()
     resets = Resets(backend)

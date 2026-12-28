@@ -141,14 +141,17 @@ async def test_every_answer_has_a_limit(monkeypatch: pytest.MonkeyPatch) -> None
     assert len(await api.archive("c", "/out", limit=100_000) or b"") == 100_000
 
 
-async def test_an_encoded_answer_is_refused_before_it_unfolds() -> None:
+@pytest.mark.parametrize("encoding", ["gzip", "gzip, gzip", "identity, gzip"])
+async def test_an_encoded_answer_is_refused_before_it_unfolds(encoding: str) -> None:
     """A few KB of a listing can unfold to any size: what is counted against the limit is not what is held."""
     asked: list[str] = []
-    body = gzip.compress(b"[" + b" " * (64 * 1024 * 1024) + b"]")
+    body = b"[" + b" " * (64 * 1024 * 1024) + b"]"
+    for _ in range(encoding.count("gzip")):
+        body = gzip.compress(body)
 
     def answer(request: httpx.Request) -> httpx.Response:
         asked.append(request.headers["accept-encoding"])
-        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(body))
+        return httpx.Response(200, headers={"content-encoding": encoding}, stream=httpx.ByteStream(body))
 
     api = DockerApi("/x", http=_http(answer))
     tracemalloc.start()

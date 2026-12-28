@@ -148,7 +148,7 @@ The command runs as the image's user with no capability and `no-new-privileges`,
 - **The verdict** is the exit code Docker recorded for the container embry0 created, checked to be that one (its image, command and labels): never something the run printed. 0 passes, a code in `error_exit_codes` is an error, any other fails. The daemon must also be clean afterwards: a run that leaves something the sweep cannot remove ends `sweep_failed`, whatever its exit code.
 - **Several at once.** The daemon can only be swept with nothing on it. With `local_max_concurrent` over 1, a run that ends while others go on gives its verdict without waiting for them; no further run starts until those have ended and a sweep is clean.
 - **A restart of embry0** leaves the container running. The next process finds it by its label and follows it to its end, its timeout counted from the container's own start. A run that still waited takes its turn again; one whose container is gone is `runner_lost`.
-- **A reset of the daemon** by root: runs wait for it to end, and one it took, or whose cleanup it cut off, is `backend_down`: run it again. What a check or a sweep held against the daemon before the reset is void after it.
+- **A reset of the daemon** by root: new runs wait for it to end. It waits for the ones going on, which end as usual, with their verdict, once swept; one it took, or whose cleanup it cut off, is `backend_down`: run it again. What a check or a sweep held against the daemon before the reset is void after it.
 - **A breach of the egress rules**, found while a run is on the daemon or before embry0 followed it again after a restart: the run ends `backend_down`, whatever its exit code.
 
 ### When a local run ends without a verdict
