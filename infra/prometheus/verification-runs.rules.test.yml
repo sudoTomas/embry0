@@ -98,3 +98,41 @@ tests:
             exp_annotations:
               summary: "Verification runs keep timing out"
               description: "2 verification runs on the github_workflow backend timed out in the last 6 hours. A command that needs longer needs a larger timeout_minutes (up to timeout_minutes_max); a hung test is the change's until shown otherwise."
+
+  # The egress self-test: no daemon (-1) and a pass (1) are silent, a failure (0) fires at once. A paused backend
+  # fires, the other one does not.
+  - interval: 1m
+    input_series:
+      - series: 'embry0_verification_egress_selftest_ok{instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '-1x10 1x10 0x10'
+      - series: 'embry0_verification_backend_paused{backend="local_runner",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x20 1x10'
+      - series: 'embry0_verification_backend_paused{backend="github_workflow",instance="embry0-orchestrator:8000",job="embry0_orchestrator_metrics"}'
+        values: '0x31'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: Embry0VerificationEgressOpen
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: Embry0VerificationEgressOpen
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: Embry0VerificationEgressOpen
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "The verify daemon's egress self-test fails"
+              description: "A container on the local runner's daemon reached a target it must not, could not reach the open one, or the self-test had nothing to test. No new local verification run starts until it passes. GET /repos/{owner}/{repo}/-/verification-runs/readiness says which; docs/ops/provisioning.md says how to check the daemon."
+      - eval_time: 15m
+        alertname: Embry0VerificationSweepFailed
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: Embry0VerificationSweepFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              backend: local_runner
+            exp_annotations:
+              summary: "A verification run left something on its daemon"
+              description: "The sweep after a verification run on the local_runner backend did not leave the daemon clean, so no new run starts. It is swept again every ten minutes; readiness says what is left."

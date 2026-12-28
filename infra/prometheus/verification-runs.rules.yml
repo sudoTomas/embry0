@@ -73,3 +73,31 @@ groups:
             backend timed out in the last 6 hours. A command that needs longer
             needs a larger timeout_minutes (up to timeout_minutes_max); a hung
             test is the change's until shown otherwise.
+
+      - alert: Embry0VerificationEgressOpen
+        expr: |
+          max(embry0_verification_egress_selftest_ok) == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The verify daemon's egress self-test fails"
+          description: >-
+            A container on the local runner's daemon reached a target it must
+            not, could not reach the open one, or the self-test had nothing
+            to test. No new local verification run starts until it passes.
+            GET /repos/{owner}/{repo}/-/verification-runs/readiness says
+            which; docs/ops/provisioning.md says how to check the daemon.
+
+      - alert: Embry0VerificationSweepFailed
+        expr: |
+          max by (backend) (embry0_verification_backend_paused) == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A verification run left something on its daemon"
+          description: >-
+            The sweep after a verification run on the {{ $labels.backend }}
+            backend did not leave the daemon clean, so no new run starts. It
+            is swept again every ten minutes; readiness says what is left.
