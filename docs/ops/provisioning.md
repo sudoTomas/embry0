@@ -767,3 +767,203 @@ start: the daemon is not rootless …`.
 Remove the two lines from `infra/.env` and `docker compose up -d`. The rootless
 daemon can stay; stop it with
 `sudo systemctl --user -M embry0-sandbox@ disable --now docker`.
+
+## 11. A verification runner daemon
+
+The `local_runner` backend of [verification runs](../verification-runs.md)
+runs a repository's own command with a Docker socket. That daemon is a third
+one: not the host's, not DinD, not the sandbox daemon of section 10. The
+orchestrator refuses either of the other sockets, and any daemon that does not
+carry the label `embry0.daemon=verify` this script gives it.
+
+It shares section 10's recipe (dockerd under rootlesskit, slirp4netns, one
+network namespace) and its requirements. On top of those it needs `ip6tables`,
+`mkfs.ext4`, `ss`, `systemd-socket-proxyd` and `uidmap` (`newuidmap`), and, where AppArmor restricts unprivileged user namespaces
+(`kernel.apparmor_restrict_unprivileged_userns=1`), a profile that allows
+rootlesskit.
+
+### Set up the verify daemon
+
+Find three things first:
+
+- **Directories to mask.** `/home`, `/root`, `/srv`, `/mnt`, `/media`, `/opt`,
+  `/boot`, `/var/backups`, `/var/log`, `/var/lib/docker` and
+  `/var/lib/containerd` are masked already. Name every other mount the host
+  keeps data on; the check fails on one you missed.
+- **Targets that must be unreachable**, as `address:port`, each of which answers
+  the host itself: its LAN address and SSH port, its overlay network address, a
+  port a compose service listens on, another machine of the LAN. Addresses,
+  never names.
+- **Addresses that lead back to you** from outside: the public address a router
+  forwards to this host.
+
+```bash
+sudo VERIFY_MASKED_PATHS="/data /backup" \
+     VERIFY_BLOCKED_PROBES="192.0.2.10:22 172.18.0.1:5432" \
+     VERIFY_BLOCKED_ADDRESSES="203.0.113.9" \
+     infra/rootless/provision-verify-daemon.sh
+sudo infra/rootless/provision-verify-daemon.sh --check
+```
+
+**The settings are kept** in `/etc/embry0/verify.conf`, which is root's. Run the
+script again with the one you change; the others stay as they were. What you give
+for a list is added to it, so leaving a value out never takes a control away.
+`--drop VERIFY_MASKED_PATHS=/backup` takes one value off a list, and
+`--drop VERIFY_DNS` puts a single setting back to its default. `--check`,
+`--reset` and `--remove` go by that file, whatever the environment says.
+
+Setting up again **resets the daemon**: its caches and images go.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `VERIFY_USER` | `embry0-verify` | the account that owns the daemon |
+| `VERIFY_DATA_IMAGE` | `/var/lib/embry0-verify.img` | the file its filesystem is in |
+| `VERIFY_DATA_SIZE` | `200G` | that file's size, allocated at once; a tenth more must be free |
+| `VERIFY_MEMORY_MAX` | `24G` | the ceiling on all its containers' memory |
+| `VERIFY_MEMORY_EXTRA` | `4G` | the daemon's room above it |
+| `VERIFY_CPU_QUOTA` | `800%` | the ceiling on their CPU, 100% per core |
+| `VERIFY_TASKS_MAX` | `8192` | the ceiling on their processes and threads |
+| `VERIFY_ADDRESS_POOL` | `10.214.0.0/16` | its containers' networks: a /16 nothing else on the host uses |
+| `VERIFY_DNS` | `1.1.1.1 9.9.9.9` | its containers' resolvers: public ones, since the rules reject private addresses |
+| `VERIFY_HOST_RESOLVERS` | those the host uses | the IPv4 resolvers the daemon itself may ask, on port 53 only |
+| `VERIFY_BLOCKED_ADDRESSES` | none | more to reject, such as the public address a router forwards to this host |
+| `VERIFY_MASKED_PATHS` | none | more directories to mask |
+| `VERIFY_ALLOWED_SOCKETS` | none | unix sockets of the host the account may connect to, each a path or an `@name` |
+| `VERIFY_RESET_CALENDAR` | `daily` | when the daemon starts again from nothing, as a systemd calendar |
+| `VERIFY_RESET_DRAIN_MINUTES` | `60` | how long a reset waits for the runs going on |
+| `VERIFY_BLOCKED_PROBES` | none | `--check` only: the targets above |
+| `VERIFY_OPEN_PROBE` | `registry-1.docker.io:443` | `--check` only: what it must reach |
+| `VERIFY_PROBE_IMAGE` | `debian:bookworm-slim` | `--check` only: an image with bash and perl |
+
+The script:
+
+1. checks the prerequisites and loads the kernel modules, now and at every boot;
+2. creates the account, with no login shell and in no other group, and denies it
+   `cron` and `at`, whose jobs would run outside the masks below;
+3. stops every process of the account and of its subordinate ids before it
+   changes anything, and starts none in the host's own view;
+4. installs the egress rules on the host's `OUTPUT` chain
+   (`embry0-verify-egress.service`), for the account and its subordinate ids:
+   no private range, no address of the host's, no network it is directly
+   connected to. The account's user manager requires them: with no rules there
+   is no daemon. A timer puts them back every minute if another tool rewrote the
+   chain. The account's slice refuses the host's own addresses as well;
+5. gives the account's user manager a view of its own: the host read-only, the
+   directories above masked, its own `/run`, `/tmp` and `/dev/shm`, and no
+   device a daemon does not need;
+6. caps its slice (memory, CPU, processes), with a low CPU and I/O weight;
+7. keeps the daemon's units, its configuration and its data filesystem's top
+   root's, and gives the orchestrator a socket root made, in a directory of
+   root's, that passes its connections on to the daemon's;
+8. makes the data filesystem, of a fixed size (`nodev,nosuid`), starts the
+   daemon, refuses one that is not rootless with every limit, and loads the
+   runner images.
+
+### Runner images
+
+Build an image elsewhere, never on this daemon, name it
+`embry0-verify-runner:<something>`, save it, and give the archive to root:
+
+```bash
+docker build -t embry0-verify-runner:backend path/to/runner
+docker save -o runner.tar embry0-verify-runner:backend
+sudo infra/rootless/provision-verify-daemon.sh --add-image runner.tar
+sudo infra/rootless/provision-verify-daemon.sh --reset
+```
+
+`--add-image` prints the image's id, the value of `runner_image` or
+`local_probe_image`. The archive is kept in `/var/lib/embry0-verify-images`,
+which only root reads, and loaded at each reset; the reset fails unless the
+daemon then has an image of that id. To stop loading one, delete its `.tar` and
+`.id` there.
+
+### The reset
+
+A run holds the daemon's socket, so it can change anything of the daemon's: an
+image's layers, a cache, the daemon's process itself. **Until the next reset, one
+run can decide what the runs after it do and answer, other repositories'
+included.** What it cannot do is outlast one: the reset stops the account's user
+manager, kills every process of the account and of its subordinate ids, makes
+the data filesystem anew, and starts the daemon from the units, configuration and
+image archives root keeps.
+
+It runs every day (`embry0-verify-reset.timer`, `VERIFY_RESET_CALENDAR`), at each
+provisioning, and on demand:
+
+```bash
+sudo infra/rootless/provision-verify-daemon.sh --reset
+journalctl -u embry0-verify-reset.service      # the timer's
+```
+
+- It waits up to `VERIFY_RESET_DRAIN_MINUTES` for the containers going on; a run
+  it cuts off ends `backend_down` and is run again.
+- While it goes on, embry0 starts no run and records no verdict: runs wait.
+- The caches and the images runs pulled are gone after it, so the first run of
+  each repository is a slow one.
+- If it fails, the socket stays closed and runs end `backend_down` until a reset
+  succeeds.
+
+A shorter interval bounds what one run can affect further, at the price of
+colder caches. A reset for every run is not offered: each would wait for the
+daemon's restart, the image load and an empty cache.
+
+### Check it
+
+`--check` goes by what is installed and what the kernel has, and refuses to say
+ready unless all of it passes. Whatever cannot be read is a failure:
+
+- every installed file is what the script writes with the kept settings, and
+  root's, and so are the daemon's binaries;
+- the units and timers are enabled and active, the slice's ceilings are in
+  force, and the data filesystem is the fixed-size image;
+- the masks are in the user manager's own mounts, every filesystem of the host
+  is covered, and no process of the account is outside that view;
+- every unix socket the account can connect to is one it needs, or one you named
+  in `VERIFY_ALLOWED_SOCKETS`. Abstract sockets, which start with `@`, cannot be
+  hidden from it: close the service's, or look at what it offers and name it;
+- the egress rules are in place for IPv4 and IPv6;
+- each blocked target answers the host, and neither a container (on the default
+  network and on the host network) nor a process of the account or of one of
+  its subordinate ids; the open probe answers all four;
+- a container that mounts `/` reads `/usr/bin` and none of the masked
+  directories;
+- a privileged container opens no world-accessible device that another user can;
+- `cron` and `at` refuse the account;
+- a container can write to the work directory, an ordinary user in group 0 can
+  open the socket, and a runner reaches a published container at `localhost`.
+
+It also reports where a port published on `0.0.0.0` listens: a run can hold any
+free port of the host's, 1024 or above, while it goes on, and the host's inbound
+firewall decides who reaches it. A service of the host that starts meanwhile and
+wants that port does not get it: give one that must not lose its port a number
+below 1024, or start it before the daemon.
+
+Run it again after a kernel, Docker, systemd, network or firewall change, and
+with no verification run going on.
+
+### Point embry0 at the verify daemon
+
+In `infra/.env`, with the overlay last (after `docker-compose.rootless.yml`
+where section 10 is in use):
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.verify.yml
+VERIFY_RUNNER_GID=997                      # the gid the script printed
+```
+
+`infra/docker-compose.verify.yml` gives the orchestrator, and no other service,
+the socket's directory, its group and `VERIFY_RUNNER_DOCKER_HOST`. Then set
+`local_egress_blocked_probes` to the targets `--check` tried and turn a
+repository on ([verification runs](../verification-runs.md)).
+
+### Take it down
+
+Remove the overlay from `COMPOSE_FILE` and recreate the orchestrator, then:
+
+```bash
+sudo infra/rootless/provision-verify-daemon.sh --remove
+```
+
+It stops everything of the account, then removes the egress rules, the units and
+drop-ins, the settings, the modules and `fstab` lines, the `cron` and `at`
+entries, the image archives, the data filesystem and the account.

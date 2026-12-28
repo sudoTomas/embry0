@@ -30,6 +30,14 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 
 ### Added
 
+- **A Docker daemon for verification runs** (optional):
+  `infra/rootless/provision-verify-daemon.sh` sets up a rootless daemon of an
+  account of its own, with egress rules, masks, ceilings and a fixed-size
+  filesystem set by root, and starts it again from nothing every day. `--check`
+  tests each control, `--add-image` keeps a runner image, `--reset` and
+  `--remove` do what they say. `infra/docker-compose.verify.yml` gives the
+  orchestrator its socket
+  ([provisioning §11](docs/ops/provisioning.md#11-a-verification-runner-daemon)).
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
   that is still pending, under the same rule as an answer.
 - `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a
