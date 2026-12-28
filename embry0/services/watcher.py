@@ -54,6 +54,7 @@ from embry0.json_text import json_objects_in
 from embry0.metrics import NULL_METRICS, LoopMetrics
 from embry0.orchestration import dispatch_actors
 from embry0.safety.redaction import redact_bounded, redact_log_text
+from embry0.services import fixability
 from embry0.services.healing.confirm import KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
@@ -152,6 +153,8 @@ at before you decide.
 Noise is NO_ISSUE. A slop proposal's TITLE reads as a cleanup ("Clean up ..."), \
 not a fix.
 
+{fixability_guide}
+
 Already-reported issues (this watcher's findings still open, whatever their age, \
 then any it filed recently):
 {known_issues}
@@ -187,6 +190,7 @@ FINGERPRINT: <stable slug of the dominant error signature, e.g. \
 "circuitbreaker msgraphproxy open" — same underlying issue must yield the \
 same fingerprint across runs; never include counts, durations, or timestamps>
 {slop_lines}
+{fixability_lines}
 BODY:
 <markdown, everything until the end of the message: ## Evidence (quoted log \
 lines + container + count), ## Impact, ## Suspected cause, ## Suggested next step>
@@ -287,6 +291,10 @@ def _parse_line_format(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> 
     # same issue. A FINGERPRINT declared from the dominant error
     # signature survives rephrasing; absent → fall back to the title.
     fp_m = re.search(r"^FINGERPRINT:[ \t]*(.+)$", text, re.MULTILINE)
+    # The proposal's own lines, TITLE: to BODY: (empty when they are the other way round).
+    label, action = fixability.parse_fixability(text, text[title_m.start() : body_m.start()])
+    if _parse_json_fallback(text) is not None:
+        label = action = None  # a second proposal, in the old shape: whose lines these are cannot be told
     return {
         "title": title[:200],
         "body": body[:20000],
@@ -294,6 +302,9 @@ def _parse_line_format(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> 
         "fingerprint_hint": (fp_m.group(1).strip()[:200] if fp_m else None),
         # Slop dungeon: the NATURE:/SLOP_* lines before BODY:, None without them.
         "work_nature": parse_contract_lines(text, kinds=kinds),
+        # #957: what would fix it, and the step a person takes when code would not; None when not clearly said.
+        "fixability": label,
+        "action_needed": action,
     }
 
 
@@ -2043,6 +2054,8 @@ class WatcherService:
                 logger.error("watcher_deferred_unrecoverable", case_id=case_id, job_id=finding.get("run_job_id"))
                 await self._recorder.deferred_finding_dropped(case_id, DEFERRED_UNRECOVERABLE_NOTE)
                 continue
+            # The case's label, not the job's: a later analysis may have taken `code` away since.
+            proposal = {**proposal, **{k: finding.get(k) for k in ("fixability", "action_needed")}}
             issue = await self._adopt_open_draft(proposal["title"]) or await self._file_draft(
                 proposal, finding.get("run_job_id"), finding["run_window_start"], finding["run_window_end"]
             )
@@ -2107,10 +2120,15 @@ class WatcherService:
         if is_slop(proposal.get("work_nature")):
             heading = (await self._policy()).ticket_heading
             opening = ticket_section(proposal["work_nature"], heading=heading)
+        label = proposal.get("fixability")
+        # #957: the step a person takes comes first when no code change fixes it.
+        opening = fixability.ticket_section(label, proposal.get("action_needed")) + opening
+        waits = "*embry0 does not accept this draft without a person.*\n" if fixability.not_eligible(label) else ""
         description = (
             f"{opening}{proposal['body']}\n\n---\n"
-            f"*Filed by the embry0 watcher (severity: {proposal['severity']}; "
+            f"*Filed by the embry0 watcher (severity: {proposal['severity']}; fixability: {label or 'not labelled'}; "
             f"analysis job `{job_id}`; window {window_start.isoformat()} → {window_end.isoformat()}).*\n"
+            f"{waits}"
             f"*Add the `embry0` label to accept and auto-dispatch the pipeline; "
             f"cancel to reject. The watcher never labels tickets itself.*"
         )
@@ -2126,7 +2144,8 @@ class WatcherService:
         to ``POST /cases/{case_id}/accept`` to accept the finding without the
         tracker's label — the address of the finding, not of the ticket.
         """
-        await self._ping_human(issue["identifier"], issue["url"], proposal["title"])
+        label, action = proposal.get("fixability"), proposal.get("action_needed")
+        await self._ping_human(issue["identifier"], issue["url"], proposal["title"], label=label, action=action)
         # RAV-1052: outbound webhook alongside the Telegram ping (which
         # stays as the direct fallback). Fire-and-forget.
         if self._webhook_notifier is not None:
@@ -2137,6 +2156,8 @@ class WatcherService:
                     "url": issue["url"],
                     "title": proposal["title"],
                     "severity": proposal.get("severity"),
+                    "fixability": label,
+                    "action_needed": action,
                     "job_id": job_id,
                     "case_id": case_id,
                     "tracker": self._tracker,
@@ -2489,7 +2510,9 @@ class WatcherService:
 
     # ---- ping -------------------------------------------------------------
 
-    async def _ping_human(self, identifier: str, url: str, title: str) -> bool:
+    async def _ping_human(
+        self, identifier: str, url: str, title: str, *, label: str | None = None, action: str | None = None
+    ) -> bool:
         """Telegram ping via the integration config. Absent config → logged skip.
 
         Uses the repository's RAW credential accessor — ``get()`` masks
@@ -2506,8 +2529,10 @@ class WatcherService:
             return False
         from embry0.notifications.telegram import send_message
 
+        note = fixability.person_note(label, action)
+        needs = f"{note}\n\n" if note else ""
         text = (
-            f"embry0 watcher proposal: {identifier}\n\n{title}\n\n{url}\n\n"
+            f"embry0 watcher proposal: {identifier}\n\n{title}\n\n{url}\n\n{needs}"
             "Review the draft — add the `embry0` label to accept and dispatch the pipeline; "
             "cancel the ticket to reject."
         )
@@ -2815,6 +2840,8 @@ class WatcherService:
                         drilldown=self._drilldown_section(log_containers),
                         slop_guide=policy.classifier_guide,
                         slop_lines=WATCHER_CONTRACT_LINES,
+                        fixability_guide=fixability.GUIDE,
+                        fixability_lines=fixability.CONTRACT_LINES,
                         **sections,
                     )
                     + stage1_context
@@ -2929,6 +2956,7 @@ class WatcherService:
                         repo=self._repo,
                         watcher_run_id=result["run_id"],
                         case_id=str(prior_case["id"]),
+                        judged=(proposal.get("fixability"), proposal.get("action_needed")),
                     )
                     return result
 
@@ -2946,7 +2974,10 @@ class WatcherService:
                     result = await record("skipped_duplicate", log_lines=len(lines), fingerprint=fingerprint)
                     if self._ledger_on():
                         await self._recorder.finding_recurred(
-                            fingerprint=fingerprint, repo=self._repo, watcher_run_id=result["run_id"]
+                            fingerprint=fingerprint,
+                            repo=self._repo,
+                            watcher_run_id=result["run_id"],
+                            judged=(proposal.get("fixability"), proposal.get("action_needed")),
                         )
                     return result
 
@@ -2975,6 +3006,8 @@ class WatcherService:
                         severity=proposal.get("severity"),
                         tracker=None,
                         work_nature=proposal.get("work_nature"),
+                        fixability=proposal.get("fixability"),
+                        action_needed=proposal.get("action_needed"),
                     )
                     return result
 
@@ -3011,6 +3044,8 @@ class WatcherService:
                         severity=proposal.get("severity"),
                         tracker=TrackerRef(self._tracker, issue["identifier"], issue.get("url")),
                         work_nature=proposal.get("work_nature"),
+                        fixability=proposal.get("fixability"),
+                        action_needed=proposal.get("action_needed"),
                     )
                 await self._announce(issue, proposal, job_id, case_id=case_id)
                 return result

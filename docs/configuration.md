@@ -853,7 +853,7 @@ Whether the watcher accepts its drafts without a person and the bar they must cl
 
 | Key | Type | Default | Allowed | Overridable by | Description |
 |---|---|---|---|---|---|
-| `auto_accept` | true or false | `false` |  |  | Whether each tick accepts the stack's tracked drafts that clear the bar below without a person: through the path POST /cases/{id}/accept takes, as embry0:auto-accept, each with a case_auto_accepted audit row. A retry after a fix that did not heal, and a draft an owner declined or snoozed, always wait for a person. The actor is rate-limited and the spend caps apply to its jobs. |
+| `auto_accept` | true or false | `false` |  |  | Whether each tick accepts the stack's tracked drafts that clear the bar below without a person: through the path POST /cases/{id}/accept takes, as embry0:auto-accept, each with a case_auto_accepted audit row. Only a finding its analysis labelled fixable by a code change is accepted: one that needs configuration, access or an outside service, and one with no label, wait for a person, as do a retry after a fix that did not heal and a draft an owner declined or snoozed. The actor is rate-limited and the spend caps apply to its jobs. |
 | `auto_accept_after_hours` | number | `24.0` | ≥ 0, ≤ 8760 |  | How long a draft waits after it is filed before it may be accepted, so a person can cancel it. |
 | `auto_accept_min_severity` | text | `"high"` | one of `"low"`, `"medium"`, `"high"`, `"critical"` |  | The least severity a draft must have to be accepted: low, medium, high or critical. |
 | `auto_accept_min_occurrences` | whole number | `10` | ≥ 0, ≤ 1000000 |  | How many times a draft's log signature must have been seen for it to be accepted. |
