@@ -177,6 +177,7 @@ class CaseRecorder:
         repo: str | None,
         watcher_run_id: str,
         case_id: str | None = None,
+        judged: tuple[str | None, str | None] | None = None,
     ) -> str | None:
         """The analysis proposed a finding the watcher already holds (a
         ``skipped_duplicate`` tick): count it on that finding's case.
@@ -193,6 +194,9 @@ class CaseRecorder:
         ``case_id`` names the case outright, for a finding the watcher matched
         to an open case by that case's line under today's rules rather than by
         its signature id (#835).
+
+        ``judged`` is this analysis's ``(fixability, action_needed)``: unless
+        it says ``code`` again, the case stops being one auto-accept takes.
 
         Returns the case id it counted against, or ``None``.
         """
@@ -212,7 +216,7 @@ class CaseRecorder:
                 )
                 return None
             return await self._cases.record_recurrence(
-                case["id"], occurrences=occurrences, event_key=f"watcher-run:{watcher_run_id}"
+                case["id"], occurrences=occurrences, event_key=f"watcher-run:{watcher_run_id}", judged=judged
             )
 
         result = await self._guard(

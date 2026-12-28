@@ -886,7 +886,8 @@ async def case_list(
 
     fixability says what would fix a watcher finding: code, configuration, access or
     external (an outside service); null when its analysis did not clearly say. For
-    anything but code, action_needed is the step a person must take: tell them that
+    anything but code, action_needed is the step a person must take, when the analysis
+    named one: tell them that
     before offering case_accept. auto_accept_blocked says why embry0 never accepts a
     waiting draft by itself."""
     return await _get_client().case_list(

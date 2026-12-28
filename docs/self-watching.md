@@ -784,14 +784,25 @@ fix it (#957). The case keeps the label in `fixability`:
 | null | not clearly said, or filed before the label existed | never |
 
 The label comes from a model that read log lines anyone may have written, so
-it is read strictly: one `FIXABILITY:` line in the proposal's own contract
-block, spelled as asked, and no second one anywhere in the message. Anything
-else is null. It only ever takes a draft away from auto-accept: the severity,
+it is read strictly, and every doubt is null. The message must hold one
+`TITLE:` line, one `BODY:` line and no other verdict, and one `FIXABILITY:`
+line between them, spelled as asked. A second mention of the word anywhere,
+however it is written, is a doubt. So is a message of 7,500 characters or
+more, narration included: a run's output is cut at its start when it is too
+long, so its real first lines may be gone. The finding is still filed. The
+label only ever takes a draft away from auto-accept: the severity,
 the count, the wait, the day's cap and the spend caps still apply to `code`.
 
-For a label other than `code` the analysis also names the step a person must
-take (`action_needed`). The draft ticket opens with it, and the notification,
-the proposal, `GET /cases` and the dashboard's Proposals list carry it.
+When the same finding is seen again, the later analysis can only take `code`
+away: any other label replaces it, and no label removes it. Nothing turns a
+case into `code` after it was opened. Auto-accept reads the case again just
+before it starts the job, and a later analysis waits for an acceptance under
+way.
+
+For a label other than `code`, or none, the analysis also names the step a
+person must take (`action_needed`; two such lines count as none). The draft
+ticket opens with it, and the notification, the proposal, `GET /cases` and
+the dashboard's Proposals list carry it.
 
 Why a draft waits is never silent. `auto_accept_blocked` on the case, and the
 Proposals list, say when no bar could let it through (its label, or a retry).

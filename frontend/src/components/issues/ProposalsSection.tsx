@@ -96,7 +96,7 @@ export function ProposalsSection() {
         ? `This adds the trigger label to ${tracker.key} in ${trackerName(tracker.kind)} and starts the fix pipeline on ${proposal.repo}.`
         : `This starts the fix pipeline on ${proposal.repo}.`;
     const action = proposal.action_needed ? ` Action needed: ${proposal.action_needed}` : "";
-    const warning = needsNoCode(proposal) ? ` The watcher expects no code change to fix this.${action}` : "";
+    const warning = (needsNoCode(proposal) ? " The watcher expects no code change to fix this." : "") + action;
     if (!confirm(`Accept "${proposal.title}"? ${effect}${warning}`)) return;
     accept.mutate({ caseId: proposal.id, runWith }, {
       onSuccess: (result) => toast.success(`Accepted — job ${result.job_id.slice(0, 12)} started`),

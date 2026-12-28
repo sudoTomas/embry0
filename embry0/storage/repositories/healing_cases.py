@@ -97,6 +97,8 @@ _UPDATABLE = frozenset(
         "verdict_checked_at",
         "occurrence_count",
         "last_seen_at",
+        "fixability",
+        "action_needed",
         "note",
         "signature",
         "signature_id",

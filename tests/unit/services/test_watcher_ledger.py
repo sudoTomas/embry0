@@ -170,7 +170,7 @@ async def test_a_duplicate_is_a_recurrence_keyed_on_the_tick():
     out = await svc.run_once()
     assert out["action"] == "skipped_duplicate"
     svc._recorder.finding_recurred.assert_awaited_once_with(
-        fingerprint=proposal_fingerprint("Fix the breaker"), repo=REPO, watcher_run_id="wr-new"
+        fingerprint=proposal_fingerprint("Fix the breaker"), repo=REPO, watcher_run_id="wr-new", judged=(None, None)
     )
     svc._recorder.finding_recorded.assert_not_awaited()
 

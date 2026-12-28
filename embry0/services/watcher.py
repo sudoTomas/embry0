@@ -293,6 +293,8 @@ def _parse_line_format(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> 
     fp_m = re.search(r"^FINGERPRINT:[ \t]*(.+)$", text, re.MULTILINE)
     # The proposal's own lines, TITLE: to BODY: (empty when they are the other way round).
     label, action = fixability.parse_fixability(text, text[title_m.start() : body_m.start()])
+    if _parse_json_fallback(text) is not None:
+        label = action = None  # a second proposal, in the old shape: whose lines these are cannot be told
     return {
         "title": title[:200],
         "body": body[:20000],
@@ -431,8 +433,6 @@ def parse_verdict(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> dict[
             "title": redact_log_text(proposal["title"]),
             "body": redact_log_text(proposal["body"]),
         }
-        if proposal.get("action_needed"):
-            proposal["action_needed"] = redact_log_text(proposal["action_needed"])
         verdict = proposal.get("work_nature")
         if isinstance(verdict, dict):
             proposal["work_nature"] = {
@@ -2054,6 +2054,8 @@ class WatcherService:
                 logger.error("watcher_deferred_unrecoverable", case_id=case_id, job_id=finding.get("run_job_id"))
                 await self._recorder.deferred_finding_dropped(case_id, DEFERRED_UNRECOVERABLE_NOTE)
                 continue
+            # The case's label, not the job's: a later analysis may have taken `code` away since.
+            proposal = {**proposal, **{k: finding.get(k) for k in ("fixability", "action_needed")}}
             issue = await self._adopt_open_draft(proposal["title"]) or await self._file_draft(
                 proposal, finding.get("run_job_id"), finding["run_window_start"], finding["run_window_end"]
             )
@@ -2121,8 +2123,7 @@ class WatcherService:
         label = proposal.get("fixability")
         # #957: the step a person takes comes first when no code change fixes it.
         opening = fixability.ticket_section(label, proposal.get("action_needed")) + opening
-        held = fixability.not_eligible(label)
-        waits = f"*Never accepted without a person: {held}.*\n" if held else ""
+        waits = "*embry0 does not accept this draft without a person.*\n" if fixability.not_eligible(label) else ""
         description = (
             f"{opening}{proposal['body']}\n\n---\n"
             f"*Filed by the embry0 watcher (severity: {proposal['severity']}; fixability: {label or 'not labelled'}; "
@@ -2528,12 +2529,8 @@ class WatcherService:
             return False
         from embry0.notifications.telegram import send_message
 
-        needs = ""
-        if fixability.needs_person(label):
-            needs = (
-                f"Needs {fixability.NEEDS[str(label)]}, not a code change. "
-                f"Action needed: {fixability.action_words(label, action)}\n\n"
-            )
+        note = fixability.person_note(label, action)
+        needs = f"{note}\n\n" if note else ""
         text = (
             f"embry0 watcher proposal: {identifier}\n\n{title}\n\n{url}\n\n{needs}"
             "Review the draft — add the `embry0` label to accept and dispatch the pipeline; "
@@ -2959,6 +2956,7 @@ class WatcherService:
                         repo=self._repo,
                         watcher_run_id=result["run_id"],
                         case_id=str(prior_case["id"]),
+                        judged=(proposal.get("fixability"), proposal.get("action_needed")),
                     )
                     return result
 
@@ -2976,7 +2974,10 @@ class WatcherService:
                     result = await record("skipped_duplicate", log_lines=len(lines), fingerprint=fingerprint)
                     if self._ledger_on():
                         await self._recorder.finding_recurred(
-                            fingerprint=fingerprint, repo=self._repo, watcher_run_id=result["run_id"]
+                            fingerprint=fingerprint,
+                            repo=self._repo,
+                            watcher_run_id=result["run_id"],
+                            judged=(proposal.get("fixability"), proposal.get("action_needed")),
                         )
                     return result
 

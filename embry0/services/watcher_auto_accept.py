@@ -82,6 +82,10 @@ def why_not(case: Mapping[str, Any], bar: AutoAcceptBar, now: datetime) -> str |
     return None
 
 
+class NoLongerEligible(Exception):  # noqa: N818 - says what became of the draft
+    """The draft stopped clearing the bar between the tick's read of it and its acceptance; the text says why."""
+
+
 async def auto_accept(
     *,
     candidates: Sequence[Mapping[str, Any]],
@@ -94,7 +98,8 @@ async def auto_accept(
     """Accept the candidates that clear ``bar``, oldest first, while the day's cap has room.
 
     ``answered`` says whether an owner already answered the case's proposal
-    (``case:<id>``); ``accept`` starts the case's job and returns its id. One
+    (``case:<id>``); ``accept`` starts the case's job and returns its id, or
+    raises :class:`NoLongerEligible` when the case changed since it was read. One
     acceptance that fails is logged and the rest are still tried. Each draft
     left waiting is logged with its reason (``watcher_auto_accept_held``).
     """
@@ -112,6 +117,9 @@ async def auto_accept(
             continue
         try:
             job_id = await accept(str(case["id"]))
+        except NoLongerEligible as exc:
+            logger.info("watcher_auto_accept_held", case_id=case["id"], reason=str(exc))
+            continue
         except Exception as exc:  # noqa: BLE001 - one draft's refusal is its own
             logger.warning(
                 "watcher_auto_accept_refused", case_id=case["id"], error=str(getattr(exc, "detail", exc))[:300]

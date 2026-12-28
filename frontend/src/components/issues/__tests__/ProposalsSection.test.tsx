@@ -303,6 +303,17 @@ describe("ProposalsSection", () => {
     await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Dismissed. Reopen it from the acme needs list."));
   });
 
+  it("shows the action of a finding nobody could label, and says it before accepting", async () => {
+    mockFetchProposals.mockResolvedValue(page([{ ...ACCESS_DRAFT, fixability: null }]));
+    mockAcceptCase.mockResolvedValue({ case_id: "hc-access", issue_id: "i", job_id: "job-1234567890ab" });
+    renderSection();
+    const draft = await row("Uploads are refused");
+    expect(draft).toHaveTextContent("Action needed: Grant the reader role");
+    await userEvent.click(within(draft).getByRole("button", { name: "Accept" }));
+    expect(confirmSpy.mock.calls[0][0]).toContain("Action needed: Grant the reader role");
+    expect(confirmSpy.mock.calls[0][0]).not.toContain("no code change");
+  });
+
   it("shows what a person has to do on a finding no code change fixes, and says so before accepting", async () => {
     mockFetchProposals.mockResolvedValue(page([ACCESS_DRAFT]));
     mockAcceptCase.mockResolvedValue({ case_id: "hc-access", issue_id: "i", job_id: "job-1234567890ab" });
