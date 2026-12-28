@@ -397,6 +397,8 @@ class Script:
 
     def stub(self, name: str, body: str = "", *, logged: bool = True) -> None:
         log = f'echo "{name} $*" >>"{self.log}"\n' if logged else ""
+        if name == "systemctl":  # a unit's state is what the file of its name says; without one it is stopped
+            log = f'[ "$1 $2 $3" != "show -P ActiveState" ] || {{ cat "{self.dir}/$4" 2>/dev/null || echo inactive; exit 0; }}\n{log}'
         (self.bin / name).write_text(f"#!/bin/bash\n{log}{body}\n")
         (self.bin / name).chmod(0o755)
 
@@ -859,6 +861,18 @@ def test_a_reset_that_failed_is_still_needed_after_a_reboot(script: Script, at: 
     script.stub("mkfs.ext4")
     reset.docker()
     assert reset.run().returncode == 0 and not marker.exists()
+
+
+@pytest.mark.parametrize("unit", ["embry0-verify-docker.socket", "embry0-verify-docker.service"])
+@pytest.mark.parametrize("state", ["active", "deactivating", ""])
+def test_a_reset_stops_nothing_while_the_orchestrator_s_socket_is_open(script: Script, unit: str, state: str) -> None:
+    """A run whose command goes on would read the shutdown as its own end."""
+    reset = Reset(script)
+    (script.dir / unit).write_text(state)
+    done = reset.run()
+    assert done.returncode != 0 and f"{unit} did not stop" in done.stderr, done
+    assert not any("user@" in line or line.startswith(("kill", "mkfs", "umount")) for line in reset.done), reset.done
+    assert (script.dir / "needs-reset").exists()
 
 
 @pytest.mark.parametrize("losetup", ['echo "/dev/loop7: []: (fs.img)"', "exit 1"])

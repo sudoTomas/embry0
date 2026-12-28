@@ -181,8 +181,16 @@ account_pids() { # <uid>
 # Stop everything of the account and see that nothing is left. Its manager is
 # stopped first, and cron and at refuse it, so nothing starts another.
 stop_account() { # <uid>
-  local pids try
+  local pids try unit state
   systemctl stop embry0-verify-docker.socket embry0-verify-docker.service 2>/dev/null || true
+  # Before anything else is stopped: what embry0 reads of a run must not be this shutdown.
+  for unit in embry0-verify-docker.socket embry0-verify-docker.service; do
+    state="$(systemctl show -P ActiveState "$unit")" || state=""
+    case "$state" in
+      inactive | failed) ;;
+      *) die "$unit did not stop (${state:-its state cannot be read}): nothing else was stopped" ;;
+    esac
+  done
   systemctl stop "user@$1.service" 2>/dev/null || true
   systemctl stop "user-runtime-dir@$1.service" 2>/dev/null || true
   for try in $(seq 1 60); do
