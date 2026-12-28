@@ -182,10 +182,10 @@ The rule takes answers away from some callers who have them today:
   they are ASCII: one that is not ASCII matches no other.
 - **Watcher drafts can now reach the auto-accept bar.** An open watcher case
   counts every recorded log line of its signature, in windows no analysis read
-  too (#956). Where `watcher.auto_accept` is on, drafts that waited at a count
-  of 1 may be accepted on the first tick after the upgrade, up to
-  `auto_accept_max_per_day` a stack. Review the waiting drafts and
-  `auto_accept_min_occurrences`, a number of log lines, before upgrading.
+  too (#956). Where `watcher.auto_accept` is on, waiting drafts labelled `code`
+  that stood at a count of 1 may be accepted on the first tick after the
+  upgrade, up to `auto_accept_max_per_day` a stack. Before upgrading, review
+  those drafts and `auto_accept_min_occurrences`, a number of log lines.
 
 ## [0.1.0] - not yet tagged
 

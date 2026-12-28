@@ -765,14 +765,19 @@ history, from before the case too. Some cases count less:
 - A case that follows a closed one (a regression) counts from its own opening:
   the lines before it were its parent's. One opened before embry0 kept
   that start (#956) counts only what analyses report again.
-- A case a mask change moved to another signature has the larger of its
-  signatures' counts, not their sum, since a window read again at the change is
-  in both.
+- A case a rule change moved to another signature counts what each signature
+  gained while the case was on it, not what the new one held before. A case
+  moved before embry0 kept those totals (#956) counts only what analyses report
+  again.
 - A case whose signature its evidence does not quote (`signature_source` is
   `fallback` or empty) counts only what analyses report again: the signature's
   count is another line's.
-- A window under `min_log_lines` (`skipped_quiet`) is not recorded; its lines
-  count once a later window that still holds them fills.
+- **Lines of a quiet window are not counted.** A window under `min_log_lines`
+  (`skipped_quiet`) is not recorded. Its lines count only if a later window
+  that reaches the minimum still holds them, so a fault that logs a line or two
+  at a time on a quiet stack may never reach the bar.
+- If the signature memory cannot be written for a while, the count stays where
+  it was, even when analyses reported the finding again meanwhile.
 
 For every stack:
 

@@ -1482,7 +1482,8 @@ watcher:
   # whole recorded history, whether or not an analysis read them (#956). A
   # draft that follows a closed case counts from its own opening. A draft
   # whose evidence quotes no line of its window counts only what later
-  # analyses report again.
+  # analyses report again. Lines of a window under the stack's min_log_lines
+  # are not counted, unless a later window that reaches it still holds them.
   # auto_accept_min_occurrences: 10
 
   # The most drafts a stack accepts in any 24 hours; 0 accepts none.

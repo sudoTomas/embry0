@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -18,7 +19,7 @@ from embry0.api._watcher_helpers import _watcher_auto_acceptor
 from embry0.api.v1 import cases as cases_api
 from embry0.services.healing.lifecycle import Origin, ResolutionPath, SignatureSource
 from embry0.services.healing.service import HealingCaseService, TrackerRef
-from embry0.services.log_signatures import LogCluster, LogEntry, normalize_line, signature_id
+from embry0.services.log_signatures import LogCluster, LogEntry, compile_masks, normalize_line, signature_id
 from embry0.services.proposals import case_proposal
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.log_signatures import LogSignaturesRepository
@@ -29,10 +30,12 @@ pytestmark = [pytest.mark.requires_postgres, pytest.mark.asyncio]
 
 REPO = "owner/repo"
 LINE = "ERROR export worker: column thread_ref does not exist"
+#: The same fault's line as another rule makes it: another signature.
+RENAMED = "ERROR export worker: column <column> does not exist"
 FIRST_SEEN = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 
 FINDING = (
-    "TITLE: The export job reads a column that does not exist\nSEVERITY: high\nRATIONALE: deterministic\n"
+    "TITLE: The export job reads a column that does not exist\nSEVERITY: high\nRATIONALE: deterministic\nFIXABILITY: code\n"
     f"BODY:\n## Evidence\n- `[svc] {LINE}` (3x)\n\n## Impact\nEvery export fails."
 )
 
@@ -150,6 +153,10 @@ class Ledger:
         }
         return str((await self.service.open_case(**fields))["id"])
 
+    async def move(self, case_id: str, line: str) -> None:
+        template = normalize_line(line)
+        await self.service.rekey_signature(case_id, signature_id=signature_id(template), signature=template)
+
     async def close(self, case_id: str) -> Any:
         return await self.service.close(case_id, resolution_path=ResolutionPath.OUT_OF_BAND)
 
@@ -169,7 +176,9 @@ class Ledger:
 
 async def _proposal_rows(ledger: Ledger) -> list[dict[str, Any]]:
     await ledger.db.execute(
-        "INSERT INTO watcher_stacks (repo, logql, enabled) VALUES ($1, $2, TRUE)", REPO, '{app="x"}'
+        "INSERT INTO watcher_stacks (repo, logql, enabled) VALUES ($1, $2, TRUE) ON CONFLICT DO NOTHING",
+        REPO,
+        '{app="x"}',
     )
     return await ProposalsRepository(ledger.db).cases()
 
@@ -223,17 +232,141 @@ async def test_an_analysis_that_reports_the_line_again_does_not_count_it_twice(l
     assert await ledger.seen(case_id) == 7
 
 
-async def test_a_rekeyed_case_keeps_its_count_and_counts_no_line_twice(ledger):
-    """The window read again at a rule change is in both rows, so they are not summed."""
-    renamed = "ERROR export worker: column <column> does not exist"
+async def test_a_rekeyed_case_keeps_its_count_and_counts_on_under_its_new_id(ledger):
     await ledger.lines(LINE, 30)
     case_id = await ledger.open()
-    template = normalize_line(renamed)
-    await ledger.lines(renamed, 3)
-    await ledger.service.rekey_signature(case_id, signature_id=signature_id(template), signature=template)
-    assert await ledger.seen(case_id) == 30, "the count fell, or lines in both rows were added up"
-    await ledger.lines(renamed, 40, at=FIRST_SEEN + timedelta(hours=1))
-    assert await ledger.seen(case_id) == 43
+    await ledger.lines(RENAMED, 3)
+    await ledger.move(case_id, RENAMED)
+    assert await ledger.seen(case_id) == 30, "the window that moved it was read under both ids: counted twice, or lost"
+    await ledger.lines(RENAMED, 40, at=FIRST_SEEN + timedelta(hours=1))
+    assert await ledger.seen(case_id) == 70
+
+
+async def test_a_case_moved_to_an_older_row_does_not_inherit_its_lines(ledger):
+    """There, back, and there again: each id gives only what it gained while the case was on it."""
+    old = FIRST_SEEN - timedelta(days=90)
+    await ledger.lines(RENAMED, 500, at=old)
+    await ledger.lines(LINE, 3)
+    case_id = await ledger.open()
+    await ledger.move(case_id, RENAMED)
+    assert await ledger.seen(case_id) == 3, "the case inherited lines from before it was keyed on them"
+    await ledger.lines(RENAMED, 1, at=FIRST_SEEN + timedelta(hours=1))
+    await ledger.move(case_id, LINE)
+    await ledger.lines(LINE, 1, at=FIRST_SEEN + timedelta(hours=2))
+    assert await ledger.seen(case_id) == 5
+    [row] = await _proposal_rows(ledger)
+    assert row["seen_since"] == FIRST_SEEN, "since the line it opened on was first seen, not the older row's"
+    await ledger.lines(LINE, 7, at=FIRST_SEEN + timedelta(hours=3))
+    await ledger.move(case_id, RENAMED)
+    await ledger.lines(RENAMED, 2, at=FIRST_SEEN + timedelta(hours=4))
+    assert await ledger.seen(case_id) == 14
+    [row] = await _proposal_rows(ledger)
+    assert row["seen_since"] == FIRST_SEEN, "since the line it opened on was first seen, not the older row's"
+
+
+@pytest.mark.parametrize("before", [0, 4500], ids=["a new row", "an older row"])
+async def test_a_regression_moved_to_another_id_counts_from_its_own_opening(ledger, before):
+    await ledger.lines(LINE, 500)
+    parent = await ledger.open()
+    await ledger.close(parent)
+    child = await ledger.open(parent_case_id=parent)
+    if before:
+        await ledger.lines(RENAMED, before)
+    await ledger.lines(RENAMED, 2, at=FIRST_SEEN + timedelta(days=9))
+    await ledger.move(child, RENAMED)
+    assert await ledger.seen(child) == 1, "the lines before its opening were its parent's, whichever id they had"
+    await ledger.lines(RENAMED, 6, at=FIRST_SEEN + timedelta(days=10))
+    assert await ledger.seen(child) == 7
+
+
+@pytest.mark.parametrize("lost", ["from_signature_lines", "signature_lines"])
+async def test_a_case_moved_before_its_totals_were_kept_has_its_own_count(ledger, lost):
+    """Nothing says which of the new id's lines are the case's: too low, never too high."""
+    await ledger.lines(RENAMED, 500)
+    await ledger.lines(LINE, 30)
+    case_id = await ledger.open()
+    await ledger.move(case_id, RENAMED)
+    await ledger.db.execute(
+        "UPDATE healing_case_events SET detail = detail - $2::text WHERE case_id = $1 AND event = 'signature_rekeyed'",
+        case_id,
+        lost,
+    )
+    assert await ledger.seen(case_id) == 1
+
+
+async def test_another_repository_s_total_is_no_start_for_this_one(ledger):
+    """One signature in two repositories: the totals kept at the opening and at a move are this repository's."""
+    for line, theirs, ours in ((LINE, 40, 500), (RENAMED, 60, 700)):
+        await ledger.lines(line, theirs, repo="owner/other")
+        await ledger.lines(line, ours)
+    parent = await ledger.open()
+    await ledger.close(parent)
+    child = await ledger.open(parent_case_id=parent)
+    assert await ledger.seen(child) == 1, "the opening kept another repository's total"
+    await ledger.move(child, RENAMED)
+    assert await ledger.seen(child) == 1, "the move kept another repository's totals"
+
+
+RAW = "ERROR settlement refused for record rec_qwhzkx: merchant suspended"
+MASK = compile_masks([{"pattern": r"\brec_[a-z]{6}\b", "replacement": "<record>"}])
+
+
+def _tick(svc: Any, windows: range, masks: Any) -> None:
+    """The next tick reads these windows, each three lines of the fault and two of another one, under ``masks``."""
+    svc._fetch_log_entries = AsyncMock(
+        return_value=[
+            LogEntry(line=line, timestamp=FIRST_SEEN + timedelta(minutes=10 * each, seconds=i), service="svc")
+            for each in windows
+            for i, line in enumerate([RAW, RAW, RAW, LINE, LINE])
+        ]
+    )
+    svc._read_signature_masks = AsyncMock(return_value=masks)
+
+
+@pytest.mark.parametrize("reread", [False, True], ids=["new windows", "windows that hold the last one's lines"])
+async def test_a_mask_removed_and_restored_counts_each_line_once(db_with_migrations, reread):
+    """The real watcher moves the case at every rule change, back to ids it had, onto a row with 500 older lines."""
+    book = Ledger(db_with_migrations)
+    await book.lines(RAW, 500, at=FIRST_SEEN - timedelta(days=30))
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 5,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    for tick, masks in enumerate([MASK, (), MASK, (), MASK]):
+        _tick(svc, range(max(tick - 1, 0) if reread else tick, tick + 1), masks)
+        out = await svc.run_once()
+        assert out["action"] == ("skipped_duplicate" if tick else "proposed"), out
+        [case] = await db_with_migrations.fetch("SELECT id, signature_id FROM healing_cases")
+        assert case["signature_id"] == signature_id(normalize_line(RAW, masks)), f"tick {tick}: the case was not moved"
+        assert await book.seen(case["id"]) == 3 * (tick + 1), f"tick {tick}"
+
+
+async def test_a_move_whose_window_was_not_written_counts_its_lines_once_when_they_are(db_with_migrations):
+    """The ledger write failed on the tick that moved the case, and the next tick reads the same window."""
+    book = Ledger(db_with_migrations)
+    await book.lines(RAW, 500, at=FIRST_SEEN - timedelta(days=30))
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 2,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 1), MASK)
+    await svc.run_once()
+    [case] = await db_with_migrations.fetch("SELECT id FROM healing_cases")
+
+    _tick(svc, range(1, 2), ())
+    write, svc._signatures.record_window = svc._signatures.record_window, AsyncMock(side_effect=RuntimeError("down"))
+    await svc.run_once()
+    moved = await db_with_migrations.fetchval("SELECT signature_id FROM healing_cases")
+    assert moved == signature_id(normalize_line(RAW)), "the fixture: the case moves on that tick"
+    assert await book.seen(case["id"]) == 3
+
+    svc._signatures.record_window = write
+    await svc.run_once()
+    assert await book.seen(case["id"]) == 6
 
 
 async def test_a_closed_case_keeps_the_count_it_closed_with(ledger):

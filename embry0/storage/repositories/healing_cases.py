@@ -162,15 +162,16 @@ _REKEYED_SIGNATURES = (
     " AND e.detail ->> 'from_signature' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
 )
 
-# The ids a case was keyed on before, in no order: _REKEYED_FROM where only the set matters.
-_EARLIER_IDS = (
-    "ARRAY(SELECT e.detail ->> 'from_signature_id' FROM healing_case_events e"
-    " WHERE e.case_id = c.id AND e.event = 'signature_rekeyed')"
-)
 # The ledger's count for a case's signature when the case opened, kept for a case with a parent (create_with_history).
 _SIGNATURE_LINES_AT_OPENING = (
     "(SELECT (e.detail ->> 'signature_lines')::bigint FROM healing_case_events e"
     " WHERE e.case_id = c.id AND e.event = 'opened' ORDER BY e.id LIMIT 1)"
+)
+
+# The id a case opened with, where a move left it; NULL for a case never moved.
+_OPENED_ON = (
+    "(SELECT e.detail ->> 'from_signature_id' FROM healing_case_events e"
+    " WHERE e.case_id = c.id AND e.event = 'signature_rekeyed' ORDER BY e.id LIMIT 1)"
 )
 
 # Whether a case was ever moved to the line its raw samples give under today's rules (#835, ``by: line_today``):
@@ -193,26 +194,43 @@ _MOVED_ON_LINE_TODAY = (
 #   * a signature its evidence does not quote (``fallback``, or unknown: NULL) is another line's, so that line's count
 #     says nothing about this finding;
 #   * a signature with no ledger row.
-# A case whose line a rule change re-keyed has a row per id. The window read again at the change is in both, so the
-# rows are not summed: the largest is a count no line is in twice, at most too low.
-# A case with a parent follows a closed one, whose lines its signature's total holds too. It counts from its own
-# opening: one, plus what the ledger added to the total its ``opened`` event kept (``signature_lines``). Opened
-# before that was kept, or with no row then, it has the row's own count.
+# A signature's total is not the case's alone: its row may hold lines from before the case was keyed on it. So a case
+# counts what the ledger added while it was keyed on each id, over the totals its events kept:
+#   * a case with a parent follows a closed one, whose lines the total holds too: it counts one, plus what came after
+#     the total its ``opened`` event kept (``signature_lines``). A case without a parent counts the whole history of the
+#     signature it opened with;
+#   * each move to another id (``signature_rekeyed``) kept the total of the id left (``from_signature_lines``) and the
+#     total of the new id the case counts on from (``signature_lines``).
+# So the count is the current id's total now, less the opening's, plus over the moves what was left less what was joined.
+# Where an event did not keep its totals (written before #956, or no ledger row then) nothing says which lines are the
+# case's, and it has the row's own count: too low rather than too high.
+# A row the ledger stopped writing still gives the count, though the case's own may be larger: that one counts a line
+# again when an analysis reads its window again, and no time on either row tells that from a ledger write that failed.
 SEEN = f"""
     LEFT JOIN LATERAL (
-        SELECT LEAST(COALESCE(ledger.lines, c.occurrence_count), 2147483647)::int AS seen_count,
+        SELECT LEAST(COALESCE(CASE WHEN ledger.lines >= 1 THEN ledger.lines END, c.occurrence_count), 2147483647)::int
+                   AS seen_count,
                CASE WHEN c.parent_case_id IS NULL THEN LEAST(ledger.first_seen_at, c.detected_at)
                     ELSE c.detected_at END AS seen_since
-        FROM (
-            SELECT CASE WHEN c.parent_case_id IS NULL THEN MAX(s.occurrence_count)
-                        WHEN MAX(s.occurrence_count) >= {_SIGNATURE_LINES_AT_OPENING}
-                        THEN 1 + MAX(s.occurrence_count) - {_SIGNATURE_LINES_AT_OPENING}
-                   END AS lines,
-                   MIN(s.first_seen_at) AS first_seen_at
+        FROM (SELECT) one LEFT JOIN LATERAL (
+            SELECT s.occurrence_count + moves.lines
+                       - CASE WHEN c.parent_case_id IS NULL THEN 0 ELSE {_SIGNATURE_LINES_AT_OPENING} - 1 END AS lines,
+                   (SELECT o.first_seen_at FROM log_signatures o
+                     WHERE o.repo = c.repo AND o.signature_id = COALESCE({_OPENED_ON}, c.signature_id)
+                   ) AS first_seen_at
             FROM log_signatures s
+            CROSS JOIN LATERAL (
+                SELECT CASE WHEN COUNT(*) = COUNT(m.left_at - m.joined_at)
+                            THEN COALESCE(SUM(m.left_at - m.joined_at), 0) END AS lines
+                FROM (
+                    SELECT (e.detail ->> 'from_signature_lines')::bigint AS left_at,
+                           (e.detail ->> 'signature_lines')::bigint AS joined_at
+                    FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
+                ) m
+            ) moves
             WHERE c.stage <> 'closed' AND c.origin = 'watcher' AND c.signature_source = 'evidence'
-              AND s.repo = c.repo AND s.signature_id = ANY(array_append({_EARLIER_IDS}, c.signature_id))
-        ) ledger
+              AND s.repo = c.repo AND s.signature_id = c.signature_id
+        ) ledger ON TRUE
     ) seen ON TRUE
 """
 
@@ -364,6 +382,15 @@ class LockedCase:
                 f"SELECT seen.seen_count FROM healing_cases c {SEEN} WHERE c.id = $1", self.case_id
             )
         )
+
+    async def signature_lines(self, signature_id: str | None) -> int | None:
+        """The signature ledger's total for this id in the case's repository, None without a row."""
+        lines = await self._conn.fetchval(
+            "SELECT occurrence_count FROM log_signatures WHERE signature_id = $1 AND repo = $2",
+            signature_id,
+            self.row["repo"],
+        )
+        return None if lines is None else int(lines)
 
     # -- jobs
 
@@ -626,15 +653,12 @@ class HealingCasesRepository:
                 if k not in ("created_at", "updated_at")
             }
             detail: dict[str, Any] = {"updates": stored, "effect": "applied"}
-            if row["parent_case_id"] is not None and row["signature_id"] is not None:
-                lines = await conn.fetchval(
-                    "SELECT occurrence_count FROM log_signatures WHERE signature_id = $1 AND repo = $2",
-                    row["signature_id"],
-                    row["repo"],
-                )
+            case = LockedCase(conn, dict(row))
+            if row["parent_case_id"] is not None:
+                lines = await case.signature_lines(row["signature_id"])
                 if lines is not None:
-                    detail["signature_lines"] = int(lines)
-            await LockedCase(conn, dict(row)).add_event("opened", None, row["stage"], detail, row["detected_at"])
+                    detail["signature_lines"] = lines
+            await case.add_event("opened", None, row["stage"], detail, row["detected_at"])
         logger.info(
             "healing_case_opened", case_id=row["id"], repo=row["repo"], origin=row["origin"], stage=row["stage"]
         )

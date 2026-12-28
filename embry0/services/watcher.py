@@ -1111,7 +1111,31 @@ class WatcherService:
         )
         return action, reason
 
-    async def _rekey_held_cases(self, clusters: Sequence[LogCluster], masks: SignatureMasks) -> None:
+    async def _moved_lines(
+        self, case: dict[str, Any], target: str, recorded: Sequence[LogEntry], masks: SignatureMasks
+    ) -> int:
+        """How many of this window's recorded lines under ``target`` the case's own signature never counted (#956).
+
+        The ledger wrote the window under the new id before the case moves to it. A line later than the old id's last
+        sighting is new; one no later was in a window read again, and the old id counted it. 0 where that cannot be
+        told: the case then counts too few lines, never one twice.
+        """
+        if self._signatures is None or not recorded or not case.get("signature_id"):
+            return 0
+        row = await self._signatures.get(str(case["signature_id"]), repo=self._repo or None)
+        if row is None:
+            return 0
+        return sum(
+            1
+            for entry in recorded
+            if entry.timestamp is not None
+            and entry.timestamp > row.last_seen_at
+            and signature_id(normalize_line(entry.line, masks)) == target
+        )
+
+    async def _rekey_held_cases(
+        self, clusters: Sequence[LogCluster], masks: SignatureMasks, recorded: Sequence[LogEntry] = ()
+    ) -> None:
         """Re-key each open finding whose stored template is one of this window's under today's rules.
 
         A case is keyed on the id its line had when it was opened. A rule
@@ -1130,6 +1154,8 @@ class WatcherService:
         The memory is read only for a case one of whose lines this window
         shows, and the database matches it (``lines_like``), so it is every
         such line of those days, however many others the stack logged.
+        ``recorded`` are the window's lines where the ledger holds them, of
+        which a moved case keeps its own (:meth:`_moved_lines`).
         Best effort: a ledger that cannot be read or written costs no tick.
         """
         self._lines_today = {}
@@ -1138,7 +1164,7 @@ class WatcherService:
         try:
             window = {cluster.signature_id: cluster.template for cluster in clusters}
             open_cases = await self._cases.open_cases_of(repo=self._repo)
-            followed = await self._follow_lines_today(open_cases, window, masks)
+            followed = await self._follow_lines_today(open_cases, window, masks, recorded)
             candidates = [
                 (case, earlier)
                 for case, earlier in _earlier_templates(open_cases, masks)
@@ -1175,7 +1201,10 @@ class WatcherService:
                     continue
                 [signature] = holding
                 moved = await self._recorder.signature_rekeyed(
-                    str(case["id"]), signature_id=signature, signature=window[signature]
+                    str(case["id"]),
+                    signature_id=signature,
+                    signature=window[signature],
+                    moved_lines=await self._moved_lines(case, signature, recorded, masks),
                 )
                 logger.info(
                     "watcher_case_signature_rekeyed",
@@ -1188,7 +1217,11 @@ class WatcherService:
             logger.warning("watcher_case_rekey_failed", stack=self._repo, exc_info=True)
 
     async def _follow_lines_today(
-        self, cases: Sequence[dict[str, Any]], window: dict[str, str], masks: SignatureMasks
+        self,
+        cases: Sequence[dict[str, Any]],
+        window: dict[str, str],
+        masks: SignatureMasks,
+        recorded: Sequence[LogEntry] = (),
     ) -> set[str]:
         """Move each open finding to the line its raw samples give under today's rules, where that is another line
         and this window shows it (#835). Returns the cases it looked at this way.
@@ -1262,7 +1295,11 @@ class WatcherService:
             if target not in window:
                 continue
             moved = await self._recorder.signature_rekeyed(
-                str(case["id"]), signature_id=target, signature=template, by="line_today"
+                str(case["id"]),
+                signature_id=target,
+                signature=template,
+                by="line_today",
+                moved_lines=await self._moved_lines(case, target, recorded, masks),
             )
             logger.info(
                 "watcher_case_signature_rekeyed",
@@ -2723,7 +2760,7 @@ class WatcherService:
                     # observed. The run says so, and a case deployed before it counts no observed time.
                     tick_fields["lines_unrecorded"] = True
                 # Before anything reads a case by its signature id this tick.
-                await self._rekey_held_cases(clusters, masks)
+                await self._rekey_held_cases(clusters, masks, entries if recorded else ())
 
                 # The analysis is the tick's one paid step. With no slot AND no
                 # room to keep a finding for later, nothing it proposes could

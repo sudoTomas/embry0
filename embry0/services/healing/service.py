@@ -809,6 +809,7 @@ class HealingCaseService:
         at: datetime | None = None,
         event_key: str | None = None,
         by: str | None = None,
+        moved_lines: int = 0,
     ) -> CaseResult:
         """The case's line now has another signature id: follow it.
 
@@ -825,6 +826,13 @@ class HealingCaseService:
         its id. ``by`` (``line_today``, #835) says the line was found from the
         case's raw samples rather than its stored template; confirm-healed
         never reads a case moved that way as settled.
+
+        The history row also keeps both ids' totals in the signature ledger
+        (#956): the case counts what the ledger adds to an id while it is
+        keyed on it, not what the new id's row held before
+        (``storage.repositories.healing_cases.SEEN``). ``moved_lines`` are the
+        lines the new id's total already holds that are the case's and no
+        earlier id counted: they stay in its count.
         """
         if len(signature) > MAX_SIGNATURE:
             raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
@@ -834,6 +842,12 @@ class HealingCaseService:
             case = _require(found, case_id)
             if (dup := await self._duplicate(case, delivery)) is not None:
                 return dup
+            totals = {
+                "from_signature_lines": await case.signature_lines(case.row["signature_id"]),
+                "signature_lines": await case.signature_lines(signature_id),
+            }
+            if totals["signature_lines"] is not None:
+                totals["signature_lines"] = max(totals["signature_lines"] - moved_lines, 0)
             return await self._apply(
                 case,
                 CaseEvent.SIGNATURE_REKEYED,
@@ -843,6 +857,7 @@ class HealingCaseService:
                     "from_signature_id": case.row["signature_id"],
                     "from_signature": case.row["signature"],
                     **({"by": by} if by else {}),
+                    **{name: total for name, total in totals.items() if total is not None},
                 },
                 delivery=delivery,
             )
