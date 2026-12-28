@@ -522,28 +522,69 @@ async def test_a_finding_on_an_id_a_closed_case_was_moved_from_follows_that_case
     assert await book.seen(again["id"]) == 4
 
 
-async def test_only_a_closed_watcher_case_of_this_repository_is_followed_by_an_earlier_id(ledger):
-    """The newest closed one, and never an open one, another repository's or another origin's."""
+async def test_a_third_case_follows_the_one_closed_last_not_the_one_closed_on_its_id(db_with_migrations):
+    """Case 1 closes on the raw id. Case 2 follows it, a mask moves it, and it closes. The mask is removed."""
+    book = Ledger(db_with_migrations)
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 5,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+
+    async def tick(number: int, masks: Any) -> Any:
+        _tick(svc, range(number, number + 1), masks)
+        await svc.run_once()
+        [case] = await db_with_migrations.fetch(
+            "SELECT id, signature_id, parent_case_id FROM healing_cases WHERE stage <> 'closed'"
+        )
+        return case
+
+    raw = signature_id(normalize_line(RAW))
+    first = await tick(0, ())
+    await book.close(first["id"])
+    second = await tick(1, ())
+    assert second["parent_case_id"] == first["id"]
+    moved = await tick(2, MASK)
+    assert moved["id"] == second["id"] and moved["signature_id"] != raw, "the fixture: the mask moves case 2"
+    await book.close(second["id"])
+    third = await tick(3, ())
+    assert third["signature_id"] == raw, "the fixture: back on the id case 1 closed on"
+    assert third["parent_case_id"] == second["id"], "case 3 follows case 1, not the case closed last"
+
+
+async def test_which_closed_case_a_finding_on_an_id_follows(ledger):
+    """The one closed last on the id or moved from it; never an open one, another repository's, or one another
+    origin's was moved from."""
     earlier = signature_id(normalize_line(LINE))
-    find = ledger.cases.closed_watcher_case_moved_from
+    find = ledger.cases.last_closed_case_keyed_on
 
     async def moved(**over: Any) -> str:
         case_id = await ledger.open(**over)
         await ledger.move(case_id, RENAMED)
         return case_id
 
-    never_moved = await ledger.open()
-    await ledger.close(never_moved)
     await ledger.close(await moved(repo="owner/other"))
     await ledger.close(await moved(origin=Origin.ALERT))
+    unrelated = await ledger.open(RENAMED)
+    await ledger.db.execute(
+        "INSERT INTO healing_case_events (case_id, event, to_stage, detail)"
+        " VALUES ($1, 'recurred', 'tracked', jsonb_build_object('from_signature_id', $2::text))",
+        unrelated,
+        earlier,
+    )
+    await ledger.close(unrelated)
+    from_another_id = await ledger.open(RAW)
+    await ledger.move(from_another_id, RENAMED)
+    await ledger.close(from_another_id)
     still_open = await moved()
     assert await find(earlier, repo=REPO) is None
     older = await moved()
-    await ledger.close(still_open)
-    await ledger.close(older)
-    found = await find(earlier, repo=REPO)
-    assert found is not None and found["id"] == older, "the one closed last"
-    assert await find(signature_id(normalize_line(RENAMED)), repo=REPO) is None, "its last id is find_by_signature's"
+    on_it = await ledger.open()
+    for closing in (still_open, older, on_it):
+        await ledger.close(closing)
+        found = await find(earlier, repo=REPO)
+        assert found is not None and found["id"] == closing, "the one closed last"
 
 
 async def test_a_ledger_of_one_line_is_the_count_whatever_analyses_reported(ledger):

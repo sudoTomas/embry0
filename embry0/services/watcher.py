@@ -2980,12 +2980,13 @@ class WatcherService:
                         # #835: an open case whose own line is this one under today's rules, which could not be
                         # moved to it (its samples give two lines, or its own line still fires).
                         prior_case = self._lines_today[signature_template]
-                    if prior_case is None:
-                        # No case under this id, open or closed. An open one whose
-                        # line it is was re-keyed to it this tick; a closed one is
-                        # frozen with the id it had, so it is found by an id a rule
-                        # change moved it from (#956), else by its template.
-                        prior_case = await self._cases.closed_watcher_case_moved_from(
+                    if prior_case is None or prior_case["stage"] == "closed":
+                        # No open case under this id: one whose line it is was
+                        # re-keyed to it this tick. A closed one is frozen with the
+                        # id it had, so it is the one closed last of those with this
+                        # id and those a rule change moved from it (#956), else it
+                        # is found by its template.
+                        prior_case = await self._cases.last_closed_case_keyed_on(
                             signature_id, repo=self._repo or None
                         ) or await self._closed_case_holding(signature_template, masks)
 

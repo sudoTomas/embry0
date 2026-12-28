@@ -661,7 +661,7 @@ class HealingCasesRepository:
             }
             detail: dict[str, Any] = {"updates": stored, "effect": "applied"}
             case = LockedCase(conn, dict(row))
-            if row["parent_case_id"] is not None and row["signature_id"] is not None:
+            if row["parent_case_id"] is not None:
                 detail["signature_lines"] = await case.signature_lines(row["signature_id"])
             await case.add_event("opened", None, row["stage"], detail, row["detected_at"])
         logger.info(
@@ -1105,21 +1105,22 @@ class HealingCasesRepository:
         )
         return [dict(r) for r in rows]
 
-    async def closed_watcher_case_moved_from(self, signature_id: str, *, repo: str | None) -> dict[str, Any] | None:
-        """The watcher's most recently closed case of ``repo`` that was keyed on this signature id before a rule
-        change moved it to another (``signature_rekeyed``), if any (#956).
+    async def last_closed_case_keyed_on(self, signature_id: str, *, repo: str | None) -> dict[str, Any] | None:
+        """The most recently closed case of ``repo`` that closed on this signature id, or is the watcher's and was
+        keyed on it before a rule change moved it to another (``signature_rekeyed``), if any (#956).
 
-        :meth:`find_by_signature` finds a closed case by the id it closed
-        with. The lines it had under an earlier id were its own too, so a
-        finding on that id follows it.
+        The lines a case had under an earlier id were its own too, so a
+        finding on that id follows it, unless a later case closed on the id.
         """
         row = await self._db.fetchrow(
             """
             SELECT c.* FROM healing_cases c
-             WHERE c.stage = 'closed' AND c.origin = 'watcher' AND ($2::text IS NULL OR c.repo = $2)
-               AND EXISTS (SELECT 1 FROM healing_case_events e
-                            WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
-                              AND e.detail ->> 'from_signature_id' = $1)
+             WHERE c.stage = 'closed' AND ($2::text IS NULL OR c.repo = $2)
+               AND (c.signature_id = $1
+                    OR (c.origin = 'watcher'
+                        AND EXISTS (SELECT 1 FROM healing_case_events e
+                                     WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
+                                       AND e.detail ->> 'from_signature_id' = $1)))
              ORDER BY c.closed_at DESC NULLS LAST, c.created_at DESC, c.id DESC LIMIT 1
             """,
             signature_id,
