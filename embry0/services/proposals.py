@@ -32,6 +32,7 @@ from embry0.forge_logins import parse_owner, split_owner
 from embry0.orchestration import dispatch_actors
 from embry0.services import lead_kinds
 from embry0.services.areas import Area, area_of_labels, area_of_logs, area_of_path
+from embry0.services.fixability import NEEDS, needs_person, person_note
 from embry0.services.leads import LEAD_KINDS
 from embry0.services.owners import Owners, owners_for
 from embry0.services.slop import is_slop, parse_work_nature
@@ -289,6 +290,15 @@ def case_proposal(row: Mapping[str, Any]) -> Proposal:
     else:
         summary = f"The watcher keeps seeing this in production ({seen}x, {severity}): {title}"
         action = "Run the fix pipeline on the draft ticket"
+    # #957: what a person has to do about it, instead of or besides a fix.
+    label = row.get("fixability")
+    note = person_note(label, row.get("action_needed"))
+    if note:
+        extra.update(fixability=label, action_needed=row.get("action_needed"))
+        details.insert(0, note)
+    if needs_person(label):
+        summary = f"{summary} (needs {NEEDS[str(label)]}, not a code change)"
+        action = f"{action}, though the watcher expects no code change to fix it"
     return Proposal(
         id=f"case:{row['id']}",
         kind="case",

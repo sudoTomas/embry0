@@ -188,8 +188,9 @@ def _watcher_auto_acceptor(app: FastAPI) -> Any:
         from embry0.api.v1.organizations import app_request
         from embry0.audit.helpers import emit_audit
         from embry0.orchestration.dispatch_actors import AUTO_ACCEPT
+        from embry0.services.healing.service import LABEL_LOCKS
         from embry0.services.proposals import still_open
-        from embry0.services.watcher_auto_accept import auto_accept
+        from embry0.services.watcher_auto_accept import NoLongerEligible, auto_accept, why_not
         from embry0.storage.repositories.budget_spend import BudgetSpendRepository
 
         state = app.state
@@ -207,7 +208,13 @@ def _watcher_auto_acceptor(app: FastAPI) -> Any:
 
         async def accept(case_id: str) -> str:
             # Who said yes is embry0's own actor, given as itself: no request body, and no name a request gives.
-            result = await accept_case_as(case_id, request, cases, actor=AUTO_ACCEPT)
+            # The case as it is now, and held so until its job is started: a later analysis may take its label away.
+            async with LABEL_LOCKS.hold(case_id):
+                fresh = await cases.get(case_id)
+                reason = "the case is gone" if fresh is None else why_not(fresh, bar, now)
+                if reason is not None:
+                    raise NoLongerEligible(reason)
+                result = await accept_case_as(case_id, request, cases, actor=AUTO_ACCEPT)
             job_id = str(result.get("job_id") or "")
             await emit_audit(
                 state.db,

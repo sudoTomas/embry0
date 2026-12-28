@@ -22,6 +22,12 @@ export interface HealingCase {
   origin: string;
   stage: string;
   severity: string | null;
+  /** What would fix a watcher finding: "code", "configuration", "access" or "external"; null when not labelled. */
+  fixability?: string | null;
+  /** The step a person takes when no code change fixes it. */
+  action_needed?: string | null;
+  /** Why this waiting draft is never accepted without a person; null when the stack's auto-accept bar decides. */
+  auto_accept_blocked?: string | null;
   tracker: CaseTracker | null;
   timestamps: CaseTimestamps;
 }

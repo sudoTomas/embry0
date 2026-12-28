@@ -758,6 +758,8 @@ def test_parse_line_format_basic():
         "body": "## Evidence\nboom",
         "fingerprint_hint": None,
         "work_nature": None,
+        "fixability": None,
+        "action_needed": None,
     }
 
 

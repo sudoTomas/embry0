@@ -105,6 +105,8 @@ class CaseRecorder:
         signature_source: str | None = None,
         parent_case_id: str | None = None,
         work_nature: dict[str, Any] | None = None,
+        fixability: str | None = None,
+        action_needed: str | None = None,
     ) -> str | None:
         """The watcher analysed a window to a proposal. With ``tracker`` the
         draft ticket was filed (the case starts ``tracked``); without, the cap
@@ -117,6 +119,8 @@ class CaseRecorder:
         ``parent_case_id`` links a regression back to the closed case that
         carried the same signature. ``work_nature`` is the watcher's slopometer
         verdict (spec 2026-10-25, slop dungeon), None when it gave none.
+        ``fixability`` is what would fix the finding, and ``action_needed`` the
+        step a person takes when code would not (#957); None when not said.
         """
 
         async def write() -> CaseResult:
@@ -131,6 +135,8 @@ class CaseRecorder:
                 signature_source=signature_source,
                 parent_case_id=parent_case_id,
                 severity=severity,
+                fixability=fixability,
+                action_needed=action_needed,
                 watcher_run_id=watcher_run_id,
                 tracker=tracker,
                 note=None if tracker else DEFERRED_NOTE,
@@ -171,6 +177,7 @@ class CaseRecorder:
         repo: str | None,
         watcher_run_id: str,
         case_id: str | None = None,
+        judged: tuple[str | None, str | None] | None = None,
     ) -> str | None:
         """The analysis proposed a finding the watcher already holds (a
         ``skipped_duplicate`` tick): count it on that finding's case.
@@ -187,6 +194,9 @@ class CaseRecorder:
         ``case_id`` names the case outright, for a finding the watcher matched
         to an open case by that case's line under today's rules rather than by
         its signature id (#835).
+
+        ``judged`` is this analysis's ``(fixability, action_needed)``: unless
+        it says ``code`` again, the case stops being one auto-accept takes.
 
         Returns the case id it counted against, or ``None``.
         """
@@ -206,7 +216,7 @@ class CaseRecorder:
                 )
                 return None
             return await self._cases.record_recurrence(
-                case["id"], occurrences=occurrences, event_key=f"watcher-run:{watcher_run_id}"
+                case["id"], occurrences=occurrences, event_key=f"watcher-run:{watcher_run_id}", judged=judged
             )
 
         result = await self._guard(

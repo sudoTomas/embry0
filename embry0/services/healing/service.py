@@ -63,6 +63,7 @@ import asyncpg
 import structlog
 
 from embry0.metrics import NULL_METRICS, LoopMetrics
+from embry0.services.fixability import downgraded
 from embry0.services.healing.errors import CaseConflictError, CaseNotFoundError, CaseReferenceError
 from embry0.services.healing.lifecycle import (
     CaseEvent,
@@ -75,6 +76,7 @@ from embry0.services.healing.lifecycle import (
     transition,
 )
 from embry0.storage.repositories.healing_cases import HealingCasesRepository, LockedCase
+from embry0.trackers.keyed_lock import KeyedLock
 
 logger = structlog.get_logger(__name__)
 
@@ -96,6 +98,7 @@ MAX_TEXT: dict[str, int] = {
     "reason": 1000,
     "severity": 64,
     "fixability": 64,
+    "action_needed": 500,
 }
 MAX_EVIDENCE_BYTES = 16_384
 # The signature is a HUMAN-READABLE identifier for the fault, not a query:
@@ -111,6 +114,11 @@ _TRUNCATED = "…[truncated]"
 # recent event keys so a redelivery is not counted twice.
 _POST_CLOSE_KEYS = 50
 _DEPLOY_COLUMNS = ("deploy_sha", "deploy_marker_at", "deploy_services")
+
+
+#: Held for a case while auto-accept checks and accepts it, and while a later analysis may take its ``code`` label
+#: away, so an acceptance never acts on a label being removed. In this process, which runs every watcher.
+LABEL_LOCKS = KeyedLock()
 
 
 class WriteOutcome(StrEnum):
@@ -254,6 +262,7 @@ class HealingCaseService:
         note: str | None = None,
         at: datetime | None = None,
         work_nature: dict[str, Any] | None = None,
+        action_needed: str | None = None,
     ) -> CaseResult:
         """Open a case, or return the one that already owns this watcher run
         or is OPEN for this tracker ticket. A case opened with a tracker
@@ -311,6 +320,8 @@ class HealingCaseService:
         # out when absent, so a repository without the column still opens cases.
         if work_nature is not None:
             columns["work_nature"] = work_nature
+        if action_needed is not None:
+            columns["action_needed"] = _cap("action_needed", action_needed)
         try:
             created = await self._repo.create_with_history(columns)
         except asyncpg.ForeignKeyViolationError as exc:
@@ -720,7 +731,13 @@ class HealingCaseService:
             )
 
     async def record_recurrence(
-        self, case_id: str, *, occurrences: int = 1, at: datetime | None = None, event_key: str | None = None
+        self,
+        case_id: str,
+        *,
+        occurrences: int = 1,
+        at: datetime | None = None,
+        event_key: str | None = None,
+        judged: tuple[str | None, str | None] | None = None,
     ) -> CaseResult:
         """The case's signature fired again. Counts it and moves
         ``last_seen_at`` forward; never moves the case. Every call counts, so
@@ -734,7 +751,25 @@ class HealingCaseService:
         ``_POST_CLOSE_KEYS`` (50) event keys, so a redelivery is ignored only
         while fewer than 50 other keyed recurrences arrived in between;
         beyond that, or without a key, it counts again.
+
+        ``judged`` is the ``(fixability, action_needed)`` of the analysis that
+        saw it, when one did. It can take ``code`` from the case, never give
+        it (:func:`~embry0.services.fixability.downgraded`), and waits for an
+        acceptance of the case under way (:data:`LABEL_LOCKS`).
         """
+        if judged is None:
+            return await self._record_recurrence(case_id, occurrences, at, event_key, None)
+        async with LABEL_LOCKS.hold(case_id):
+            return await self._record_recurrence(case_id, occurrences, at, event_key, judged)
+
+    async def _record_recurrence(
+        self,
+        case_id: str,
+        occurrences: int,
+        at: datetime | None,
+        event_key: str | None,
+        judged: tuple[str | None, str | None] | None,
+    ) -> CaseResult:
         if occurrences < 1:
             raise ValueError("occurrences must be at least 1")
         when = at or datetime.now(UTC)
@@ -747,12 +782,20 @@ class HealingCaseService:
             if transition(case.row["stage"], CaseEvent.RECURRENCE).effect is Effect.POST_CLOSE:
                 return await self._note_post_close_recurrence(case, occurrences, when, event_key)
             last_seen = case.row["last_seen_at"]
+            relabel = downgraded(case.row, *judged) if judged is not None else {}
             fields = {
                 "occurrence_count": case.row["occurrence_count"] + occurrences,
                 "last_seen_at": when if last_seen is None or when > last_seen else last_seen,
+                **relabel,
             }
             return await self._apply(
-                case, CaseEvent.RECURRENCE, fields, at, detail={"occurrences": occurrences}, delivery=delivery
+                case,
+                CaseEvent.RECURRENCE,
+                fields,
+                at,
+                detail={"occurrences": occurrences},
+                clears=tuple(name for name, value in relabel.items() if value is None),
+                delivery=delivery,
             )
 
     async def rekey_signature(
@@ -1119,6 +1162,8 @@ class HealingCaseService:
                 updates.setdefault(f"{result.target.value}_at", when)
         elif result.effect is Effect.NOTED:
             updates = {k: v for k, v in given.items() if row[k] != v}
+            if event is CaseEvent.RECURRENCE:
+                updates.update(wipes)
         else:  # POST_CLOSE: the case row is frozen
             not_applied.update(given)
 
