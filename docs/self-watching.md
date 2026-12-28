@@ -753,8 +753,28 @@ analysis labelled it fixable by a code change, that has waited `auto_accept_afte
 stack's repository in the last 24 hours; each stack's cap is its own. A retry after a `not_healed` verdict, and a draft an owner declined or
 snoozed as a proposal, are left for a person. The acceptance is the one below,
 recorded as `embry0:auto-accept` with a `case_auto_accepted` audit row; the
-actor is rate-limited and the spend caps apply. Off by default. For every
-stack:
+actor is rate-limited and the spend caps apply. Off by default.
+
+A case's `occurrence_count` counts log lines, not windows or analyses. While a
+watcher case is open it is read from the signature memory (`log_signatures`),
+which counts each line of a recorded window once, whether the window was then
+analysed or skipped (`no_change`, `skipped_known`, a cap or a back-off), and
+closing the case keeps the last count. So it covers the signature's whole
+history, from before the case too. Some cases count less:
+
+- A case that follows a closed one (a regression) counts from its own opening:
+  the lines before it were its parent's. One opened before embry0 kept
+  that start (#956) counts only what analyses report again.
+- A case a mask change moved to another signature has the larger of its
+  signatures' counts, not their sum, since a window read again at the change is
+  in both.
+- A case whose signature its evidence does not quote (`signature_source` is
+  `fallback` or empty) counts only what analyses report again: the signature's
+  count is another line's.
+- A window under `min_log_lines` (`skipped_quiet`) is not recorded; its lines
+  count once a later window that still holds them fills.
+
+For every stack:
 
 ```yaml
 watcher:

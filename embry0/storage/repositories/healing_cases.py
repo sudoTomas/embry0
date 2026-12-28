@@ -162,6 +162,17 @@ _REKEYED_SIGNATURES = (
     " AND e.detail ->> 'from_signature' IS NOT NULL GROUP BY 1) f ORDER BY f.first)"
 )
 
+# The ids a case was keyed on before, in no order: _REKEYED_FROM where only the set matters.
+_EARLIER_IDS = (
+    "ARRAY(SELECT e.detail ->> 'from_signature_id' FROM healing_case_events e"
+    " WHERE e.case_id = c.id AND e.event = 'signature_rekeyed')"
+)
+# The ledger's count for a case's signature when the case opened, kept for a case with a parent (create_with_history).
+_SIGNATURE_LINES_AT_OPENING = (
+    "(SELECT (e.detail ->> 'signature_lines')::bigint FROM healing_case_events e"
+    " WHERE e.case_id = c.id AND e.event = 'opened' ORDER BY e.id LIMIT 1)"
+)
+
 # Whether a case was ever moved to the line its raw samples give under today's rules (#835, ``by: line_today``):
 # for a mask removed, narrowed or no longer compiling, that line carries one record's raw id, so the case follows one
 # record of its error and confirm-healed never reads it as settled.
@@ -169,6 +180,50 @@ _MOVED_ON_LINE_TODAY = (
     "EXISTS (SELECT 1 FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'"
     " AND e.detail ->> 'by' = 'line_today')"
 )
+
+# How often a case was seen, and since when, for a query over ``healing_cases c`` (#956): ``seen.seen_count`` and
+# ``seen.seen_since``. THE count of an open case: every reader that shows or weighs it joins this.
+#
+# A sighting is one matching log line. The signature ledger (log_signatures) counts each line once, on every tick
+# that records its window, whether or not an analysis follows, so an open watcher case reads its count there. The
+# row's own occurrence_count grows only when an analysis reports the finding again; it is the count where the ledger
+# has none to give:
+#   * a closed case is frozen with the count it had when it closed (LockedCase.seen_count);
+#   * a case of another origin counts its own recurrences;
+#   * a signature its evidence does not quote (``fallback``, or unknown: NULL) is another line's, so that line's count
+#     says nothing about this finding;
+#   * a signature with no ledger row.
+# A case whose line a rule change re-keyed has a row per id. The window read again at the change is in both, so the
+# rows are not summed: the largest is a count no line is in twice, at most too low.
+# A case with a parent follows a closed one, whose lines its signature's total holds too. It counts from its own
+# opening: one, plus what the ledger added to the total its ``opened`` event kept (``signature_lines``). Opened
+# before that was kept, or with no row then, it has the row's own count.
+SEEN = f"""
+    LEFT JOIN LATERAL (
+        SELECT LEAST(COALESCE(ledger.lines, c.occurrence_count), 2147483647)::int AS seen_count,
+               CASE WHEN c.parent_case_id IS NULL THEN LEAST(ledger.first_seen_at, c.detected_at)
+                    ELSE c.detected_at END AS seen_since
+        FROM (
+            SELECT CASE WHEN c.parent_case_id IS NULL THEN MAX(s.occurrence_count)
+                        WHEN MAX(s.occurrence_count) >= {_SIGNATURE_LINES_AT_OPENING}
+                        THEN 1 + MAX(s.occurrence_count) - {_SIGNATURE_LINES_AT_OPENING}
+                   END AS lines,
+                   MIN(s.first_seen_at) AS first_seen_at
+            FROM log_signatures s
+            WHERE c.stage <> 'closed' AND c.origin = 'watcher' AND c.signature_source = 'evidence'
+              AND s.repo = c.repo AND s.signature_id = ANY(array_append({_EARLIER_IDS}, c.signature_id))
+        ) ledger
+    ) seen ON TRUE
+"""
+
+
+def _as_seen(row: Any) -> dict[str, Any]:
+    """A row read with :data:`SEEN`, its ``occurrence_count`` the one seen."""
+    case = dict(row)
+    case["occurrence_count"] = case.pop("seen_count")
+    case.pop("seen_since", None)
+    return case
+
 
 # A watcher finding a human has not answered yet: _CAP_PREDICATE without its
 # age window and repo, with the stages inlined so it composes with list_page's
@@ -301,6 +356,14 @@ class LockedCase:
             *values,
         )
         self.row = dict(updated)
+
+    async def seen_count(self) -> int:
+        """How often the case was seen, as every reader counts it now (:data:`SEEN`): what it keeps when it closes."""
+        return int(
+            await self._conn.fetchval(
+                f"SELECT seen.seen_count FROM healing_cases c {SEEN} WHERE c.id = $1", self.case_id
+            )
+        )
 
     # -- jobs
 
@@ -532,7 +595,10 @@ class HealingCasesRepository:
 
         ``columns`` are the caller's values for the new row (the id is
         assigned here); the ``opened`` event stores all of them, so the row
-        can be rebuilt from the log. Returns None when a case already owns
+        can be rebuilt from the log. For a case with a parent the event also
+        keeps the signature ledger's count (``signature_lines``), which holds
+        the parent's lines: the case counts from there (:data:`SEEN`).
+        Returns None when a case already owns
         this watcher run, or an OPEN case already owns this tracker ticket
         (the unique indexes from migration 69) — the caller looks that one
         up. Raises ``asyncpg.ForeignKeyViolationError`` for a watcher run or
@@ -559,9 +625,16 @@ class HealingCasesRepository:
                 for k, v in dict(row).items()
                 if k not in ("created_at", "updated_at")
             }
-            await LockedCase(conn, dict(row)).add_event(
-                "opened", None, row["stage"], {"updates": stored, "effect": "applied"}, row["detected_at"]
-            )
+            detail: dict[str, Any] = {"updates": stored, "effect": "applied"}
+            if row["parent_case_id"] is not None and row["signature_id"] is not None:
+                lines = await conn.fetchval(
+                    "SELECT occurrence_count FROM log_signatures WHERE signature_id = $1 AND repo = $2",
+                    row["signature_id"],
+                    row["repo"],
+                )
+                if lines is not None:
+                    detail["signature_lines"] = int(lines)
+            await LockedCase(conn, dict(row)).add_event("opened", None, row["stage"], detail, row["detected_at"])
         logger.info(
             "healing_case_opened", case_id=row["id"], repo=row["repo"], origin=row["origin"], stage=row["stage"]
         )
@@ -585,11 +658,12 @@ class HealingCasesRepository:
         """One case, or None. ``repos`` (lower-cased slugs) answers None for a case of any other repository, or of
         none (a case filed on an owner, or on nothing); None reads every case."""
         row = await self._db.fetchrow(
-            "SELECT * FROM healing_cases WHERE id = $1 AND ($2::text[] IS NULL OR lower(repo) = ANY($2::text[]))",
+            f"SELECT c.*, seen.* FROM healing_cases c {SEEN} "
+            "WHERE c.id = $1 AND ($2::text[] IS NULL OR lower(c.repo) = ANY($2::text[]))",
             case_id,
             _repos_arg(repos),
         )
-        return dict(row) if row else None
+        return _as_seen(row) if row else None
 
     async def repositories_of(self, case_ids: Collection[str]) -> dict[str, str | None]:
         """The repository each case in ``case_ids`` that exists is filed on, None for one filed on nothing. A case that
@@ -775,19 +849,19 @@ class HealingCasesRepository:
             where = f"WHERE {' AND '.join(conditions)}"
         rows = await self._db.fetch(
             f"""
-            SELECT c.*, pr.*,
+            SELECT c.*, pr.*, seen.*,
                    (SELECT COUNT(*) FROM healing_case_jobs l WHERE l.case_id = c.id{_jobs_within(within)}) AS jobs_count,
                    (SELECT COUNT(*) FROM healing_case_prs p
                     WHERE p.case_id = c.id{_within(pr_repository_sql("p"), within)}) AS prs_count
                    {f", {_merge_elsewhere(within)} AS merge_elsewhere" if within else ""}
-            FROM healing_cases c {_current_pr(within)} {where}
+            FROM healing_cases c {_current_pr(within)} {SEEN} {where}
             ORDER BY c.created_at DESC, c.id DESC
             LIMIT ${len(args) + 1}
             """,
             *args,
             limit,
         )
-        return [dict(r) for r in rows], int(total or 0)
+        return [_as_seen(r) for r in rows], int(total or 0)
 
     async def count_open_unaccepted_watcher_cases(self, *, days: int, repo: str | None = None) -> int:
         """How many watcher drafts still await a human — the proposal cap.
@@ -840,16 +914,16 @@ class HealingCasesRepository:
     async def tracked_watcher_drafts(self, *, repo: str | None = None) -> list[dict[str, Any]]:
         """Watcher drafts waiting at stage ``tracked``, oldest first: what auto-accept weighs (spec 2026-10-25)."""
         rows = await self._db.fetch(
-            """
-            SELECT id, repo, title, origin, stage, severity, fixability, occurrence_count, tracker, tracker_key,
-                   issue_id, detected_at, tracked_at
-              FROM healing_cases
-             WHERE origin = 'watcher' AND stage = 'tracked' AND ($1::text IS NULL OR repo = $1)
-             ORDER BY COALESCE(tracked_at, detected_at)
+            f"""
+            SELECT c.id, c.repo, c.title, c.origin, c.stage, c.severity, c.fixability, seen.seen_count, c.tracker,
+                   c.tracker_key, c.issue_id, c.detected_at, c.tracked_at
+              FROM healing_cases c {SEEN}
+             WHERE c.origin = 'watcher' AND c.stage = 'tracked' AND ($1::text IS NULL OR c.repo = $1)
+             ORDER BY COALESCE(c.tracked_at, c.detected_at)
             """,
             repo,
         )
-        return [dict(r) for r in rows]
+        return [_as_seen(r) for r in rows]
 
     async def open_unaccepted_watcher_tracker_keys(self, *, days: int | None, repo: str | None = None) -> list[str]:
         """Tracker keys of open watcher drafts.

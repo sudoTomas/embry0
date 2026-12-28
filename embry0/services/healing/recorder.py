@@ -189,7 +189,9 @@ class CaseRecorder:
 
         ``occurrences`` is this window's count for the signature, so the case's
         ``occurrence_count`` tracks how loud the fault actually is rather than
-        how many ticks happened to notice it.
+        how many ticks happened to notice it. Only an analysed window gets
+        here: a case whose line the signature ledger counts is read from there
+        (``storage.repositories.healing_cases.SEEN``, #956).
 
         ``case_id`` names the case outright, for a finding the watcher matched
         to an open case by that case's line under today's rules rather than by

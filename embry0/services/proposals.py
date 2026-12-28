@@ -266,7 +266,7 @@ def case_proposal(row: Mapping[str, Any]) -> Proposal:
     seen = int(row.get("occurrence_count") or 0)
     severity = str(row.get("severity") or "unrated")
     title = str(row.get("title") or "A recurring error")
-    since = row.get("detected_at")
+    since = row.get("seen_since") or row.get("detected_at")
     details = [
         f"Severity {severity}, seen {seen} times" + (f" since {since:%Y-%m-%d}" if isinstance(since, datetime) else ""),
     ]

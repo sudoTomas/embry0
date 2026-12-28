@@ -86,7 +86,12 @@ class WatcherSettings(SectionModel):
         default=10,
         ge=0,
         le=1_000_000,
-        description="How many times a draft's log signature must have been seen for it to be accepted.",
+        description=(
+            "How many times a draft's log signature must have been seen for it to be accepted: its matching log lines, "
+            "each counted once, over the signature's whole recorded history, whether or not an analysis read them "
+            "(#956). A draft that follows a closed case counts from its own opening. A draft whose evidence quotes no "
+            "line of its window counts only what later analyses report again."
+        ),
     )
     auto_accept_max_per_day: int = Field(
         default=2,

@@ -12,12 +12,14 @@ from typing import Any
 from embry0.services.proposals import Decision
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.audit_jobs import an_audit
+from embry0.storage.repositories.healing_cases import SEEN
 from embry0.storage.schemas import FINISHED_WELL_STATUSES, JobStatus
 
-_CASES_SQL = """
-SELECT c.id, c.repo, c.title, c.severity, c.signature, c.occurrence_count, c.tracker_url,
-       c.detected_at, c.tracked_at, c.created_at, c.work_nature, c.fixability, c.action_needed
-FROM healing_cases c
+_CASES_SQL = f"""
+SELECT c.id, c.repo, c.title, c.severity, c.signature, seen.seen_count AS occurrence_count, seen.seen_since,
+       c.tracker_url, c.detected_at, c.tracked_at, c.created_at, c.work_nature, c.fixability,
+       c.action_needed
+FROM healing_cases c {SEEN}
 WHERE c.origin = 'watcher' AND c.stage = 'tracked'
   AND (c.tracker_key IS NOT NULL OR c.issue_id IS NOT NULL)
   AND EXISTS (SELECT 1 FROM watcher_stacks s WHERE s.repo = c.repo AND s.enabled)

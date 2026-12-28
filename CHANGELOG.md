@@ -180,6 +180,12 @@ The rule takes answers away from some callers who have them today:
   row by its subject, and carries the address embry0 recorded for it only while
   that address is verified. Addresses are compared without case only while
   they are ASCII: one that is not ASCII matches no other.
+- **Watcher drafts can now reach the auto-accept bar.** An open watcher case
+  counts every recorded log line of its signature, in windows no analysis read
+  too (#956). Where `watcher.auto_accept` is on, drafts that waited at a count
+  of 1 may be accepted on the first tick after the upgrade, up to
+  `auto_accept_max_per_day` a stack. Review the waiting drafts and
+  `auto_accept_min_occurrences`, a number of log lines, before upgrading.
 
 ## [0.1.0] - not yet tagged
 

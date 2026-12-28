@@ -739,8 +739,10 @@ class HealingCaseService:
         event_key: str | None = None,
         judged: tuple[str | None, str | None] | None = None,
     ) -> CaseResult:
-        """The case's signature fired again. Counts it and moves
-        ``last_seen_at`` forward; never moves the case. Every call counts, so
+        """The case's signature fired again. Counts it on the row and moves
+        ``last_seen_at`` forward; never moves the case. While the signature
+        ledger counts the case's line, readers take the ledger's count over
+        the row's (``storage.repositories.healing_cases.SEEN``, #956). Every call counts, so
         pass an ``event_key`` (the tick or alert id) if the source redelivers.
 
         On a CLOSED case the row is frozen, and a signature that keeps firing
@@ -1143,6 +1145,9 @@ class HealingCaseService:
             stamp = f"{result.stage.value}_at"
             if not result.backward or row[stamp] is None:
                 updates[stamp] = when
+            if result.stage is Stage.CLOSED and (seen := await case.seen_count()) != row["occurrence_count"]:
+                # #956: an open case's count is read from the signature ledger; a closed case is frozen with it.
+                updates["occurrence_count"] = seen
         elif result.effect is Effect.REPEAT:
             for name, value in given.items():
                 if row[name] == value:
