@@ -106,7 +106,7 @@ embry0 --(the repository's forge credential)--> fetch the head into a mirror of 
      local_max_concurrent: 1             # the default
    ```
 
-   With no blocked target the self-test fails and no run starts: it would be testing nothing. `local_probe_image` is what embry0 checks and cleans the daemon with, for every repository, so one repository's image cannot stop the others' runs; without it the deployment's own `runner_image` is used, and with neither no run starts. embry0 keeps a copy of it (under `VERIFICATION_DATA_PATH`, 2 GiB at most: use a small image) and puts it back when a run removed it, as `docker system prune -af` does.
+   With no blocked target the self-test fails and no run starts: it would be testing nothing. `local_probe_image` is what embry0 checks and cleans the daemon with, for every repository, so one repository's image cannot stop the others' runs; without it the deployment's own `runner_image` is used, and with neither no run starts. embry0 keeps a copy of it (under `VERIFICATION_DATA_PATH`, 2 GiB at most, and up to 4 GiB for a moment while it is made: use a small image) and puts it back when a run removed it, as `docker system prune -af` does.
 3. **Give the daemon a runner image**, with the toolchain the command needs, `bash`, `git` and `timeout` (coreutils), named `embry0-verify-runner:<something>`: the sweep keeps that name and removes any other local one. Build it elsewhere, never on the verify daemon, and hand its archive to root, who loads it at every reset, and within a minute when it is gone from the daemon:
 
    ```bash

@@ -65,7 +65,9 @@ def tar_of(files: dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
-def archive_of(layers: list[bytes], *, config: bytes | None = None, extra: int = 0) -> tuple[str, bytes]:
+def archive_of(
+    layers: list[bytes], *, config: bytes | None = None, extra: int = 0, tags: list[str] | None = None
+) -> tuple[str, bytes]:
     """An image of ``layers``, as ``docker save`` writes one: its id and its archive. ``config`` is what the archive
     holds in place of the image's own configuration, ``extra`` how many more entries it has."""
 
@@ -77,7 +79,7 @@ def archive_of(layers: list[bytes], *, config: bytes | None = None, extra: int =
     blobs = {f"blobs/sha256/{digest(data)}": data for data in (*layers, held)}
     listed = {
         "Config": f"blobs/sha256/{digest(held)}",
-        "RepoTags": None,
+        "RepoTags": tags,
         "Layers": [f"blobs/sha256/{digest(at)}" for at in layers],
     }
     out = io.BytesIO()

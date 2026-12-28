@@ -632,7 +632,51 @@ async def test_a_run_a_restart_left_has_no_verdict_after_a_breach(closed_again: 
     assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail
 
 
-@pytest.mark.parametrize("kept", ["whole", "cut"])
+@pytest.mark.parametrize("found", ["by an earlier process", "by this one"])
+async def test_a_breach_from_a_clock_that_was_ahead_ends_with_the_runs_there_are(tmp_path: Path, found: str) -> None:
+    recognised = tmp_path / "verify-daemon"
+    backend, daemon, clock = _backend(recognised=recognised)
+    right, clock.at = clock.at, clock.at + timedelta(days=365)
+    daemon.reaches.add(BLOCKED[0])
+    await backend.check()
+    daemon.reaches.discard(BLOCKED[0])
+    clock.at = right
+    if found == "by an earlier process":
+        backend = _backend(daemon, recognised=recognised)[0]
+        backend.now, backend.sleep = clock.now, clock.sleep
+        daemon.now = clock.now
+    await backend.check()
+    clock.at += timedelta(minutes=1)
+    assert isinstance(await _run(backend, _request()), Exited), "held to a breach still to come"
+    again = _backend(daemon, recognised=recognised)[0]
+    assert again._breach is not None and again._breach[0] <= clock.at  # noqa: SLF001
+
+
+async def test_a_run_meets_a_breach_dated_ahead_only_once() -> None:
+    """The clock is set right while runs go on, with no check in between."""
+    backend, _, clock = _backend()
+    backend._breach = (clock.at + timedelta(days=365), "reached")  # noqa: SLF001
+    ends = []
+    for _ in range(2):
+        ends.append(await _run(backend, _request()))
+        clock.at += timedelta(minutes=1)
+    assert isinstance(ends[0], NoVerdict) and isinstance(ends[1], Exited), ends
+
+
+async def test_a_breach_that_could_not_be_written_is_written_at_the_next_check(tmp_path: Path) -> None:
+    where = tmp_path / "v"
+    where.write_text("no directory")
+    backend, daemon, clock = _backend(recognised=where / "verify-daemon")
+    daemon.reaches.add(BLOCKED[0])
+    await backend.check()
+    daemon.reaches.discard(BLOCKED[0])
+    where.unlink()
+    await backend.check()
+    assert backend.egress_answer() is True and "reached" in (where / "egress-breach").read_text()
+    assert not backend._breach_unkept, "it is written at every check"  # noqa: SLF001
+
+
+@pytest.mark.parametrize("kept", ["whole", "cut", "0001-01-01T00:00:00+14:00\nx"])
 async def test_a_breach_the_process_before_found_is_not_forgotten(tmp_path: Path, kept: str) -> None:
     """That process ended before the run did, and the rules hold again by the next one's first check."""
     daemon, clock, request = await _interrupted()
@@ -642,8 +686,8 @@ async def test_a_breach_the_process_before_found_is_not_forgotten(tmp_path: Path
     daemon.reaches.add(BLOCKED[0])
     await before.check()
     daemon.reaches.discard(BLOCKED[0])
-    if kept == "cut":
-        (recognised.parent / "egress-breach").write_text("")
+    if kept != "whole":
+        (recognised.parent / "egress-breach").write_text("" if kept == "cut" else kept)
     clock.at += timedelta(minutes=1)
     after = LocalRunnerBackend(PATHS, daemon.api(), Fetched(), recognised=recognised, **given)  # type: ignore[arg-type]
     await after.check()

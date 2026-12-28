@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -115,7 +116,7 @@ async def test_no_other_image_comes_back_with_the_copy(tmp_path: Path, how: str)
 
 
 async def test_the_copy_names_no_image_and_holds_a_layer_once(tmp_path: Path) -> None:
-    identity, archive = archive_of([b"same", b"other", b"same"])
+    identity, archive = archive_of([b"same", b"other", b"same"], tags=["postgres:16", "embry0-verify-runner:probe"])
     daemon = Daemon(Clock().now, images=[], saved={identity: archive})
     kept = KeptImage(tmp_path)
     await kept.keep(daemon.api(), identity)
@@ -124,6 +125,34 @@ async def test_the_copy_names_no_image_and_holds_a_layer_once(tmp_path: Path) ->
         (manifest,) = json.loads(tar.extractfile("manifest.json").read())  # type: ignore[union-attr]
     assert manifest["RepoTags"] is None and len(manifest["Layers"]) == 3 and len(names) == len(set(names)) == 4
     assert await kept.restore(daemon.api(), identity)
+    assert daemon.images[0]["RepoTags"] == [f"embry0-verify-runner:{identity[7:19]}"], "a name came back with it"
+
+
+@pytest.mark.parametrize("damage", ["cut", "empty", "changed"])
+async def test_a_damaged_copy_is_made_again(tmp_path: Path, damage: str) -> None:
+    identity, archive = archive_of(LAYERS)
+    daemon = Daemon(Clock().now, images=[], saved={identity: archive})
+    kept = KeptImage(tmp_path)
+    await kept.keep(daemon.api(), identity)
+    (copy,) = tmp_path.iterdir()
+    whole = copy.read_bytes()
+    copy.write_bytes({"cut": whole[:3000], "empty": b"", "changed": whole.replace(b"timeout", b"timeouT")}[damage])
+    assert not await kept.restore(daemon.api(), identity)
+    await kept.keep(daemon.api(), identity)
+    assert copy.read_bytes() == whole and await kept.restore(daemon.api(), identity)
+
+
+async def test_a_copy_is_on_the_disk_before_it_has_its_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    identity, archive = archive_of(LAYERS)
+    flushed: list[tuple[int, list[str]]] = []
+
+    def fsync(handle: int) -> None:
+        flushed.append((os.fstat(handle).st_size, [p.name for p in tmp_path.glob("*.tar")]))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    await KeptImage(tmp_path).keep(Daemon(Clock().now, saved={identity: archive}).api(), identity)
+    (copy,) = tmp_path.iterdir()
+    assert flushed == [(copy.stat().st_size, [])]
 
 
 @pytest.mark.parametrize("what", ["500", "no answer", "disk"])

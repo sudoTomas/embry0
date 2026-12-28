@@ -70,6 +70,7 @@ class KeptImage:
                     await api.save_image(image, out.write, limit=MAX_BYTES)
                 if not await asyncio.to_thread(write_image, given, image, part):
                     raise ValueError("the archive is not the image")
+                await asyncio.to_thread(_flush, part)
                 await asyncio.to_thread(part.replace, path)
             finally:
                 for left in (given, part):
@@ -92,6 +93,10 @@ class KeptImage:
             await api.tag_image(image, RUNNER_REPOSITORY, image.removeprefix("sha256:")[:12])
         except (DockerError, OSError) as exc:
             logger.error("verification_probe_image_not_restored", image=image[:19], error=str(exc))
+            # A daemon that failed says nothing of the copy, and there may be no other: only a damaged one goes.
+            if not await asyncio.to_thread(_is_whole, path, image):
+                await asyncio.to_thread(path.unlink, missing_ok=True)
+                logger.error("verification_probe_image_copy_damaged", image=image[:19])
             return False
         logger.warning("verification_probe_image_restored", image=image[:19])
         return True
@@ -143,6 +148,19 @@ def write_image(archive: Path, image: str, to: Path) -> bool:
             return True
     except (KeyError, TypeError, ValueError, RecursionError, tarfile.TarError):
         return False
+
+
+def _is_whole(copy: Path, image: str) -> bool:
+    try:
+        return write_image(copy, image, Path(os.devnull))
+    except OSError:
+        return False
+
+
+def _flush(path: Path) -> None:
+    """To the disk itself, so that a crash after its rename leaves no name with nothing behind it."""
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
 
 
 def _add(out: tarfile.TarFile, name: str, size: int, data: Any) -> None:

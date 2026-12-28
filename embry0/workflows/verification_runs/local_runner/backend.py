@@ -161,6 +161,8 @@ class LocalRunnerBackend:
     _checking: asyncio.Task[None] | None = None
     #: The last self-test to reach a blocked target: when, and what it said. Kept across restarts beside ``recognised``.
     _breach: tuple[datetime, str] | None = None
+    #: The last breach is not on disk yet: written again at the next check.
+    _breach_unkept: bool = False
     #: The last self-test's answer before a reset, until one is made after it.
     _egress: bool | None = None
     #: The daemon's last reset when what is kept of its state here was learnt.
@@ -308,6 +310,9 @@ class LocalRunnerBackend:
         """Check the daemon now, and sweep it when no run is on it and none was swept yet or the last sweep was not
         clean: at startup and every ten minutes (8.1). Never raises."""
         await self._prune_mirrors()
+        self._date_breach()
+        if self._breach_unkept:
+            self._keep_breach()
         if self.api is None:
             return
         self._forget()
@@ -493,6 +498,7 @@ class LocalRunnerBackend:
                 if wrong:
                     return NoVerdict("result_mismatch", wrong)
                 since = started_at(found) or since
+                self._date_breach()
                 if self._breach is not None and since <= self._breach[0]:  # found before this process followed the run
                     run.halted = run.halted or self._breach[1]
                 try:
@@ -657,12 +663,16 @@ class LocalRunnerBackend:
             return datetime.fromisoformat(at).astimezone(UTC), detail or "a container reached a blocked target"
         except FileNotFoundError:
             return None
-        except (
-            OSError,
-            ValueError,
-        ) as exc:  # there was one, and nothing says when: a run going on now is none too many
+        except (OSError, ValueError, OverflowError) as exc:  # there was one, and nothing says when
             logger.warning("verification_breach_unreadable", error=type(exc).__name__)
-            return self.now(), "a container reached a blocked target"
+            return datetime.max.replace(tzinfo=UTC), "a container reached a blocked target"
+
+    def _date_breach(self) -> None:
+        """A breach of no known time, or of one still to come (the clock was ahead), is one of now: no run that starts
+        later is held to it."""
+        if self._breach is not None and self._breach[0] > (now := self.now()):
+            self._breach = (now, self._breach[1])
+            self._keep_breach()
 
     def _keep_breach(self) -> None:
         if self.recognised is None or self._breach is None:
@@ -673,7 +683,9 @@ class LocalRunnerBackend:
             part = path.with_suffix(".part")
             part.write_text(f"{self._breach[0].isoformat()}\n{self._breach[1]}", encoding="utf-8")
             part.replace(path)
+            self._breach_unkept = False
         except OSError as exc:
+            self._breach_unkept = True
             logger.warning("verification_breach_not_kept", error=type(exc).__name__)
 
     async def _problems(self, api: DockerApi) -> list[str]:
