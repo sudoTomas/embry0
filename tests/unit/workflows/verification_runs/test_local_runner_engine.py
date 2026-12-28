@@ -54,6 +54,15 @@ async def test_a_run_s_row_says_what_its_container_s_state_said(
     assert daemon.containers == {}
 
 
+async def test_a_run_whose_output_no_database_holds_still_ends(db_with_migrations: DatabasePool) -> None:
+    """NUL and lone surrogates, in the output, in a file's name and in a failing test's."""
+    clock = Clock()
+    junit = b'<testsuite><testcase classname="a" name="b&#xFFFD;"><failure>x</failure></testcase></testsuite>'
+    log = b"nul \x00 here\nFAILED tests/test_a.py::test_\x00b - boom\n"
+    daemon = Daemon(clock.now, runner_ends=(1, log, 5), out={"r-\udcff.xml": junit, "p.txt": log})
+    assert await _verdict(db_with_migrations, daemon, clock) == ("failed", None, 1)
+
+
 async def test_a_run_past_its_timeout_is_recorded_timed_out(db_with_migrations: DatabasePool) -> None:
     clock = Clock()
     daemon = Daemon(clock.now, runner_ends=None)
@@ -103,3 +112,52 @@ async def test_a_new_engine_follows_the_run_a_restart_left(db_with_migrations: D
     verdict = await second.run(_local(), round=0, attempt=1)
     assert (verdict.run_id, verdict.status) == (request.run_id, "passed")
     assert len(daemon.of_role(payloads.RUNNER_ROLE)) == 1, "the command ran once"
+
+
+async def test_a_run_a_restart_found_waiting_runs_in_the_next_process(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    clock = Clock()
+    daemon = Daemon(clock.now)
+    first, request = _engine(db_with_migrations, daemon, clock), _local()
+    busy: Any = first.backends["local_runner"]
+
+    async def full(_most: int) -> bool:
+        return False
+
+    busy._room = full  # noqa: SLF001 - another run holds the daemon
+    waiter = asyncio.create_task(first.run(request, round=0, attempt=1))
+    while (await first.repo.get(request.run_id) or {}).get("status") != "dispatched":
+        await asyncio.sleep(0.01)
+    tasks = (waiter, busy._known[request.run_id].task)  # noqa: SLF001
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert daemon.of_role(payloads.RUNNER_ROLE) == []
+
+    verdict = await _engine(db_with_migrations, daemon, clock).run(_local(), round=0, attempt=1)
+    assert (verdict.run_id, verdict.status) == (request.run_id, "passed"), verdict
+
+
+@pytest.mark.parametrize("when", ["before the run", "during it"])
+async def test_a_refusal_in_words_no_database_holds_is_still_recorded(
+    db_with_migrations: DatabasePool, when: str
+) -> None:
+    """A daemon's message is a run's to choose, NUL and half a surrogate pair included."""
+
+    def broken(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=b'{"message": "no \\u0000 \\ud800 way"}')
+
+    clock = Clock()
+    daemon = Daemon(clock.now)
+    if when == "during it":
+        daemon.leaves = lambda d: setattr(d, "broken", broken)
+        assert await _verdict(db_with_migrations, daemon, clock, timeout_minutes=5) == ("error", "backend_down", None)
+        return
+    await _job(db_with_migrations)
+    daemon.broken = broken
+    engine, request = _engine(db_with_migrations, daemon, clock), _local()
+    await engine.backends["local_runner"].check()  # type: ignore[attr-defined]
+    verdict = await engine.run(request, round=0, attempt=1)
+    row = await engine.repo.get(request.run_id) or {}
+    assert (row["status"], row["reason"]) == ("error", "backend_down"), verdict
+    assert "no \ufffd \ufffd way" in verdict.detail

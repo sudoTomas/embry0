@@ -23,6 +23,8 @@ from embry0.workflows.verification_runs.local_runner import payloads
 from embry0.workflows.verification_runs.local_runner.docker_api import DockerApi
 
 IMAGE = "sha256:" + "a" * 64
+#: The deployment's own image, which embry0 checks and cleans the daemon with.
+PROBE = "sha256:" + "e" * 64
 PULLED = "sha256:" + "b" * 64
 ZERO = "0001-01-01T00:00:00Z"
 
@@ -51,6 +53,7 @@ def tar_of(files: dict[str, bytes]) -> bytes:
 def info(**over: Any) -> dict[str, Any]:
     """``GET /info`` of the daemon the provisioning script sets up."""
     return {
+        "ID": "daemon-1",
         "Labels": ["embry0.daemon=verify"],
         "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
         "CgroupVersion": "2",
@@ -71,6 +74,7 @@ class Daemon:
     images: list[dict[str, Any]] = field(
         default_factory=lambda: [
             {"Id": IMAGE, "RepoTags": ["embry0-verify-runner:1"], "RepoDigests": []},
+            {"Id": PROBE, "RepoTags": ["embry0-verify-runner:probe"], "RepoDigests": []},
             {"Id": PULLED, "RepoTags": ["postgres:16"], "RepoDigests": ["postgres@sha256:" + "c" * 64]},
         ]
     )
@@ -85,6 +89,12 @@ class Daemon:
     #: Targets a container on it can connect to.
     reaches: set[str] = field(default_factory=lambda: {"registry-1.docker.io:443"})
     #: What a runner does once started: None runs until finish(); else (exit code, output, seconds it takes).
+    #: What the kernel or the daemon says of that end beside its exit code: State's OOMKilled and Error.
+    runner_state: dict[str, Any] = field(default_factory=dict)
+    #: Commands an image does not have: a container of it that starts with one is refused.
+    lacks: dict[str, set[str]] = field(default_factory=dict)
+    #: Names of what the daemon is still removing: how many more times it answers 409 and lists it.
+    removing: dict[str, int] = field(default_factory=dict)
     runner_ends: tuple[int, bytes, float] | None = (0, b"ok\n", 30.0)
     out: dict[str, bytes] = field(default_factory=dict)
     #: What the run leaves on the daemon, called when a runner starts.
@@ -114,6 +124,13 @@ class Daemon:
         return [
             c for c in self.containers.values() if c["Config"]["Labels"].get("embry0.role") == payloads.RUNNER_ROLE
         ][-1]
+
+    def restart(self) -> None:
+        """The daemon stops and starts again: every container is dead, and its default network is a new one."""
+        for found in self.containers.values():
+            if found["State"]["Running"]:
+                found["State"].update(Status="exited", Running=False, ExitCode=255, FinishedAt=stamp(self.now()))
+        self.networks[0] = {**self.networks[0], "Id": self.networks[0]["Id"] + "+"}
 
     def finish(self, code: int, output: bytes = b"") -> None:
         state = self.runner["State"]
@@ -181,6 +198,14 @@ class Daemon:
 
     def _create(self, request: httpx.Request, body: bytes) -> httpx.Response:
         payload = json.loads(body)
+        for mount in payload.get("HostConfig", {}).get("Mounts", []):
+            source = mount["Source"]
+            if mount["Type"] != "bind" or source.endswith(("/docker.sock", "/work")) or source in self.work:
+                continue
+            if not mount.get("BindOptions", {}).get("CreateMountpoint"):
+                words = f'invalid mount config for type "bind": bind source path does not exist: {source}'
+                return httpx.Response(400, json={"message": words})
+            self.work.add(source)
         self.created.append(payload)
         identity = hashlib.sha256(str(len(self.created)).encode()).hexdigest()
         self.containers[identity] = {
@@ -189,7 +214,15 @@ class Daemon:
             "Name": "/" + request.url.params.get("name", identity[:8]),
             "Config": {"Labels": payload["Labels"], "Entrypoint": payload["Entrypoint"]},
             # What Docker answers for a container nobody started: exit code 0.
-            "State": {"Status": "created", "Running": False, "ExitCode": 0, "StartedAt": ZERO, "FinishedAt": ZERO},
+            "State": {
+                "Status": "created",
+                "Running": False,
+                "OOMKilled": False,
+                "Error": "",
+                "ExitCode": 0,
+                "StartedAt": ZERO,
+                "FinishedAt": ZERO,
+            },
             "log": b"",
             "ends": None,
         }
@@ -202,6 +235,7 @@ class Daemon:
             if self.now() >= at:
                 found["log"] += frames(output)
                 found["State"].update(Status="exited", Running=False, ExitCode=code, FinishedAt=stamp(at))
+                found["State"].update(self.runner_state)
 
     def _inspect(self, _request: httpx.Request, _body: bytes, identity: str) -> httpx.Response:
         found = self.containers.get(identity)
@@ -214,6 +248,11 @@ class Daemon:
         found = self.containers[identity]
         payload = next(p for p in self.created if p["Labels"] is found["Config"]["Labels"])
         now = self.now()
+        missing = payload["Entrypoint"][0] if payload["Entrypoint"] else ""
+        if missing in self.lacks.get(payload["Image"], set()):
+            words = f'exec: "{missing}": executable file not found in $PATH'
+            found["State"].update(ExitCode=127, Error=words)
+            return httpx.Response(400, json={"message": f"failed to create task for container: {words}"})
         found["State"].update(Status="running", Running=True, StartedAt=stamp(now))
         if payload["Labels"]["embry0.role"] == payloads.RUNNER_ROLE:
             if self.runner_ends is not None:
@@ -222,6 +261,12 @@ class Daemon:
             if self.leaves is not None:
                 self.leaves(self)
         else:
+            if "timeout" in self.lacks.get(payload["Image"], set()) and payload["Entrypoint"][2] == payloads.PROBE:
+                count = len(payload["Entrypoint"][4:]) // 2
+                said_closed = [f"embry0-probe {n} closed" for n in range(count)]
+                found["log"] = frames("\n".join([*said_closed, f"embry0-probed {count}", ""]).encode())
+                found["State"].update(Status="exited", Running=False, ExitCode=0, FinishedAt=stamp(now))
+                return httpx.Response(204)
             code, said = (self.helper and self.helper(payload)) or self._help(payload)
             found["log"] = frames(said.encode())
             found["State"].update(Status="exited", Running=False, ExitCode=code, FinishedAt=stamp(now))
@@ -252,7 +297,15 @@ class Daemon:
             found["State"].update(Status="exited", Running=False, ExitCode=137, FinishedAt=stamp(self.now()))
         return httpx.Response(204)
 
+    def _still_removing(self, name: str) -> bool:
+        if self.removing.get(name, 0) <= 0:
+            return False
+        self.removing[name] -= 1
+        return True
+
     def _remove(self, _request: httpx.Request, _body: bytes, identity: str) -> httpx.Response:
+        if self._still_removing(identity):
+            return httpx.Response(409, json={"message": f"removal of container {identity} is already in progress"})
         if identity in self.stuck:
             return httpx.Response(500, json={"message": "device or resource busy"})
         if self.containers.pop(identity, None) is None:
@@ -260,6 +313,13 @@ class Daemon:
         return httpx.Response(204)
 
     def _put(self, request: httpx.Request, body: bytes, _identity: str) -> httpx.Response:
+        if request.headers.get("content-type") != "application/x-tar":
+            return httpx.Response(400, json={"message": "unsupported Content-Type for an archive"})
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r|") as tar:
+                assert tar.next() is not None
+        except tarfile.TarError as exc:
+            return httpx.Response(500, json={"message": f"Error processing tar file(exit status 1): {exc}"})
         self.archives.append((request.url.params["path"], body))
         return httpx.Response(200)
 
@@ -290,6 +350,8 @@ class Daemon:
                     self.images.remove(image)
                 return httpx.Response(200, json=[])
             if name == image["Id"]:
+                if any(other.get("ParentId") == name for other in self.images):
+                    return httpx.Response(409, json={"message": "image has dependent child images"})
                 self.images.remove(image)
                 return httpx.Response(200, json=[])
         return httpx.Response(404, json={"message": f"No such image: {name}"})

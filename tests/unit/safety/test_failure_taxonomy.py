@@ -79,6 +79,8 @@ _PIPELINE_PACKAGES = (
 # refused, and a container with no exit to read. The engine takes whatever a
 # backend raises as a poll to make again or a backend that is down, and the
 # cache route turns DockerError into a 503; the check below keeps them there.
+# AnswerTooLarge is a DockerError, and SocketRefused (a socket that is not the
+# one root made) is a connect error httpx answers and DockerError then carries.
 
 _NEVER_ESCAPES = {
     "_TerminalRefreshFailure",
@@ -97,6 +99,8 @@ _NEVER_ESCAPES = {
     "RunRefused",
     "_RunAnswered",
     "DockerError",
+    "AnswerTooLarge",
+    "SocketRefused",
     "NeverRan",
 }
 
@@ -162,11 +166,11 @@ def test_a_github_workflow_answer_stays_in_its_backend():
 
 
 def test_the_verify_daemon_s_refusals_stay_in_the_local_runner():
-    """DockerError and NeverRan are exempt only while no job path names them."""
+    """They are exempt only while no job path names them."""
     names = sorted(
         str(path.relative_to(_REPO_ROOT))
         for path in (_REPO_ROOT / "embry0").rglob("*.py")
-        if any(name in path.read_text() for name in ("DockerError", "NeverRan"))
+        if any(name in path.read_text() for name in ("DockerError", "AnswerTooLarge", "SocketRefused", "NeverRan"))
     )
     elsewhere = [n for n in names if not n.startswith("embry0/workflows/verification_runs/local_runner/")]
     assert elsewhere == ["embry0/api/v1/verification_runs.py"], (

@@ -391,6 +391,15 @@ class VerificationRunsSettings(SectionModel):
             "replaced: 1 to 90."
         ),
     )
+    local_probe_image: str = Field(
+        default="",
+        description=(
+            "local_runner: the id of the image, on the verify daemon, that embry0 checks and cleans the daemon with: "
+            "bash and timeout (coreutils) are all it needs. The deployment's own, so no repository's runner_image "
+            "can fail a check every repository depends on. Empty: the deployment's runner_image. With neither, no "
+            "local run starts."
+        ),
+    )
     local_egress_blocked_probes: tuple[Probe, ...] = Field(
         default=(),
         max_length=PROBES_MAX,
@@ -459,11 +468,11 @@ class VerificationRunsSettings(SectionModel):
             raise ValueError(f"the workflow ref is a branch name ({REF_RULE}), never a commit id or a refs/ path")
         return value
 
-    @field_validator("runner_image")
+    @field_validator("runner_image", "local_probe_image")
     @classmethod
-    def _runner_image(cls, value: str) -> str:
+    def _image(cls, value: str) -> str:
         if value and _IMAGE_ID.fullmatch(value) is None:
-            raise ValueError("the runner image is an image id, sha256: and 64 lowercase hex digits, or empty")
+            raise ValueError("a local image is named by an image id, sha256: and 64 lowercase hex digits, or empty")
         return value
 
     @field_validator("timeout_minutes", "fix_rounds", "error_retries", "runner_pids")

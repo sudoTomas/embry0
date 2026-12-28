@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import timedelta
 from typing import Any
 
 import httpx
 import pytest
 
-from embry0.workflows.verification_runs.local_runner import payloads
+from embry0.workflows.verification_runs.local_runner import docker_api, payloads
 from embry0.workflows.verification_runs.local_runner.containers import NeverRan, exit_of, moment
 from embry0.workflows.verification_runs.local_runner.docker_api import DockerApi, DockerError, LogTail
 from embry0.workflows.verification_runs.local_runner.health import (
@@ -19,7 +22,7 @@ from embry0.workflows.verification_runs.local_runner.health import (
     socket_of,
 )
 from embry0.workflows.verification_runs.local_runner.sweep import Sweeper, Swept, image_plan
-from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PULLED, ZERO, Daemon, frames, info
+from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, PULLED, ZERO, Daemon, frames, info
 from tests.unit.workflows.verification_runs.local_runner_clock import Clock
 
 PATHS = payloads.Paths(socket="/run/embry0-verify/docker.sock", work_root="/var/lib/embry0-verify/work")
@@ -97,6 +100,68 @@ async def test_an_answer_that_is_no_listing_is_never_an_empty_one() -> None:
             await read()
 
 
+async def test_a_log_the_daemon_could_not_read_to_its_end_is_no_log() -> None:
+    raw = frames(b"ok\n") + frames(b"error from daemon in stream: no such file", 3)
+    api = DockerApi("/x", http=_http(lambda _r: httpx.Response(200, content=raw)))
+    with pytest.raises(DockerError, match="to its end"):
+        await api.log_tail("c", limit=100)
+
+
+def _http(answer: Any) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://d")
+
+
+async def _dripping(chunk: bytes, wait: float) -> AsyncIterator[bytes]:
+    while True:
+        yield chunk
+        await asyncio.sleep(wait)
+
+
+async def test_every_answer_has_a_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docker_api, "_LOG_BYTES", 1024 * 1024)
+    http = _http(lambda _r: httpx.Response(200, content=_dripping(bytes(65536), 0)))
+    api = DockerApi("/x", http=http)
+    for read in (api.info(), api.containers(), api.log_tail("c", limit=10)):
+        with pytest.raises(docker_api.AnswerTooLarge):
+            await asyncio.wait_for(read, 20)
+    refused = DockerApi("/x", http=_http(lambda _r: httpx.Response(500, content=_dripping(b" " * 65536, 0))))
+    with pytest.raises(DockerError):
+        await asyncio.wait_for(refused.info(), 20)
+    assert len(await api.archive("c", "/out", limit=100_000) or b"") == 100_000
+
+
+async def test_every_answer_has_a_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A byte now and then keeps a read's own timeout from ever passing."""
+    http = _http(lambda _r: httpx.Response(200, content=_dripping(b"", 0.01)))
+    api = DockerApi("/x", http=http)
+    real = api._exchange  # noqa: SLF001
+
+    async def soon(*args: Any, **over: Any) -> bool:
+        return await real(*args, **{**over, "seconds": 0.05})
+
+    monkeypatch.setattr(api, "_exchange", soon)
+    for read in (api.info(), api.log_tail("c", limit=10), api.archive("c", "/out", limit=10)):
+        with pytest.raises(DockerError, match="did not end its answer"):
+            await asyncio.wait_for(read, 5)
+
+
+async def test_a_listing_nested_past_reading_is_refused() -> None:
+    api = DockerApi("/x", http=_http(lambda _r: httpx.Response(200, text="[" * 200_000)))
+    with pytest.raises(DockerError, match="not JSON"):
+        await api.containers()
+
+
+async def test_an_archive_goes_as_a_tar_and_one_the_daemon_cannot_extract_is_refused() -> None:
+    daemon = Daemon(Clock().now)
+
+    async def body(data: bytes) -> AsyncIterator[bytes]:
+        yield data
+
+    await daemon.api().put_archive("c", "/cache", body(payloads.cache_archive()))
+    with pytest.raises(DockerError, match="processing tar"):
+        await daemon.api().put_archive("c", "/cache", body(b"not a tar" * 100))
+
+
 # ---- which daemon ----------------------------------------------------------------------------------------------
 
 
@@ -139,12 +204,14 @@ def test_a_daemon_that_is_not_the_verify_daemon(over: dict[str, Any], words: str
 @pytest.mark.parametrize("role", ["proxy", "sandbox"])
 async def test_a_daemon_embry0_runs_sandboxes_or_proxies_on_is_refused(role: str) -> None:
     daemon = Daemon(Clock().now)
-    assert await daemon_problems(daemon.api()) == []
+    assert await daemon_problems(daemon.api(), await daemon.api().info()) == []
     daemon._create(  # noqa: SLF001
         httpx.Request("POST", "http://d"),
         b'{"Image": "i", "Entrypoint": [], "Labels": {"embry0.role": "%s"}}' % role.encode(),
     )
-    assert role in (await daemon_problems(daemon.api()))[0]
+    assert role in (await daemon_problems(daemon.api(), await daemon.api().info()))[0]
+    assert role in (await daemon_problems(daemon.api(), await daemon.api().info(), known="another"))[0]
+    assert await daemon_problems(daemon.api(), await daemon.api().info(), known="daemon-1") == []
 
 
 # ---- the egress self-test --------------------------------------------------------------------------------------
@@ -167,7 +234,7 @@ async def test_the_self_test_passes_only_on_both_networks() -> None:
 async def test_a_blocked_target_that_answers_fails_it() -> None:
     daemon = Daemon(Clock().now, reaches={OPEN, "192.0.2.10:22"})
     found = await _test(daemon)
-    assert not found.ok and "reached 192.0.2.10:22" in found.detail
+    assert not found.ok and found.reached and "reached 192.0.2.10:22" in found.detail
 
 
 async def test_one_reached_from_the_runner_s_network_alone_fails_it() -> None:
@@ -195,7 +262,7 @@ async def test_a_self_test_of_nothing_fails(blocked: tuple[str, ...], words: str
 async def test_a_daemon_with_no_way_out_fails_it() -> None:
     """Everything blocked is no proof the rules block the right things: the open target is the positive control."""
     found = await _test(Daemon(Clock().now, reaches=set()))
-    assert not found.ok and "cannot reach" in found.detail
+    assert not found.ok and not found.reached and "cannot reach" in found.detail
 
 
 @pytest.mark.parametrize(
@@ -211,13 +278,17 @@ async def test_a_daemon_with_no_way_out_fails_it() -> None:
 )
 async def test_a_self_test_that_did_not_run_to_its_end_fails(answer: tuple[int, str]) -> None:
     found = await _test(Daemon(Clock().now, helper=lambda _payload: answer))
-    assert not found.ok and "did not run to its end" in found.detail, found
+    assert not found.ok and not found.reached and "did not run to its end" in found.detail, found
 
 
 async def test_an_open_target_that_refuses_once_is_tried_again() -> None:
     answers = [(0, "embry0-probe 0 closed\nembry0-probe 1 closed\nembry0-probe 2 closed\nembry0-probed 3\n")]
-    daemon = Daemon(Clock().now, helper=lambda _payload: answers.pop() if answers else None)
-    assert (await _test(daemon)).ok, "one refusal of someone else's service stops every run"
+    clock = Clock()
+    begun = clock.at
+    daemon = Daemon(clock.now, helper=lambda _payload: answers.pop() if answers else None)
+    found = await self_test(daemon.api(), IMAGE, BLOCKED, OPEN, now=clock.now, sleep=clock.sleep)
+    assert found.ok, "one refusal of someone else's service stops every run"
+    assert clock.at - begun >= timedelta(seconds=3), "asked again at once, of a service that had no time to recover"
 
 
 # ---- the sweep -------------------------------------------------------------------------------------------------
@@ -252,7 +323,7 @@ async def test_a_sweep_removes_all_a_run_left_and_keeps_images_and_caches() -> N
     assert (await _sweep(daemon)).left == ()
     assert daemon.containers == {} and daemon.build_cache == [] and daemon.work == set()
     assert [n["Name"] for n in daemon.networks] == ["bridge", "host", "none"] and list(daemon.volumes) == [CACHE]
-    assert [i["Id"] for i in daemon.images] == [IMAGE, PULLED]
+    assert [i["Id"] for i in daemon.images] == [IMAGE, PROBE, PULLED]
     assert daemon.info["Swarm"]["LocalNodeState"] == "inactive"
 
 
@@ -265,6 +336,19 @@ async def test_a_sweep_is_clean_by_what_it_lists_after_not_by_what_the_deletions
     assert left == (f"container {container[:12]}",), left
     daemon.stuck.discard(container)
     assert (await _sweep(daemon)).left == ("1 work directories",)
+
+
+async def test_a_sweep_waits_for_removals_still_going_on() -> None:
+    daemon = Daemon(Clock().now)
+    _dirty(daemon)
+    container = next(iter(daemon.containers))
+    daemon.removing[container] = 4
+    daemon.images.append({"Id": "sha256:child", "RepoTags": ["app:2"], "RepoDigests": [], "ParentId": "sha256:built"})
+    clock = Clock()
+    begun = clock.at
+    sweeper = Sweeper(daemon.api(), PATHS, clock.now, clock.sleep)
+    assert (await sweeper.sweep(image=IMAGE, keep=frozenset({IMAGE}))).clean
+    assert 10 <= (clock.at - begun).total_seconds() <= 40
 
 
 @pytest.mark.parametrize(("path", "words"), [("/build/prune", "build cache"), ("/swarm/leave", "swarm mode")])

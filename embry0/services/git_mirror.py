@@ -38,6 +38,7 @@ import re
 import shutil
 import stat
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -276,6 +277,10 @@ class GitMirror:
     async def sync(self, repo: str, *, forge: str, token: str, gitlab_url: str = "") -> None:
         """Clone the repository bare when it has no mirror yet, else fetch its branches.
 
+        A fetch names the repository's address on ``forge``, never the mirror's
+        own ``origin``: that is the forge the mirror was cloned from, and a
+        token goes only to the forge it is for.
+
         Either way the mirror carries the meter's marker (:data:`MARKER`) in its
         own git config, written at the clone, and on the next fetch of a mirror
         cloned before the marker existed: only a marked mirror with no row is
@@ -295,12 +300,13 @@ class GitMirror:
         removes a mirror, never through a link.
         """
         *_parents, name = _dirs(repo)
+        url = f"{clone_origin(forge, gitlab_url)}/{repo}.git"
         auth = auth_env(forge, token) if token else None
         handles = await asyncio.to_thread(self._open, repo)
         if handles is not None and _holds(handles[-1], "HEAD"):
             try:
                 await self._git(
-                    ["-C", ".", "fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
+                    ["-C", ".", "fetch", "--quiet", "--prune", url, "+refs/heads/*:refs/heads/*"],
                     dir_fd=handles[-1],
                     auth=auth,
                 )
@@ -312,7 +318,6 @@ class GitMirror:
         if handles is not None:
             _close(handles)  # a directory without HEAD: cloned into again, which fails unless it is empty
         above = await asyncio.to_thread(self._make_parents, repo)
-        url = f"{clone_origin(forge, gitlab_url)}/{repo}.git"
         try:
             try:
                 await self._git(["clone", "--bare", "--quiet", url, name], dir_fd=above[-1], auth=auth)
@@ -578,6 +583,29 @@ class GitMirror:
             return True
         finally:
             _close(handles)
+
+    async def fetched_at(self, repo: str) -> datetime | None:
+        """When the mirror of ``repo`` was last cloned or fetched, by its files' times; None when there is none, or
+        a link is in its way."""
+        return await asyncio.to_thread(self._fetched_at, repo)
+
+    def _fetched_at(self, repo: str) -> datetime | None:
+        try:
+            handles = self._open(repo)
+        except (ValueError, MirrorRefused):
+            return None
+        if handles is None:
+            return None
+        times: list[float] = []
+        try:
+            for name in ("HEAD", "FETCH_HEAD"):  # a clone writes the first alone, and every fetch the second
+                try:
+                    times.append(os.stat(name, dir_fd=handles[-1], follow_symlinks=False).st_mtime)
+                except FileNotFoundError:
+                    pass
+        finally:
+            _close(handles)
+        return datetime.fromtimestamp(max(times), UTC) if times else None
 
     async def head(self, repo: str) -> str:
         return (await self._in_mirror(repo, ["rev-parse", "HEAD"])).strip()

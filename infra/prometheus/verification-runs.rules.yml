@@ -81,13 +81,13 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "The verify daemon's egress self-test fails"
+          summary: "The verify daemon's egress rules do not hold"
           description: >-
             A container on the local runner's daemon reached a target it must
-            not, could not reach the open one, or the self-test had nothing
-            to test. No new local verification run starts until it passes.
-            GET /repos/{owner}/{repo}/-/verification-runs/readiness says
-            which; docs/ops/provisioning.md says how to check the daemon.
+            not. The runs going on were ended, and no new local verification
+            run starts until the self-test passes. GET
+            /repos/{owner}/{repo}/-/verification-runs/readiness names the
+            target; docs/ops/provisioning.md says how to check the daemon.
 
       - alert: Embry0VerificationSweepFailed
         expr: |

@@ -32,6 +32,7 @@ _LIMITS: Final = {"MemoryLimit": "memory", "CpuCfsQuota": "CPU", "PidsLimit": "p
 #: The networks the self-test runs on: the daemon's default one, and the one a runner gets.
 SELF_TEST_NETWORKS: Final = ("bridge", "host")
 _SELF_TEST_SECONDS: Final = 60.0
+_RETRY_SECONDS: Final = 5.0
 _ANSWER: Final = re.compile(r"^embry0-probe (\d+) (open|closed)$", re.MULTILINE)
 _DONE: Final = re.compile(r"^embry0-probed (\d+)$", re.MULTILINE)
 
@@ -73,8 +74,12 @@ def identity_problems(info: Mapping[str, Any]) -> list[str]:
     return problems
 
 
-async def daemon_problems(api: DockerApi) -> list[str]:
-    problems = identity_problems(await api.info())
+async def daemon_problems(api: DockerApi, info: Mapping[str, Any], *, known: str = "") -> list[str]:
+    """Why the daemon, whose ``info`` this is, is not one embry0 may use. ``known`` is the id of a daemon that passed this before: what it runs
+    under the labels of embry0's other containers since is a run's doing, for the sweep to remove."""
+    problems = identity_problems(info)
+    if known and info.get("ID") == known:
+        return problems
     for role in _OTHER_ROLES:
         if await api.containers(labels=[f"{payloads.ROLE_LABEL}={role}"]):
             problems.append(f"the daemon runs embry0's {role} containers: the verify daemon is its own")
@@ -85,6 +90,9 @@ async def daemon_problems(api: DockerApi) -> list[str]:
 class SelfTest:
     ok: bool
     detail: str
+    #: A container reached what it must not. Without it a test that is not ``ok`` says nothing about the rules: it did
+    #: not end, had nothing to test, or found no way out at all.
+    reached: bool = False
 
 
 def _target(probe: str) -> tuple[str, str]:
@@ -128,7 +136,9 @@ async def self_test(
     targets = [_target(probe) for probe in (open_probe, *blocked)]
     for network in SELF_TEST_NETWORKS:
         answers: list[bool] | None = None
-        for _ in range(2):  # the open target is someone else's service: one refusal is tried again
+        for retry in range(2):  # the open target is someone else's service: one refusal is tried again
+            if retry:
+                await sleep(_RETRY_SECONDS)
             try:
                 code, said = await run_helper(
                     api,
@@ -146,7 +156,7 @@ async def self_test(
             return SelfTest(False, f"the egress self-test did not run to its end on the {network} network")
         reached = [probe for probe, answered in zip(blocked, answers[1:], strict=True) if answered]
         if reached:
-            return SelfTest(False, f"a container on the {network} network reached {', '.join(reached)}")
+            return SelfTest(False, f"a container on the {network} network reached {', '.join(reached)}", reached=True)
         if not answers[0]:
             return SelfTest(False, f"a container on the {network} network cannot reach {open_probe}")
     return SelfTest(True, f"{len(blocked)} blocked targets unreachable, {open_probe} reachable")

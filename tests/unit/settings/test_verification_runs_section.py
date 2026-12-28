@@ -132,6 +132,7 @@ def test_the_section_reads_as_an_operator_writes_it() -> None:
         ("runner_image", "embry0/runner:latest"),
         ("runner_image", "sha256:" + "A" * 64),
         ("runner_image", "sha256:" + "a" * 63),
+        ("local_probe_image", "embry0/runner:latest"),
         ("runner_cpus", 0),
         ("runner_cpus", 9),
         ("runner_memory_gib", 17),
@@ -240,6 +241,7 @@ def test_an_organization_may_set_all_but_the_command_and_the_deployment_s_own() 
         "cache_max_age_days",
         "local_egress_blocked_probes",
         "local_egress_open_probe",
+        "local_probe_image",
     }
     assert section.org_keys == set(section.fields) - deployment_only - {"command"}, section.org_keys
     assert section.repo_keys == section.org_keys | {"command"}, section.repo_keys

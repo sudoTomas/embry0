@@ -11,16 +11,18 @@ the rest:
 
 A run waits its turn, is prepared and is followed by a task of this process, which :meth:`LocalRunnerBackend.poll`
 reads. A task a shutdown cancels leaves the daemon as it is: the next process finds the container by its label and
-follows it to its end (8.2, "After an orchestrator restart"). A run that had no container by then is ``runner_lost``.
+follows it to its end (8.2, "After an orchestrator restart"). A run that had no container by then takes its turn again.
 """
 
 from __future__ import annotations
 
 import asyncio
+import tempfile
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final
 
 import structlog
@@ -65,6 +67,16 @@ _OUT_BYTES: Final = 1024 * 1024
 _OUT_ARCHIVE_BYTES: Final = 4 * 1024 * 1024
 _OUT_ENTRIES: Final = 2000
 _READ_TRIES: Final = 3
+#: How long an admin's removal of a cache waits for the daemon, a sweep of it included.
+_DROP_SECONDS: Final = 20.0
+#: How far ahead of this clock a cache's date may be: a clock set back, never one a run wrote to keep its cache.
+_CLOCK_SLACK: Final = timedelta(minutes=5)
+#: Exit codes a container gets from its daemon too: killed as it shuts down, or found dead when it starts again.
+_DAEMON_CODES: Final = frozenset({137, 255})
+#: How long a daemon that is shutting down may still answer: its own time for stopping containers, and some.
+_SHUTDOWN_SECONDS: Final = 20.0
+_NO_PROBE_IMAGE: Final = "neither local_probe_image nor the deployment's runner_image is on the verify daemon"
+_RESETTING: Final = "the verify daemon is being reset"
 #: How many ended runs keep their output for a later poll (the engine reads one again when its record did not land).
 _FULL_ENDS_KEPT: Final = 8
 
@@ -77,6 +89,10 @@ class _Run:
     end: Observation | None = None
     #: Why its container cannot be read now; "" while it can.
     unreadable: str = ""
+    #: Why it is ended with no verdict whatever its command does; "" while it may go on.
+    halted: str = ""
+    #: The daemon was being reset while the run was on it.
+    reset: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -87,13 +103,16 @@ class Health:
     at: datetime
     #: Why it is not a verify daemon embry0 may use, or does not answer; "" when it is.
     daemon: str = ""
-    #: Whether the egress self-test passed; None when it was not made (no runner image to make it with).
+    #: True when the egress self-test passed, False when a container reached a blocked target; None when the test says
+    #: neither: it was not made, or did not end.
     egress: bool | None = None
-    egress_detail: str = "the egress self-test has not run: no configured runner_image is on the daemon"
+    egress_detail: str = (
+        "the egress self-test has not run: neither local_probe_image nor the deployment's runner_image is on the daemon"
+    )
 
     @property
     def refuses(self) -> str:
-        """Why no run may start; "" when one may. A self-test not made refuses none: each run makes its own first."""
+        """Why no run may start; "" when one may. A self-test that says nothing refuses none here: each run makes its own first, which must pass."""
         return self.daemon or (self.egress_detail if self.egress is False else "")
 
 
@@ -110,6 +129,8 @@ class LocalRunnerBackend:
     #: The runs' repository: whether a container a restart left belongs to a run still live. Without it every one
     #: does, and none is swept.
     runs: Any = None
+    #: Where the id of the daemon that was recognised is kept, across restarts of this process.
+    recognised: Path | None = None
     now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     _known: dict[str, _Run] = field(default_factory=dict)
@@ -125,6 +146,7 @@ class LocalRunnerBackend:
     _before: frozenset[str] | None = None
     _paused: str = ""
     _swept: bool = False
+    _daemon: str = ""
     _health: Health | None = None
     _checking: asyncio.Task[None] | None = None
 
@@ -138,14 +160,10 @@ class LocalRunnerBackend:
         if self.api is None or self.fetcher is None:
             return NoVerdict("no_runner_daemon", self.problem)
         refused = self._refusal()
-        if refused is not None:
+        if refused is not None and not self.api.resetting():  # a reset ends by itself: the run waits its turn
             self._recheck()
             return refused
-        if request.run_id not in self._known:
-            run = _Run(request)
-            self._known[request.run_id] = run
-            self._waiting.append(request.run_id)
-            run.task = asyncio.create_task(self._drive(run))
+        self._enqueue(request)
         return RunHandle(request.run_id)
 
     async def find(self, request: RunRequest) -> RunHandle | NoVerdict | None:
@@ -156,6 +174,9 @@ class LocalRunnerBackend:
             containers = await self._containers_of(request.run_id)
             if len(containers) > 1:
                 return NoVerdict("run_ambiguous", f"{len(containers)} containers carry the run's id")
+            if not containers and await self._never_began(request.run_id):
+                self._enqueue(request)
+                return None
             run = self._adopt(request, containers[0] if containers else "")
         if run.container:
             return RunHandle(request.run_id, run.container)
@@ -204,7 +225,7 @@ class LocalRunnerBackend:
         if health is None or health.refuses or health.egress is None or self._paused:
             self._recheck()
         try:
-            problems = await daemon_problems(self.api)
+            problems = [_RESETTING] if self.api.resetting() else await self._problems(self.api)
         except DockerError as exc:
             problems = [str(exc)]
         if problems:
@@ -216,6 +237,9 @@ class LocalRunnerBackend:
             if present
             else Check("image", False, f"{settings.runner_image} is not on the verify daemon", "backend_down")
         )
+        deployment, _ = await self._deployment(None)
+        if self.settings is not None and not await self._probe_image(deployment):
+            found.append(Check("probe_image", False, _NO_PROBE_IMAGE, "backend_down"))
         if self._paused:
             found.append(Check("sweep", False, self._paused, "sweep_failed"))
         if health is None:
@@ -247,29 +271,50 @@ class LocalRunnerBackend:
         if self.api is None:
             raise DockerError(self.problem)
         name = payloads.cache_volume(repo)
-        async with self._lock:
-            if any(payloads.cache_volume(run.request.repo) == name for run in self._active.values()):
-                return False
-            problems = await daemon_problems(self.api)
-            if problems:
-                raise DockerError("; ".join(problems))
-            return await self.api.remove_volume(name)
+        try:
+            async with asyncio.timeout(_DROP_SECONDS), self._lock, self.api.one_connection() as api:
+                if any(payloads.cache_volume(run.request.repo) == name for run in self._active.values()):
+                    return False
+                problems = await self._problems(api)
+                if problems:
+                    raise DockerError("; ".join(problems))
+                return await api.remove_volume(name)
+        except TimeoutError as exc:
+            raise DockerError("the verify daemon is being checked or swept: try again in a few minutes") from exc
 
     async def check(self) -> None:
         """Check the daemon now, and sweep it when no run is on it and none was swept yet or the last sweep was not
         clean: at startup and every ten minutes (8.1). Never raises."""
+        await self._prune_mirrors()
         if self.api is None:
+            return
+        if self.api.resetting():
+            self._health, self._swept = Health(self.now(), daemon=_RESETTING), False
             return
         try:
             async with self._lock:
                 settings, keep = await self._deployment(None)
-                image = await self._any_image(settings.runner_image, keep)
-                if await self._probe(settings, image) is None and (self._paused or not self._swept):
+                image = await self._probe_image(settings)
+                await self._probe(settings, image)
+                fit = image and self._health is not None and not self._health.refuses
+                if fit and (self._paused or not self._swept):
                     if not self._active and not await self._others():
                         await self._sweep(image, keep)
+        except DockerError as exc:
+            self._health = Health(self.now(), daemon=str(exc))
         except Exception as exc:  # noqa: BLE001 - what the check could not read is a daemon no run starts on
             logger.warning("verification_daemon_check_failed", error=type(exc).__name__, exc_info=True)
             self._health = Health(self.now(), daemon=f"the daemon could not be checked ({type(exc).__name__})")
+
+    async def _prune_mirrors(self) -> None:
+        """Remove the mirrors no run read for ``cache_max_age_days``: they hold a repository's code."""
+        if self.fetcher is None:
+            return
+        try:
+            settings, _ = await self._deployment(None)
+            await self.fetcher.prune(self.now() - timedelta(days=settings.cache_max_age_days))
+        except Exception as exc:  # noqa: BLE001 - tried again at the next check
+            logger.warning("verification_mirror_prune_failed", error=type(exc).__name__, exc_info=True)
 
     # ---- a run -------------------------------------------------------------------------------------------------
 
@@ -279,6 +324,19 @@ class LocalRunnerBackend:
         if self._health is not None and self._health.refuses:
             return NoVerdict("backend_down", self._health.refuses)
         return None
+
+    def _enqueue(self, request: RunRequest) -> None:
+        if request.run_id not in self._known:
+            run = _Run(request)
+            self._known[request.run_id] = run
+            self._waiting.append(request.run_id)
+            run.task = asyncio.create_task(self._drive(run))
+
+    async def _never_began(self, run_id: str) -> bool:
+        """Whether the run's row still waits for its command to start: one an earlier process queued takes its turn
+        again. One that is asked to stop, or whose container was seen, does not."""
+        row = await self.runs.get(run_id) if self.runs is not None else None
+        return row is not None and row.get("status") in ("queued", "dispatched") and not row.get("external_id")
 
     def _recheck(self) -> None:
         """Check the daemon again in the background, unless a check is going on or was just made."""
@@ -326,7 +384,13 @@ class LocalRunnerBackend:
             self._waiting.remove(run.request.run_id)
         if run.stop:
             end = Cancelled()
-        left = await self._leave(run) if run.request.run_id in self._active else ""
+        left = ""
+        if run.request.run_id in self._active:
+            try:
+                left = await self._leave(run)
+            except Exception as exc:  # noqa: BLE001 - a run is always ended, and a daemon not swept takes no other
+                logger.error("verification_leave_failed", run_id=run.request.run_id, exc_info=True)
+                left = self._paused = f"the sweep did not run ({type(exc).__name__})"
         if left and isinstance(end, Exited | TimedOut):  # an end with no verdict keeps its own reason
             end = NoVerdict("sweep_failed", left, end.output_tail)
         self._ended(run, end)
@@ -334,20 +398,35 @@ class LocalRunnerBackend:
     async def _carry(self, run: _Run) -> Observation:
         if not run.container:
             assert self.api is not None and self.fetcher is not None  # start refuses without them
-            refused = await self._admitted(run)
+            request = run.request
+            with tempfile.TemporaryDirectory(prefix="embry0-verify-") as scratch:
+                # Before its turn: a slow forge holds up nobody else's run.
+                bundle = Path(scratch) / "head.bundle"
+                refused = await self.fetcher.bundle(request, bundle) or await self._admitted(run)
+                if refused is not None:
+                    return refused
+                await self._cache(request)
+                refused = await check_out(self.api, bundle, request, self.paths, now=self.now, sleep=self.sleep)
             if refused is not None:
                 return refused
-            request = run.request
-            await self._cache(request)
-            refused = await check_out(self.api, self.fetcher, request, self.paths, now=self.now, sleep=self.sleep)
+            # Again, right before the command: a checkout can take minutes, and the rules are the host's to lose.
+            async with self._lock:
+                settings, _ = await self._deployment(request)
+                refused = await self._probe(settings, await self._probe_image(settings))
             if refused is not None:
                 return refused
             if run.stop:
                 return Cancelled()
-            container = await self.api.create(
-                payloads.runner_payload(request, self.paths), name=f"embry0-verify-{request.run_id}"
-            )
-            await self.api.start(container)
+            if run.halted:
+                return NoVerdict("backend_down", run.halted)
+            payload = payloads.runner_payload(request, self.paths, instance=await self.api.instance())
+            container = await self.api.create(payload, name=f"embry0-verify-{request.run_id}")
+            try:
+                await self.api.start(container)
+            except DockerError as exc:
+                if exc.status is None:
+                    raise
+                return NoVerdict("runner_lost", f"the runner image could not run the command: {exc}")
             run.container = container
         return await self._follow(run)
 
@@ -355,11 +434,14 @@ class LocalRunnerBackend:
         """Wait for the run's container to end, killing it at the run's timeout or when it is asked to stop."""
         assert self.api is not None
         limit = timedelta(minutes=run.request.settings.timeout_minutes)
-        since = self.now()
+        since, killed = self.now(), False
         while True:
             overdue = self.now() - since >= limit + _GIVE_UP
+            run.reset = run.reset or self.api.resetting()
             try:
                 found = await self.api.inspect(run.container)
+                if found is None and run.reset:
+                    return NoVerdict("backend_down", "the verify daemon was reset while the run was on it")
                 if found is None:
                     return NoVerdict("runner_lost", "the run's container is gone, with no exit recorded")
                 wrong = _not_the_run(found, run.request)
@@ -370,12 +452,18 @@ class LocalRunnerBackend:
                     ended = exit_of(found)
                 except NeverRan as exc:
                     return NoVerdict("runner_lost", str(exc))
+                if ended is not None and run.halted:
+                    return NoVerdict("backend_down", run.halted)
                 if ended is not None:
+                    if ended.code in _DAEMON_CODES and not killed and not run.stop:
+                        await self.sleep(_SHUTDOWN_SECONDS)
+                    if labels_of(found).get(payloads.INSTANCE_LABEL) != await self.api.instance():
+                        return NoVerdict("runner_lost", "the verify daemon was restarted while the run was on it")
                     return await self._collect(run, ended, limit)
                 if overdue:
                     return NoVerdict("backend_down", "the run's container could not be stopped at its timeout")
-                if run.stop or self.now() - since >= limit:
-                    await self.api.kill(run.container)
+                if run.stop or run.halted or self.now() - since >= limit:
+                    killed = await self.api.kill(run.container) or killed
                 run.unreadable = ""
             except DockerError as exc:
                 if overdue:
@@ -404,6 +492,11 @@ class LocalRunnerBackend:
                     # Past its time whatever it wrote; a verdict is never given without the output that explains it.
                     return TimedOut() if timed_out else NoVerdict("result_unreadable", str(exc))
                 await self.sleep(_EVERY_SECONDS)
+        why = _not_whole(ended, run.request.settings.runner_memory_gib)
+        if why and ended.code == 0:
+            return NoVerdict("result_disagrees", f"the command exited 0, but {why}", tail)
+        if why:
+            tail = trim_tail(f"{tail}\n[embry0] {why}\n", keep)
         files = payloads.out_files(archive or b"", max_bytes=_OUT_BYTES, max_entries=_OUT_ENTRIES)
         return Exited(
             ended.code, tail, tuple(OutFile(name, data.decode("utf-8", errors="replace")) for name, data in files)
@@ -419,7 +512,9 @@ class LocalRunnerBackend:
             if self._waiting[0] == run_id:
                 async with self._lock:
                     settings, keep = await self._deployment(run.request)
-                    if run_id in self._waiting and await self._room(settings.local_max_concurrent):
+                    if self.api is not None and self.api.resetting():
+                        pass  # the run keeps its turn: the reset ends, or the engine's queue timeout does
+                    elif run_id in self._waiting and await self._room(settings.local_max_concurrent):
                         refused = await self._prepare(run.request, settings, keep)
                         if run_id not in self._waiting:
                             break  # cancelled meanwhile
@@ -440,25 +535,28 @@ class LocalRunnerBackend:
     ) -> NoVerdict | None:
         assert self.api is not None
         image = request.settings.runner_image
-        problems = await daemon_problems(self.api)
+        problems = await self._problems(self.api)
         if problems:
             self._health = Health(self.now(), daemon="; ".join(problems))
             return NoVerdict("backend_down", self._health.daemon)
         if await self.api.image(image) is None:
             return NoVerdict("backend_down", f"{image} is not on the verify daemon")
+        probe_image = await self._probe_image(settings)
+        if not probe_image:
+            return NoVerdict("backend_down", _NO_PROBE_IMAGE)
         if not self._active:
-            left = await self._sweep(image, keep)
+            left = await self._sweep(probe_image, keep)
             if left:
                 return NoVerdict("sweep_failed", left)
             self._draining = False
             self._before = frozenset(str(row.get("Id")) for row in await self.api.images())
-        return await self._probe(settings, image)
+        return await self._probe(settings, probe_image)
 
     async def _probe(self, settings: VerificationRunsSettings, image: str) -> NoVerdict | None:
-        """Check the daemon's identity and its egress rules, and keep what was found."""
+        """Check the daemon's identity and its egress rules, and keep what was found: None only when both passed."""
         assert self.api is not None
         try:
-            problems = await daemon_problems(self.api)
+            problems = await self._problems(self.api)
             health = Health(self.now(), daemon="; ".join(problems))
             if not problems and image:
                 tested = await self_test(
@@ -469,28 +567,66 @@ class LocalRunnerBackend:
                     now=self.now,
                     sleep=self.sleep,
                 )
-                health = replace(health, egress=tested.ok, egress_detail=tested.detail)
+                said = True if tested.ok else False if tested.reached else None
+                health = replace(health, egress=said, egress_detail=tested.detail)
         except DockerError as exc:
             health = Health(self.now(), daemon=str(exc))
+        except Exception as exc:  # noqa: BLE001 - an answer that cannot be read is no passed check
+            health = Health(self.now(), daemon=f"the daemon could not be checked ({type(exc).__name__})")
+        if health.egress is False:
+            for run in self._active.values():  # what a run did where it can reach out of bounds is no verdict
+                run.halted = run.halted or health.egress_detail
         if health.refuses:
             logger.error("verification_daemon_unfit", why=health.refuses)
         self._health = health
-        return NoVerdict("backend_down", health.refuses) if health.refuses else None
+        if health.refuses or health.egress is not True:
+            return NoVerdict("backend_down", health.refuses or health.egress_detail)
+        return None
+
+    async def _problems(self, api: DockerApi) -> list[str]:
+        """:func:`daemon_problems`, with the daemon that passes them remembered: later, only a run can have put a
+        container of embry0's other daemons on it."""
+        if not self._daemon and self.recognised is not None:
+            try:
+                self._daemon = self.recognised.read_text(encoding="utf-8").strip()
+            except (OSError, ValueError):
+                pass  # not kept yet, or not readable: every check is made
+        info = await api.info()
+        problems = await daemon_problems(api, info, known=self._daemon)
+        if not problems:
+            self._remember(str(info.get("ID") or ""))
+        return problems
+
+    def _remember(self, daemon: str) -> None:
+        if not daemon or daemon == self._daemon:
+            return
+        self._daemon = daemon
+        if self.recognised is not None:
+            try:
+                self.recognised.parent.mkdir(parents=True, exist_ok=True)
+                self.recognised.write_text(daemon, encoding="utf-8")
+            except OSError as exc:
+                logger.warning("verification_daemon_not_kept", error=type(exc).__name__)
 
     async def _sweep(self, image: str, keep: frozenset[str]) -> str:
         """Sweep the daemon, with nothing of a live run on it; why it is not clean, which stops new runs."""
         assert self.api is not None
         try:
-            problems = await daemon_problems(self.api)
-            swept = (
-                Swept(tuple(problems))
-                if problems
-                else await Sweeper(self.api, self.paths, self.now, self.sleep).sweep(
-                    image=image, keep=keep, before=self._before
+            # One connection: what is swept is the daemon that was recognised, not one that took its place since.
+            async with self.api.one_connection() as api:
+                problems = await self._problems(api)
+                swept = (
+                    Swept(tuple(problems))
+                    if problems
+                    else await Sweeper(api, self.paths, self.now, self.sleep).sweep(
+                        image=image, keep=keep, before=self._before
+                    )
                 )
-            )
         except DockerError as exc:
             swept = Swept((f"the sweep did not end: {exc}",))
+        except Exception as exc:  # noqa: BLE001 - a daemon that was not swept takes no run
+            logger.warning("verification_sweep_failed", error=type(exc).__name__, exc_info=True)
+            swept = Swept((f"the sweep did not end ({type(exc).__name__})",))
         self._paused = "" if swept.clean else f"the sweep left: {'; '.join(swept.left)}"[:500]
         if swept.clean:
             self._swept, self._before = True, None
@@ -506,11 +642,11 @@ class LocalRunnerBackend:
             try:
                 if await self._others(but=run.request.run_id):
                     return ""  # another run a restart left; the next run's turn waits for it, then sweeps
-                _, keep = await self._deployment(run.request)
+                settings, keep = await self._deployment(run.request)
             except Exception as exc:  # noqa: BLE001 - a daemon that was not swept takes no run
                 self._paused = f"the sweep did not run ({type(exc).__name__})"
                 return self._paused
-            return await self._sweep(run.request.settings.runner_image, keep)
+            return await self._sweep(await self._probe_image(settings), keep)
 
     async def _containers_of(self, run_id: str) -> list[str]:
         assert self.api is not None
@@ -544,13 +680,12 @@ class LocalRunnerBackend:
         snapshot = await self.settings.snapshot()
         return snapshot.get(VERIFICATION_RUNS), frozenset(images) | runner_images(snapshot)
 
-    async def _any_image(self, first: str, others: frozenset[str]) -> str:
-        """A configured runner image that is on the daemon, the deployment's own first; "" for none."""
+    async def _probe_image(self, settings: VerificationRunsSettings) -> str:
+        """The deployment's own image to check and clean the daemon with, when it is there; "" otherwise. Never a
+        repository's: one that lacks a tool would fail a check every repository's runs wait on."""
         assert self.api is not None
-        for image in dict.fromkeys([first, *sorted(others)]):
-            if image and await self.api.image(image) is not None:
-                return image
-        return ""
+        image = settings.local_probe_image or settings.runner_image
+        return image if image and await self.api.image(image) is not None else ""
 
     async def _cache(self, request: RunRequest) -> None:
         """Make sure the repository's cache volume is there, embry0's own and not past ``cache_max_age_days``."""
@@ -562,7 +697,7 @@ class LocalRunnerBackend:
             if found is not None:
                 since = moment(labels_of(found).get(payloads.CACHE_SINCE_LABEL))
                 age = timedelta(days=settings.cache_max_age_days)
-                if is_cache(found) and since is not None and self.now() - since < age:
+                if is_cache(found) and since is not None and -_CLOCK_SLACK <= self.now() - since < age:
                     return
                 if not await self.api.remove_volume(name):
                     if is_cache(found):
@@ -575,6 +710,13 @@ class LocalRunnerBackend:
                 payloads.CACHE_SINCE_LABEL: self.now().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
             await self.api.create_volume(name, labels)
+
+
+def _not_whole(ended: Exit, memory_gib: int) -> str:
+    """What the daemon says of the container beside its exit code; "" for nothing."""
+    if ended.out_of_memory:
+        return f"a process of it was killed at the container's memory limit (runner_memory_gib: {memory_gib})"
+    return f"its daemon noted an error: {ended.error}" if ended.error else ""
 
 
 def _not_the_run(container: Mapping[str, Any], request: RunRequest) -> str:

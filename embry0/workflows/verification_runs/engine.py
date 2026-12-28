@@ -52,6 +52,7 @@ from typing import Any, Final, Protocol
 
 import structlog
 
+from embry0.services.log_signatures import storable
 from embry0.settings.sections.verification_runs import VERIFICATION_RUNS, VerificationRunsSettings
 from embry0.storage.database import StoredValueTooDeep
 from embry0.storage.repo_renames import normalize_repo_slug, repo_slug_variants
@@ -235,8 +236,11 @@ class _Kept:
 def kept_output(tail: str, out_files: Sequence[OutFile], *, output_tail_kib: int, scrub_values: Iterable[str]) -> _Kept:
     """The output an ended run keeps: the tail scrubbed, then trimmed (section 17); the failing test names read
     from the tail and the out files with the gate's parsers; each out file that names a failure as its last
-    lines. Everything scrubbed."""
+    lines. Everything scrubbed, and with nothing in it the row could not hold: the output is the repository's, any
+    characters at all, and one the database refuses would leave the run with no end."""
     known = list(scrub_values)
+    tail = storable(tail or "")
+    out_files = [OutFile(storable(out.path), storable(out.text or "")) for out in out_files]
     names: set[str] = set()
     excerpts: list[dict[str, str]] = []
     for source in (tail, *(f.text for f in out_files)):
@@ -506,7 +510,7 @@ class VerificationRunEngine:
         superseded: Sequence[tuple[RunRequest, Mapping[str, Any]]],
         known: list[str],
     ) -> RunVerdict:
-        detail = scrub_output(refusal.detail, known)[:500]
+        detail = storable(scrub_output(refusal.detail, known))[:500]
         restored = await self.repo.end_unstarted(
             request.run_id,
             reason=refusal.reason,
@@ -1136,7 +1140,7 @@ class VerificationRunEngine:
         tail = getattr(observation, "output_tail", "") or ""
         out_files: Sequence[OutFile] = observation.out_files if isinstance(observation, Exited) else ()
         kept = kept_output(tail, out_files, output_tail_kib=request.settings.output_tail_kib, scrub_values=known)
-        detail = scrub_output(observation.detail, known)[:500] if isinstance(observation, NoVerdict) else ""
+        detail = storable(scrub_output(observation.detail, known))[:500] if isinstance(observation, NoVerdict) else ""
         exit_code = observation.exit_code if isinstance(observation, Exited) else None
         if status not in ("passed", "failed"):
             exit_code = exit_code if status == "error" and reason == "error_exit_code" else None

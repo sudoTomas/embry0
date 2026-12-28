@@ -31,8 +31,9 @@ RUNNER_REPOSITORY: Final = "embry0-verify-runner"
 _DAEMON_NETWORKS: Final = frozenset({"bridge", "host", "none"})
 _CACHE_NAME: Final = re.compile(re.escape(payloads.CACHE_PREFIX) + r"[0-9a-f]{16}")
 _LEFT: Final = re.compile(r"^embry0-left (\d+)$", re.MULTILINE)
-#: How often it removes and lists before it gives up: a container can start another while it is being removed.
-_ROUNDS: Final = 3
+#: How long it waits before it removes and lists again: a container can start another while it is being removed, and
+#: the daemon is still at some removals (409) when it has answered them.
+_AGAIN_AFTER: Final = (1.0, 2.0, 4.0, 8.0, 15.0)
 _CLEAN_SECONDS: Final = 300.0
 
 
@@ -123,7 +124,9 @@ class Sweeper:
         was."""
         self._plugins = set()
         left: list[str] = []
-        for _ in range(_ROUNDS):
+        for wait in (0.0, *_AGAIN_AFTER):
+            if wait:
+                await self.sleep(wait)
             await self._remove(keep, before)
             left = await self._left(keep, before)
             if not left:

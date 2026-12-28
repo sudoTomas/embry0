@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -69,6 +68,20 @@ class Fetcher:
             return NoVerdict("head_moved", "the bundle does not hold the head to verify")
         return None
 
+    async def prune(self, before: datetime) -> list[str]:
+        """Remove the runner's own mirrors last fetched before ``before``: the repositories removed."""
+        gone: list[str] = []
+        for repo in await self.mirror.held():
+            async with self._locks.setdefault(repo, asyncio.Lock()):
+                fetched = await self.mirror.fetched_at(repo)
+                if fetched is None or fetched >= before or not await self.mirror.marked(repo):
+                    continue
+                if await self.mirror.remove(repo):
+                    gone.append(repo)
+        if gone:
+            logger.info("verification_mirrors_removed", repos=gone)
+        return gone
+
 
 async def _read(path: Path) -> AsyncIterator[bytes]:
     with path.open("rb") as handle:
@@ -90,37 +103,27 @@ async def _once(data: bytes) -> AsyncIterator[bytes]:
 
 async def check_out(
     api: DockerApi,
-    fetcher: Fetcher,
+    bundle: Path,
     request: RunRequest,
     paths: payloads.Paths,
     *,
     now: Callable[[], datetime],
     sleep: Callable[[float], Awaitable[Any]],
 ) -> NoVerdict | None:
-    """Build ``request``'s work tree on the daemon, detached at its head; why it could not otherwise."""
-    with tempfile.TemporaryDirectory(prefix="embry0-verify-") as scratch:
-        bundle = Path(scratch) / "head.bundle"
-        refused = await fetcher.bundle(request, bundle)
-        if refused is not None:
-            return refused
+    """Build ``request``'s work tree on the daemon from ``bundle``, detached at its head; why it could not otherwise."""
 
-        async def fill(container: str) -> None:
-            await api.put_archive(container, paths.run(request.run_id), _work_archive(bundle))
-            await api.put_archive(container, payloads.CACHE_MOUNT, _once(payloads.cache_archive()))
+    async def fill(container: str) -> None:
+        await api.put_archive(container, paths.run(request.run_id), _work_archive(bundle))
+        await api.put_archive(container, payloads.CACHE_MOUNT, _once(payloads.cache_archive()))
 
-        try:
-            code, said = await run_helper(
-                api,
-                payloads.checkout_payload(request, paths),
-                seconds=_CHECKOUT_SECONDS,
-                now=now,
-                sleep=sleep,
-                fill=fill,
-            )
-        except NeverRan as exc:
-            return NoVerdict("checkout_failed", f"the checkout did not run: {exc}")
-        except DockerError as exc:
-            return NoVerdict("checkout_failed" if exc.status else "backend_down", str(exc))
+    try:
+        code, said = await run_helper(
+            api, payloads.checkout_payload(request, paths), seconds=_CHECKOUT_SECONDS, now=now, sleep=sleep, fill=fill
+        )
+    except NeverRan as exc:
+        return NoVerdict("checkout_failed", f"the checkout did not run: {exc}")
+    except DockerError as exc:
+        return NoVerdict("checkout_failed" if exc.status else "backend_down", str(exc))
     if code != 0:
         return NoVerdict("checkout_failed", f"the checkout exited {code}", said[-4000:])
     if _HEAD.findall(said) != [request.head_sha]:

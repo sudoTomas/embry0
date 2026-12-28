@@ -42,7 +42,7 @@ def _request(**over: Any) -> RunRequest:
 
 def _all(request: RunRequest) -> dict[str, dict[str, Any]]:
     return {
-        "runner": payloads.runner_payload(request, PATHS),
+        "runner": payloads.runner_payload(request, PATHS, instance="net-1"),
         "checkout": payloads.checkout_payload(request, PATHS),
         "clean": payloads.clean_payload(IMAGE, PATHS),
         "probe": payloads.probe_payload(IMAGE, "bridge", [("192.0.2.10", "22")]),
@@ -54,7 +54,7 @@ def test_the_runner_s_payload_whole() -> None:
     request = _request(runner_cpus=2, runner_memory_gib=3, runner_pids=100)
     run, work = request.run_id, f"/var/lib/embry0-verify/work/{request.run_id}"
     sock = "/run/embry0-verify/docker.sock"
-    payload = payloads.runner_payload(request, PATHS)
+    payload = payloads.runner_payload(request, PATHS, instance="net-1")
     payload["Env"] = sorted(payload["Env"])
     assert payload == {
         "Image": IMAGE,
@@ -70,6 +70,7 @@ def test_the_runner_s_payload_whole() -> None:
             "embry0.job_id": "job-1",
             "embry0.verification_head": HEAD,
             "embry0.verification_command_digest": request.command_digest,
+            "embry0.verification_daemon_instance": "net-1",
         },
         "Env": sorted(
             [
@@ -129,6 +130,13 @@ def test_no_value_of_this_process_s_environment_reaches_a_payload(monkeypatch: p
         assert which == "runner" or not given, f"the {which} container is given {given}"
         refused = {name for name in given if env_override_refusal(name, "x") and not name.startswith("DOCKER")}
         assert not refused, f"the {which} payload sets reserved variables: {refused}"
+
+
+def test_the_checkout_makes_the_run_s_directory_and_the_runner_only_finds_it() -> None:
+    """The orchestrator has no access to the host's path: a checkout that did not make it is refused by the daemon."""
+    request = _request()
+    made = payloads.checkout_payload(request, PATHS)["HostConfig"]["Mounts"][0]
+    assert made["Source"] == PATHS.run(request.run_id) and made["BindOptions"] == {"CreateMountpoint": True}
 
 
 def test_only_the_runner_gets_the_socket_and_only_it_and_the_probe_a_network() -> None:

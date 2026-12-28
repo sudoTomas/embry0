@@ -305,8 +305,7 @@ RAW_SENDS = {
     ("embry0/workflows/verification_runs/github_workflow.py", "_download"): (
         "a GET of the short-lived address GitHub redirects a verification run's artifact to, sent with no token"
     ),
-    ("embry0/workflows/verification_runs/local_runner/docker_api.py", "_call"): "the verify daemon's unix socket",
-    ("embry0/workflows/verification_runs/local_runner/docker_api.py", "_stream"): "the verify daemon's unix socket",
+    ("embry0/workflows/verification_runs/local_runner/docker_api.py", "_exchange"): "the verify daemon's unix socket",
     ("embry0/workspace_init/http.py", "initialize"): "a GET of the address a workspace is fetched from",
     ("embry0/mcp_server/client.py", "_request"): "embry0's own API",
     ("embry0/cli/__main__.py", "cmd_credentials"): _EMBRY0,

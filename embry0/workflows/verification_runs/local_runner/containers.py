@@ -31,6 +31,10 @@ class Exit:
     code: int
     started: datetime
     finished: datetime
+    #: Why the code is not the whole story: a process of the container was killed at its memory limit, or the daemon
+    #: noted an error of its own.
+    out_of_memory: bool = False
+    error: str = ""
 
     @property
     def lasted(self) -> timedelta:
@@ -71,7 +75,8 @@ def exit_of(container: Mapping[str, Any]) -> Exit | None:
         raise NeverRan(f"the container is {status or 'in no state'} and never ran to an exit")
     if isinstance(code, bool) or not isinstance(code, int) or not 0 <= code <= 255:
         raise NeverRan("the container's state names no exit code")
-    return Exit(code, started, finished)
+    # Of any process in the container, not only its first: `... | tail` can lose the one that counted and answer 0.
+    return Exit(code, started, finished, state.get("OOMKilled") is True, str(state.get("Error") or "")[:300])
 
 
 async def run_helper(

@@ -29,6 +29,8 @@ RUN_LABEL: Final = "embry0.verification_run_id"
 JOB_LABEL: Final = "embry0.job_id"
 HEAD_LABEL: Final = "embry0.verification_head"
 DIGEST_LABEL: Final = "embry0.verification_command_digest"
+#: Which start of the daemon the runner container was made on.
+INSTANCE_LABEL: Final = "embry0.verification_daemon_instance"
 CACHE_SINCE_LABEL: Final = "embry0.verification_cache_since"
 
 CACHE_PREFIX: Final = "embry0-verify-cache-"
@@ -190,10 +192,12 @@ def runner_environment(request: RunRequest, paths: Paths) -> dict[str, str]:
     }
 
 
-def runner_payload(request: RunRequest, paths: Paths) -> dict[str, Any]:
-    """The container that runs the command (8.2, step 4): the only one that gets the daemon's socket."""
+def runner_payload(request: RunRequest, paths: Paths, *, instance: str) -> dict[str, Any]:
+    """The container that runs the command (8.2, step 4): the only one that gets the daemon's socket. ``instance`` is
+    the start of the daemon it is made on."""
     settings = request.settings
-    payload = _container(settings.runner_image, ENTRY, [request.command], _labels(RUNNER_ROLE, request))
+    labels = {**_labels(RUNNER_ROLE, request), INSTANCE_LABEL: instance}
+    payload = _container(settings.runner_image, ENTRY, [request.command], labels)
     payload["Env"] = [f"{name}={value}" for name, value in runner_environment(request, paths).items()]
     payload["WorkingDir"] = paths.tree(request.run_id)
     payload["HostConfig"] = {

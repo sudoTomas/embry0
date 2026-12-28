@@ -521,8 +521,8 @@ class LoopMetrics:
         )
         self.verification_egress_selftest_ok = Gauge(
             "embry0_verification_egress_selftest_ok",
-            "The verify daemon's last egress self-test: 1 passed, 0 failed or tested nothing, -1 none was made "
-            "(no verify daemon, no answer from it, or no runner image on it).",
+            "The verify daemon's last egress self-test: 1 passed, 0 a container reached a blocked target, "
+            "-1 neither (not made, nothing to test, no way out, or it did not end).",
             registry=r,
         )
         self.verification_backend_paused = Gauge(
@@ -633,7 +633,7 @@ class LoopMetrics:
         egress: bool | None = None,
     ) -> None:
         """The state gauges from one snapshot read: every backend's series written, 0 where nothing counts.
-        ``egress`` is the last egress self-test's answer, None when none was made."""
+        ``egress`` is the last egress self-test's answer, None when it said neither."""
         from embry0.workflows.verification_runs.backend import BACKENDS
 
         used, running, stopped = set(in_use), set(up), set(paused)

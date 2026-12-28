@@ -41,6 +41,7 @@ def local_runner(
             gitlab_url=str(config.gitlab_url or ""),
         ),
         problem=problem,
+        recognised=Path(config.verification_data_path) / "verify-daemon",
         settings=settings,
         runs=runs,
     )

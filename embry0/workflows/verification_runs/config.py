@@ -107,13 +107,15 @@ def verify_repositories(snapshot: Any) -> frozenset[str]:
 
 
 def runner_images(snapshot: Any) -> frozenset[str]:
-    """Every image id a settings layer names as its ``runner_image``: what the local runner's sweep never removes."""
+    """Every image id a settings layer names as its ``runner_image`` or ``local_probe_image``: what the local runner's
+    sweep never removes."""
     names: set[str] = set()
     for document in (getattr(snapshot, "data", None) or {}, *(getattr(snapshot, "layers", None) or {}).values()):
         section = document.get("verification_runs") if isinstance(document, Mapping) else None
-        image = section.get("runner_image") if isinstance(section, Mapping) else None
-        if isinstance(image, str) and image:
-            names.add(image)
+        for key in ("runner_image", "local_probe_image"):
+            image = section.get(key) if isinstance(section, Mapping) else None
+            if isinstance(image, str) and image:
+                names.add(image)
     return frozenset(names)
 
 

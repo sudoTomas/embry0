@@ -53,6 +53,7 @@ from embry0.services.credentials.resolver import (
     CredentialUnavailableError,
     ResolvedCredential,
 )
+from embry0.services.log_signatures import storable
 from embry0.settings.sections.verification_runs import Backend, VerificationRunsSettings
 from embry0.workflows.verification_runs.backend import (
     RUN_ID,
@@ -482,7 +483,7 @@ class GitHubWorkflowBackend:
                 "result_disagrees",
                 f"the result says exit code {exit_code} and the {RUN_JOB!r} job ended {job_conclusion or 'unread'}",
             )
-        tail = trim_tail(str(result.get("tail") or ""), request.settings.output_tail_kib * 1024)
+        tail = trim_tail(storable(str(result.get("tail") or "")), request.settings.output_tail_kib * 1024)
         return Exited(exit_code, tail, out_files)
 
     async def _result_archive(

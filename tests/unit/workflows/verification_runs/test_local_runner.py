@@ -4,10 +4,12 @@ way it ends without a verdict. No test here reaches a real daemon."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -36,7 +38,7 @@ from embry0.workflows.verification_runs.backend import (
 from embry0.workflows.verification_runs.local_runner import LocalRunnerBackend, local_runner, payloads
 from embry0.workflows.verification_runs.local_runner.checkout import MIRROR_MARKER, Fetcher
 from embry0.workflows.verification_runs.local_runner.docker_api import DockerError
-from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, Daemon
+from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, Daemon
 from tests.unit.workflows.verification_runs.local_runner_clock import Clock
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
@@ -54,6 +56,9 @@ class Fetched:
         out.write_bytes(b"a bundle")
         return self.refuses
 
+    async def prune(self, before: datetime) -> list[str]:
+        return []
+
 
 @dataclass
 class Runs:
@@ -69,11 +74,18 @@ class Store:
     """The settings store: one deployment document, and a layer that names another runner image."""
 
     def __init__(self, layers: dict[str, Any] | None = None, **over: Any) -> None:
-        self.section = VerificationRunsSettings.model_validate({"local_egress_blocked_probes": BLOCKED, **over})
+        self.section = VerificationRunsSettings.model_validate(
+            {"local_egress_blocked_probes": BLOCKED, "local_probe_image": PROBE, **over}
+        )
         self.layers = layers or {}
 
     async def snapshot(self) -> Any:
-        data = {"verification_runs": {"runner_image": self.section.runner_image}}
+        data = {
+            "verification_runs": {
+                "runner_image": self.section.runner_image,
+                "local_probe_image": self.section.local_probe_image,
+            }
+        }
         return SimpleNamespace(get=lambda _section: self.section, data=data, layers=self.layers)
 
 
@@ -147,6 +159,8 @@ async def test_a_run_is_checked_swept_checked_out_run_read_and_swept_again() -> 
         payloads.PROBE,
         payloads.PROBE,
         payloads.CHECKOUT,
+        payloads.PROBE,
+        payloads.PROBE,
         payloads.ENTRY,
         payloads.CLEAN,
     ]
@@ -161,6 +175,22 @@ async def test_a_run_is_checked_swept_checked_out_run_read_and_swept_again() -> 
 async def test_a_command_s_exit_code_is_the_container_s(code: int) -> None:
     backend, _, _ = _backend(Daemon(Clock().now, runner_ends=(code, b"x\xff", 5)))
     assert await _run(backend, _request()) == Exited(code, "x\ufffd")
+
+
+@pytest.mark.parametrize("state", [{"OOMKilled": True}, {"Error": "driver failed"}])
+async def test_an_exit_0_the_daemon_has_more_to_say_of_is_no_pass(state: dict[str, Any]) -> None:
+    """``head -c 3G /dev/zero | tail | wc -c; echo survived``: the process that counted is killed at the memory limit,
+    and the shell answers 0."""
+    backend, _, _ = _backend(Daemon(Clock().now, runner_state=state))
+    end = await _run(backend, _request(runner_memory_gib=2))
+    assert isinstance(end, NoVerdict) and end.reason == "result_disagrees" and end.output_tail == "ok\n", end
+    assert ("runner_memory_gib: 2" in end.detail) == ("OOMKilled" in state)
+
+
+async def test_a_failure_at_the_memory_limit_says_so() -> None:
+    backend, _, _ = _backend(Daemon(Clock().now, runner_ends=(137, b"Killed", 5), runner_state={"OOMKilled": True}))
+    end = await _run(backend, _request(runner_memory_gib=2, output_tail_kib=4))
+    assert isinstance(end, Exited) and end.exit_code == 137 and "runner_memory_gib: 2" in end.output_tail
 
 
 async def test_the_output_kept_is_its_end() -> None:
@@ -212,7 +242,7 @@ async def test_a_container_that_is_not_the_run_s_or_did_not_run_gives_no_verdict
     assert isinstance(end, NoVerdict) and end.reason == reason, end
 
 
-@pytest.mark.parametrize("what", ["image", "command", "head"])
+@pytest.mark.parametrize("what", ["image", "command", payloads.HEAD_LABEL, payloads.RUN_LABEL, payloads.DIGEST_LABEL])
 async def test_another_container_under_the_run_s_labels_is_not_the_run(what: str) -> None:
     backend, daemon, _ = _backend()
 
@@ -223,11 +253,39 @@ async def test_another_container_under_the_run_s_labels_is_not_the_run(what: str
         elif what == "command":
             config["Entrypoint"] = [*config["Entrypoint"][:4], "true"]
         else:
-            config["Labels"][payloads.HEAD_LABEL] = "f" * 40
+            config["Labels"][what] = "f" * 40
 
     daemon.leaves = swap
     end = await _run(backend, _request())
     assert isinstance(end, NoVerdict) and end.reason == "result_mismatch", end
+
+
+@pytest.mark.parametrize("code", [255, 0, 1])
+async def test_a_run_whose_daemon_was_restarted_is_lost(code: int) -> None:
+    """Docker records 255 for a container it finds dead when it starts: that is no answer of the command's."""
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+
+    def restart(found: Daemon) -> None:
+        found.restart()
+        found.runner["State"]["ExitCode"] = code
+
+    daemon.leaves = restart
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost" and "restarted" in end.detail, end
+
+
+async def test_a_run_its_daemon_killed_as_it_shut_down_is_lost() -> None:
+    """While it stops its containers the daemon still answers, as the same one: 137 is asked about again after it."""
+    backend, daemon, clock = _backend(Daemon(Clock().now, runner_ends=(137, b"", 5)))
+    killed = clock.at + timedelta(seconds=5)
+
+    def answer(_request: httpx.Request) -> None:
+        if clock.at >= killed + timedelta(seconds=15) and daemon.networks[0]["Id"] == "net-bridge":
+            daemon.restart()
+
+    daemon.broken = answer
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost", end
 
 
 async def test_a_container_that_is_gone_is_lost() -> None:
@@ -340,11 +398,12 @@ async def test_a_daemon_that_is_not_the_verify_daemon_is_never_swept() -> None:
     assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "not provisioned" in end.detail
     await backend.check()
     changed = [r for r in daemon.requests if r[0] != "GET"]
+    assert backend._daemon == ""  # noqa: SLF001
     assert changed == [] and "production" in daemon.volumes, f"the daemon was asked {changed}"
 
 
 async def test_a_failed_egress_self_test_stops_the_run_and_the_next_ones() -> None:
-    backend, daemon, clock = _backend(settings=Store(runner_image=IMAGE))
+    backend, daemon, clock = _backend()
     daemon.reaches.add(BLOCKED[0])
     end = await _run(backend, _request())
     assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached 192.0.2.10:22" in end.detail
@@ -373,20 +432,246 @@ async def test_an_image_that_is_not_there_runs_nothing() -> None:
 
 
 async def test_the_check_at_startup_sweeps_and_tests() -> None:
-    backend, daemon, _ = _backend(
-        settings=Store(layers={"repository:acme/x": {"verification_runs": {"runner_image": IMAGE}}})
-    )
+    backend, daemon, _ = _backend()
     daemon.build_cache = [{"ID": "x"}]
     assert backend.probe_answer() is None
     await backend.check()
     assert backend.probe_answer() is True and backend.egress_answer() is True and daemon.build_cache == []
 
 
-async def test_a_check_with_no_runner_image_tests_nothing_and_is_not_up() -> None:
-    backend, _, _ = _backend()
+async def test_without_the_deployment_s_own_image_nothing_is_tested_and_nothing_runs() -> None:
+    layers = {"repository:acme/x": {"verification_runs": {"runner_image": IMAGE}}}
+    backend, daemon, _ = _backend(settings=Store(layers=layers, local_probe_image=""))
     await backend.check()
     assert backend.egress_answer() is None and backend.probe_answer() is False
-    assert isinstance(await _run(backend, _request()), Exited), "a run brings its own image, and tests with it"
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and "local_probe_image" in end.detail and daemon.created == []
+    assert [r for r in daemon.requests if r[0] != "GET"] == [], "a daemon nothing can check was changed"
+    checks = {c.name: c.ok for c in await backend.readiness("acme/x", "github", _request().settings)}
+    assert checks == {"daemon": True, "image": True, "probe_image": False, "egress": False}
+    plain, _, _ = _backend(settings=Store(local_probe_image="", runner_image=IMAGE))
+    assert isinstance(await _run(plain, _request()), Exited), "the deployment's runner_image is its probe image too"
+
+
+@pytest.mark.parametrize("tool", ["bash", "timeout"])
+async def test_a_repository_s_bad_image_fails_its_own_runs_alone(tool: str) -> None:
+    backend, daemon, _ = _backend()
+    bad = "sha256:" + "d" * 64
+    daemon.images.append({"Id": bad, "RepoTags": ["embry0-verify-runner:bad"], "RepoDigests": []})
+    daemon.lacks[bad] = {tool}
+    end = await _run(backend, _request(runner_image=bad))
+    assert tool != "bash" or (isinstance(end, NoVerdict) and end.reason == "checkout_failed"), end
+    assert not backend.paused and backend.egress_answer() is True
+    assert isinstance(await _run(backend, _request("acme/other")), Exited)
+
+
+async def test_an_image_that_cannot_start_the_command_is_its_run_s_failure() -> None:
+    backend, daemon, _ = _backend()
+
+    def lose(payload: dict[str, Any]) -> None:
+        if payload["Entrypoint"][2] == payloads.CHECKOUT:
+            daemon.lacks[IMAGE] = {"bash"}
+
+    daemon.helper = lose
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost" and "could not run the command" in end.detail
+    assert not backend.paused and daemon.containers == {}
+
+
+async def test_a_run_s_leftover_under_another_daemon_s_label_is_swept(tmp_path: Path) -> None:
+    """Of a daemon that passed its checks once, by this process or an earlier one, such a container is a run's."""
+    kept = tmp_path / "v" / "verify-daemon"
+    backend, daemon, clock = _backend(recognised=kept)
+
+    def leave(found: Daemon) -> None:
+        body = b'{"Image": "i", "Entrypoint": [], "Labels": {"embry0.role": "sandbox"}}'
+        found._create(httpx.Request("POST", "http://d"), body)  # noqa: SLF001
+
+    daemon.leaves = leave
+    assert isinstance(await _run(backend, _request()), Exited) and daemon.containers == {}
+    leave(daemon)
+    after, _, _ = _backend(daemon, recognised=kept)
+    await after.check()
+    assert after.probe_answer() is True and daemon.containers == {}
+    leave(daemon)
+    daemon.info["ID"] = "daemon-2"
+    other, _, _ = _backend(daemon, recognised=kept)
+    await other.check()
+    assert other.probe_answer() is False and len(daemon.containers) == 1, "a daemon not seen before is not swept"
+
+
+async def test_a_self_test_that_a_live_run_broke_says_nothing_and_ends_nothing() -> None:
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None), settings=Store(local_max_concurrent=2))
+    first, second = _request(), _request("acme/other")
+    await backend.start(first)
+    await _until(backend, first, Running)
+    daemon.helper = lambda p: (137, "") if p["Entrypoint"][2] == payloads.PROBE else None
+    await backend.check()
+    assert backend.egress_answer() is None and daemon.runner["State"]["Running"]
+    end = await _run(backend, second)
+    assert isinstance(end, NoVerdict) and "did not run to its end" in end.detail, "a run started on an unproven daemon"
+    daemon.finish(0)
+    assert isinstance(await _until(backend, first), Exited)
+
+
+async def test_a_self_test_that_reaches_out_of_bounds_ends_the_runs_going_on() -> None:
+    backend, daemon, clock = _backend(Daemon(Clock().now, runner_ends=None))
+    request = _request()
+    await backend.start(request)
+    await _until(backend, request, Running)
+    reached = clock.at
+    daemon.reaches.add(BLOCKED[0])
+    await backend.check()
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail
+    assert daemon.containers == {} and clock.at - reached < timedelta(minutes=1), "it ran on to its own timeout"
+
+
+async def test_a_run_halted_before_its_command_never_starts_it() -> None:
+    """The check beside it found the rules broken while its checkout ran; that they hold again a moment later does not
+    say what the checkout's daemon did meanwhile."""
+    backend, daemon, _ = _backend()
+    request = _request()
+
+    def halt(payload: dict[str, Any]) -> None:
+        if payload["Entrypoint"][2] == payloads.CHECKOUT:
+            backend._known[request.run_id].halted = "reached"  # noqa: SLF001
+
+    daemon.helper = halt
+    end = await _run(backend, request)
+    assert isinstance(end, NoVerdict) and end.detail == "reached" and daemon.of_role(payloads.RUNNER_ROLE) == []
+
+
+async def test_a_sweep_recognises_and_removes_over_one_connection() -> None:
+    backend, daemon, _ = _backend()
+    assert backend.api is not None
+    whole, held = backend.api, 0
+
+    @contextlib.asynccontextmanager
+    async def one() -> AsyncIterator[Any]:
+        nonlocal held
+        held += 1
+        begun = len(daemon.requests)
+        yield whole
+        asked = [path for _, path in daemon.requests[begun:]]
+        assert asked[0] == "/info" and "/build/prune" in asked, "a daemon swept before it was recognised"
+
+    backend.api.one_connection = one  # type: ignore[method-assign]
+    assert isinstance(await _run(backend, _request()), Exited)
+    assert held == 2, "each sweep, before the run and after it, on a connection of its own"
+
+
+async def test_the_egress_rules_are_tested_again_right_before_the_command() -> None:
+    backend, daemon, _ = _backend()
+
+    def lose(payload: dict[str, Any]) -> None:
+        if payload["Entrypoint"][2] == payloads.CHECKOUT:
+            daemon.reaches.add(BLOCKED[0])  # the host's rules went while the checkout ran
+
+    daemon.helper = lose
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and "reached" in end.detail and daemon.of_role(payloads.RUNNER_ROLE) == []
+
+
+async def test_an_answer_nobody_can_read_ends_the_run_and_stops_new_ones() -> None:
+    """A sweep that raises anything at all still ends its run, and is no clean sweep."""
+    backend, daemon, _ = _backend()
+    nested = "[" * 200_000
+    daemon.leaves = lambda d: setattr(
+        d, "broken", lambda r: httpx.Response(200, text=nested) if r.url.path.endswith("/volumes") else None
+    )
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and backend.paused
+
+
+@pytest.mark.parametrize("where", ["_deployment", "_sweep"])
+async def test_whatever_leaving_the_daemon_raises_the_run_ends(where: str) -> None:
+    backend, daemon, _ = _backend()
+
+    async def broken(*_args: Any, **_over: Any) -> Any:
+        raise TypeError("unexpected")
+
+    daemon.leaves = lambda _d: setattr(backend, where, broken)
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and backend.paused
+
+
+# ---- a reset of the daemon ---------------------------------------------------------------------------------------
+
+
+class Resets:
+    """The two files root writes beside the socket, for a fake daemon's API."""
+
+    def __init__(self, backend: LocalRunnerBackend) -> None:
+        self.on, self.last = False, 0
+        assert backend.api is not None
+        backend.api.resetting = lambda: self.on  # type: ignore[method-assign]
+        backend.api.last_reset = lambda: self.last  # type: ignore[method-assign]
+
+
+async def test_a_run_waits_for_a_reset_to_end() -> None:
+    backend, daemon, clock = _backend()
+    resets = Resets(backend)
+    resets.on = True
+    daemon.broken = lambda _r: httpx.Response(500, json={"message": "stopping"})
+    await backend.check()
+    assert backend.probe_answer() is False and daemon.requests == [], "a daemon being reset was asked"
+    (check,) = await backend.readiness("acme/backend", "github", _request().settings)
+    assert "being reset" in check.detail
+    request = _request()
+    assert isinstance(await backend.start(request), RunHandle)
+    for _ in range(200):
+        await asyncio.sleep(0.001)
+    assert isinstance(await _step(backend, request), Queued)
+    daemon.broken, resets.on = None, False
+    assert isinstance(await _until(backend, request), Exited)
+
+
+async def test_a_run_a_reset_took_is_the_daemon_s_failure() -> None:
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+    resets, request = Resets(backend), _request()
+    await backend.start(request)
+    await _until(backend, request, Running)
+    resets.on = True
+    for _ in range(50):
+        await asyncio.sleep(0.001)
+    daemon.containers.clear()
+    resets.on = False
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reset" in end.detail
+
+
+@pytest.mark.parametrize("how", ["reset", "an hour"])
+async def test_a_listing_over_its_limit_stops_runs_and_is_not_read_again_until_a_reset(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend, daemon, clock = _backend()
+    resets = Resets(backend)
+    big = httpx.Response(200, content=b"[" + b" " * (9 * 1024 * 1024) + b"]")
+    daemon.broken = lambda r: big if r.url.path.endswith("/containers/json") else None
+    await backend.check()
+    assert backend.probe_answer() is False
+    asked = len(daemon.requests)
+    for _ in range(5):
+        clock.at += timedelta(minutes=10)
+        await backend.check()
+    listed = [r for r in daemon.requests[asked:] if r == ("GET", "/containers/json")]
+    assert listed == [], "each check reads the whole of it again"
+    daemon.broken = None
+    if how == "reset":
+        resets.last = 1
+    else:
+        monkeypatch.setattr("embry0.workflows.verification_runs.local_runner.docker_api._OVER_SECONDS", 0.0)
+    await backend.check()
+    assert backend.probe_answer() is True
+
+
+async def test_a_container_that_is_gone_is_lost_without_a_reset() -> None:
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+    Resets(backend)
+    daemon.leaves = lambda d: d.containers.clear()
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost"
 
 
 async def test_a_daemon_that_does_not_answer_ends_the_run_and_is_down() -> None:
@@ -429,7 +714,7 @@ async def test_readiness_says_each_check() -> None:
     assert all(c.ok for c in await backend.readiness("acme/backend", "github", settings))
     daemon.images.clear()
     after = {c.name: c.reason for c in await backend.readiness("acme/backend", "github", settings) if not c.ok}
-    assert after == {"image": "backend_down"}
+    assert after == {"image": "backend_down", "probe_image": "backend_down"}
 
 
 # ---- turns ------------------------------------------------------------------------------------------------------
@@ -587,6 +872,20 @@ async def test_a_run_with_no_container_left_is_lost() -> None:
     assert isinstance(end, NoVerdict) and end.reason == "runner_lost"
 
 
+@pytest.mark.parametrize("status", ["queued", "dispatched", "stopping", "running"])
+async def test_a_run_that_only_waited_takes_its_turn_again_after_a_restart(status: str) -> None:
+    class Rows(Runs):
+        async def get(self, run_id: str) -> dict[str, Any] | None:
+            return {"status": status, "external_id": None}
+
+    backend, daemon, _ = _backend(runs=Rows())
+    request = _request()
+    end = await _until(backend, request)
+    waited = status in ("queued", "dispatched")
+    assert isinstance(end, Exited if waited else NoVerdict), end
+    assert len(daemon.of_role(payloads.RUNNER_ROLE)) == int(waited)
+
+
 async def test_a_new_run_waits_for_one_a_restart_left_and_sweeps_one_nobody_waits_for() -> None:
     daemon, clock, left = await _interrupted()
     runs = {left.run_id}
@@ -631,6 +930,23 @@ async def test_a_cache_is_kept_until_its_age_then_replaced() -> None:
     clock.at += timedelta(days=1)
     await _run(backend, _request())
     assert daemon.volumes[CACHE] is not first
+
+
+async def test_a_cache_dated_ahead_is_replaced() -> None:
+    backend, daemon, clock = _backend()
+    await _run(backend, _request())
+    first = daemon.volumes[CACHE]
+    first["Labels"][payloads.CACHE_SINCE_LABEL] = "2999-01-01T00:00:00Z"
+    await _run(backend, _request())
+    assert daemon.volumes[CACHE] is not first
+
+
+async def test_dropping_a_cache_does_not_wait_for_a_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend, _, _ = _backend()
+    monkeypatch.setattr("embry0.workflows.verification_runs.local_runner.backend._DROP_SECONDS", 0.05)
+    async with backend._lock:  # noqa: SLF001 - as a sweep holds it
+        with pytest.raises(DockerError, match="try again"):
+            await asyncio.wait_for(backend.drop_cache("acme/backend"), 5)
 
 
 async def test_a_cache_another_run_planted_is_not_used() -> None:
@@ -720,6 +1036,56 @@ async def test_the_bundle_holds_the_head_and_its_base(tmp_path: Path) -> None:
     assert await fetcher.mirror.marked("acme/backend")
 
 
+async def test_a_fetch_goes_to_the_forge_its_token_is_for(tmp_path: Path) -> None:
+    """The mirror was cloned from one forge; the repository's registration then moved to another of the same name."""
+    source, sha = _origin(tmp_path)
+    fetcher = _fetcher(tmp_path)
+    assert await fetcher.bundle(_head(sha), tmp_path / "a") is None
+    source.parent.parent.rename(tmp_path / "forge2")
+    fetcher.gitlab_url = f"file://{tmp_path}/forge2"
+    assert await fetcher.bundle(_head(sha), tmp_path / "b") is None, "the fetch went to the mirror's old origin"
+
+
+async def test_a_mirror_no_run_reads_is_removed(tmp_path: Path) -> None:
+    _, sha = _origin(tmp_path)
+    fetcher = _fetcher(tmp_path)
+    assert await fetcher.bundle(_head(sha), tmp_path / "a") is None
+    backend, _, clock = _backend(fetcher=fetcher, settings=Store(cache_max_age_days=2))
+    clock.at = datetime.now(UTC) + timedelta(days=1)
+    await backend.check()
+    assert await fetcher.mirror.held() == ["acme/backend"]
+    clock.at += timedelta(days=2)
+    await backend.check()
+    assert await fetcher.mirror.held() == []
+
+
+async def test_only_the_runner_s_own_mirrors_are_removed(tmp_path: Path) -> None:
+    _, sha = _origin(tmp_path)
+    fetcher = _fetcher(tmp_path)
+    assert await fetcher.bundle(_head(sha), tmp_path / "a") is None
+    _git(fetcher.mirror.path("acme/backend"), "config", "--unset", MIRROR_MARKER)
+    assert await fetcher.prune(datetime.now(UTC) + timedelta(days=1)) == []
+
+
+async def test_a_slow_fetch_does_not_hold_the_daemon(tmp_path: Path) -> None:
+    release = asyncio.Event()
+
+    class Slow(Fetched):
+        async def bundle(self, request: RunRequest, out: Path) -> NoVerdict | None:
+            if request.repo == "acme/slow":
+                await release.wait()
+            return await super().bundle(request, out)
+
+    backend, daemon, _ = _backend(fetcher=Slow())
+    slow = _request("acme/slow")
+    await backend.start(slow)
+    for _ in range(50):
+        await asyncio.sleep(0.001)
+    assert daemon.requests == [] and not backend._lock.locked()  # noqa: SLF001
+    release.set()
+    assert isinstance(await _until(backend, slow), Exited)
+
+
 async def test_a_branch_whose_tip_is_not_the_head_is_not_verified(tmp_path: Path) -> None:
     source, sha = _origin(tmp_path)
     fetcher = _fetcher(tmp_path)
@@ -776,4 +1142,4 @@ def test_the_backend_production_builds(host: str, there: bool) -> None:
 
     backend = local_runner(config, token_for=token, settings=None, runs=None)
     assert (backend.api is not None) == there == (backend.problem == "")
-    assert backend.paths.work_root == "/srv/work"
+    assert backend.paths.work_root == "/srv/work" and backend.recognised == Path("/data/v/verify-daemon")

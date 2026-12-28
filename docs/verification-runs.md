@@ -95,25 +95,28 @@ embry0 --(the repository's forge credential)--> fetch the head into a mirror of 
 
 ### Setting up the daemon
 
-1. **Provision it** and pass its `--check`: [provisioning.md §11](ops/provisioning.md#11-a-verification-runner-daemon). It needs root on the embry0 host once. Do not turn the backend on before the check passes: it is the only thing that tests the host's rules with a control for each.
+1. **Provision it** and pass its `--check`: `infra/rootless/provision-verify-daemon.sh`, described in [provisioning.md](ops/provisioning.md) under "A verification runner daemon". It needs root on the embry0 host once. Do not turn the backend on before the check passes: it is the only thing that tests the host's rules with a control for each.
 2. **Set the deployment's keys**, in the deployment's settings document (no organization or repository layer may):
 
    ```yaml
    verification_runs:                    # PUT /api/v1/config/settings
      local_egress_blocked_probes:        # what --check was given: addresses, not names
        - "192.0.2.10:22"
+     local_probe_image: sha256:…         # an image with bash and timeout, added as in step 3
      local_max_concurrent: 1             # the default
    ```
 
-   With no blocked target the self-test fails and no run starts: it would be testing nothing.
-3. **Build a runner image on the daemon**, with the toolchain the command needs, `bash`, `git` and `timeout` (coreutils), and name it `embry0-verify-runner:<something>`. The sweep keeps that name; it removes any other local one:
+   With no blocked target the self-test fails and no run starts: it would be testing nothing. `local_probe_image` is what embry0 checks and cleans the daemon with, for every repository, so one repository's image cannot stop the others' runs; without it the deployment's own `runner_image` is used, and with neither no run starts.
+3. **Give the daemon a runner image**, with the toolchain the command needs, `bash`, `git` and `timeout` (coreutils), named `embry0-verify-runner:<something>`: the sweep keeps that name and removes any other local one. Build it elsewhere, never on the verify daemon, and hand its archive to root, who loads it at every reset:
 
    ```bash
-   DOCKER_HOST=unix:///run/embry0-verify/docker.sock docker build -t embry0-verify-runner:backend path/to/runner
-   DOCKER_HOST=unix:///run/embry0-verify/docker.sock docker image inspect -f '{{.Id}}' embry0-verify-runner:backend
+   docker build -t embry0-verify-runner:backend path/to/runner
+   docker save -o runner.tar embry0-verify-runner:backend
+   sudo infra/rootless/provision-verify-daemon.sh --add-image runner.tar   # prints its id: sha256:…
+   sudo infra/rootless/provision-verify-daemon.sh --reset
    ```
 
-   Build it while no verification run is going on: a sweep removes the build's containers and cache. The image may set an ordinary user (`USER`); the run's directory, the cache and the socket are open to it.
+   The image may set an ordinary user (`USER`); the run's directory, the cache and the socket are open to it.
 4. **Write the section** for the repository, with the image's id, never its name:
 
    ```yaml
@@ -121,12 +124,12 @@ embry0 --(the repository's forge credential)--> fetch the head into a mirror of 
      backend: local_runner
      command: |
        bash scripts/gate.sh
-     runner_image: sha256:…              # the id the command above printed
+     runner_image: sha256:…              # the id step 3 printed
      runner_cpus: 4
      runner_memory_gib: 8
      timeout_minutes: 60
    ```
-5. **Check readiness** (`GET /api/v1/repos/{owner}/{repo}/-/verification-runs/readiness`): `daemon`, `image`, `sweep` when one failed, and `egress`.
+5. **Check readiness** (`GET /api/v1/repos/{owner}/{repo}/-/verification-runs/readiness`): `daemon`, `image`, `probe_image` when that is missing, `sweep` when one failed, and `egress`.
 
 ### What the command gets
 
@@ -144,19 +147,21 @@ The command runs as the image's user with no capability and `no-new-privileges`,
 - **The checkout.** The branch must still be at the head the run is for, the bundle must hold it, and the work tree must say it is on it; anything else is an error.
 - **The verdict** is the exit code Docker recorded for the container embry0 created, checked to be that one (its image, command and labels): never something the run printed. 0 passes, a code in `error_exit_codes` is an error, any other fails. The daemon must also be clean afterwards: a run that leaves something the sweep cannot remove ends `sweep_failed`, whatever its exit code.
 - **Several at once.** The daemon can only be swept with nothing on it. With `local_max_concurrent` over 1, a run that ends while others go on gives its verdict without waiting for them; no further run starts until those have ended and a sweep is clean.
-- **A restart of embry0** leaves the container running. The next process finds it by its label and follows it to its end, its timeout counted from the container's own start. A run with no container left is `runner_lost`.
+- **A restart of embry0** leaves the container running. The next process finds it by its label and follows it to its end, its timeout counted from the container's own start. A run that still waited takes its turn again; one whose container is gone is `runner_lost`.
+- **A reset of the daemon** by root: runs wait for it to end, and one it took is `backend_down`.
 
 ### When a local run ends without a verdict
 
 | `reason` | What happened | What to do |
 |---|---|---|
 | `no_runner_daemon` | `VERIFY_RUNNER_DOCKER_HOST` is unset, or names the sandboxes' daemon or the host's | Provision the daemon and add the overlay |
-| `backend_down` | The daemon does not answer, is not a verify daemon, lacks the runner image, or its egress self-test failed | Readiness names which. For the self-test, run the provisioning script's `--check` |
+| `backend_down` | The daemon does not answer, is not a verify daemon, lacks the runner image or the probe image, was reset, or its egress self-test did not pass | Readiness names which. For the self-test, run the provisioning script's `--check` |
 | `sweep_failed` | Something a run left could not be removed. No new run starts until a sweep is clean | The detail names it. Remove it on the daemon by hand; the next sweep is within ten minutes. An installed plugin is reported even once it is removed: find out which run installed it |
 | `head_moved`, `head_unreadable` | The branch is no longer at the head, or the forge credential cannot read it | The newer head has a run of its own; check the repository's forge credential |
 | `checkout_failed` | The work tree could not be built | The output's tail is git's. An image without `git` or `bash` ends here |
-| `runner_lost` | The container is gone with no exit recorded, or never started | Often the daemon was restarted: run it again |
+| `runner_lost` | The container is gone with no exit recorded, never started, or its daemon was restarted while it ran | Run it again. A detail that says the image could not run the command names what it lacks |
 | `result_mismatch` | The container is not the one embry0 created | The run replaced its own container: read what it did |
+| `result_disagrees` | The command exited 0, but Docker says a process of it was killed at the memory limit, or notes an error | Raise `runner_memory_gib`, or make the command fail when a part of it does (`set -o pipefail`) |
 | `result_unreadable` | The container ended and its log or files could not be read | Run it again |
 
 ### What the code can do on the verify daemon
@@ -173,6 +178,8 @@ What is left:
 
 - It can send what it can read to the internet: its own source, the caches and images on the daemon, and any world-readable file of the host the masks do not cover.
 - **One daemon is one trust domain.** A run can reach every volume and image on it, so it can leave something in another repository's cache that changes that repository's verdict. Repositories that must not affect each other's verdicts do not share a deployment's verify daemon.
+- **It can take the daemon over until the next reset**: replace its process or change an image's layers, and so decide what later runs do and answer. The reset ([provisioning.md](ops/provisioning.md), daily by default) kills everything of the account and starts the daemon again from what root keeps. Reset by hand when a run looks wrong, and before you trust a verdict that matters after one.
+- It can hold a free port of the host's, 1024 or above, while it runs.
 - An image it pulls and tags again under another tag of the same repository stays.
 - It can make its own checks pass: the verdict says what the command answered, as on any CI.
 - User namespaces widen the kernel's attack surface: keep the host's kernel patched.

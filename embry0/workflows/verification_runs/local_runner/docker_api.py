@@ -5,24 +5,42 @@ payload is then one JSON document a test can pin whole, a container's exit code 
 nothing of this process's environment (its ``DOCKER_HOST``, a CLI config's proxies or registry logins) can reach the
 daemon. The client reads no proxy settings from the environment either.
 
-What comes back from a container is the repository's code's output, so every read of it is bounded here: a log is read
-as it streams and only its end is kept, an archive no further than its limit.
+Nothing that comes back is trusted, the daemon's own answers included: a run held its socket. So every call has a
+deadline for the whole of it, not for each read, and every answer a limit on its bytes: a log is read as it streams and
+only its end is kept, an archive no further than its limit.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+import os
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any, Final
 
 import httpx
 
+from embry0.workflows.verification_runs.local_runner.transport import SocketRefused, VerifySocket
+
 #: The Engine API version every call names (Docker 25 and later speak it).
 API_VERSION: Final = "v1.44"
 _CONNECT_SECONDS: Final = 5.0
-_READ_SECONDS: Final = 60.0
-#: Reads that wait for the daemon to delete or prune what a run left.
+#: How long a call may take, from its connection to the last byte of its answer.
+_CALL_SECONDS: Final = 60.0
+#: The same for one that waits for the daemon to delete or prune what a run left, or to take a checkout.
 _SLOW_SECONDS: Final = 300.0
+#: The most of an answer that is read: far more than any the daemon gives.
+_ANSWER_BYTES: Final = 8 * 1024 * 1024
+#: How long a listing found over that is not asked for again, unless the daemon was reset since.
+_OVER_SECONDS: Final = 3600.0
+#: The same for a log, of which the daemon keeps 32 MiB (payloads' LogConfig).
+_LOG_BYTES: Final = 128 * 1024 * 1024
+#: The file beside the socket that says the daemon is being reset, which only root can put there.
+RESETTING: Final = "resetting"
+#: The one that is written anew at the end of each reset.
+RESET: Final = "reset"
 
 
 class DockerError(RuntimeError):
@@ -33,62 +51,132 @@ class DockerError(RuntimeError):
         self.status = status
 
 
-class DockerApi:
-    """The daemon at ``unix://<socket>``. ``http`` is the client every call goes through (a test's, over a mock
-    transport); None opens one per call."""
+class AnswerTooLarge(DockerError):
+    """An answer over its limit: what a run left makes the listing so, and a reset of the daemon clears it."""
 
-    def __init__(self, socket: str, *, http: httpx.AsyncClient | None = None) -> None:
+
+class DockerApi:
+    """The daemon at ``unix://<socket>``, which must be ``owner``'s (root's) at each connection (:mod:`.transport`).
+    ``http`` is the client every call goes through (a test's, over a mock transport); None opens one per call."""
+
+    def __init__(self, socket: str, *, http: httpx.AsyncClient | None = None, owner: int = 0) -> None:
         self.socket = socket
         self._http = http
+        self._owner = owner
+        #: The paths whose answer was over the limit: when, and the last reset then.
+        self._over: dict[str, tuple[float, int]] = {}
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=self.socket), base_url="http://verify-daemon", trust_env=False
-        )
+    def _client(self, *, once: bool = False) -> httpx.AsyncClient:
+        transport = VerifySocket(self.socket, owner=self._owner, once=once)
+        return httpx.AsyncClient(transport=transport, base_url="http://verify-daemon", trust_env=False)
 
-    async def _call(
+    @asynccontextmanager
+    async def one_connection(self) -> AsyncIterator[DockerApi]:
+        """The same daemon over a single connection: once that ends, every call fails."""
+        if self._http is not None:
+            yield self
+            return
+        async with self._client(once=True) as http:
+            api = DockerApi(self.socket, http=http, owner=self._owner)
+            api._over = self._over
+            yield api
+
+    def resetting(self) -> bool:
+        """Whether root is resetting the daemon, or waits to: no new run may start, and none is judged for it."""
+        return self._root_file(RESETTING) != 0
+
+    def last_reset(self) -> int:
+        """What changes with each reset of the daemon; 0 when there was none since the host started."""
+        return self._root_file(RESET)
+
+    def _root_file(self, name: str) -> int:
+        try:
+            found = os.lstat(os.path.join(os.path.dirname(self.socket), name))
+        except OSError:
+            return 0
+        return found.st_mtime_ns if found.st_uid == self._owner else 0
+
+    async def _exchange(
         self,
         method: str,
         path: str,
+        take: Callable[[bytes], bool],
         *,
         params: Mapping[str, Any] | None = None,
         body: Any = None,
         content: AsyncIterator[bytes] | None = None,
         absent: Sequence[int] = (),
-        read_seconds: float = _READ_SECONDS,
-    ) -> httpx.Response | None:
-        """The answer of one call; None when the daemon answers a status in ``absent``; :class:`DockerError` for any
-        other refusal, and for no answer at all."""
+        seconds: float = _CALL_SECONDS,
+        limit: int = _ANSWER_BYTES,
+    ) -> bool:
+        """One call, its answer's body given to ``take`` as it comes until that answers False. False when the daemon
+        answers a status in ``absent``; :class:`DockerError` for any other refusal, for no answer, and for one that is
+        not at its end after ``seconds`` or ``limit`` bytes."""
         http = self._http or self._client()
         try:
-            response = await http.request(
-                method,
-                f"/{API_VERSION}{path}",
-                params=params,
-                json=body,
-                content=content,
-                headers={"Content-Type": "application/x-tar"} if content is not None else None,
-                timeout=httpx.Timeout(read_seconds, connect=_CONNECT_SECONDS),
-            )
+            async with (
+                asyncio.timeout(seconds),
+                http.stream(
+                    method,
+                    f"/{API_VERSION}{path}",
+                    params=params,
+                    json=body,
+                    content=content,
+                    headers={"Content-Type": "application/x-tar"} if content is not None else None,
+                    timeout=httpx.Timeout(seconds, connect=_CONNECT_SECONDS),
+                ) as response,
+            ):
+                gone = response.status_code in absent
+                refused = not gone and response.status_code >= 300 and response.status_code != 304
+                said, read = bytearray(), 0
+                async for chunk in response.aiter_bytes():
+                    read += len(chunk)
+                    if read > limit:
+                        raise AnswerTooLarge(
+                            f"the verify daemon's answer to {method} {path} is over {limit >> 20} MiB: reset the daemon"
+                        )
+                    if refused:
+                        said += chunk
+                    elif not gone and not take(chunk):
+                        break
+                if refused:
+                    raise DockerError(_refusal(method, path, response.status_code, bytes(said)), response.status_code)
+                return not gone
+        except TimeoutError as exc:
+            raise DockerError(f"the verify daemon did not end its answer in {int(seconds)} seconds") from exc
         except httpx.HTTPError as exc:
-            raise DockerError(f"the verify daemon did not answer ({type(exc).__name__})") from exc
+            why = str(exc) if isinstance(exc.__cause__, SocketRefused) else type(exc).__name__
+            raise DockerError(f"the verify daemon did not answer ({why})") from exc
         finally:
             if self._http is None:
                 await http.aclose()
-        if response.status_code in absent:
-            return None
-        if response.status_code >= 300 and response.status_code != 304:
-            raise DockerError(_refusal(method, path, response), response.status_code)
-        return response
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> bytes | None:
+        """The body of one call's answer; None when the daemon answers a status in ``absent``."""
+        body = bytearray()
+
+        def take(chunk: bytes) -> bool:
+            body.extend(chunk)
+            return True
+
+        return bytes(body) if await self._exchange(method, path, take, **kwargs) else None
 
     async def _json(self, method: str, path: str, **kwargs: Any) -> Any:
-        response = await self._call(method, path, **kwargs)
-        if response is None:
+        over = self._over.get(path)
+        if over is not None and time.monotonic() - over[0] < _OVER_SECONDS and over[1] == self.last_reset():
+            raise AnswerTooLarge(f"the verify daemon's answer to {method} {path} was over its limit: reset the daemon")
+        try:
+            body = await self._call(method, path, **kwargs)
+        except AnswerTooLarge:
+            self._over[path] = (time.monotonic(), self.last_reset())
+            raise
+        self._over.pop(path, None)
+        if body is None:
             return None
         try:
-            return response.json()
-        except ValueError as exc:
-            raise DockerError(f"the verify daemon's answer to {method} {path} is not JSON") from exc
+            return json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise DockerError(f"the verify daemon's answer to {method} {path} is not JSON embry0 can read") from exc
 
     # ---- the daemon --------------------------------------------------------------------------------------------
 
@@ -133,60 +221,39 @@ class DockerApi:
             f"/containers/{container}",
             params={"force": "true", "v": "true"},
             absent=(404, 409),  # 409: its removal is in progress already
-            read_seconds=_SLOW_SECONDS,
+            seconds=_SLOW_SECONDS,
         )
 
     async def put_archive(self, container: str, path: str, tar: AsyncIterator[bytes]) -> None:
         """Extract ``tar`` at ``path`` of a container, its mounts included, owned as its headers say."""
         await self._call(
-            "PUT", f"/containers/{container}/archive", params={"path": path}, content=tar, read_seconds=_SLOW_SECONDS
+            "PUT", f"/containers/{container}/archive", params={"path": path}, content=tar, seconds=_SLOW_SECONDS
         )
 
     async def archive(self, container: str, path: str, *, limit: int) -> bytes | None:
         """The tar of ``path`` in a container, cut at ``limit`` bytes; None when there is no such path."""
         kept = bytearray()
-        async for chunk in self._stream(f"/containers/{container}/archive", {"path": path}, absent=(404,)):
-            if chunk is None:
-                return None
-            kept += chunk
-            if len(kept) >= limit:
-                break
-        return bytes(kept[:limit])
+
+        def take(chunk: bytes) -> bool:
+            kept.extend(chunk[: limit - len(kept)])
+            return len(kept) < limit
+
+        there = await self._exchange(
+            "GET", f"/containers/{container}/archive", take, params={"path": path}, absent=(404,)
+        )
+        return bytes(kept) if there else None
 
     async def log_tail(self, container: str, *, limit: int) -> bytes:
         """The last ``limit`` bytes a container wrote, its two streams together as the daemon ordered them."""
         tail = LogTail(limit)
-        params = {"stdout": "true", "stderr": "true"}
-        async for chunk in self._stream(f"/containers/{container}/logs", params):
-            if chunk is not None:
-                tail.feed(chunk)
-        return tail.end()
 
-    async def _stream(
-        self, path: str, params: Mapping[str, Any], *, absent: Sequence[int] = ()
-    ) -> AsyncIterator[bytes | None]:
-        """The body of a GET as it comes; one None for a status in ``absent``."""
-        http = self._http or self._client()
-        try:
-            async with http.stream(
-                "GET",
-                f"/{API_VERSION}{path}",
-                params=params,
-                timeout=httpx.Timeout(_READ_SECONDS, connect=_CONNECT_SECONDS),
-            ) as response:
-                if response.status_code in absent:
-                    yield None
-                    return
-                if response.status_code != 200:
-                    await response.aread()
-                    raise DockerError(_refusal("GET", path, response), response.status_code)
-                async for chunk in response.aiter_bytes():
-                    yield chunk
-        except httpx.HTTPError as exc:
-            raise DockerError(f"the verify daemon did not answer ({type(exc).__name__})") from exc
-        finally:
-            if self._http is None:
-                await http.aclose()
+        def take(chunk: bytes) -> bool:
+            tail.feed(chunk)
+            return True
+
+        params = {"stdout": "true", "stderr": "true"}
+        await self._exchange("GET", f"/containers/{container}/logs", take, params=params, limit=_LOG_BYTES)
+        return tail.end()
 
     # ---- images, networks, volumes, plugins, build cache, swarm --------------------------------------------------
 
@@ -206,11 +273,19 @@ class DockerApi:
             f"/images/{image}",
             params={"force": "true"} if force else None,
             absent=(404, 409),  # what is still there is read again after a sweep
-            read_seconds=_SLOW_SECONDS,
+            seconds=_SLOW_SECONDS,
         )
 
     async def networks(self) -> list[dict[str, Any]]:
         return _rows(await self._json("GET", "/networks"))
+
+    async def instance(self) -> str:
+        """What tells this start of the daemon from any other: the id of its default network, which a daemon makes
+        anew each time it starts (``live-restore`` off)."""
+        for network in await self.networks():
+            if network.get("Name") == "bridge" and network.get("Id"):
+                return str(network["Id"])
+        raise DockerError("the verify daemon has no default network to be told by")
 
     async def remove_network(self, network: str) -> None:
         await self._call("DELETE", f"/networks/{network}", absent=(403, 404, 409))
@@ -231,7 +306,7 @@ class DockerApi:
     async def remove_volume(self, name: str) -> bool:
         """Remove a volume; False when a container uses it (true when there is none)."""
         try:
-            await self._call("DELETE", f"/volumes/{name}", absent=(404,), read_seconds=_SLOW_SECONDS)
+            await self._call("DELETE", f"/volumes/{name}", absent=(404,), seconds=_SLOW_SECONDS)
         except DockerError as exc:
             if exc.status == 409:
                 return False
@@ -245,10 +320,10 @@ class DockerApi:
         await self._call("DELETE", f"/plugins/{plugin}", params={"force": "true"}, absent=(404,))
 
     async def prune_build_cache(self) -> None:
-        await self._call("POST", "/build/prune", params={"all": "true"}, read_seconds=_SLOW_SECONDS)
+        await self._call("POST", "/build/prune", params={"all": "true"}, seconds=_SLOW_SECONDS)
 
     async def build_cache(self) -> list[dict[str, Any]]:
-        found = await self._json("GET", "/system/df", params={"type": "build-cache"}, read_seconds=_SLOW_SECONDS)
+        found = await self._json("GET", "/system/df", params={"type": "build-cache"}, seconds=_SLOW_SECONDS)
         if not isinstance(found, dict) or "message" in found:
             raise DockerError("the verify daemon's disk usage is not one")
         return _rows(found.get("BuildCache"))  # a release may leave an empty one out
@@ -267,12 +342,12 @@ def _rows(found: Any) -> list[dict[str, Any]]:
     return found
 
 
-def _refusal(method: str, path: str, response: httpx.Response) -> str:
+def _refusal(method: str, path: str, status: int, body: bytes) -> str:
     try:
-        said = response.json().get("message")
-    except (ValueError, AttributeError):
+        said = json.loads(body).get("message")
+    except (ValueError, AttributeError, RecursionError):
         said = ""
-    return f"the verify daemon refused {method} {path} (HTTP {response.status_code}): {str(said or '')[:300]}"
+    return f"the verify daemon refused {method} {path} (HTTP {status}): {str(said or '')[:300]}"
 
 
 class LogTail:
@@ -294,6 +369,8 @@ class LogTail:
                 self._header += chunk[at : at + need]
                 at += need
                 if len(self._header) == 8:
+                    if self._header[0] > 2:  # the daemon's own word that it could not read on
+                        raise DockerError("the verify daemon could not read the container's log to its end")
                     self._left = int.from_bytes(self._header[4:], "big")
                     self._header.clear()
                 continue
