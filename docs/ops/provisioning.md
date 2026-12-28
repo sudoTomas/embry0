@@ -862,7 +862,9 @@ The script:
    no private range, no address of the host's, no network it is directly
    connected to. The account's user manager requires them: with no rules there
    is no daemon. A timer puts them back every minute if another tool rewrote the
-   chain. The account's slice refuses the host's own addresses as well;
+   chain. While the host's networks cannot be listed the rules stay as they are:
+   one it joined since is not in them until the listing works again, but the
+   private ranges always are. The account's slice refuses the host's own addresses as well;
 5. gives the account's user manager a view of its own: the host read-only, the
    directories above masked, its own `/run`, `/tmp` and `/dev/shm`, and no
    device a daemon does not need;
@@ -927,6 +929,10 @@ journalctl -u embry0-verify-reset.service      # the timer's
   beside it.
 - It makes no filesystem in an image file something still has mounted: it stops
   there, and names what holds the file.
+- Nothing starts the account's user manager again by itself before the next
+  reset when the egress rules could not be put in place at boot, or when a reset
+  stopped at a unit that would not stop. Once the cause is gone,
+  `provision-verify-daemon.sh --reset` starts the daemon again at once.
 
 Between resets `embry0-verify-images.timer` looks each minute whether the runner
 images root keeps are still on the daemon, and loads again one a run removed:

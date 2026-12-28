@@ -65,10 +65,13 @@ near() { # <4 or 6>
     { split($1, net, "/"); if (net[2] == "" || net[2] >= 8) print $1 }' | sort -u
 }
 
-own4="$(ip -o -4 addr show | awk '{sub("/.*", "", $4); print $4}')"
-own6="$(ip -o -6 addr show scope global | awk '{sub("/.*", "", $4); print $4}')"
-near4="$(near 4)" || die "could not list the networks the host is on"
-near6="$(near 6)" || [ -z "$own6" ] || die "could not list the IPv6 networks the host is on"
+# What the rules name of the host. Taking them out needs none of it.
+look() {
+  own4="$(ip -o -4 addr show | awk '{sub("/.*", "", $4); print $4}')"
+  own6="$(ip -o -6 addr show scope global | awk '{sub("/.*", "", $4); print $4}')"
+  near4="$(near 4)" || die "could not list the networks the host is on"
+  near6="$(near 6)" || [ -z "$own6" ] || die "could not list the IPv6 networks the host is on"
+}
 
 rules() { # <4 or 6>
   local address proto
@@ -170,7 +173,10 @@ check() {
 }
 
 case "${1:-}" in
-  --check) check ;;
+  --check)
+    look
+    check
+    ;;
   --remove)
     for family in 4 6; do
       command="$(tables "$family")"
@@ -180,6 +186,7 @@ case "${1:-}" in
     done
     ;;
   '')
+    look
     [ -n "$(resolvers)" ] || say "note: no IPv4 resolver in $RESOLV_FILES, so the daemon can ask none: set VERIFY_HOST_RESOLVERS"
     for family in 4 6; do
       restore "$family"

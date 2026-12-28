@@ -380,6 +380,15 @@ def test_networks_that_cannot_be_listed_leave_the_rules_as_they_were(host: Host,
     assert [(host.dir / str(f)).read_text() for f in (4, 6)] == before
 
 
+def test_the_rules_go_whether_or_not_the_host_can_be_listed(host: Host) -> None:
+    host.apply()
+    (host.bin / "ip").write_text("#!/bin/sh\nexit 1\n")
+    assert host.apply("--check").returncode != 0
+    done = host.apply("--remove")
+    assert done.returncode == 0, done.stderr
+    assert not any("EMBRY0" in (host.dir / str(family)).read_text() for family in (4, 6))
+
+
 # ---- settings and files --------------------------------------------------------------------------------------------
 
 
