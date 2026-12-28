@@ -17,7 +17,11 @@ FRONT_DIR=/run/embry0-verify
 BACK_DIR=/run/embry0-verify-daemon
 SOCKET="$FRONT_DIR/docker.sock"
 SLICE=embry0-verify.slice
+# There from the moment a reset stops the daemon until one has ended well, a
+# reboot in between included: nothing of the daemon starts beside it.
+NEEDS_RESET=/var/lib/embry0-verify.needs-reset
 PROC=/proc
+CGROUPS=/sys/fs/cgroup
 MASKED=(/boot /home /root /srv /mnt /media /opt /var/backups /var/log /var/lib/docker /var/lib/containerd)
 
 # --- settings ----------------------------------------------------------------
@@ -37,6 +41,7 @@ declare -gA DEFAULTS=(
   [VERIFY_BLOCKED_ADDRESSES]=""
   [VERIFY_MASKED_PATHS]=""
   [VERIFY_ALLOWED_SOCKETS]=""
+  [VERIFY_RESERVED_PORTS]=""
   [VERIFY_RESET_CALENDAR]=daily
   [VERIFY_RESET_DRAIN_MINUTES]=60
   [VERIFY_BLOCKED_PROBES]=""
@@ -45,7 +50,7 @@ declare -gA DEFAULTS=(
 )
 # Lists a value is only ever added to: leaving one out of the environment
 # must not take a control away. --drop NAME=value does.
-LISTS=" VERIFY_BLOCKED_ADDRESSES VERIFY_MASKED_PATHS VERIFY_ALLOWED_SOCKETS VERIFY_BLOCKED_PROBES "
+LISTS=" VERIFY_BLOCKED_ADDRESSES VERIFY_MASKED_PATHS VERIFY_ALLOWED_SOCKETS VERIFY_BLOCKED_PROBES VERIFY_RESERVED_PORTS "
 
 setting_names() { printf '%s\n' "${!DEFAULTS[@]}" | sort; }
 
@@ -53,7 +58,8 @@ setting_names() { printf '%s\n' "${!DEFAULTS[@]}" | sort; }
 # argument is a --drop: NAME=value takes one value off a list, NAME puts a
 # single one back to its default.
 load_settings() { # [drop...]
-  local name value line item drop
+  local name value line item drop -
+  set -f # a value is its words, never a file's name
   local -A stored=()
   if [ -e "$CONF" ]; then
     while IFS= read -r line; do
@@ -66,6 +72,8 @@ load_settings() { # [drop...]
     [ -n "${DEFAULTS[$name]+set}" ] || die "--drop $drop: no such setting"
     if [[ "$LISTS" == *" $name "* ]]; then
       [[ " ${stored[$name]-} " == *" ${drop#*=} "* ]] || die "--drop $drop: $name does not hold it"
+    elif [ "$drop" != "$name" ]; then
+      die "--drop $drop: $name is no list: --drop $name puts it back to its default"
     fi
   done
   for name in "${!DEFAULTS[@]}"; do
@@ -107,7 +115,8 @@ require_probe() { # <variable> <value>
 }
 
 check_settings() {
-  local item
+  local item -
+  set -f
   require_account_name VERIFY_USER "$VERIFY_USER"
   require_cpu_quota VERIFY_CPU_QUOTA "$VERIFY_CPU_QUOTA"
   require_number VERIFY_TASKS_MAX "$VERIFY_TASKS_MAX"
@@ -130,7 +139,13 @@ check_settings() {
   [[ "$VERIFY_OPEN_PROBE" =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]] || die "VERIFY_OPEN_PROBE: a host and a port, got '$VERIFY_OPEN_PROBE'"
   [[ "$VERIFY_PROBE_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "VERIFY_PROBE_IMAGE: not an image: '$VERIFY_PROBE_IMAGE'"
   for item in $VERIFY_ALLOWED_SOCKETS; do
-    [[ "$item" =~ ^[@/][A-Za-z0-9._/:@+-]*$ ]] || die "VERIFY_ALLOWED_SOCKETS: not a socket's path or @name: '$item'"
+    [[ "$item" =~ ^[@/][A-Za-z0-9._/:@+-]*$ || "$item" =~ ^@[A-Za-z0-9._/:@+-]{7,}-\*$ ]] ||
+      die "VERIFY_ALLOWED_SOCKETS: not a socket's path, an @name or the start of one (@some-service-*): '$item'"
+  done
+  for item in $VERIFY_RESERVED_PORTS; do
+    [[ "$item" =~ ^([1-9][0-9]{0,4})(-([1-9][0-9]{0,4}))?$ ]] &&
+      [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}" ] && [ "${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}" -le 65535 ] ||
+      die "VERIFY_RESERVED_PORTS: not a port or a range such as 8000-8010: '$item'"
   done
   [[ "$VERIFY_RESET_CALENDAR" =~ ^[A-Za-z0-9*.,:/\ ~-]+$ ]] || die "VERIFY_RESET_CALENDAR: not a systemd calendar: '$VERIFY_RESET_CALENDAR'"
 }
@@ -291,7 +306,8 @@ render_daemon_json() {
 }
 
 render_container_slice() {
-  sed -e "s/@MEMORY_MAX@/$VERIFY_MEMORY_MAX/" -e "s/@CPU_QUOTA@/$VERIFY_CPU_QUOTA/" -e "s/@TASKS_MAX@/$VERIFY_TASKS_MAX/" "$HERE/$SLICE"
+  # In bytes: systemd reads no 24g, and goes on without a ceiling.
+  sed -e "s/@MEMORY_MAX@/$memory_bytes/" -e "s/@CPU_QUOTA@/$VERIFY_CPU_QUOTA/" -e "s/@TASKS_MAX@/$VERIFY_TASKS_MAX/" "$HERE/$SLICE"
 }
 
 # The sandbox daemon's unit: slirp4netns, no route to the host's loopback, and
@@ -413,6 +429,7 @@ render_socket() {
   cat <<EOF
 [Unit]
 Description=embry0 verify daemon: the socket the orchestrator uses
+ConditionPathExists=!$NEEDS_RESET
 
 [Socket]
 ListenStream=$SOCKET
@@ -455,6 +472,9 @@ EOF
 render_manager() { # <uid>
   echo "[Unit]"
   echo "RequiresMountsFor=$VERIFY_HOME"
+  # Not after a reset that failed, but during one, which /run forgets.
+  echo "ConditionPathExists=|!$NEEDS_RESET"
+  echo "ConditionPathExists=|$FRONT_DIR/resetting"
   echo
   echo "[Service]"
   echo "Delegate=cpu cpuset io memory pids"
@@ -462,6 +482,7 @@ render_manager() { # <uid>
 }
 
 render_user_slice() {
+  local port
   cat <<EOF
 [Slice]
 MemoryMax=$((memory_bytes + extra_bytes))
@@ -472,17 +493,39 @@ CPUWeight=20
 IOWeight=20
 IPAddressDeny=$(slice_denied)
 EOF
+  for port in $VERIFY_RESERVED_PORTS; do echo "SocketBindDeny=$port"; done
 }
 
 # --- the runner images --------------------------------------------------------------
 # The id Docker gives an archive's image, which is the digest of its
 # configuration: the same on every daemon that keeps images in Docker's own store.
 archive_image_id() { # <archive>
-  local manifest config
-  manifest="$(tar -xOf "$1" manifest.json 2>/dev/null | tr -d ' \n')" || die "$1 is not an archive \`docker save\` wrote"
+  local manifest config digest
+  manifest="$(archive_member "$1" manifest.json | tr -d ' \n')" || die "$1 is not an archive \`docker save\` wrote"
   [ "$(grep -o '"Config":' <<<"$manifest" | wc -l)" = 1 ] || die "$1 must hold exactly one image"
-  config="$(sed -E 's/.*"Config":"([^"]*)".*/\1/' <<<"$manifest")"
+  # Docker names the configuration by its digest. No other name is taken.
+  [[ "$manifest" =~ \"Config\":\"(blobs/sha256/([0-9a-f]{64})|([0-9a-f]{64})\.json)\" ]] || die "$1: its manifest names no image configuration"
+  config="${BASH_REMATCH[1]}" digest="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
   # The sweep after each run keeps local images of this name alone.
   grep -qE '"RepoTags":\["embry0-verify-runner:[A-Za-z0-9._-]+"\]' <<<"$manifest" || die "$1: name the image embry0-verify-runner:<something> before you save it"
-  echo "sha256:$(tar -xOf "$1" "$config" | sha256sum | cut -d' ' -f1)"
+  [ "$(archive_member "$1" "$config" | sha256sum | cut -d' ' -f1)" = "$digest" ] || die "$1 does not hold the configuration its manifest names"
+  echo "sha256:$digest"
+}
+
+# A file of an archive somebody made, 4 MiB at most. The name is the caller's
+# own or one it checked, and even so is never read as an option.
+archive_member() { # <archive> <name>
+  tar --force-local -xOf "$1" -- "$2" 2>/dev/null | head -c 4194304
+}
+
+# --- the daemon's answers ------------------------------------------------------------
+# Every docker command of these scripts goes through this. What a daemon that
+# runs other people's code answers may be of any size or never end: the client
+# gets 512 MiB of memory and a time, and the script 1 MiB of its answer, in
+# plain characters. Past any of them the command has failed.
+docker() {
+  (
+    ulimit -d 524288
+    exec timeout -k 5 "${DOCKER_SECONDS:-600}" docker "$@"
+  ) 2> >(head -c 65536 | tr -cd '[:print:]\n' >&2) | head -c 1048576 | tr -cd '[:print:]\n'
 }

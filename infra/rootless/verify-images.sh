@@ -7,7 +7,6 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PROG=verify-images
 # shellcheck source=infra/rootless/lib.sh
 . "$HERE/lib.sh"
 # shellcheck source=infra/rootless/verify-lib.sh

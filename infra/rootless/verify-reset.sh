@@ -11,12 +11,12 @@
 # filesystem anew, starts the daemon and loads the runner images from the
 # archives root keeps. While it does, the file `resetting` beside the socket
 # tells embry0 that runs wait; at its end `reset` is written anew. If it fails
-# there is no socket, so no run starts.
+# there is no socket, so no run starts, and a file of root's keeps it so across
+# a reboot until a reset ends well.
 set -euo pipefail
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   HERE="$(cd "$(dirname "$0")" && pwd)"
-  PROG=verify-reset
   # shellcheck source=infra/rootless/lib.sh
   . "$HERE/lib.sh"
   # shellcheck source=infra/rootless/verify-lib.sh
@@ -38,12 +38,26 @@ take_lock() {
 drain() {
   local until=$((SECONDS + VERIFY_RESET_DRAIN_MINUTES * 60)) there none=0
   while [ "$SECONDS" -lt "$until" ]; do
-    there="$(DOCKER_HOST="unix://$BACK_DIR/docker.sock" timeout -k 5 20 docker ps -aq 2>/dev/null | head -c 100)" || return 0
+    # A daemon that gives no answer, or one past its limits, is not waited for.
+    there="$(DOCKER_SECONDS=20 DOCKER_HOST="unix://$BACK_DIR/docker.sock" docker ps -aq 2>/dev/null)" || return 0
     if [ -n "$there" ]; then none=0; else none=$((none + 1)); fi
     [ "$none" -lt 2 ] || return 0
     sleep 5
   done
   say "note: going on after $VERIFY_RESET_DRAIN_MINUTES minutes with containers still there"
+}
+
+# Making a filesystem in a file something still has mounted, here or in another
+# mount namespace, would leave two writers. An unmount lets go of the loop
+# device a moment later.
+require_detached() { # <file>
+  local loops _
+  for _ in $(seq 1 20); do
+    loops="$(losetup -j "$1")" || die "could not see whether $1 is in use"
+    [ -n "$loops" ] || return 0
+    sleep 0.5
+  done
+  die "$1 is still in use: $loops"
 }
 
 # The filesystem the daemon's data and the runs' work directories share, of a
@@ -53,6 +67,7 @@ drain() {
 make_filesystem() {
   local new="$VERIFY_DATA_IMAGE.new" free
   if mountpoint -q "$VERIFY_HOME"; then umount "$VERIFY_HOME"; fi
+  [ ! -e "$VERIFY_DATA_IMAGE" ] || require_detached "$VERIFY_DATA_IMAGE"
   if [ -e "$VERIFY_DATA_IMAGE" ] && [ "$(stat -c %s "$VERIFY_DATA_IMAGE")" != "$data_bytes" ]; then
     say "$VERIFY_DATA_IMAGE is of another size than VERIFY_DATA_SIZE: making it again"
     rm -f -- "${VERIFY_DATA_IMAGE:?}"
@@ -80,13 +95,13 @@ make_filesystem() {
 wait_for_daemon() {
   local _
   for _ in $(seq 1 90); do
-    ! timeout -k 5 20 docker version >/dev/null 2>&1 || return 0
+    ! DOCKER_SECONDS=20 docker version >/dev/null 2>&1 || return 0
     sleep 1
   done
   die "the daemon did not start; see: journalctl _UID=$(id -u "$VERIFY_USER")"
 }
 
-has_image() { [ "$(timeout -k 5 20 docker image inspect -f '{{.Id}}' "$1" 2>/dev/null | head -c 100)" = "$1" ]; }
+has_image() { [ "$(DOCKER_SECONDS=20 docker image inspect -f '{{.Id}}' "$1" 2>/dev/null)" = "$1" ]; }
 
 # The images root keeps that the daemon does not have.
 load_images() {
@@ -95,14 +110,21 @@ load_images() {
     [ -e "$archive" ] || continue
     id="$(cat "${archive%.tar}.id")"
     ! has_image "$id" || continue
-    timeout -k 5 600 docker load -q -i "$archive" >/dev/null || die "the daemon did not load $archive"
+    docker load -q -i "$archive" >/dev/null || die "the daemon did not load $archive"
     has_image "$id" || die "$archive did not give the image $id"
   done
+}
+
+# On the disk itself: the host may go down next.
+mark_needs_reset() {
+  touch "$NEEDS_RESET"
+  sync "$NEEDS_RESET" "$(dirname "$NEEDS_RESET")"
 }
 
 # With the daemon ready runs go on; without, they find no socket.
 reset_ended() {
   if [ -z "$reset_done" ]; then
+    mark_needs_reset || true
     systemctl stop embry0-verify-docker.socket embry0-verify-docker.service || true
     echo "$PROG: the reset did not end: the verify daemon stays off until one does" >&2
   fi
@@ -119,6 +141,7 @@ begin_reset() {
   install -d -m 0755 "$FRONT_DIR"
   touch "$FRONT_DIR/resetting"
   drain
+  mark_needs_reset
 }
 
 reset_daemon() {
@@ -133,6 +156,7 @@ reset_daemon() {
   wait_for_daemon
   require_rootless_daemon
   load_images
+  rm -f -- "${NEEDS_RESET:?}"
   systemctl start embry0-verify-docker.socket
   touch "$FRONT_DIR/reset"
   reset_done=1

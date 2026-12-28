@@ -43,8 +43,9 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   account of its own, with egress rules, masks, ceilings and a fixed-size
   filesystem set by root, starts it again from nothing every day, and loads a
   runner image again within a minute when a run removed it. `--check`
-  tests each control, `--add-image` keeps a runner image, `--reset` and
-  `--remove` do what they say. `infra/docker-compose.verify.yml` gives the
+  tests each control, `--add-image` keeps a runner image, `--reset`,
+  `--refresh-addresses` and `--remove` do what they say, and
+  `VERIFY_RESERVED_PORTS` keeps ports for the host's services. `infra/docker-compose.verify.yml` gives the
   orchestrator its socket
   ([provisioning §11](docs/ops/provisioning.md#11-a-verification-runner-daemon)).
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # What provision-sandbox-daemon.sh and provision-verify-daemon.sh share: each
 # sets up a rootless Docker daemon under an account of its own. Sourced, never
-# run; the caller sets PROG, the name its messages carry.
+# run; its messages carry the name of the script that was.
+PROG="$(basename "$0" .sh)"
 
 say() { echo "$PROG: $*"; }
 die() {
@@ -87,9 +88,12 @@ require_rootless_daemon() {
 # A ceiling is only real if the containers land under it. Read from the host
 # side: inside, a cgroup namespace shows the container its own root.
 require_containers_under() { # <slice> <image>
-  local probe cgroup
+  local probe pid cgroup
   probe="$(docker run -d --rm --network none "$2" sleep 30)" || die "could not start a probe container"
-  cgroup="$(cat "/proc/$(docker inspect -f '{{.State.Pid}}' "$probe")/cgroup")"
+  [[ "$probe" =~ ^[0-9a-f]{64}$ ]] || die "the daemon gave no container id"
+  pid="$(docker inspect -f '{{.State.Pid}}' "$probe")"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "the daemon gave no process of the probe container's"
+  cgroup="$(cat "/proc/$pid/cgroup")"
   docker rm -f "$probe" >/dev/null
   grep -q "/$1/" <<<"$cgroup" || die "containers do not run under $1: $cgroup"
 }

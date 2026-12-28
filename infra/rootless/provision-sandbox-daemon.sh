@@ -31,7 +31,6 @@ SOCKET_DIR=/run/embry0-sandbox
 SOCKET="$SOCKET_DIR/docker.sock"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
-PROG=provision-sandbox-daemon
 # shellcheck source=infra/rootless/lib.sh
 . "$HERE/lib.sh"
 

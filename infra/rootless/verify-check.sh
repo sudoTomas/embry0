@@ -30,7 +30,7 @@ probe_as() { # <uid> <gid> <account's uid> <command...>
   shift 3
   while read -r line; do view+=(-p "$line"); done < <(view_properties "$uid")
   systemd-run --quiet --collect --wait --pipe --slice="user-$uid.slice" \
-    -p "User=$user" -p "Group=$group" -p RuntimeMaxSec=300 "${view[@]}" -- "$@"
+    -p "User=$user" -p "Group=$group" -p RuntimeMaxSec=300 "${view[@]}" -- "$@" | head -c 4194304 | tr -cd '[:print:]\n'
 }
 
 # --- as installed ---------------------------------------------------------------
@@ -39,7 +39,10 @@ check_files() { # <uid>
   while read -r mode path writer; do
     # shellcheck disable=SC2086 # the writer is its words
     if [ ! -f "$path" ] || ! cmp -s "$path" <($writer); then
-      bad "$path is not what this script writes with the settings in $CONF: run it again"
+      case "$path" in
+        */user-*.slice.d/*) bad "$path is not what this script writes with the settings in $CONF and the host's addresses as they are now: $0 --refresh-addresses, which resets nothing" ;;
+        *) bad "$path is not what this script writes with the settings in $CONF: run it again" ;;
+      esac
       continue
     fi
     want="root ${mode#0}"
@@ -61,8 +64,34 @@ shows() { # <unit> <property> <value>
   if [ "$found" = "$3" ]; then ok "$1: $2 is $3"; else bad "$1: $2 is '$found', not '$3'"; fi
 }
 
+# What the kernel holds a slice to, not what a file says: systemd goes on
+# without a limit it cannot read. The kernel counts memory in whole pages.
+check_ceilings() { # <what> <cgroup's directory> <memory in bytes> <tasks>
+  [ "$(cat "$2/memory.max" 2>/dev/null)" = "$(($3 / 4096 * 4096))" ] || bad "$1's memory ceiling is not in force"
+  [ "$(cat "$2/memory.swap.max" 2>/dev/null)" = 0 ] || bad "$1 may swap"
+  [ "$(cat "$2/pids.max" 2>/dev/null)" = "$4" ] || bad "$1's process ceiling is not in force"
+  [ "$(cat "$2/cpu.max" 2>/dev/null)" = "$((${VERIFY_CPU_QUOTA%\%} * 1000)) 100000" ] || bad "$1's CPU ceiling is not in force"
+  ok "read $1's ceilings"
+}
+
+# The containers' slice is there while one runs.
+check_container_slice() { # <uid> <image>
+  local probe pid cgroup=""
+  probe="$(docker run -d --rm --network none "$2" sleep 60 || true)"
+  if [[ "$probe" =~ ^[0-9a-f]{64}$ ]]; then
+    pid="$(docker inspect -f '{{.State.Pid}}' "$probe" || true)"
+    [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || cgroup="$(sed -n 's/^0:://p' "$PROC/$pid/cgroup" || true)"
+  fi
+  if [[ "$cgroup" == "/user.slice/user-$1.slice/user@$1.service/"*"/$SLICE/"* && "$cgroup" != *..* ]]; then
+    check_ceilings "the containers' slice" "$CGROUPS${cgroup%"/$SLICE/"*}/$SLICE" "$memory_bytes" "$VERIFY_TASKS_MAX"
+  else
+    bad "the containers' slice was not found: ${cgroup:-no container to look at}"
+  fi
+  [[ ! "$probe" =~ ^[0-9a-f]{64}$ ]] || docker rm -f "$probe" >/dev/null || true
+}
+
 check_units() { # <uid>
-  local unit cgroup="/sys/fs/cgroup/user.slice/user-$1.slice" address denied quota
+  local unit address denied
   for unit in embry0-verify-egress.service embry0-verify-egress-again.timer embry0-verify-images.timer embry0-verify-reset.timer embry0-verify-docker.socket; do
     shows "$unit" ActiveState active
     shows "$unit" UnitFileState enabled
@@ -73,12 +102,8 @@ check_units() { # <uid>
   shows "user@$1.service" DevicePolicy closed
   shows "user@$1.service" ProtectSystem strict
   shows "user@$1.service" PrivateTmp yes
-  # What the kernel holds the account to, not what a file says.
-  quota="${VERIFY_CPU_QUOTA%\%}"
-  [ "$(cat "$cgroup/memory.max" 2>/dev/null)" = "$((memory_bytes + extra_bytes))" ] || bad "the account's memory ceiling is not in force"
-  [ "$(cat "$cgroup/memory.swap.max" 2>/dev/null)" = 0 ] || bad "the account may swap"
-  [ "$(cat "$cgroup/pids.max" 2>/dev/null)" = "$((VERIFY_TASKS_MAX + 2048))" ] || bad "the account's process ceiling is not in force"
-  [ "$(cat "$cgroup/cpu.max" 2>/dev/null)" = "$((quota * 1000)) 100000" ] || bad "the account's CPU ceiling is not in force"
+  check_ceilings "the account" "$CGROUPS/user.slice/user-$1.slice" "$((memory_bytes + extra_bytes))" "$((VERIFY_TASKS_MAX + 2048))"
+  [ ! -e "$NEEDS_RESET" ] || bad "the last reset did not end: $0 --reset"
   denied=" $(systemctl show -P IPAddressDeny "user-$1.slice" 2>/dev/null || true) "
   for address in $(slice_denied); do
     [[ "$denied" == *" $address"[\ /]* ]] || bad "the account's slice does not refuse $address"
@@ -156,12 +181,18 @@ check_view() { # <uid>
 # Of the sockets a probe found, the ones the account has no business with.
 unexpected_sockets() { # <uid>, from standard input
   local path allowed
+  local -a names
+  read -ra names <<<"$VERIFY_ALLOWED_SOCKETS"
   while read -r path; do
     case "$path" in
       '' | "/run/user/$1"/* | "$FRONT_DIR"/* | /run/systemd/notify | /run/systemd/journal/stdout | /run/systemd/journal/socket) continue ;;
     esac
-    allowed=" $VERIFY_ALLOWED_SOCKETS "
-    [[ "$allowed" == *" $path "* ]] || echo "$path"
+    for allowed in "${names[@]}"; do
+      [ "$path" != "$allowed" ] || continue 2
+      # An abstract name that changes with the process: its start, then more of a plain name.
+      [[ "$allowed" != *\* || ! "${path#"${allowed%\*}"}" =~ ^[A-Za-z0-9._-]+$ ]] || continue 2
+    done
+    echo "$path"
   done
 }
 
@@ -273,6 +304,7 @@ check_run_needs() { # <image>
     '$s = IO::Socket::INET->new(Listen => 5, LocalPort => 8000, ReuseAddr => 1) or die; while ($c = $s->accept) { print $c "embry0\n"; close $c }' >/dev/null
   port="$(docker port embry0-check-port 8000/tcp | head -n 1)"
   port="${port##*:}"
+  [[ "$port" =~ ^[0-9]+$ ]] || port=0
   sleep 1
   # shellcheck disable=SC2016 # expanded by the container's shell
   said="$(docker run --rm --network host "$image" timeout 5 bash -c 'exec 3<>"/dev/tcp/localhost/$0"; head -n 1 <&3' "$port" 2>/dev/null || true)"
@@ -281,9 +313,25 @@ check_run_needs() { # <image>
   docker run -d --name embry0-check-port -p 0.0.0.0::8000 "$image" sleep 60 >/dev/null
   port="$(docker port embry0-check-port 8000/tcp | head -n 1)"
   port="${port##*:}"
+  [[ "$port" =~ ^[0-9]+$ ]] || port=0
   sleep 1
   say "report: a port a run publishes on 0.0.0.0 listens on the host at: $(ss -ltnH "sport = :$port" | awk '{print $4}' | paste -sd' ')"
   docker rm -f embry0-check-port >/dev/null
+}
+
+# What the slice denies holds in every network namespace, so a container's own
+# shows it; a port that is not reserved is the control.
+check_reserved_ports() { # <image>
+  local item said listen
+  [ -n "$VERIFY_RESERVED_PORTS" ] || return 0
+  # shellcheck disable=SC2016 # perl's variables
+  listen='print IO::Socket::INET->new(Listen => 1, LocalPort => $ARGV[0]) ? "open\n" : "$!\n"'
+  for item in $VERIFY_RESERVED_PORTS; do
+    said="$(docker run --rm --network none "$1" perl -MIO::Socket::INET -e "$listen" "${item%-*}" || true)"
+    if [ "$said" = "Operation not permitted" ]; then ok "port ${item%-*} is refused to the account"; else bad "port ${item%-*} is reserved, and a container: ${said:-did not run}"; fi
+  done
+  said="$(docker run --rm --network none "$1" perl -MIO::Socket::INET -e "$listen" 0 || true)"
+  [ "$said" = open ] || bad "control: a container listens on no port at all: ${said:-did not run}"
 }
 
 check_images() {
@@ -305,7 +353,7 @@ check_ended() {
 }
 
 check_daemon() {
-  local uid gid subuid subgid said tool image="$VERIFY_PROBE_IMAGE"
+  local uid gid subuid subgid said there tool image="$VERIFY_PROBE_IMAGE"
   uid="$(id -u "$VERIFY_USER")" || die "no account $VERIFY_USER: run this without --check first"
   gid="$(id -g "$VERIFY_USER")"
   subuid="$(awk -F: -v n="$VERIFY_USER" '$1 == n {print $2; exit}' /etc/subuid)"
@@ -332,15 +380,18 @@ check_daemon() {
   else
     bad "its label or its image store: $said"
   fi
-  [ -z "$(docker ps -aq)" ] || die "the daemon has containers: check it while no verification run is going on"
+  there="$(docker ps -aq)" || die "the daemon does not list its containers"
+  [ -z "$there" ] || die "the daemon has containers: check it while no verification run is going on"
   docker pull -q "$image" >/dev/null || die "the daemon cannot pull $image"
   require_containers_under "$SLICE" "$image"
   ok "containers run under $SLICE"
+  check_container_slice "$uid" "$image"
   check_images
   check_egress "$uid" "$gid" "$subuid" "$subgid" "$image"
   check_mounts "$image"
   check_devices "$image"
   check_run_needs "$image"
+  check_reserved_ports "$image"
 
   if [ "$checks_failed" -gt 0 ]; then die "$checks_failed checks failed: do not use this daemon"; fi
   say "ready: every check passed. Set local_egress_blocked_probes to: $VERIFY_BLOCKED_PROBES"

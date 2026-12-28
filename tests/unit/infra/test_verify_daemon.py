@@ -16,8 +16,10 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -164,7 +166,9 @@ case "$*" in
     echo "default via 203.0.113.1 dev eth0 proto static"
     echo "203.0.113.0/24 dev eth0 proto kernel scope link src 203.0.113.9"
     echo "198.51.101.0/24 via 203.0.113.2 dev eth0"
-    echo "0.0.0.0/1 dev tun0 scope link" ;;
+    echo "0.0.0.0/1 dev tun0 scope link"
+    echo "throw 198.51.102.0/24"
+    echo "broadcast 198.51.103.255 dev eth0 scope link" ;;
   *-6*route*) [ -z "$GLOBAL6" ] || printf '%s\\n' "2001:db8::/64 dev eth0 proto kernel" "unreachable fd00::/8 dev lo" "default via fe80::1 dev eth0" ;;
   *-4*) printf '%s\\n' "2: eth0    inet 203.0.113.9/24 scope global eth0" "3: wg0    inet 192.0.2.77/32 scope global wg0" ;;
   *-6*) [ -z "$GLOBAL6" ] || echo "2: eth0    inet6 $GLOBAL6/64 scope global" ;;
@@ -244,6 +248,9 @@ def test_the_rules_let_the_internet_and_the_host_s_dns_through_and_nothing_near(
         assert host.verdict(near) == "REJECT", f"{near} is reachable"
     assert host.verdict("8.8.8.8") == "RETURN" and host.verdict("203.0.114.1") == "RETURN"
     assert host.verdict("198.51.101.1") == "RETURN", "a network behind a gateway is no neighbour"
+    assert host.verdict("198.51.103.255") == "REJECT"
+    chain = host.rules(4, "EMBRY0-VERIFY-OUT")
+    assert not [rule for rule in chain if re.search(r"-d [a-z]", rule)], "a route's type was read as its network"
     assert host.verdict("127.0.0.53", 53) == "RETURN" and host.verdict("127.0.0.53", 80) == "REJECT"
     assert host.verdict("127.0.0.1", 53) == "REJECT"
 
@@ -281,7 +288,7 @@ def test_a_set_of_jumps_that_is_not_first_is_replaced_and_none_is_left(host: Hos
     host.apply()
     (host.dir / "4").write_text("-P OUTPUT ACCEPT\n-A OUTPUT -j ACCEPT\n" + f"-A OUTPUT {JUMPS[1]}\n")
     host.apply()
-    assert host.rules(4, "OUTPUT") == [*JUMPS, "-j ACCEPT"]
+    assert host.rules(4, "OUTPUT") == [*_jumps("b"), "-j ACCEPT"]
     for before in ([JUMPS[0], "-j ACCEPT", JUMPS[1]], [*JUMPS, "-j ACCEPT", *JUMPS], [*_jumps("b"), *JUMPS]):
         (host.dir / "4").write_text("".join(f"-A OUTPUT {rule}\n" for rule in before))
         host.apply()
@@ -290,6 +297,40 @@ def test_a_set_of_jumps_that_is_not_first_is_replaced_and_none_is_left(host: Hos
     before = (host.dir / "4").read_text()
     host.apply()
     assert sorted((host.dir / "4").read_text().splitlines()) == sorted(before.splitlines()), "it changes what is right"
+
+
+@pytest.mark.parametrize("tag", ["a", "b"])
+@pytest.mark.parametrize("left", [[], ["-j ACCEPT"], [1], ["-j ACCEPT", 1], [0, 1]])
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_rule_of_another_s_above_the_jumps_never_leaves_the_account_without(
+    host: Host, tag: str, left: list[Any], cut: bool
+) -> None:
+    """``left``: what is above the whole set: another tool's rule, and what a run that was cut off had put in."""
+    host.apply()
+    other = "b" if tag == "a" else "a"
+    above = [_jumps(other)[rule] if isinstance(rule, int) else rule for rule in left]
+    before = ["-j LOG", *above, *_jumps(tag), "-j ACCEPT"]
+    (host.dir / "4").write_text("".join(f"-A OUTPUT {rule}\n" for rule in before))
+    done = host.apply(**({"BREAK": "-I"} if cut else {}))
+    found = host.rules(4, "OUTPUT")
+    assert (done.returncode != 0) is cut
+    whole = [t for t in "ab" if set(_jumps(t)) <= set(found)]
+    if cut:
+        assert whole, f"no set of the rules is left: {found}"
+    else:
+        assert found[:2] in (_jumps("a"), _jumps("b")) and len(whole) == 1
+        assert sum("EMBRY0" in rule for rule in found) == 2, found
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_of_two_whole_sets_the_upper_one_stays(host: Host, first: str) -> None:
+    """The other may stand below a rule that lets the packet out."""
+    host.apply()
+    below = _jumps("b" if first == "a" else "a")
+    before = ["-j LOG", *_jumps(first), "-j ACCEPT", *below]
+    (host.dir / "4").write_text("".join(f"-A OUTPUT {rule}\n" for rule in before))
+    assert host.apply(BREAK="-I").returncode != 0
+    assert host.rules(4, "OUTPUT") == ["-j LOG", *_jumps(first), "-j ACCEPT"]
 
 
 def test_the_account_has_its_rules_all_the_while_they_are_replaced(host: Host) -> None:
@@ -352,10 +393,11 @@ class Script:
     def bash(self, body: str, **env: str) -> subprocess.CompletedProcess[str]:
         t = self.dir
         moved = f"""set -euo pipefail
-HERE={ROOTLESS} PROG=test
+HERE={ROOTLESS}
 . "$HERE/lib.sh"; . "$HERE/verify-lib.sh"; . "$HERE/verify-reset.sh"; . "$HERE/verify-check.sh"
 ETC={t}/etc CONF_DIR={t}/etc/embry0 CONF={t}/etc/embry0/verify.conf LIB_DIR={t}/lib IMAGES_DIR={t}/images PROC={t}/proc
 FRONT_DIR={t}/run/front BACK_DIR={t}/run/back SOCKET={t}/run/front/docker.sock
+NEEDS_RESET={t}/needs-reset CGROUPS={t}/cgroup
 kill() {{ echo "kill $*" >>"{self.log}"; }}  # not bash's own: these tests' process ids are other processes'
 """
         full = {"PATH": f"{self.bin}:{os.environ['PATH']}", **env}
@@ -398,7 +440,8 @@ def test_a_control_goes_only_when_it_is_dropped_by_name(script: Script) -> None:
     assert script.settings("VERIFY_MASKED_PATHS=/backup")["VERIFY_MASKED_PATHS"] == "/data /more"
     script.settings(VERIFY_DNS="8.8.8.8")
     assert script.settings("VERIFY_DNS")["VERIFY_DNS"] == "1.1.1.1 9.9.9.9"
-    for wrong in ("VERIFY_MASKED_PATHS=/dat", "VERIFY_NOTHING", "VERIFY_MASKED_PATHS"):
+    script.settings(VERIFY_DNS="8.8.8.8 9.9.9.9")
+    for wrong in ("VERIFY_MASKED_PATHS=/dat", "VERIFY_NOTHING", "VERIFY_MASKED_PATHS", "VERIFY_DNS=9.9.9.9"):
         assert script.bash(f"load_settings {wrong}").returncode != 0, wrong
 
 
@@ -423,6 +466,17 @@ def test_a_control_goes_only_when_it_is_dropped_by_name(script: Script) -> None:
         ("VERIFY_CPU_QUOTA", "8"),
         ("VERIFY_ADDRESS_POOL", "10.214.0.0/24"),
         ("VERIFY_ALLOWED_SOCKETS", "run/x"),
+        ("VERIFY_ALLOWED_SOCKETS", "@*"),
+        ("VERIFY_ALLOWED_SOCKETS", "@tmp-*"),
+        ("VERIFY_ALLOWED_SOCKETS", "@some-service*"),
+        ("VERIFY_ALLOWED_SOCKETS", "/run/some-service-*"),
+        ("VERIFY_ALLOWED_SOCKETS", "@some-*-service"),
+        ("VERIFY_RESERVED_PORTS", "0"),
+        ("VERIFY_RESERVED_PORTS", "65536"),
+        ("VERIFY_RESERVED_PORTS", "9000-8000"),
+        ("VERIFY_RESERVED_PORTS", "8000-70000"),
+        ("VERIFY_RESERVED_PORTS", "any"),
+        ("VERIFY_RESERVED_PORTS", "tcp:80"),
     ],
 )
 def test_a_setting_that_says_nothing_usable_stops_the_script(script: Script, name: str, value: str) -> None:
@@ -447,7 +501,7 @@ def test_the_settings_file_is_read_never_run(script: Script) -> None:
 
 def test_the_settings_are_documented() -> None:
     settings = set(re.findall(r"^  \[(VERIFY_\w+)\]=", LIB.read_text(), re.MULTILINE))
-    assert len(settings) == 18, settings
+    assert len(settings) == 19, settings
     guide = (REPO_ROOT / "docs" / "ops" / "provisioning.md").read_text()
     assert {name for name in settings if f"`{name}`" not in guide} == set()
 
@@ -508,6 +562,32 @@ def test_the_slice_refuses_the_host_s_addresses_and_no_container_s(script: Scrip
     denied = re.search(r"^IPAddressDeny=(.*)$", text, re.MULTILINE)
     assert denied and denied[1].split() == ["169.254.169.254", "203.0.113.9", "198.51.100.7", "2001:db8:9::/48"]
     assert f"MemoryMax={28 << 30}\n" in text and "TasksMax=10240\n" in text
+    assert "SocketBindDeny" not in text
+
+
+def test_a_port_that_is_reserved_is_refused_to_the_account_and_no_other(script: Script) -> None:
+    script.settings(VERIFY_RESERVED_PORTS="8080 9000-9010")
+    text = _installed(script)["/etc/systemd/system/user-990.slice.d/50-embry0-verify.conf"]
+    assert re.findall(r"^SocketBind.*$", text, re.MULTILINE) == ["SocketBindDeny=8080", "SocketBindDeny=9000-9010"]
+
+
+@pytest.mark.parametrize("size", ["24g", "24G", str(24 << 30)])
+def test_the_containers_ceiling_is_one_systemd_reads(script: Script, size: str) -> None:
+    """It goes on without a limit it does not know, and only says so in its log."""
+    script.settings(VERIFY_MEMORY_MAX=size)
+    text = _installed(script)["/etc/systemd/user/embry0-verify.slice"]
+    assert f"MemoryMax={24 << 30}\n" in text
+
+
+def test_nothing_of_the_daemon_starts_after_a_reset_that_failed(script: Script) -> None:
+    """Across a reboot: the socket is enabled and the account lingers. During a reset the manager has to start."""
+    files, marker = _installed(script), f"{script.dir}/needs-reset"
+    assert f"ConditionPathExists=!{marker}\n" in files["/etc/systemd/system/embry0-verify-docker.socket"]
+    manager = files["/etc/systemd/system/user@990.service.d/50-embry0-verify.conf"].split("[Service]")[0]
+    assert re.findall(r"^Condition.*$", manager, re.MULTILINE) == [
+        f"ConditionPathExists=|!{marker}",
+        f"ConditionPathExists=|{script.dir}/run/front/resetting",
+    ]
 
 
 def test_the_orchestrator_s_socket_is_root_s_and_its_proxy_sees_one_other(script: Script) -> None:
@@ -620,6 +700,54 @@ def test_an_archive_s_image_is_known_by_its_id_before_any_daemon_has_it(script: 
     assert script.bash(f"archive_image_id {archive}").returncode != 0
 
 
+@pytest.mark.parametrize(
+    "named",
+    [
+        "--help",
+        "-x",
+        "config.json",
+        "../../etc/passwd",
+        "blobs/sha256/" + "a" * 64,  # not in the archive
+        "a" * 64 + ".json",
+        "blobs/sha256/" + "a" * 64 + " --help",
+        "other",  # in the archive under a digest that is not its own
+    ],
+)
+def test_an_archive_that_does_not_hold_the_configuration_it_names_is_refused(
+    script: Script, tmp_path: Path, named: str
+) -> None:
+    script.stub("tar", f'exec {shutil.which("tar")} "$@"')
+    archive = tmp_path / "a.tar"
+    members = {"manifest.json": b""}
+    if named == "other":
+        named = "blobs/sha256/" + "b" * 64
+        members[named] = b"{}"
+    members["manifest.json"] = json.dumps(
+        [{"Config": named, "RepoTags": ["embry0-verify-runner:x"], "Layers": []}]
+    ).encode()
+    with tarfile.open(archive, "w") as tar:
+        for member, data in members.items():
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    done = script.bash(f"archive_image_id {archive}")
+    assert done.returncode != 0 and done.stdout == "", done
+    asked = [line.split(f"{archive} ")[1] for line in script.log.read_text().splitlines()]
+    assert all(line in ("-- manifest.json", f"-- {named}") for line in asked), asked
+    assert not named.startswith("-") or len(asked) == 1, "a name that is none was given to tar"
+
+
+def test_a_name_of_an_archive_s_is_never_an_option_of_tar_s(script: Script, tmp_path: Path) -> None:
+    archive = tmp_path / "a.tar"
+    with tarfile.open(archive, "w") as tar:
+        info = tarfile.TarInfo("--version")
+        info.size = 4
+        tar.addfile(info, io.BytesIO(b"data"))
+    assert script.loaded(f"archive_member {archive} --version") == "data"
+    elsewhere = archive.rename(tmp_path / "host:a.tar")  # tar would ask a machine of that name for it
+    assert script.loaded(f"cd {tmp_path}; archive_member {elsewhere.name} --version") == "data"
+
+
 class Reset:
     """A reset with a stand-in for each command that would change the host."""
 
@@ -630,6 +758,7 @@ class Reset:
         script.stub("mountpoint", "exit 1", logged=False)
         script.stub("id", "echo 990", logged=False)
         script.stub("sleep", "", logged=False)
+        script.stub("losetup", "", logged=False)
         script.stub("df", "echo Avail; echo 999999999999", logged=False)
         script.stub("fallocate", 'truncate -s "$2" "$3"')
         real = shutil.which("install")
@@ -695,6 +824,127 @@ def test_a_reset_starts_from_nothing_and_opens_the_socket_last(script: Script) -
     assert "runs were not told" not in reset.done
     assert not (script.dir / "run" / "back" / "left").exists()
     assert (reset.front / "reset").exists() and not (reset.front / "resetting").exists()
+    assert not (script.dir / "needs-reset").exists()
+
+
+@pytest.mark.parametrize("at", ["user@990.service stays", "no filesystem", "no daemon", "no image", "no socket"])
+def test_a_reset_that_failed_is_still_needed_after_a_reboot(script: Script, at: str) -> None:
+    reset = Reset(script)
+    marker = script.dir / "needs-reset"
+    seen = f'[ -e {marker} ] || echo "unmarked" >>"{script.log}"'
+    script.stub("mkfs.ext4", f"{seen}; exit {int(at == 'no filesystem')}")
+    if at == "user@990.service stays":
+        _process(script, 11, 300000)
+    elif at == "no daemon":
+        script.stub("docker", 'case "$1" in ps) ;; *) exit 1 ;; esac')
+    elif at == "no image":
+        reset.docker(image="sha256:" + "b" * 64)
+    elif at == "no socket":
+        script.stub("systemctl", '[ "$*" != "start embry0-verify-docker.socket" ]')
+    assert reset.run().returncode != 0
+    assert marker.exists() and "unmarked" not in reset.done
+    script.stub("systemctl")
+    for process in (script.dir / "proc").iterdir():
+        shutil.rmtree(process)
+    script.stub("mkfs.ext4")
+    reset.docker()
+    assert reset.run().returncode == 0 and not marker.exists()
+
+
+@pytest.mark.parametrize("losetup", ['echo "/dev/loop7: []: (fs.img)"', "exit 1"])
+def test_a_filesystem_something_still_uses_is_not_made_again(script: Script, losetup: str) -> None:
+    reset = Reset(script)
+    (script.dir / "fs.img").write_bytes(bytes(1 << 20))
+    script.stub("losetup", losetup, logged=False)
+    done = reset.run()
+    assert done.returncode != 0 and "in use" in done.stderr
+    assert not any(line.startswith(("mkfs", "mount ")) for line in reset.done)
+    assert "systemctl start embry0-verify-docker.socket" not in reset.done
+
+
+def test_a_filesystem_an_unmount_is_letting_go_of_is_waited_for(script: Script) -> None:
+    reset = Reset(script)
+    (script.dir / "fs.img").write_bytes(bytes(1 << 20))
+    tries = script.dir / "tries"
+    script.stub("losetup", f'echo >>{tries}; [ "$(wc -l <{tries})" -gt 2 ] || echo /dev/loop7', logged=False)
+    assert reset.run().returncode == 0
+
+
+class _Flood(threading.Thread):
+    """A daemon whose every answer is JSON with no end."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(daemon=True)
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(path))
+        self.listener.listen()
+
+    def run(self) -> None:
+        while True:
+            try:
+                peer, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._answer, args=(peer,), daemon=True).start()
+
+    def _answer(self, peer: socket.socket) -> None:
+        head = b"HTTP/1.1 200 OK\r\nApi-Version: 1.44\r\nContent-Type: application/json\r\n"
+        try:
+            while request := peer.recv(65536):
+                if b"/_ping" in request:
+                    peer.sendall(head + b"Content-Length: 0\r\n\r\n")
+                    continue
+                peer.sendall(head + b'Connection: close\r\n\r\n[{"Id": "')
+                sent = 0
+                while sent < 3 << 30:  # what holds the client is its own limit, not this one's patience
+                    sent += peer.send(b"a" * (1 << 20))
+        except OSError:
+            pass
+        finally:
+            peer.close()
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs the docker client")
+def test_a_daemon_s_answer_with_no_end_costs_the_host_little(script: Script) -> None:
+    """The client keeps a listing whole: with the daemon's word alone it would grow with it."""
+    short = Path(tempfile.mkdtemp(prefix="e0f", dir="/tmp"))
+    try:
+        flood = _Flood(short / "s")
+        flood.start()
+        body = (
+            f"export DOCKER_HOST=unix://{short}/s DOCKER_CONFIG={short}; rc=0; docker ps -aq || rc=$?; echo rc=$rc; "
+            f"BACK_DIR={short}; ln -s s {short}/docker.sock; VERIFY_RESET_DRAIN_MINUTES=60; drain; echo drained"
+        )
+        limited = "import resource,subprocess,sys; p=subprocess.run(sys.argv[1:]); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10); sys.exit(p.returncode)"
+        (script.dir / "measured").write_text(limited)
+        full = script.bash(
+            f"declare -f docker drain say die >{script.dir}/functions; {sys.executable} {script.dir}/measured bash -c "
+            f"'set -eo pipefail; . {script.dir}/functions; {body}'"
+        )
+    finally:
+        flood.listener.close()
+        shutil.rmtree(short)
+    lines = full.stdout.split()
+    assert full.returncode == 0 and lines[0].startswith("rc=") and lines[0] != "rc=0", full
+    assert lines[1] == "drained", "the reset waits for a daemon that gives no answer"
+    assert int(lines[2]) < 700, f"the client took {lines[2]} MiB"
+
+
+def test_a_docker_command_gets_an_end_and_plain_words(script: Script) -> None:
+    script.stub(
+        "docker",
+        'case "$1" in long) yes | head -c 3000000 ;; slow) exec /usr/bin/sleep 30 ;; *) printf "a\\033[2Jb\\n"; exit 3 ;; esac',
+    )
+    assert script.bash("docker x || echo $?").stdout == "a[2Jb\n3\n"
+    assert script.bash("docker long >/dev/null || echo failed").stdout == "failed\n"
+    assert script.bash("DOCKER_SECONDS=1 docker slow || echo failed").stdout == "failed\n"
+
+
+def test_no_script_asks_the_daemon_past_the_limits() -> None:
+    for path in ROOTLESS.glob("*verify*.sh"):
+        for line in path.read_text().splitlines():
+            around = re.search(r"\b(timeout|exec|command|env|xargs)\b[^|;&]*\bdocker (?!daemon)", line)
+            assert not around or 'exec timeout -k 5 "${DOCKER_SECONDS:-600}" docker "$@"' in line, (path.name, line)
 
 
 def test_a_process_that_will_not_go_stops_the_reset_and_the_daemon_stays_off(script: Script) -> None:
@@ -835,6 +1085,33 @@ def test_a_socket_nobody_named_is_found(script: Script) -> None:
     assert said.split() == ["/run/vpn.sock", "@/tmp/.X11-unix/X0", "/run/user/9901/bus"]
 
 
+def test_a_socket_named_by_the_start_of_its_name_is_an_abstract_one_of_that_service(script: Script) -> None:
+    sockets = [
+        "@some-service-4026-17",
+        "@some-service-",
+        "@some-service-1/x",
+        "@some-servicex",
+        "/some-service-1",
+        "@x",
+    ]
+    said = script.loaded(
+        "printf '%s\\n' " + " ".join(sockets) + " | unexpected_sockets 990", VERIFY_ALLOWED_SOCKETS="@some-service-*"
+    )
+    assert said.split() == sockets[1:]
+    said = script.loaded("echo @some-service-1 | unexpected_sockets 990", VERIFY_ALLOWED_SOCKETS="@some-service-")
+    assert said.split() == ["@some-service-1"], "a whole name was taken for the start of one"
+
+
+def test_a_setting_s_star_is_no_file_s_name(script: Script) -> None:
+    (script.dir / "@some-service-1").touch()
+    (script.dir / "@some-service-;").touch()
+    done = script.bash(
+        f'cd {script.dir}; load_settings; check_settings; printf %s "$VERIFY_ALLOWED_SOCKETS"',
+        VERIFY_ALLOWED_SOCKETS="@some-service-*",
+    )
+    assert done.stdout == "@some-service-*", done
+
+
 def test_the_listing_finds_a_path_and_an_abstract_socket(script: Script, tmp_path: Path) -> None:
     """The probe's own command, as this test's user: what it cannot find the check would pass."""
     short = Path(tempfile.mkdtemp(prefix="e0s", dir="/tmp"))
@@ -886,6 +1163,145 @@ def test_an_installed_file_that_is_not_what_the_settings_say_fails_the_check(scr
     assert f"FAILED: {conf} is root 666" in script.loaded(check), "anyone may change it"
 
 
+def _ceilings(directory: Path, memory: int, tasks: int, cpu: str = "800000 100000", swap: int = 0) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, value in {"memory.max": memory, "pids.max": tasks, "cpu.max": cpu, "memory.swap.max": swap}.items():
+        (directory / name).write_text(f"{value}\n")
+
+
+def test_the_check_reads_the_containers_ceilings_from_the_kernel(script: Script) -> None:
+    probe = "c" * 64
+    above = "/user.slice/user-990.slice/user@990.service/embry0.slice"
+    held = script.dir / "cgroup" / above[1:] / "embry0-verify.slice"
+    (script.dir / "proc" / "77").mkdir()
+    listed = script.dir / "proc" / "77" / "cgroup"
+    listed.write_text(f"0::{above}/embry0-verify.slice/docker-{probe}.scope\n")
+    script.stub("docker", f'case "$1" in run) echo {probe} ;; inspect) echo 77 ;; esac')
+    check = "check_container_slice 990 image; echo failed=$checks_failed"
+    _ceilings(held, 24 << 30, 8192)
+    assert "failed=0" in script.loaded(check)
+    assert f"docker rm -f {probe}" in script.log.read_text(), "the probe stays"
+    for wrong in ({"memory": "max"}, {"tasks": "max"}, {"cpu": "max 100000"}, {"swap": "max"}):
+        _ceilings(held, **{"memory": 24 << 30, "tasks": 8192, **wrong})  # type: ignore[arg-type]
+        assert "failed=1" in script.loaded(check), wrong
+    _ceilings(held, 24 << 30, 8192)
+    listed.write_text(f"0::/system.slice/embry0-verify.slice/docker-{probe}.scope\n")
+    assert "failed=1" in script.loaded(check), "another slice of that name"
+    script.stub("docker", 'case "$1" in run) echo --help ;; esac')
+    assert "failed=1" in script.loaded(check)
+
+
+@pytest.mark.parametrize(
+    ("answers", "failed"),
+    [
+        ({"8080": "Operation not permitted", "9000": "Operation not permitted", "0": "open"}, 0),
+        ({"8080": "open", "9000": "Operation not permitted", "0": "open"}, 1),
+        ({"8080": "Operation not permitted", "9000": "", "0": "open"}, 1),
+        ({"8080": "Operation not permitted", "9000": "Operation not permitted", "0": "Operation not permitted"}, 1),
+    ],
+)
+def test_the_check_tries_each_reserved_port(script: Script, answers: dict[str, str], failed: int) -> None:
+    cases = " ".join(f"{port}) echo '{said}' ;;" for port, said in answers.items())
+    script.stub("docker", f'case "${{@: -1}}" in {cases} esac')
+    check = "check_reserved_ports image; echo failed=$checks_failed"
+    said = script.loaded(check, VERIFY_RESERVED_PORTS="8080 9000-9010")
+    assert f"failed={failed}" in said, said
+
+
+def test_a_reset_that_failed_fails_the_check(script: Script) -> None:
+    script.stub("systemctl", logged=False)
+    check = "check_units 990 | grep 'did not end' || echo none"
+    assert script.loaded(check) == "none\n"
+    (script.dir / "needs-reset").touch()
+    assert "FAILED" in script.loaded(check)
+
+
+def test_no_check_is_left_out_and_every_mode_does_something() -> None:
+    check = (ROOTLESS / "verify-check.sh").read_text()
+    whole = check[check.index("\ncheck_daemon() {") :]
+    for name in re.findall(r"^(check_\w+)\(\)", check, re.MULTILINE):
+        assert name in ("check_daemon", "check_ceilings") or re.search(rf"\b{name}\b", whole), name
+    script = PROVISION.read_text()
+    modes = re.search(r"^  (--check \|.*)\)$", script, re.MULTILINE)
+    assert modes
+    for mode in modes[1].split(" | "):
+        assert re.search(rf"^  {mode.removeprefix('--')}\)", script, re.MULTILINE), mode
+
+
+@pytest.mark.parametrize(("container", "pid"), [("--help", "1"), ("c" * 64, "1/../1"), ("c" * 64, "--help")])
+def test_what_the_daemon_says_of_a_container_is_used_only_if_it_is_that(
+    script: Script, container: str, pid: str
+) -> None:
+    script.stub("docker", f'case "$1" in run) echo "{container}" ;; inspect) echo "{pid}" ;; esac')
+    script.stub("cat")
+    done = script.bash("require_containers_under embry0-verify.slice image")
+    assert done.returncode != 0 and "the daemon gave no" in done.stderr
+    assert "cat " not in script.log.read_text()
+
+
+def test_a_check_does_not_read_no_answer_as_no_containers() -> None:
+    check = (ROOTLESS / "verify-check.sh").read_text()
+    assert 'there="$(docker ps -aq)" || die' in check
+
+
+def _provision(script: Script, call: str, **env: str) -> subprocess.CompletedProcess[str]:
+    """A function of provision-verify-daemon.sh's, which runs whole when it is sourced."""
+    text = PROVISION.read_text()
+    functions = text[text.index("FSTAB_LINE_OPTIONS=") : text.index("\nprovision() {")]
+    return script.bash(f"{functions}\nload_settings; check_settings; {call}", **env)
+
+
+def test_the_host_s_addresses_are_taken_in_without_a_reset(script: Script) -> None:
+    script.settings()
+    path = script.dir / "etc/systemd/system/user-990.slice.d/50-embry0-verify.conf"
+    path.parent.mkdir(parents=True)
+    path.write_text(script.loaded("render_user_slice"))
+    for name in ("systemctl", "chmod"):
+        script.stub(name)
+    script.stub("id", "echo 990", logged=False)
+    script.stub("ip", 'echo "2: eth0    inet 203.0.113.44/24 scope global eth0"', logged=False)
+    before = path.read_text()
+    assert "--refresh-addresses" in script.loaded("check_files 990 | grep slice.d")
+    done = _provision(script, "refresh_addresses")
+    assert done.returncode == 0, done.stderr
+    assert path.read_text() == before.replace("203.0.113.9", "203.0.113.44") != before
+    done_ = [line for line in script.log.read_text().splitlines() if line.startswith("systemctl")]
+    assert done_ == ["systemctl daemon-reload", "systemctl start embry0-verify-egress-again.service"]
+
+
+def test_a_removal_that_failed_is_run_again(script: Script) -> None:
+    conf = script.dir / "etc/embry0/verify.conf"
+    script.settings(VERIFY_DATA_IMAGE=f"{script.dir}/fs.img", VERIFY_USER="embry0-other")
+    (script.dir / "etc" / "fstab").write_text("")
+    (script.dir / "etc" / "cron.deny").write_text("someone\nembry0-other\n")
+    (script.dir / "etc" / "subuid").write_text("embry0-other:300000:65536\n")
+    (script.dir / "needs-reset").touch()
+    for name in ("systemctl", "loginctl", "umount", "rmdir"):
+        script.stub(name)
+    script.stub("mountpoint", "exit 1", logged=False)
+    script.stub("id", "echo 990", logged=False)
+    script.stub("userdel", "exit 8")
+    script.stub("rmdir", "exit 0")
+    call = f"HERE={script.dir}/here; VERIFY_HOME={script.dir}/home; remove"
+    (script.dir / "here").mkdir()
+    for name in ("verify-egress.sh",):
+        (script.dir / "here" / name).write_text(f'#!/bin/sh\necho "egress $*" >>"{script.log}"\n')
+        (script.dir / "here" / name).chmod(0o755)
+    assert _provision(script, call).returncode != 0
+    assert conf.exists(), "the settings that say whose account it is are gone, and the account is not"
+    script.stub("userdel")
+    script.stub("systemctl", '[ "$*" != daemon-reload ] || exit 1')
+    script.stub("id", "exit 1", logged=False)
+    script.log.write_text("")
+    assert _provision(script, call).returncode != 0 and conf.exists(), "the account is gone, and its files are not"
+    assert "loginctl" not in script.log.read_text(), "steps for an account that is gone"
+    script.stub("systemctl")
+    done = _provision(script, call)
+    assert done.returncode == 0, done.stderr
+    assert not conf.exists() and not (script.dir / "needs-reset").exists()
+    assert (script.dir / "etc" / "cron.deny").read_text() == "someone\n"
+
+
 def test_the_check_goes_by_what_is_installed_and_starts_nothing_in_the_host_s_view() -> None:
     script = PROVISION.read_text()
     assert script.index('unset "${!DEFAULTS[@]}"') < script.index('load_settings "${drops[@]}"')
@@ -907,18 +1323,19 @@ def test_the_scripts_parse(path: Path) -> None:
 
 @pytest.mark.parametrize("size", ["8.5G", "", "G", "8GB", "-1G"])
 def test_a_size_that_is_none_stops_the_sandbox_script_too(size: str) -> None:
-    body = f"set -e; PROG=t; . {ROOTLESS}/lib.sh; parse_size bytes '{size}'; echo $((bytes + 1))"
+    body = f"set -e; . {ROOTLESS}/lib.sh; parse_size bytes '{size}'; echo $((bytes + 1))"
     assert subprocess.run(["bash", "-c", body], capture_output=True, text=True).stdout == ""
     assert "to_bytes" not in "".join(path.read_text() for path in ROOTLESS.glob("*.sh"))
 
 
 def test_taking_the_daemon_down_removes_every_file_that_set_it_up() -> None:
     script = PROVISION.read_text()
-    remove = script[script.index("\nremove() {") : script.index("\nprovision() {")]
+    whole = script[script.index("\nremove() {") : script.index("\nprovision() {")]
+    remove = whole[whole.index("\nremove_account() {") :] + whole[: whole.index("\nremove_account() {")]
     assert 'done < <(files "$uid")' in remove
     for also in (
         "default.target.wants",
-        "/etc/fstab",
+        "$ETC/fstab",
         ".deny",
         "--remove",
         "userdel",

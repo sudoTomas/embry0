@@ -19,6 +19,7 @@
 #   --drop NAME           with that: put a single setting back to its default
 #   --add-image <archive> keep a runner image (`docker save`), loaded within a minute
 #   --reset               start the daemon again from nothing, now
+#   --refresh-addresses   take in the host's addresses as they are now; resets nothing
 #   --check               check every control; do not use a daemon that fails
 #   --remove              take all of it down
 #
@@ -28,7 +29,6 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PROG=provision-verify-daemon
 # shellcheck source=infra/rootless/lib.sh
 . "$HERE/lib.sh"
 # shellcheck source=infra/rootless/verify-lib.sh
@@ -59,9 +59,45 @@ add_image() { # <archive>
   say "kept: runner_image: $id. It is loaded within a minute, and at each reset"
 }
 
-remove() {
-  local uid path tool
+# The account's slice names the host's own addresses, which a new network or a
+# rotated IPv6 address changes. systemd applies a slice's limits to what runs in
+# it when it reads the file again.
+refresh_addresses() {
+  local uid path
   uid="$(id -u "$VERIFY_USER")" || die "no account $VERIFY_USER"
+  path="$ETC/systemd/system/user-$uid.slice.d/50-embry0-verify.conf"
+  [ -e "$path" ] || die "no $path: set the daemon up again"
+  render_user_slice >"$path.new"
+  chmod 0644 "$path.new"
+  mv "$path.new" "$path"
+  systemctl daemon-reload
+  systemctl start embry0-verify-egress-again.service
+  say "the host's addresses are taken in"
+}
+
+# Each step can be done again: a removal that failed half way is run again. The
+# settings, which say whose account this is, go last.
+remove() {
+  local uid tool
+  uid="$(id -u "$VERIFY_USER" 2>/dev/null || true)"
+  [ -z "$uid" ] || remove_account "$uid"
+  sed -i "\\| $VERIFY_HOME $FSTAB_LINE_OPTIONS|d" "$ETC/fstab"
+  for tool in cron at; do
+    [ ! -e "$ETC/$tool.deny" ] || sed -i "/^$VERIFY_USER\$/d" "$ETC/$tool.deny"
+  done
+  systemctl daemon-reload
+  rm -f -- "${VERIFY_DATA_IMAGE:?}"
+  rm -rf -- "${IMAGES_DIR:?}"
+  rm -rf -- "${FRONT_DIR:?}"
+  rm -rf -- "${BACK_DIR:?}"
+  rm -f -- "${NEEDS_RESET:?}"
+  rm -f -- "${CONF:?}"
+  rmdir --ignore-fail-on-non-empty "$CONF_DIR" "$VERIFY_HOME" 2>/dev/null || true
+  say "removed. Take the overlay and VERIFY_RUNNER_GID out of infra/.env too"
+}
+
+remove_account() { # <uid>
+  local uid=$1 path
   systemctl disable --now embry0-verify-reset.timer embry0-verify-images.timer embry0-verify-egress-again.timer embry0-verify-docker.socket || true
   systemctl stop embry0-verify-reset.service embry0-verify-images.service 2>/dev/null || true
   loginctl disable-linger "$VERIFY_USER" || true
@@ -70,20 +106,13 @@ remove() {
   # The rules go last of what holds the account, and only once it is stopped.
   systemctl disable --now embry0-verify-egress.service || true
   "$HERE/verify-egress.sh" --remove
-  sed -i "\\| $VERIFY_HOME $FSTAB_LINE_OPTIONS|d" /etc/fstab
-  while read -r _ path _; do rm -f -- "${path:?}"; done < <(files "$uid")
+  while read -r _ path _; do
+    [ "$path" = "$CONF" ] || rm -f -- "${path:?}"
+  done < <(files "$uid")
   rm -f -- "${ETC:?}/systemd/user/default.target.wants/embry0-verify-dockerd.service"
-  rmdir --ignore-fail-on-non-empty "$ETC/systemd/system/user@$uid.service.d" "$ETC/systemd/system/user-$uid.slice.d" "$LIB_DIR" "$CONF_DIR" "$VERIFY_HOME" 2>/dev/null || true
-  for tool in cron at; do
-    [ ! -e "$ETC/$tool.deny" ] || sed -i "/^$VERIFY_USER\$/d" "$ETC/$tool.deny"
-  done
+  rmdir --ignore-fail-on-non-empty "$ETC/systemd/system/user@$uid.service.d" "$ETC/systemd/system/user-$uid.slice.d" "$LIB_DIR" 2>/dev/null || true
   systemctl daemon-reload
   userdel "$VERIFY_USER"
-  rm -f -- "${VERIFY_DATA_IMAGE:?}"
-  rm -rf -- "${IMAGES_DIR:?}"
-  rm -rf -- "${FRONT_DIR:?}"
-  rm -rf -- "${BACK_DIR:?}"
-  say "removed. Take the overlay and VERIFY_RUNNER_GID out of infra/.env too"
 }
 
 provision() {
@@ -143,7 +172,7 @@ provision() {
 drops=()
 mode="provision"
 case "${1:-}" in
-  --check | --remove | --reset)
+  --check | --remove | --reset | --refresh-addresses)
     [ $# = 1 ] || die "$1 takes nothing more"
     mode="${1#--}"
     ;;
@@ -154,7 +183,7 @@ case "${1:-}" in
     ;;
   *)
     while [ $# -gt 0 ]; do
-      [ "$1" = --drop ] && [ $# -gt 1 ] || die "usage: $0 [--drop NAME[=value]]... | --add-image <archive> | --reset | --check | --remove"
+      [ "$1" = --drop ] && [ $# -gt 1 ] || die "usage: $0 [--drop NAME[=value]]... | --add-image <archive> | --reset | --refresh-addresses | --check | --remove"
       drops+=("$2")
       shift 2
     done
@@ -175,6 +204,7 @@ case "$mode" in
     reset_daemon
     say "the verify daemon was started again from nothing"
     ;;
+  refresh-addresses) refresh_addresses ;;
   check) check_daemon ;;
   remove) remove ;;
 esac

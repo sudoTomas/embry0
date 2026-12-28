@@ -19,7 +19,6 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PROG=verify-egress
 # shellcheck source=infra/rootless/lib.sh
 . "$HERE/lib.sh"
 # shellcheck source=infra/rootless/verify-lib.sh
@@ -56,11 +55,13 @@ resolvers() {
 }
 
 # The networks the host is on, each neighbour of its included: every route
-# with no gateway. One wider than a /8 is no network of neighbours but a
+# with no gateway. A route that is no plain one says its type first; a "throw"
+# and the like name nothing one can reach. One wider than a /8 is no network of neighbours but a
 # tunnel that takes everything, and rejecting it would reject the internet.
 near() { # <4 or 6>
   ip -o "-$1" route show table main | awk '
-    $1 == "default" || / via / || /^(unreachable|blackhole|prohibit|multicast) / { next }
+    $1 ~ /^(unicast|local|broadcast|anycast)$/ { sub(/^[a-z]+ /, "") }
+    $1 !~ /^[0-9]/ && $1 !~ /:/ || / via / { next }
     { split($1, net, "/"); if (net[2] == "" || net[2] >= 8) print $1 }' | sort -u
 }
 
@@ -114,12 +115,25 @@ drop_jumps() { # <iptables or ip6tables> [a or b]
   done < <("$1" -S OUTPUT | { grep -- "--comment $TAG-${2:-[ab]} -j $CHAIN\$" || true; } | sed 's/^-A //')
 }
 
+# How many of a set's rules are there.
+held() { # <iptables or ip6tables> <a or b>
+  "$1" -S OUTPUT | grep -cxFf <(wanted "$2" | sed 's/^/-A /') || true
+}
+
+# The new set takes the tag that is nowhere in the chain, so nothing is removed
+# before it is in. Both are there only after a run that was cut off: then the
+# one that holds less makes way, and of two alike the one further down.
 jump() { # <iptables or ip6tables>
-  local tag=a old=b rule
+  local tag=a old=b rule all a b
   if in_place "$1" a || in_place "$1" b; then return; fi
-  # The set that is first, if either is, stays until the new one is in.
-  if [[ "$("$1" -S OUTPUT | awk '/^-A/ && !n++')" == *"$TAG-a "* ]]; then tag=b old=a; fi
-  drop_jumps "$1" "$tag"
+  all="$("$1" -S OUTPUT)"
+  if [[ "$all" == *"$TAG-a "* && "$all" == *"$TAG-b "* ]]; then
+    a="$(held "$1" a)" b="$(held "$1" b)"
+    if [ "$a" -gt "$b" ] || { [ "$a" = "$b" ] && [[ "${all%%"$TAG-b "*}" == *"$TAG-a "* ]]; }; then tag=b old=a; fi
+    drop_jumps "$1" "$tag"
+  elif [[ "$all" == *"$TAG-a "* ]]; then
+    tag=b old=a
+  fi
   while read -r rule; do
     # shellcheck disable=SC2086
     "$1" -w -I ${rule/OUTPUT/OUTPUT 1}

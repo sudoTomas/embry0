@@ -810,7 +810,8 @@ script again with the one you change; the others stay as they were. What you giv
 for a list is added to it, so leaving a value out never takes a control away.
 `--drop VERIFY_MASKED_PATHS=/backup` takes one value off a list, and
 `--drop VERIFY_DNS` puts a single setting back to its default. `--check`,
-`--reset` and `--remove` go by that file, whatever the environment says.
+`--reset`, `--refresh-addresses` and `--remove` go by that file, whatever the
+environment says.
 
 Setting up again **resets the daemon**: its caches and images go.
 
@@ -828,12 +829,26 @@ Setting up again **resets the daemon**: its caches and images go.
 | `VERIFY_HOST_RESOLVERS` | those the host uses | the IPv4 resolvers the daemon itself may ask, on port 53 only |
 | `VERIFY_BLOCKED_ADDRESSES` | none | more to reject, such as the public address a router forwards to this host |
 | `VERIFY_MASKED_PATHS` | none | more directories to mask |
-| `VERIFY_ALLOWED_SOCKETS` | none | unix sockets of the host the account may connect to, each a path or an `@name` |
+| `VERIFY_ALLOWED_SOCKETS` | none | unix sockets of the host the account may connect to, each a path, an `@name`, or the start of one, `@some-service-*` (below) |
+| `VERIFY_RESERVED_PORTS` | none | ports, or ranges such as `8000-8010`, the account may not listen on (below) |
 | `VERIFY_RESET_CALENDAR` | `daily` | when the daemon starts again from nothing, as a systemd calendar |
 | `VERIFY_RESET_DRAIN_MINUTES` | `60` | how long a reset waits for the runs going on |
 | `VERIFY_BLOCKED_PROBES` | none | `--check` only: the targets above |
 | `VERIFY_OPEN_PROBE` | `registry-1.docker.io:443` | `--check` only: what it must reach |
 | `VERIFY_PROBE_IMAGE` | `debian:bookworm-slim` | `--check` only: an image with bash and perl |
+
+**Reserved ports.** A run can hold any free port of the host's, 1024 or above,
+while it goes on, and a service that starts meanwhile and wants that port does
+not get it. Name the ports your services must not lose in
+`VERIFY_RESERVED_PORTS`. Three limits:
+
+- **a reserved port is refused inside the runs' containers too**, whatever
+  their network: reserve 5432 and a test's PostgreSQL cannot listen on 5432 in
+  its own container;
+- **every other port can still be held**;
+- a program that asks for any free port may be given a reserved one if it is in
+  the kernel's range for those (`net.ipv4.ip_local_port_range`): name such a
+  port in `net.ipv4.ip_local_reserved_ports` as well.
 
 The script:
 
@@ -900,11 +915,18 @@ journalctl -u embry0-verify-reset.service      # the timer's
 - It waits up to `VERIFY_RESET_DRAIN_MINUTES` for every container to be gone, a
   stopped one too: embry0 still reads its output and cleans up after it. A run it
   cuts off ends `backend_down` and is run again.
-- While it goes on, embry0 starts no run and records no verdict: runs wait.
+- While it goes on, embry0 starts no run: new ones wait. One that was going on
+  still ends with its verdict if its command and its cleanup end within that
+  wait; past it the socket closes before anything is stopped, so nothing of the
+  shutdown is read as a result.
 - The caches and the images runs pulled are gone after it, so the first run of
   each repository is a slow one.
 - If it fails, the socket stays closed and runs end `backend_down` until a reset
-  succeeds.
+  succeeds. A reboot does not open it: `/var/lib/embry0-verify.needs-reset` is
+  there until then, and neither the socket nor the account's user manager starts
+  beside it.
+- It makes no filesystem in an image file something still has mounted: it stops
+  there, and names what holds the file.
 
 Between resets `embry0-verify-images.timer` looks each minute whether the runner
 images root keeps are still on the daemon, and loads again one a run removed:
@@ -921,13 +943,19 @@ ready unless all of it passes. Whatever cannot be read is a failure:
 
 - every installed file is what the script writes with the kept settings, and
   root's, and so are the daemon's binaries;
-- the units and timers are enabled and active, the slice's ceilings are in
-  force, and the data filesystem is the fixed-size image;
+- the units and timers are enabled and active, the ceilings of the account's
+  slice and of the containers' slice are in force in the kernel, no failed reset
+  waits to be done again, and the data filesystem is the fixed-size image;
 - the masks are in the user manager's own mounts, every filesystem of the host
   is covered, and no process of the account is outside that view;
 - every unix socket the account can connect to is one it needs, or one you named
   in `VERIFY_ALLOWED_SOCKETS`. Abstract sockets, which start with `@`, cannot be
-  hidden from it: close the service's, or look at what it offers and name it;
+  hidden from it: close the service's, or look at what it offers and name it. A
+  service whose socket's name changes with its process, as a GPU driver's does,
+  is named by its start: `@some-service-*`. The start has at least eight
+  characters and ends in `-`, and what follows it is letters, digits, `.`, `_`
+  and `-`. Any process of the host can take a name with that start, so name
+  no more than the service needs;
 - the egress rules are in place for IPv4 and IPv6;
 - each blocked target answers the host, and neither a container (on the default
   network and on the host network) nor a process of the account or of one of
@@ -937,13 +965,22 @@ ready unless all of it passes. Whatever cannot be read is a failure:
 - a privileged container opens no world-accessible device that another user can;
 - `cron` and `at` refuse the account;
 - a container can write to the work directory, an ordinary user in group 0 can
-  open the socket, and a runner reaches a published container at `localhost`.
+  open the socket, and a runner reaches a published container at `localhost`;
+- each reserved port, a range by its first, is refused to a container.
 
-It also reports where a port published on `0.0.0.0` listens: a run can hold any
-free port of the host's, 1024 or above, while it goes on, and the host's inbound
-firewall decides who reaches it. A service of the host that starts meanwhile and
-wants that port does not get it: give one that must not lose its port a number
-below 1024, or start it before the daemon.
+It also reports where a port published on `0.0.0.0` listens: the host's inbound
+firewall decides who reaches it. A port that is not reserved can be held by a
+run: reserve it, give the service a number below 1024, or start it before the
+daemon.
+
+**When the host's addresses change** (a new Docker network, an IPv6 address that
+rotates), the check says that the account's slice does not name them. The egress
+rules have them within a minute; take them into the slice, with no reset, and
+check again:
+
+```bash
+sudo infra/rootless/provision-verify-daemon.sh --refresh-addresses
+```
 
 Run it again after a kernel, Docker, systemd, network or firewall change, and
 with no verification run going on.
@@ -973,4 +1010,5 @@ sudo infra/rootless/provision-verify-daemon.sh --remove
 
 It stops everything of the account, then removes the egress rules, the units and
 drop-ins, the settings, the modules and `fstab` lines, the `cron` and `at`
-entries, the image archives, the data filesystem and the account.
+entries, the image archives, the data filesystem and the account. The settings go
+last: if it stops half way, run it again.
