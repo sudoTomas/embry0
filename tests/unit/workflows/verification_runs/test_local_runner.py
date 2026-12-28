@@ -38,7 +38,8 @@ from embry0.workflows.verification_runs.backend import (
 from embry0.workflows.verification_runs.local_runner import LocalRunnerBackend, local_runner, payloads
 from embry0.workflows.verification_runs.local_runner.checkout import MIRROR_MARKER, Fetcher
 from embry0.workflows.verification_runs.local_runner.docker_api import DockerError
-from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, Daemon
+from embry0.workflows.verification_runs.local_runner.probe_image import KeptImage
+from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, Daemon, archive_of
 from tests.unit.workflows.verification_runs.local_runner_clock import Clock
 
 HEAD = "0123456789abcdef0123456789abcdef01234567"
@@ -453,6 +454,68 @@ async def test_without_the_deployment_s_own_image_nothing_is_tested_and_nothing_
     assert isinstance(await _run(plain, _request()), Exited), "the deployment's runner_image is its probe image too"
 
 
+async def test_the_probe_image_is_local_probe_image_before_runner_image() -> None:
+    backend, daemon, _ = _backend(settings=Store(runner_image=IMAGE))
+    await backend.check()
+    assert backend.probe_answer() is True and {p["Image"] for p in daemon.created} == {PROBE}
+
+
+def _pruned(daemon: Daemon) -> None:
+    """`docker system prune -af`, in a gate: every image no running container uses."""
+    daemon.images = [image for image in daemon.images if image["Id"] == IMAGE]
+
+
+def _with_probe_archive(**over: Any) -> tuple[Daemon, str]:
+    identity, archive = archive_of([b"bash", b"timeout"])
+    daemon = Daemon(Clock().now, saved={identity: archive}, **over)
+    daemon.images.append({"Id": identity, "RepoTags": ["embry0-verify-runner:p"], "RepoDigests": []})
+    return daemon, identity
+
+
+async def test_a_run_that_removes_the_probe_image_holds_up_no_other(tmp_path: Path) -> None:
+    daemon, probe = _with_probe_archive()
+    store = Store(local_probe_image=probe)
+    backend, daemon, clock = _backend(daemon, settings=store, kept=KeptImage(tmp_path / "kept"))
+    daemon.leaves = _pruned
+    assert isinstance(await _run(backend, _request()), Exited) and not backend.paused
+    assert daemon.work == set(), "the work root was not emptied"
+    assert [i["RepoTags"] for i in daemon.images if i["Id"] == probe] == [[f"embry0-verify-runner:{probe[7:19]}"]]
+    assert isinstance(await _run(backend, _request("acme/other")), Exited), "another repository's run"
+    # The copy outlives this process.
+    _pruned(daemon)
+    again, _, _ = _backend(daemon, settings=store, kept=KeptImage(tmp_path / "kept"))
+    await again.check()
+    assert again.probe_answer() is True
+
+
+async def test_a_probe_image_that_cannot_be_put_back_is_an_unclean_sweep_that_says_so(tmp_path: Path) -> None:
+    daemon, probe = _with_probe_archive(stuck={"load"})
+    image = daemon.images[-1]
+    store = Store(local_probe_image=probe)
+    backend, daemon, clock = _backend(daemon, settings=store, kept=KeptImage(tmp_path / "kept"))
+    daemon.leaves = _pruned
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and "local_probe_image" in end.detail, end
+    refused = await backend.start(_request("acme/other"))
+    assert isinstance(refused, NoVerdict) and refused.reason == "sweep_failed" and "load it again" in refused.detail
+    daemon.leaves = None
+    daemon.images.append(image)  # the operator does
+    await backend.check()
+    assert not backend.paused and daemon.work == set()
+    assert isinstance(await _run(backend, _request("acme/other")), Exited)
+
+
+async def test_nothing_is_loaded_on_a_daemon_that_is_not_the_verify_daemon(tmp_path: Path) -> None:
+    daemon, probe = _with_probe_archive()
+    backend, daemon, _ = _backend(daemon, settings=Store(local_probe_image=probe), kept=KeptImage(tmp_path))
+    await backend.check()
+    _pruned(daemon)
+    daemon.info = {**daemon.info, "Labels": []}
+    begun = len(daemon.requests)
+    await backend.check()
+    assert {method for method, _ in daemon.requests[begun:]} == {"GET"}
+
+
 @pytest.mark.parametrize("tool", ["bash", "timeout"])
 async def test_a_repository_s_bad_image_fails_its_own_runs_alone(tool: str) -> None:
     backend, daemon, _ = _backend()
@@ -525,6 +588,48 @@ async def test_a_self_test_that_reaches_out_of_bounds_ends_the_runs_going_on() -
     end = await _until(backend, request)
     assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail
     assert daemon.containers == {} and clock.at - reached < timedelta(minutes=1), "it ran on to its own timeout"
+
+
+async def test_a_breach_found_while_the_output_is_read_leaves_no_verdict() -> None:
+    backend, daemon, _ = _backend()
+    checks: list[asyncio.Task[None]] = []
+
+    def breach(request: httpx.Request) -> None:
+        if request.url.path.endswith("/logs") and not checks and daemon.of_role(payloads.RUNNER_ROLE):
+            daemon.reaches.add(BLOCKED[0])
+            checks.append(asyncio.create_task(backend.check()))
+
+    real = backend.api.log_tail  # type: ignore[union-attr]
+
+    async def slow(container: str, *, limit: int) -> bytes:
+        found = await real(container, limit=limit)
+        if checks and daemon.containers[container]["Config"]["Labels"][payloads.ROLE_LABEL] == payloads.RUNNER_ROLE:
+            await asyncio.wait(checks)  # the check ends before the run has read all it reads
+        return found
+
+    daemon.broken = breach  # type: ignore[assignment]
+    backend.api.log_tail = slow  # type: ignore[method-assign, union-attr]
+    end = await _run(backend, _request())
+    assert checks and isinstance(end, NoVerdict), "it passed where it could reach out of bounds"
+    assert end.reason == "backend_down" and "reached" in end.detail
+
+
+@pytest.mark.parametrize("closed_again", [False, True])
+async def test_a_run_a_restart_left_has_no_verdict_after_a_breach(closed_again: bool) -> None:
+    """The first check of the new process finds the rules broken, before the engine asks for the run. That they hold
+    again by then says nothing of what the run did before."""
+    daemon, clock, request = await _interrupted()
+    backend = await _restarted(daemon, clock, {request.run_id})
+    daemon.reaches.add(BLOCKED[0])
+    await backend.check()
+    assert backend.egress_answer() is False
+    if closed_again:
+        daemon.reaches.discard(BLOCKED[0])
+        await backend.check()
+        assert backend.egress_answer() is True
+    daemon.finish(0)
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail
 
 
 async def test_a_run_halted_before_its_command_never_starts_it() -> None:
@@ -615,16 +720,170 @@ async def test_a_run_waits_for_a_reset_to_end() -> None:
     resets.on = True
     daemon.broken = lambda _r: httpx.Response(500, json={"message": "stopping"})
     await backend.check()
-    assert backend.probe_answer() is False and daemon.requests == [], "a daemon being reset was asked"
+    assert backend.probe_answer() is None and daemon.requests == [], "a daemon being reset was asked"
     (check,) = await backend.readiness("acme/backend", "github", _request().settings)
     assert "being reset" in check.detail
     request = _request()
     assert isinstance(await backend.start(request), RunHandle)
     for _ in range(200):
         await asyncio.sleep(0.001)
-    assert isinstance(await _step(backend, request), Queued)
+    assert isinstance(await _step(backend, request), Queued) and daemon.requests == []
     daemon.broken, resets.on = None, False
     assert isinstance(await _until(backend, request), Exited)
+
+
+async def test_a_check_during_a_reset_is_not_held_against_the_daemon_after_it() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+    await backend.check()
+    resets.on = True
+    daemon.broken = lambda _r: httpx.Response(500, json={"message": "stopping"})
+    await backend.check()
+    daemon.broken, resets.on, resets.last = None, False, 1
+    assert isinstance(await backend.start(_request()), RunHandle), "refused for a reset that is over"
+
+
+async def test_a_check_a_reset_cut_off_is_not_held_against_the_daemon_after_it() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def stopping(_request: httpx.Request) -> httpx.Response:
+        resets.last = 1  # it began and ended between two calls of the check
+        assert backend._refusal() is None  # noqa: SLF001 - another run is asked for right then
+        return httpx.Response(500, json={"message": "stopping"})
+
+    daemon.broken = stopping
+    await backend.check()
+    daemon.broken = None
+    assert isinstance(await backend.start(_request()), RunHandle)
+
+
+async def test_a_reset_clears_what_was_held_against_the_daemon() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+    daemon.leaves = lambda d: (d.volumes.update(x={"Name": "x"}), d.stuck.add("x"))  # type: ignore[func-returns-value]
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and backend.paused
+    assert isinstance(await backend.start(_request()), NoVerdict)
+    daemon.leaves = None
+    daemon.volumes.clear()
+    resets.last = 1
+    assert isinstance(await _run(backend, _request()), Exited) and not backend.paused
+
+
+@pytest.mark.parametrize("cut", ["/containers/json", "/volumes", "/images/json"])
+async def test_a_sweep_a_reset_cut_off_is_no_verdict_and_pauses_nothing(cut: str) -> None:
+    """The command has ended and embry0 is cleaning up when the daemon goes."""
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def stopping(request: httpx.Request) -> httpx.Response | None:
+        # The first listing of the sweep is of containers; the others come once it has removed the run's own.
+        if resets.on or (request.url.path.endswith(cut) and (cut == "/containers/json" or not daemon.containers)):
+            resets.on = True
+            raise httpx.ConnectError("gone")
+        return None
+
+    def begin(found: Daemon) -> None:
+        found.broken = stopping
+
+    daemon.leaves = begin
+    request = _request()
+    end = await _run(backend, request)
+    assert isinstance(end, NoVerdict) and (end.reason, backend.paused) == ("backend_down", False), end
+    assert "reset" in end.detail
+    daemon.leaves = daemon.broken = None
+    daemon.containers.clear()
+    resets.on, resets.last = False, 1
+    assert isinstance(await _run(backend, _request()), Exited)
+
+
+async def test_a_run_whose_output_a_reset_took_is_the_daemon_s_failure() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def gone(request: httpx.Request) -> httpx.Response | None:
+        if request.url.path.endswith("/logs") and daemon.of_role(payloads.RUNNER_ROLE):
+            resets.last = 1
+            return httpx.Response(404, json={"message": "No such container"})
+        return None
+
+    daemon.broken = gone
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reset" in end.detail, end
+
+
+async def test_a_command_the_reset_killed_did_not_fail() -> None:
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+    resets, request = Resets(backend), _request()
+    await backend.start(request)
+    await _until(backend, request, Running)
+    resets.on = True
+    daemon.finish(137)
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reset" in end.detail, end
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+async def test_a_reset_from_before_a_run_explains_nothing_of_it(adopted: bool) -> None:
+    daemon, clock, request = await _interrupted()
+    runs = {request.run_id} if adopted else set()
+    backend = await _restarted(daemon, clock, runs)
+    Resets(backend).last = 7
+    if not adopted:
+        daemon.containers.clear()
+        request = _request()
+        await backend.start(request)
+    await _until(backend, request, Running)
+    daemon.containers.clear()
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost", end
+
+
+async def test_a_reset_from_before_this_process_clears_nothing_it_found() -> None:
+    daemon, clock, request = await _interrupted()
+    api = daemon.api()
+    api.last_reset = lambda: 7  # type: ignore[method-assign]
+    backend = LocalRunnerBackend(
+        PATHS, api, Fetched(), settings=Store(), runs=Runs({request.run_id}), now=clock.now, sleep=clock.sleep
+    )
+    daemon.volumes["x"] = {"Name": "x"}
+    daemon.stuck.add("x")
+    daemon.finish(0)
+    end = await _until(backend, request)
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed"
+    assert isinstance(await backend.start(_request()), NoVerdict), "an old reset cleared the unclean sweep"
+
+
+async def test_a_cancel_during_the_cleanup_does_not_end_the_run_before_it() -> None:
+    backend, daemon, _ = _backend()
+    request = _request()
+    ends: list[Observation | None] = []
+    real = backend._sweep  # noqa: SLF001
+
+    async def sweep(*args: Any, **over: Any) -> str:
+        if daemon.of_role(payloads.RUNNER_ROLE):
+            await backend.cancel(request, RunHandle(request.run_id))
+            ends.append(backend._known[request.run_id].end)  # noqa: SLF001
+        return await real(*args, **over)
+
+    backend._sweep = sweep  # type: ignore[method-assign]  # noqa: SLF001
+    assert isinstance(await _run(backend, request), Exited) and ends == [None]
+
+
+@pytest.mark.parametrize("cut", ["/containers/json", "/volumes"])
+async def test_a_run_a_reset_came_upon_at_its_turn_keeps_it(cut: str) -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def stopping(request: httpx.Request) -> httpx.Response | None:
+        if request.url.path.endswith(cut):
+            daemon.broken, resets.last = None, 1
+            return httpx.Response(500, json={"message": "stopping"})
+        return None
+
+    daemon.broken = stopping
+    assert isinstance(await _run(backend, _request()), Exited)
 
 
 async def test_a_run_a_reset_took_is_the_daemon_s_failure() -> None:
@@ -872,6 +1131,16 @@ async def test_a_run_with_no_container_left_is_lost() -> None:
     assert isinstance(end, NoVerdict) and end.reason == "runner_lost"
 
 
+async def test_a_run_whose_container_was_seen_is_not_started_again_after_a_restart() -> None:
+    class Rows(Runs):
+        async def get(self, run_id: str) -> dict[str, Any] | None:
+            return {"status": "dispatched", "external_id": "c1"}
+
+    backend, daemon, _ = _backend(runs=Rows())
+    end = await _until(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "runner_lost", "the command ran twice"
+
+
 @pytest.mark.parametrize("status", ["queued", "dispatched", "stopping", "running"])
 async def test_a_run_that_only_waited_takes_its_turn_again_after_a_restart(status: str) -> None:
     class Rows(Runs):
@@ -1059,6 +1328,35 @@ async def test_a_mirror_no_run_reads_is_removed(tmp_path: Path) -> None:
     assert await fetcher.mirror.held() == []
 
 
+async def test_a_mirror_that_cannot_be_read_keeps_none_of_the_others(tmp_path: Path) -> None:
+    _, sha = _origin(tmp_path)
+    fetcher = _fetcher(tmp_path)
+    assert await fetcher.bundle(_head(sha), tmp_path / "a") is None
+    real, held = fetcher.mirror.fetched_at, fetcher.mirror.held
+
+    async def with_a_bad_one() -> list[str]:
+        return ["acme/a-bad-one", *await held()]
+
+    async def fetched_at(repo: str) -> datetime | None:
+        if repo == "acme/a-bad-one":
+            raise PermissionError(13, "denied")
+        return await real(repo)
+
+    fetcher.mirror.held, fetcher.mirror.fetched_at = with_a_bad_one, fetched_at  # type: ignore[method-assign]
+    assert await fetcher.prune(datetime.now(UTC) + timedelta(days=1)) == ["acme/backend"]
+
+
+async def test_a_mirror_a_fetch_is_using_is_not_removed_under_it(tmp_path: Path) -> None:
+    _, sha = _origin(tmp_path)
+    fetcher = _fetcher(tmp_path)
+    assert await fetcher.bundle(_head(sha), tmp_path / "a") is None
+    async with fetcher._locks["acme/backend"]:  # noqa: SLF001 - as a fetch holds it
+        pruning = asyncio.create_task(fetcher.prune(datetime.now(UTC) + timedelta(days=1)))
+        await asyncio.wait([pruning], timeout=0.5)
+        assert await fetcher.mirror.held() == ["acme/backend"], "the mirror went while a fetch read it"
+    assert await pruning == ["acme/backend"]
+
+
 async def test_only_the_runner_s_own_mirrors_are_removed(tmp_path: Path) -> None:
     _, sha = _origin(tmp_path)
     fetcher = _fetcher(tmp_path)
@@ -1082,8 +1380,30 @@ async def test_a_slow_fetch_does_not_hold_the_daemon(tmp_path: Path) -> None:
     for _ in range(50):
         await asyncio.sleep(0.001)
     assert daemon.requests == [] and not backend._lock.locked()  # noqa: SLF001
+    assert isinstance(await _run(backend, _request("acme/quick")), Exited), "a slow fetch holds up another repository"
     release.set()
     assert isinstance(await _until(backend, slow), Exited)
+
+
+async def test_a_run_cancelled_during_its_fetch_never_queues() -> None:
+    release = asyncio.Event()
+
+    class Slow(Fetched):
+        async def bundle(self, request: RunRequest, out: Path) -> NoVerdict | None:
+            await release.wait()
+            return await super().bundle(request, out)
+
+    backend, daemon, _ = _backend(fetcher=Slow())
+    request = _request()
+    await backend.start(request)
+    await asyncio.sleep(0.01)
+    assert await backend.cancel(request, RunHandle(request.run_id)) is True
+    assert isinstance(await _step(backend, request), Cancelled)
+    release.set()
+    task = backend._known[request.run_id].task  # noqa: SLF001
+    assert task is not None
+    await asyncio.wait_for(task, 5)
+    assert daemon.created == [] and not backend._waiting  # noqa: SLF001
 
 
 async def test_a_branch_whose_tip_is_not_the_head_is_not_verified(tmp_path: Path) -> None:
@@ -1143,3 +1463,4 @@ def test_the_backend_production_builds(host: str, there: bool) -> None:
     backend = local_runner(config, token_for=token, settings=None, runs=None)
     assert (backend.api is not None) == there == (backend.problem == "")
     assert backend.paths.work_root == "/srv/work" and backend.recognised == Path("/data/v/verify-daemon")
+    assert backend.kept is not None and backend.kept.root == Path("/data/v/probe-image")

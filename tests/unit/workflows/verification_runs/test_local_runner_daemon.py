@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import tracemalloc
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
@@ -22,7 +24,16 @@ from embry0.workflows.verification_runs.local_runner.health import (
     socket_of,
 )
 from embry0.workflows.verification_runs.local_runner.sweep import Sweeper, Swept, image_plan
-from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, PULLED, ZERO, Daemon, frames, info
+from tests.unit.workflows.verification_runs.docker_daemon import (
+    IMAGE,
+    PROBE,
+    PULLED,
+    ZERO,
+    Daemon,
+    frames,
+    info,
+    over_the_wire,
+)
 from tests.unit.workflows.verification_runs.local_runner_clock import Clock
 
 PATHS = payloads.Paths(socket="/run/embry0-verify/docker.sock", work_root="/var/lib/embry0-verify/work")
@@ -94,7 +105,7 @@ async def test_an_answer_that_is_no_listing_is_never_an_empty_one() -> None:
     def answer(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message": "?"})
 
-    api = DockerApi("/x", http=httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://d"))
+    api = DockerApi("/x", http=httpx.AsyncClient(transport=over_the_wire(answer), base_url="http://d"))
     for read in (api.containers, api.images, api.networks, api.volumes, api.plugins, api.build_cache):
         with pytest.raises(DockerError):
             await read()
@@ -108,7 +119,7 @@ async def test_a_log_the_daemon_could_not_read_to_its_end_is_no_log() -> None:
 
 
 def _http(answer: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://d")
+    return httpx.AsyncClient(transport=over_the_wire(answer), base_url="http://d")
 
 
 async def _dripping(chunk: bytes, wait: float) -> AsyncIterator[bytes]:
@@ -128,6 +139,28 @@ async def test_every_answer_has_a_limit(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(DockerError):
         await asyncio.wait_for(refused.info(), 20)
     assert len(await api.archive("c", "/out", limit=100_000) or b"") == 100_000
+
+
+async def test_an_encoded_answer_is_refused_before_it_unfolds() -> None:
+    """A few KB of a listing can unfold to any size: what is counted against the limit is not what is held."""
+    asked: list[str] = []
+    body = gzip.compress(b"[" + b" " * (64 * 1024 * 1024) + b"]")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["accept-encoding"])
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(body))
+
+    api = DockerApi("/x", http=_http(answer))
+    tracemalloc.start()
+    try:
+        for read in (api.containers(), api.log_tail("c", limit=10), api.archive("c", "/out", limit=10)):
+            with pytest.raises(DockerError, match="is encoded"):
+                await read
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024, f"{len(body)} bytes became {peak}"
+    assert set(asked) == {"identity"}, "the daemon was offered an encoding"
 
 
 async def test_every_answer_has_a_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -399,6 +432,15 @@ async def test_a_volume_dressed_as_a_cache_goes(volume: dict[str, Any]) -> None:
 @pytest.mark.parametrize("said", [(1, "embry0-left 0\n"), (0, ""), (0, "embry0-left 0\nembry0-left 0\n")])
 async def test_a_cleaning_that_did_not_say_it_is_done_is_not_clean(said: tuple[int, str]) -> None:
     assert not (await _sweep(Daemon(Clock().now, helper=lambda _payload: said))).clean
+
+
+async def test_a_sweep_with_no_image_to_empty_the_work_root_with_is_not_clean() -> None:
+    daemon = Daemon(Clock().now)
+    _dirty(daemon)
+    clock = Clock()
+    swept = await Sweeper(daemon.api(), PATHS, clock.now, clock.sleep).sweep(image="", keep=frozenset({IMAGE}))
+    assert not swept.clean and "local_probe_image" in swept.left[0], swept
+    assert daemon.containers == {} and daemon.build_cache == [], "what needs no image is still removed"
 
 
 def _image(identity: str, tags: list[str], digests: list[str]) -> dict[str, Any]:

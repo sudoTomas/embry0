@@ -69,15 +69,19 @@ class Fetcher:
         return None
 
     async def prune(self, before: datetime) -> list[str]:
-        """Remove the runner's own mirrors last fetched before ``before``: the repositories removed."""
+        """Remove the runner's own mirrors last fetched before ``before``: the repositories removed. One that cannot be
+        read or removed is left for the next time, and keeps none of the others."""
         gone: list[str] = []
         for repo in await self.mirror.held():
-            async with self._locks.setdefault(repo, asyncio.Lock()):
-                fetched = await self.mirror.fetched_at(repo)
-                if fetched is None or fetched >= before or not await self.mirror.marked(repo):
-                    continue
-                if await self.mirror.remove(repo):
-                    gone.append(repo)
+            try:
+                async with self._locks.setdefault(repo, asyncio.Lock()):
+                    fetched = await self.mirror.fetched_at(repo)
+                    if fetched is None or fetched >= before or not await self.mirror.marked(repo):
+                        continue
+                    if await self.mirror.remove(repo):
+                        gone.append(repo)
+            except (GitError, MirrorRefused, OSError) as exc:
+                logger.warning("verification_mirror_not_pruned", repo=repo, error=type(exc).__name__)
         if gone:
             logger.info("verification_mirrors_removed", repos=gone)
         return gone

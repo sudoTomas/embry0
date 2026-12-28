@@ -577,22 +577,24 @@ jobs:
 
   All of it is made again before each run, and the self-test once more right before the command's container is created: a checkout can take minutes.
 
-  The sweep and the self-test run in the deployment's own image, `local_probe_image` or else the deployment's `runner_image`, never a repository's: one repository's image without `bash` or `timeout` must not stop every other's runs. With neither on the daemon no run starts.
+  The sweep and the self-test run in the deployment's own image, `local_probe_image` or else the deployment's `runner_image`, never a repository's: one repository's image without `bash` or `timeout` must not stop every other's runs. With neither on the daemon no run starts, and no sweep is clean (8.5).
 
   The self-test answers one of three things: it passed; a container reached a blocked target, which also ends the runs going on (`backend_down`); or nothing, when it did not run to its end, had nothing to test or found no way out. The third starts no run either, but is no breach: the ten-minute check runs beside a live run, which can remove the test's container.
 
-  **Nothing the daemon answers is trusted to be small or to end.** Each call has a deadline for the whole of it, and each answer a limit (8 MiB for JSON, 128 MiB for a log). A listing over its limit stops new runs and is not asked for again for an hour, or until the daemon is reset (8.8).
+  **After a breach no run on the daemon has a verdict**, one whose output was being read or whose cleanup went on included, nor one an earlier embry0 process left there: its command started before this process found the breach. That the rules hold again by then changes nothing.
 
-  **A reset.** While root resets the daemon (8.8) the file `resetting` stands beside the socket: runs wait their turn, and one whose container the reset took is `backend_down`, never a verdict.
+  **Nothing the daemon answers is trusted to be small or to end.** Each call has a deadline for the whole of it, and each answer a limit (8 MiB for JSON, 128 MiB for a log), counted on the bytes as they came: embry0 asks for no encoding and refuses an encoded answer. A listing over its limit stops new runs and is not asked for again for an hour, or until the daemon is reset (8.8).
+
+  **A reset.** While root resets the daemon (8.8) the file `resetting` stands beside the socket: runs wait their turn, and one whose container, output or cleanup the reset took is `backend_down`, never a verdict and never `sweep_failed`: the reset cleans the daemon, so it pauses nothing. The file `reset`, new at each reset's end, tells of one that began and ended between two calls. No answer from during a reset is kept, and what was held against the daemon before one, a failed check or an unclean sweep, is void after it: the next run makes its own checks. Until a reset, a run may have taken the daemon over (8.6), and then a later run of any repository can be recorded as passed when it did not pass, which unlocks the merge button.
 
   A failure turns the readiness check red, sets `embry0_verification_backend_up{backend="local_runner"}` to 0 and stops new local runs: each is recorded `error` (`backend_down`).
 
 ### 8.2 A run, step by step
 
-1. **Queue.** At most `local_max_concurrent` runs at once; the rest wait first-in, first-out within `queue_timeout_minutes`.
+1. **Queue**, once the head's bundle is ready (step 3), so that a slow forge never holds the queue's head. At most `local_max_concurrent` runs at once; the rest wait first-in, first-out within `queue_timeout_minutes`.
 2. **Sweep** (8.5).
 3. **Checkout.**
-   - The orchestrator fetches the target's head and base branch into its bare mirror, before the run's turn, so a slow forge holds up no other run:
+   - The orchestrator fetches the target's head and base branch into its bare mirror, before the run queues, so a slow forge holds up no other run:
      - the Slop-O-Meter's `GitMirror`, moved to `embry0/services/git_mirror.py` and shared;
      - with the job's forge credential, passed through git's environment config so no token is written to disk, and sent to the address the repository has now, never to the mirror's own `origin`;
      - the fetched branch tip must equal the run's sha (`head_moved` otherwise).
@@ -723,6 +725,14 @@ The blocked targets are addresses the provisioning check showed reachable withou
 It then empties the work root and lists everything again, and must find nothing left. A daemon can still be at a removal it has answered: the sweep removes and lists again after 1, 2, 4, 8 and 15 seconds before it says something is left.
 
 - **A verdict waits for a clean sweep.** With `local_max_concurrent` over 1 the daemon cannot be swept while another run is on it: such a run's verdict does not wait, and no new run starts until the others have ended and a sweep is clean.
+
+**The image it cleans with** (8.1) can go like any other: `docker system prune -af` in a run takes every image no running container uses, a stopped container's included, since the prune removes that container first. No container of embry0's can hold it, then. So:
+
+- embry0 copies the image from the daemon once and keeps the copy beside the mirrors, 2 GiB at most. It keeps only what the image's id vouches for: the id is the digest of the image's configuration, which names each layer's, and all of them must match, so the daemon need not be trusted;
+- wherever it needs the image and the daemon has none, it loads the copy, once the daemon is recognised, and looks for the image by its id;
+- when it cannot, the sweep is not clean and says so: the work root was not emptied.
+
+The runner images of single repositories are root's to put back (8.8).
 
 - If something is left, the run is `error` (`sweep_failed`) and the backend is paused: new runs are recorded `error` until a sweep comes back clean.
 - That raises `Embry0VerificationSweepFailed`.

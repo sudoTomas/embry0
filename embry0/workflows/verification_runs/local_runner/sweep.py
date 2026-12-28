@@ -35,6 +35,11 @@ _LEFT: Final = re.compile(r"^embry0-left (\d+)$", re.MULTILINE)
 #: the daemon is still at some removals (409) when it has answered them.
 _AGAIN_AFTER: Final = (1.0, 2.0, 4.0, 8.0, 15.0)
 _CLEAN_SECONDS: Final = 300.0
+#: What a sweep with no image to work with says was left.
+NO_IMAGE: Final = (
+    "the runs' work directories: the image embry0 cleans the daemon with (local_probe_image, else the deployment's "
+    "runner_image) was removed from it; load it again"
+)
 
 
 @dataclass(frozen=True)
@@ -120,8 +125,7 @@ class Sweeper:
 
     async def sweep(self, *, image: str, keep: frozenset[str], before: frozenset[str] | None = None) -> Swept:
         """Remove what runs left and list the daemon again. ``image`` is an image of the daemon the work root is
-        emptied with; "" leaves the work root for the next sweep, when no runner image is there yet and so no run
-        was."""
+        emptied with; "" when it is gone, and then the sweep is not clean: the work root was not emptied."""
         self._plugins = set()
         left: list[str] = []
         for wait in (0.0, *_AGAIN_AFTER):
@@ -131,7 +135,9 @@ class Sweeper:
             left = await self._left(keep, before)
             if not left:
                 break
-        if not left and image:
+        if not image:
+            left.append(NO_IMAGE)
+        elif not left:
             left = await self._empty_work_root(image)
         if self._plugins:
             logger.error("verification_plugin_found", plugins=sorted(self._plugins))

@@ -5,6 +5,7 @@
 - :mod:`.payloads`: every container it creates, as data;
 - :mod:`.health`: whether the daemon is the verify daemon, and its egress self-test;
 - :mod:`.sweep`: taking what a run left off the daemon;
+- :mod:`.probe_image`: embry0's copy of the image it checks and cleans the daemon with;
 - :mod:`.containers` and :mod:`.docker_api`: a container's state, and the daemon's API.
 """
 
@@ -20,6 +21,7 @@ from embry0.workflows.verification_runs.local_runner.checkout import MIRROR_MARK
 from embry0.workflows.verification_runs.local_runner.docker_api import DockerApi
 from embry0.workflows.verification_runs.local_runner.health import address_problem, socket_of
 from embry0.workflows.verification_runs.local_runner.payloads import Paths
+from embry0.workflows.verification_runs.local_runner.probe_image import KeptImage
 
 __all__ = ["LocalRunnerBackend", "local_runner"]
 
@@ -42,6 +44,7 @@ def local_runner(
         ),
         problem=problem,
         recognised=Path(config.verification_data_path) / "verify-daemon",
+        kept=KeptImage(Path(config.verification_data_path) / "probe-image"),
         settings=settings,
         runs=runs,
     )

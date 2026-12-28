@@ -47,7 +47,8 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   the alerts `Embry0VerificationEgressOpen` and
   `Embry0VerificationSweepFailed`, and the variables
   `VERIFY_RUNNER_DOCKER_HOST`, `VERIFY_RUNNER_WORK_PATH` and
-  `VERIFICATION_DATA_PATH`.
+  `VERIFICATION_DATA_PATH`, where embry0 also keeps a copy of that image (2 GiB
+  at most) to put back when a run removes it.
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
   that is still pending, under the same rule as an answer.
 - `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a

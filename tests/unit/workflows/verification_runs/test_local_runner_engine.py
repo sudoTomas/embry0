@@ -10,12 +10,13 @@ from typing import Any
 import httpx
 import pytest
 
+from embry0.settings.sections.verification_runs import VERIFICATION_RUNS
 from embry0.storage.database import DatabasePool
 from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 from embry0.workflows.verification_runs.backend import RunRequest
-from embry0.workflows.verification_runs.engine import VerificationRunEngine
+from embry0.workflows.verification_runs.engine import VerificationRunEngine, _kept_request
 from embry0.workflows.verification_runs.local_runner import LocalRunnerBackend, payloads
-from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, Daemon
+from tests.unit.workflows.verification_runs.docker_daemon import IMAGE, PROBE, Daemon
 from tests.unit.workflows.verification_runs.local_runner_clock import Clock
 from tests.unit.workflows.verification_runs.test_engine import _job, _request
 from tests.unit.workflows.verification_runs.test_local_runner import PATHS, Fetched, Store
@@ -161,3 +162,27 @@ async def test_a_refusal_in_words_no_database_holds_is_still_recorded(
     row = await engine.repo.get(request.run_id) or {}
     assert (row["status"], row["reason"]) == ("error", "backend_down"), verdict
     assert "no \ufffd \ufffd way" in verdict.detail
+
+
+@pytest.mark.parametrize(
+    ("over", "kept"),
+    [
+        ({}, False),
+        ({"local_probe_image": PROBE}, False),
+        ({"backend": "local_runner", "runner_image": IMAGE, "workflow_repository": ""}, False),
+        (
+            {
+                "backend": "local_runner",
+                "runner_image": IMAGE,
+                "workflow_repository": "",
+                "local_probe_image": PROBE,
+            },
+            True,
+        ),
+    ],
+)
+def test_a_row_names_the_probe_image_only_where_its_backend_reads_it(over: dict[str, Any], kept: bool) -> None:
+    """A release from before the key refuses a row's settings with it: after a rollback the run could not be read."""
+    stored = _kept_request(_request(**over))["settings"]
+    assert ("local_probe_image" in stored) is kept
+    assert VERIFICATION_RUNS.validate(dict(stored)).local_probe_image == (PROBE if kept else "")

@@ -8,6 +8,7 @@ runner runs until :meth:`Daemon.finish`, or until :attr:`Daemon.runner_ends` say
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import re
@@ -37,6 +38,20 @@ def frames(text: bytes, stream: int = 1) -> bytes:
     return bytes([stream, 0, 0, 0]) + len(text).to_bytes(4, "big") + text
 
 
+def over_the_wire(answer: Callable[[httpx.Request], Any]) -> httpx.MockTransport:
+    """A mock transport whose answers are still to be read, as a connection's are: httpx has read the body of one made
+    with ``json`` or ``content`` already, and hands it on however it is asked for."""
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        found = answer(request)
+        made: httpx.Response = await found if inspect.isawaitable(found) else found
+        if not made.is_stream_consumed:
+            return made
+        return httpx.Response(made.status_code, headers=made.headers, stream=httpx.ByteStream(made.content))
+
+    return httpx.MockTransport(handle)
+
+
 def tar_of(files: dict[str, bytes]) -> bytes:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as tar:
@@ -48,6 +63,34 @@ def tar_of(files: dict[str, bytes]) -> bytes:
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
     return out.getvalue()
+
+
+def archive_of(layers: list[bytes], *, config: bytes | None = None, extra: int = 0) -> tuple[str, bytes]:
+    """An image of ``layers``, as ``docker save`` writes one: its id and its archive. ``config`` is what the archive
+    holds in place of the image's own configuration, ``extra`` how many more entries it has."""
+
+    def digest(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    own = json.dumps({"rootfs": {"type": "layers", "diff_ids": [f"sha256:{digest(at)}" for at in layers]}}).encode()
+    held = own if config is None else config
+    blobs = {f"blobs/sha256/{digest(data)}": data for data in (*layers, held)}
+    listed = {
+        "Config": f"blobs/sha256/{digest(held)}",
+        "RepoTags": None,
+        "Layers": [f"blobs/sha256/{digest(at)}" for at in layers],
+    }
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for name, data in [*((f"x{n}", b"") for n in range(extra)), *blobs.items()]:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+        entry = tarfile.TarInfo("manifest.json")
+        data = json.dumps([listed]).encode()
+        entry.size = len(data)
+        tar.addfile(entry, io.BytesIO(data))
+    return f"sha256:{digest(own)}", out.getvalue()
 
 
 def info(**over: Any) -> dict[str, Any]:
@@ -105,12 +148,14 @@ class Daemon:
     helper: Callable[[dict[str, Any]], tuple[int, str] | None] | None = None
     #: Containers and other things that cannot be removed.
     stuck: set[str] = field(default_factory=set)
+    #: What ``docker save`` of an image gives, by its id.
+    saved: dict[str, bytes] = field(default_factory=dict)
     created: list[dict[str, Any]] = field(default_factory=list)
     archives: list[tuple[str, bytes]] = field(default_factory=list)
     requests: list[tuple[str, str]] = field(default_factory=list)
 
     def api(self) -> DockerApi:
-        http = httpx.AsyncClient(transport=httpx.MockTransport(self._answer), base_url="http://verify-daemon")
+        http = httpx.AsyncClient(transport=over_the_wire(self._answer), base_url="http://verify-daemon")
         return DockerApi("/run/embry0-verify/docker.sock", http=http)
 
     # ---- what a test does to it ----------------------------------------------------------------------------------
@@ -167,6 +212,8 @@ class Daemon:
             ("GET", "/containers/([^/]+)/logs", self._logs),
             ("GET", "/images/json", lambda r, b: httpx.Response(200, json=self.images)),
             ("GET", "/images/(.+)/json", self._image),
+            ("GET", "/images/(.+)/get", self._save),
+            ("POST", "/images/load", self._load),
             ("POST", "/images/(.+)/tag", self._tag),
             ("DELETE", "/images/(.+)", self._untag),
             ("GET", "/networks", lambda r, b: httpx.Response(200, json=self.networks)),
@@ -336,6 +383,19 @@ class Daemon:
             if name == image["Id"] or name in image["RepoTags"]:
                 return httpx.Response(200, json=image)
         return httpx.Response(404, json={"message": f"No such image: {name}"})
+
+    def _save(self, _request: httpx.Request, _body: bytes, name: str) -> httpx.Response:
+        if name not in self.saved:
+            return httpx.Response(404, json={"message": f"reference does not exist: {name}"})
+        return httpx.Response(200, content=self.saved[name])
+
+    def _load(self, _request: httpx.Request, body: bytes) -> httpx.Response:
+        for identity, archive in self.saved.items():
+            if archive == body and "load" not in self.stuck:
+                self.images.append({"Id": identity, "RepoTags": [], "RepoDigests": []})
+                return httpx.Response(200, json={"stream": f"Loaded image ID: {identity}\n"})
+        # As the daemon does: status 200, and the failure in the body.
+        return httpx.Response(200, json={"errorDetail": {"message": "invalid tar header"}})
 
     def _tag(self, request: httpx.Request, _body: bytes, name: str) -> httpx.Response:
         image = next(i for i in self.images if i["Id"] == name)

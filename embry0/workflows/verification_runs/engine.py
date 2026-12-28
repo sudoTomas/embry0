@@ -1352,7 +1352,11 @@ def _with_repo(request: RunRequest, repo: str) -> RunRequest:
 def _kept_request(request: RunRequest) -> dict[str, Any]:
     """What a row keeps of its request: enough to stop the run from the row alone. No credential: the section
     holds none (its command is refused one), and the forge's credential is never on a request."""
-    return {"repo": request.repo, "forge": request.forge, "settings": request.settings.model_dump(mode="json")}
+    settings = request.settings.model_dump(mode="json")
+    if request.settings.backend != "local_runner" or not settings["local_probe_image"]:
+        # A release from before the key refuses it (:func:`request_of`), and after a rollback could not read the row.
+        del settings["local_probe_image"]
+    return {"repo": request.repo, "forge": request.forge, "settings": settings}
 
 
 def new_request(

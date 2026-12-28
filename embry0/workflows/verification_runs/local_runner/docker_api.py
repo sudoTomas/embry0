@@ -7,7 +7,8 @@ daemon. The client reads no proxy settings from the environment either.
 
 Nothing that comes back is trusted, the daemon's own answers included: a run held its socket. So every call has a
 deadline for the whole of it, not for each read, and every answer a limit on its bytes: a log is read as it streams and
-only its end is kept, an archive no further than its limit.
+only its end is kept, an archive no further than its limit. The bytes are counted and read as they came: an answer in
+any encoding, which could unfold to far more than was counted, is refused.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ _ANSWER_BYTES: Final = 8 * 1024 * 1024
 _OVER_SECONDS: Final = 3600.0
 #: The same for a log, of which the daemon keeps 32 MiB (payloads' LogConfig).
 _LOG_BYTES: Final = 128 * 1024 * 1024
+#: The most of the daemon's word on a loaded image that is read.
+_LOADED_BYTES: Final = 1024 * 1024
 #: The file beside the socket that says the daemon is being reset, which only root can put there.
 RESETTING: Final = "resetting"
 #: The one that is written anew at the end of each reset.
@@ -122,14 +125,18 @@ class DockerApi:
                     params=params,
                     json=body,
                     content=content,
-                    headers={"Content-Type": "application/x-tar"} if content is not None else None,
+                    headers={"Accept-Encoding": "identity"}
+                    | ({"Content-Type": "application/x-tar"} if content is not None else {}),
                     timeout=httpx.Timeout(seconds, connect=_CONNECT_SECONDS),
                 ) as response,
             ):
+                encoding = response.headers.get("Content-Encoding", "identity")
+                if encoding != "identity":
+                    raise DockerError(f"the verify daemon's answer to {method} {path} is encoded ({encoding[:40]!r})")
                 gone = response.status_code in absent
                 refused = not gone and response.status_code >= 300 and response.status_code != 304
                 said, read = bytearray(), 0
-                async for chunk in response.aiter_bytes():
+                async for chunk in response.aiter_raw():
                     read += len(chunk)
                     if read > limit:
                         raise AnswerTooLarge(
@@ -266,6 +273,27 @@ class DockerApi:
 
     async def tag_image(self, image: str, repository: str, tag: str) -> None:
         await self._call("POST", f"/images/{image}/tag", params={"repo": repository, "tag": tag})
+
+    async def save_image(self, image: str, write: Callable[[bytes], Any], *, limit: int) -> None:
+        """Write ``image``'s archive, as ``docker save`` makes it, with ``write``."""
+
+        def take(chunk: bytes) -> bool:
+            write(chunk)
+            return True
+
+        await self._exchange("GET", f"/images/{image}/get", take, seconds=_SLOW_SECONDS, limit=limit)
+
+    async def load_image(self, tar: AsyncIterator[bytes]) -> None:
+        """Load an image's archive. The daemon says in its answer's body, with status 200, when it did not take it: the
+        caller looks whether the image is there."""
+        await self._call(
+            "POST",
+            "/images/load",
+            params={"quiet": "true"},
+            content=tar,
+            seconds=_SLOW_SECONDS,
+            limit=_LOADED_BYTES,
+        )
 
     async def remove_image(self, image: str, *, force: bool = False) -> None:
         await self._call(
