@@ -55,6 +55,15 @@ const GITLAB_DRAFT = {
   tracker: { kind: "gitlab", key: "7", url: "https://gitlab.example.com/acme/gateway/-/issues/7" },
 };
 
+const ACCESS_DRAFT = {
+  ...GITHUB_DRAFT,
+  id: "hc-access",
+  title: "Uploads are refused",
+  fixability: "access",
+  action_needed: "Grant the reader role",
+  auto_accept_blocked: "needs access (a permission or a credential), not a code change",
+};
+
 // ADR 0011: an organization's need, filed on the owner because it covers several repositories.
 const ORG_NEED = {
   id: "hc-org",
@@ -292,6 +301,46 @@ describe("ProposalsSection", () => {
     );
     await waitFor(() => expect(mockRejectCase).toHaveBeenCalledWith("hc-org"));
     await waitFor(() => expect(mockToastSuccess).toHaveBeenCalledWith("Dismissed. Reopen it from the acme needs list."));
+  });
+
+  it("shows the action of a finding nobody could label, and says it before accepting", async () => {
+    mockFetchProposals.mockResolvedValue(page([{ ...ACCESS_DRAFT, fixability: null }]));
+    mockAcceptCase.mockResolvedValue({ case_id: "hc-access", issue_id: "i", job_id: "job-1234567890ab" });
+    renderSection();
+    const draft = await row("Uploads are refused");
+    expect(draft).toHaveTextContent("Action needed: Grant the reader role");
+    await userEvent.click(within(draft).getByRole("button", { name: "Accept" }));
+    expect(confirmSpy.mock.calls[0][0]).toContain("Action needed: Grant the reader role");
+    expect(confirmSpy.mock.calls[0][0]).not.toContain("no code change");
+  });
+
+  it("shows what a person has to do on a finding no code change fixes, and says so before accepting", async () => {
+    mockFetchProposals.mockResolvedValue(page([ACCESS_DRAFT]));
+    mockAcceptCase.mockResolvedValue({ case_id: "hc-access", issue_id: "i", job_id: "job-1234567890ab" });
+    renderSection();
+    const draft = await row("Uploads are refused");
+    expect(draft).toHaveTextContent("Not accepted automatically: needs access (a permission or a credential), not a code change.");
+    expect(draft).toHaveTextContent("Action needed: Grant the reader role");
+    await userEvent.click(within(draft).getByRole("button", { name: "Accept" }));
+    expect(confirmSpy.mock.calls[0][0]).toContain(
+      "The watcher expects no code change to fix this. Action needed: Grant the reader role",
+    );
+    await waitFor(() => expect(mockAcceptCase).toHaveBeenCalledWith("hc-access"));
+  });
+
+  it("says why an unlabelled draft waits, and nothing about a draft the bar decides", async () => {
+    mockFetchProposals.mockResolvedValue(
+      page([
+        { ...GITHUB_DRAFT, fixability: null, auto_accept_blocked: "not labelled as fixable by a code change" },
+        { ...LINEAR_DRAFT, fixability: "code", auto_accept_blocked: null },
+      ]),
+    );
+    renderSection();
+    const unlabelled = await row("Cleanup fails when the daemon is down");
+    expect(unlabelled).toHaveTextContent("Not accepted automatically: not labelled as fixable by a code change.");
+    expect(await row("Fix the retry storm")).not.toHaveTextContent("Not accepted automatically");
+    await userEvent.click(within(unlabelled).getByRole("button", { name: "Accept" }));
+    expect(confirmSpy.mock.calls[0][0]).not.toContain("no code change");
   });
 
   it("says so when the list cannot be loaded, instead of looking empty", async () => {

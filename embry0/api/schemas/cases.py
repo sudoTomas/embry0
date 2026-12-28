@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from embry0.services.healing.lifecycle import fix_deployed
+from embry0.services.watcher_auto_accept import person_only
 
 
 class CaseTracker(BaseModel):
@@ -77,7 +78,13 @@ class CaseResponse(BaseModel):
     # it resolved itself or outside the code. Use this, never a stage rank.
     fix_deployed: bool
     severity: str | None = None
+    # What would fix a watcher finding (#957): "code", "configuration", "access" or "external"; None when its
+    # analysis did not clearly say. ``action_needed`` is the step a person takes when code would not.
     fixability: str | None = None
+    action_needed: str | None = None
+    # Why embry0 never accepts this waiting draft without a person, whatever the stack's auto-accept bar. None for
+    # one the bar decides, and for a case that is not a waiting watcher draft.
+    auto_accept_blocked: str | None = None
     occurrence_count: int = 1
     last_seen_at: datetime | None = None
     signature: str | None = None
@@ -136,6 +143,10 @@ class CaseResponse(BaseModel):
             # .get: a row built by hand (tests, older fixtures) may not carry it.
             "signature_source": row.get("signature_source"),
             "work_nature": row.get("work_nature"),
+            "action_needed": row.get("action_needed"),
+            "auto_accept_blocked": (
+                person_only(row) if row["origin"] == "watcher" and row["stage"] == "tracked" else None
+            ),
             "tracker": (
                 CaseTracker(kind=row["tracker"], key=row["tracker_key"], url=row["tracker_url"])
                 if row["tracker"]
