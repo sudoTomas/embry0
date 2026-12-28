@@ -248,8 +248,10 @@ overlaps() { # <IPv4 network> <IPv4 network>
 # slice's processes, those between a run's own containers included, so it can
 # only name addresses no such container has.
 slice_denied() {
-  local address own=""
-  for address in 169.254.169.254 $(own_addresses) $VERIFY_BLOCKED_ADDRESSES; do
+  local address found own=""
+  # A list without them would look like any other.
+  found="$(own_addresses)" && [ -n "$found" ] || die "could not list the host's own addresses"
+  for address in 169.254.169.254 $found $VERIFY_BLOCKED_ADDRESSES; do
     case "$address" in
       *:*) ;;
       */*) ! overlaps "$address" "$VERIFY_ADDRESS_POOL" && ! overlaps "$address" 10.0.2.0/24 && ! overlaps "$address" 127.0.0.0/8 || continue ;;
@@ -482,7 +484,8 @@ render_manager() { # <uid>
 }
 
 render_user_slice() {
-  local port
+  local port denied
+  denied="$(slice_denied)" || return 1
   cat <<EOF
 [Slice]
 MemoryMax=$((memory_bytes + extra_bytes))
@@ -491,7 +494,7 @@ CPUQuota=$VERIFY_CPU_QUOTA
 TasksMax=$((VERIFY_TASKS_MAX + 2048))
 CPUWeight=20
 IOWeight=20
-IPAddressDeny=$(slice_denied)
+IPAddressDeny=$denied
 EOF
   for port in $VERIFY_RESERVED_PORTS; do echo "SocketBindDeny=$port"; done
 }

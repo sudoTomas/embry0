@@ -39,7 +39,7 @@ drain() {
   local until=$((SECONDS + VERIFY_RESET_DRAIN_MINUTES * 60)) there none=0
   while [ "$SECONDS" -lt "$until" ]; do
     # A daemon that gives no answer, or one past its limits, is not waited for.
-    there="$(DOCKER_SECONDS=20 DOCKER_HOST="unix://$BACK_DIR/docker.sock" docker ps -aq 2>/dev/null)" || return 0
+    there="$(DOCKER_SECONDS=20 DOCKER_HOST="unix://$SOCKET" docker ps -aq 2>/dev/null)" || return 0
     if [ -n "$there" ]; then none=0; else none=$((none + 1)); fi
     [ "$none" -lt 2 ] || return 0
     sleep 5
@@ -152,6 +152,8 @@ reset_daemon() {
   rm -rf -- "${BACK_DIR:?}"
   install -d -m 0750 -o "$VERIFY_USER" -g "$VERIFY_USER" "$BACK_DIR"
   systemctl start "user@$uid.service"
+  # The one time root uses the daemon's own socket: the directory is new, and
+  # nothing of the account's runs but what root's units start.
   export DOCKER_HOST="unix://$BACK_DIR/docker.sock"
   wait_for_daemon
   require_rootless_daemon

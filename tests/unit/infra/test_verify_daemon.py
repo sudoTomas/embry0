@@ -370,6 +370,16 @@ def test_a_host_with_no_resolver_file_gets_the_rules_and_is_told(host: Host) -> 
     assert host.verdict("127.0.0.53", 53) == "REJECT" and host.verdict("8.8.8.8") == "RETURN"
 
 
+@pytest.mark.parametrize("family", [4, 6])
+def test_networks_that_cannot_be_listed_leave_the_rules_as_they_were(host: Host, family: int) -> None:
+    host.apply(global6="2001:db8:1::5")
+    before = [(host.dir / str(f)).read_text() for f in (4, 6)]
+    (host.bin / "ip").write_text(_IP.replace("\n", f'\ncase "$*" in "-o -{family} route "*) exit 1 ;; esac\n', 1))
+    done = host.apply(global6="2001:db8:1::5")
+    assert done.returncode != 0 and "networks the host is on" in done.stderr, done
+    assert [(host.dir / str(f)).read_text() for f in (4, 6)] == before
+
+
 # ---- settings and files --------------------------------------------------------------------------------------------
 
 
@@ -913,7 +923,7 @@ def test_a_daemon_s_answer_with_no_end_costs_the_host_little(script: Script) -> 
         flood.start()
         body = (
             f"export DOCKER_HOST=unix://{short}/s DOCKER_CONFIG={short}; rc=0; docker ps -aq || rc=$?; echo rc=$rc; "
-            f"BACK_DIR={short}; ln -s s {short}/docker.sock; VERIFY_RESET_DRAIN_MINUTES=60; drain; echo drained"
+            f"SOCKET={short}/s; VERIFY_RESET_DRAIN_MINUTES=60; drain; echo drained"
         )
         limited = "import resource,subprocess,sys; p=subprocess.run(sys.argv[1:]); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss >> 10); sys.exit(p.returncode)"
         (script.dir / "measured").write_text(limited)
@@ -1014,8 +1024,8 @@ case "$*" in *"load "*x.tar) touch "{reset.loaded}" ;; *{"a" * 64}) [ ! -e "{res
         return [line for line in reset.done if line.startswith("docker load")]
 
     assert loads() == [], "with no daemon there it asked one"
-    (script.dir / "run" / "back").mkdir()
-    (script.dir / "run" / "back" / "docker.sock").touch()
+    (script.dir / "run" / "front").mkdir()
+    (script.dir / "run" / "front" / "docker.sock").touch()
     held = subprocess.Popen(["flock", str(script.dir / "lock"), "sleep", "60"])
     try:
         while subprocess.run(["flock", "-n", str(script.dir / "lock"), "true"]).returncode == 0:
@@ -1098,6 +1108,11 @@ def test_a_socket_named_by_the_start_of_its_name_is_an_abstract_one_of_that_serv
         "printf '%s\\n' " + " ".join(sockets) + " | unexpected_sockets 990", VERIFY_ALLOWED_SOCKETS="@some-service-*"
     )
     assert said.split() == sockets[1:]
+    padded = ["@some-service-4026531836-1234@", "@some-service-1@@@", "@some-service-@", "@some-service-1@x"]
+    said = script.loaded(
+        "printf '%s\\n' " + " ".join(padded) + " | unexpected_sockets 990", VERIFY_ALLOWED_SOCKETS="@some-service-*"
+    )
+    assert said.split() == padded[2:], "a name some program padded"
     said = script.loaded("echo @some-service-1 | unexpected_sockets 990", VERIFY_ALLOWED_SOCKETS="@some-service-")
     assert said.split() == ["@some-service-1"], "a whole name was taken for the start of one"
 
@@ -1267,6 +1282,56 @@ def test_the_host_s_addresses_are_taken_in_without_a_reset(script: Script) -> No
     assert path.read_text() == before.replace("203.0.113.9", "203.0.113.44") != before
     done_ = [line for line in script.log.read_text().splitlines() if line.startswith("systemctl")]
     assert done_ == ["systemctl daemon-reload", "systemctl start embry0-verify-egress-again.service"]
+
+
+@pytest.mark.parametrize("ip", ["exit 1", "", 'echo "2: eth0    inet 203.0.113.9/24 scope global eth0"; exit 1'])
+def test_addresses_that_cannot_be_listed_change_nothing(script: Script, ip: str) -> None:
+    script.settings()
+    path = script.dir / "etc/systemd/system/user-990.slice.d/50-embry0-verify.conf"
+    path.parent.mkdir(parents=True)
+    path.write_text(script.loaded("render_user_slice"))
+    before = path.read_text()
+    script.stub("systemctl")
+    script.stub("id", "echo 990", logged=False)
+    script.stub("ip", ip, logged=False)
+    done = _provision(script, "refresh_addresses")
+    assert done.returncode != 0 and "could not list the host's own addresses" in done.stderr, done
+    assert "stays as it was" in done.stderr
+    assert path.read_text() == before and list(path.parent.iterdir()) == [path]
+    assert "systemctl" not in script.log.read_text()
+    assert "could not say what" in script.loaded("check_units 990")
+
+
+def test_a_program_that_is_missing_is_said_to_be(script: Script) -> None:
+    """The scripts have a function named docker, which is no program."""
+    names = "bash sh dirname basename cat stat grep"
+    links = script.dir / "only"
+    links.mkdir()
+    for name in names.split():
+        (links / name).symlink_to(shutil.which(name) or "")
+    done = script.bash(f"PATH={links}; require_rootless_host")
+    assert done.returncode != 0 and "missing: docker dockerd " in done.stderr, done.stderr
+
+
+def test_root_uses_the_socket_the_account_can_replace_only_when_it_is_new(script: Script) -> None:
+    reset = Reset(script)
+    script.stub(
+        "docker",
+        f"""echo "$1 $DOCKER_HOST" >>{script.dir}/hosts
+case "$1" in info) echo '{{"SecurityOptions":["name=rootless"],"CgroupVersion":"2","MemoryLimit":true,"CpuCfsQuota":true,"PidsLimit":true}}' ;;
+load) touch "{reset.loaded}" ;; image) [ ! -e "{reset.loaded}" ] || echo "{reset.id}" ;; esac""",
+    )
+    assert reset.run().returncode == 0
+    asked = {tuple(line.split()) for line in (script.dir / "hosts").read_text().splitlines()}
+    front, back = (f"unix://{script.dir}/run/{side}/docker.sock" for side in ("front", "back"))
+    assert {host for command, host in asked if command == "ps"} == {front}
+    assert {host for command, host in asked if command != "ps"} == {back}
+    text = IMAGES.read_text()
+    function = text[text.index("restore_images() {") : text.index("\n}\n") + 3]
+    (script.dir / "hosts").unlink()
+    (script.dir / "run/front/docker.sock").touch()
+    assert script.bash(f"LOCK={script.dir}/lock\n{function}restore_images").returncode == 0
+    assert {line.split()[1] for line in (script.dir / "hosts").read_text().splitlines()} == {front}
 
 
 def test_a_removal_that_failed_is_run_again(script: Script) -> None:

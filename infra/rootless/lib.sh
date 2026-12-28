@@ -46,8 +46,9 @@ require_number() { # <variable> <value>
 
 require_rootless_host() { # [more commands...]
   local bin missing=()
+  # Each as a file: a script may have a function of that name.
   for bin in docker dockerd dockerd-rootless.sh rootlesskit newuidmap newgidmap slirp4netns iptables systemctl loginctl "$@"; do
-    command -v "$bin" >/dev/null 2>&1 || missing+=("$bin")
+    type -P "$bin" >/dev/null || missing+=("$bin")
   done
   if [ "${#missing[@]}" -gt 0 ]; then
     die "missing: ${missing[*]}. Install Docker Engine with its rootless extras (docker-ce-rootless-extras), uidmap, slirp4netns, iptables and dbus-user-session from your distribution or Docker's repository."

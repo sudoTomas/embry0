@@ -67,7 +67,10 @@ refresh_addresses() {
   uid="$(id -u "$VERIFY_USER")" || die "no account $VERIFY_USER"
   path="$ETC/systemd/system/user-$uid.slice.d/50-embry0-verify.conf"
   [ -e "$path" ] || die "no $path: set the daemon up again"
-  render_user_slice >"$path.new"
+  if ! render_user_slice >"$path.new"; then
+    rm -f -- "${path:?}.new"
+    die "$path stays as it was"
+  fi
   chmod 0644 "$path.new"
   mv "$path.new" "$path"
   systemctl daemon-reload

@@ -50,7 +50,7 @@ check_files() { # <uid>
     [ "$have" = "$want" ] || bad "$path is $have, not $want"
   done < <(files "$1")
   for binary in dockerd dockerd-rootless.sh rootlesskit slirp4netns runc containerd; do
-    path="$(readlink -f "$(command -v "$binary" || true)" || true)"
+    path="$(readlink -f "$(type -P "$binary" || true)" || true)"
     if [ -z "$path" ] || [ -n "$(find "$path" "$(dirname "$path")" -maxdepth 0 \( ! -user root -o -perm /022 \) -print)" ]; then
       bad "$binary (${path:-not found}) is not root's alone to change"
     fi
@@ -91,7 +91,7 @@ check_container_slice() { # <uid> <image>
 }
 
 check_units() { # <uid>
-  local unit address denied
+  local unit address denied expected
   for unit in embry0-verify-egress.service embry0-verify-egress-again.timer embry0-verify-images.timer embry0-verify-reset.timer embry0-verify-docker.socket; do
     shows "$unit" ActiveState active
     shows "$unit" UnitFileState enabled
@@ -105,7 +105,8 @@ check_units() { # <uid>
   check_ceilings "the account" "$CGROUPS/user.slice/user-$1.slice" "$((memory_bytes + extra_bytes))" "$((VERIFY_TASKS_MAX + 2048))"
   [ ! -e "$NEEDS_RESET" ] || bad "the last reset did not end: $0 --reset"
   denied=" $(systemctl show -P IPAddressDeny "user-$1.slice" 2>/dev/null || true) "
-  for address in $(slice_denied); do
+  expected="$(slice_denied)" || bad "could not say what the account's slice must refuse"
+  for address in $expected; do
     [[ "$denied" == *" $address"[\ /]* ]] || bad "the account's slice does not refuse $address"
   done
 }
@@ -189,8 +190,9 @@ unexpected_sockets() { # <uid>, from standard input
     esac
     for allowed in "${names[@]}"; do
       [ "$path" != "$allowed" ] || continue 2
-      # An abstract name that changes with the process: its start, then more of a plain name.
-      [[ "$allowed" != *\* || ! "${path#"${allowed%\*}"}" =~ ^[A-Za-z0-9._-]+$ ]] || continue 2
+      # An abstract name that changes with the process: its start, then more of a plain name, then the zero bytes some
+      # programs pad it with, which the kernel's list shows as "@".
+      [[ "$allowed" != *\* || ! "${path#"${allowed%\*}"}" =~ ^[A-Za-z0-9._-]+@*$ ]] || continue 2
     done
     echo "$path"
   done

@@ -954,7 +954,7 @@ ready unless all of it passes. Whatever cannot be read is a failure:
   service whose socket's name changes with its process, as a GPU driver's does,
   is named by its start: `@some-service-*`. The start has at least eight
   characters and ends in `-`, and what follows it is letters, digits, `.`, `_`
-  and `-`. Any process of the host can take a name with that start, so name
+  and `-`, then any `@`, which is how the kernel shows a name's padding. Any process of the host can take a name with that start, so name
   no more than the service needs;
 - the egress rules are in place for IPv4 and IPv6;
 - each blocked target answers the host, and neither a container (on the default

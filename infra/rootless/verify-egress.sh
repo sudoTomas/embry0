@@ -67,6 +67,8 @@ near() { # <4 or 6>
 
 own4="$(ip -o -4 addr show | awk '{sub("/.*", "", $4); print $4}')"
 own6="$(ip -o -6 addr show scope global | awk '{sub("/.*", "", $4); print $4}')"
+near4="$(near 4)" || die "could not list the networks the host is on"
+near6="$(near 6)" || [ -z "$own6" ] || die "could not list the IPv6 networks the host is on"
 
 rules() { # <4 or 6>
   local address proto
@@ -74,12 +76,12 @@ rules() { # <4 or 6>
     for address in $(resolvers); do
       for proto in udp tcp; do echo "-A $CHAIN -d $address/32 -p $proto -m $proto --dport 53 -j RETURN"; done
     done
-    for address in "${NETS4[@]}" $(near 4) $own4; do echo "-A $CHAIN -d $address -j REJECT"; done
+    for address in "${NETS4[@]}" $near4 $own4; do echo "-A $CHAIN -d $address -j REJECT"; done
   elif [ -z "$own6" ]; then
     echo "-A $CHAIN -j REJECT"
     return
   else
-    for address in "${NETS6[@]}" $(near 6) $own6; do echo "-A $CHAIN -d $address -j REJECT"; done
+    for address in "${NETS6[@]}" $near6 $own6; do echo "-A $CHAIN -d $address -j REJECT"; done
   fi
   for address in $VERIFY_BLOCKED_ADDRESSES; do
     case "$1$address" in 4*:*) ;; 4* | 6*:*) echo "-A $CHAIN -d $address -j REJECT" ;; esac

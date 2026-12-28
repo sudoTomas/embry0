@@ -786,7 +786,7 @@ It:
    - the scripts, units and timers of the reset and of the runner images;
 5. resets the daemon.
 
-**The runner images between resets** (`verify-images.sh`, a root timer, every minute). A run can remove any image, and a repository whose image is gone has no runs until it is back. The script loads those of root's archives whose id the daemon does not have. It stands back while the lock of the reset and the provisioning is held, and has 15 minutes at most, since a reset waits for that lock. The image embry0 cleans with it puts back itself, at once (8.5).
+**The runner images between resets** (`verify-images.sh`, a root timer, every minute). A run can remove any image, and a repository whose image is gone has no runs until it is back. The script loads those of root's archives whose id the daemon does not have, through the orchestrator's socket: the daemon's own is in a directory the account can write to, and root uses it only during a reset, once that directory is new and no process of the account's is left. It stands back while the lock of the reset and the provisioning is held, and has 15 minutes at most, since a reset waits for that lock. The image embry0 cleans with it puts back itself, at once (8.5).
 
 **The reset** (`verify-reset.sh`; `--reset`, and a root timer, `VERIFY_RESET_CALENDAR`, daily by default) starts the daemon again from nothing:
 
@@ -805,7 +805,7 @@ Everything a run left is gone then, the caches and pulled images with it. Runner
 | Checked | How | Control, which shows it can fail |
 |---|---|---|
 | the installed files | each is what the script writes with the kept settings, root's, and not writable by others; so are the daemon's binaries | — |
-| units and ceilings | the egress unit and its timer, the reset's timer and the socket are enabled and active, no unit waits for a reload; memory, swap, process and CPU ceilings as the kernel has them, of the account's slice and, while a container runs, of the containers' own; no failed reset is pending | — |
+| units and ceilings | the egress unit and its timer, the runner images' timer, the reset's timer and the socket are enabled and active, no unit waits for a reload; memory, swap, process and CPU ceilings as the kernel has them, of the account's slice and, while a container runs, of the containers' own; no failed reset is pending | — |
 | the filesystem | its mount is that image, of that size, `nosuid,nodev`, its top root's | — |
 | masks | from the mounts in the user manager's own `mountinfo`, never from a directory that could not be listed; `/run`, `/tmp`, `/var/tmp` and `/dev/shm` are not the host's; every filesystem of the host is masked | a container that mounts `/` reads `/usr/bin` |
 | processes | none of the account's in the host's own mount namespace | — |

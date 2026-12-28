@@ -17,9 +17,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 restore_images() {
   exec 9>"$LOCK"
   flock -n 9 || return 0
-  [ -e "$BACK_DIR/docker.sock" ] || return 0
+  [ -e "$SOCKET" ] || return 0
   DOCKER_CONFIG="$(mktemp -d)" # empty, as at a reset
-  export DOCKER_CONFIG DOCKER_HOST="unix://$BACK_DIR/docker.sock"
+  export DOCKER_CONFIG DOCKER_HOST="unix://$SOCKET"
   trap 'rm -rf -- "${DOCKER_CONFIG:?}"' EXIT
   load_images
 }
