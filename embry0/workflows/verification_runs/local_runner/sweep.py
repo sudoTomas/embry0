@@ -139,12 +139,17 @@ class Sweeper:
             left.append(NO_IMAGE)
         elif not left:
             left = await self._empty_work_root(image)
-        if self._plugins:
-            logger.error("verification_plugin_found", plugins=sorted(self._plugins))
-            left.append(f"plugins were installed: {', '.join(sorted(self._plugins))[:200]}")
+        left += self.plugins()
         if left:
             logger.error("verification_sweep_left", left=left[:20])
         return Swept(tuple(left))
+
+    def plugins(self) -> list[str]:
+        """What the sweep says of the plugins it found, one that did not end included."""
+        if not self._plugins:
+            return []
+        logger.error("verification_plugin_found", plugins=sorted(self._plugins))
+        return [f"plugins were installed: {', '.join(sorted(self._plugins))[:200]}"]
 
     async def _remove(self, keep: frozenset[str], before: frozenset[str] | None) -> None:
         api = self.api

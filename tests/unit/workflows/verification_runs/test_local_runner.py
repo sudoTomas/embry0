@@ -632,6 +632,30 @@ async def test_a_run_a_restart_left_has_no_verdict_after_a_breach(closed_again: 
     assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail
 
 
+@pytest.mark.parametrize("kept", ["whole", "cut"])
+async def test_a_breach_the_process_before_found_is_not_forgotten(tmp_path: Path, kept: str) -> None:
+    """That process ended before the run did, and the rules hold again by the next one's first check."""
+    daemon, clock, request = await _interrupted()
+    recognised = tmp_path / "v" / "verify-daemon"
+    given = {"settings": Store(), "runs": Runs({request.run_id}), "now": clock.now, "sleep": clock.sleep}
+    before = LocalRunnerBackend(PATHS, daemon.api(), Fetched(), recognised=recognised, **given)  # type: ignore[arg-type]
+    daemon.reaches.add(BLOCKED[0])
+    await before.check()
+    daemon.reaches.discard(BLOCKED[0])
+    if kept == "cut":
+        (recognised.parent / "egress-breach").write_text("")
+    clock.at += timedelta(minutes=1)
+    after = LocalRunnerBackend(PATHS, daemon.api(), Fetched(), recognised=recognised, **given)  # type: ignore[arg-type]
+    await after.check()
+    assert after.egress_answer() is True
+    daemon.finish(0)
+    end = await _until(after, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "reached" in end.detail, end
+    clock.at += timedelta(minutes=1)
+    daemon.runner_ends = (0, b"ok\n", 30.0)
+    assert isinstance(await _run(after, _request()), Exited), "a run from after the breach is held to it"
+
+
 async def test_a_run_halted_before_its_command_never_starts_it() -> None:
     """The check beside it found the rules broken while its checkout ran; that they hold again a moment later does not
     say what the checkout's daemon did meanwhile."""
@@ -796,6 +820,46 @@ async def test_a_sweep_a_reset_cut_off_is_no_verdict_and_pauses_nothing(cut: str
     daemon.containers.clear()
     resets.on, resets.last = False, 1
     assert isinstance(await _run(backend, _request()), Exited)
+
+
+@pytest.mark.parametrize("cut", [False, True])
+async def test_what_a_sweep_found_as_a_reset_came_is_said(cut: bool) -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def stopping(request: httpx.Request) -> httpx.Response | None:
+        if cut and request.url.path.endswith("/images/json") and not daemon.plugins:
+            raise httpx.ConnectError("gone")
+        return None
+
+    def leave(found: Daemon) -> None:
+        resets.on = True
+        found.plugins.append({"Id": "p", "Name": "someone/plugin"})
+        found.volumes["x"] = {"Name": "x"}
+        found.stuck.add("x")
+        found.broken = stopping
+
+    daemon.leaves = leave
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and (end.reason, backend.paused) == ("backend_down", False), end
+    assert "was reset" in end.detail and "someone/plugin" in end.detail and ("volume x" in end.detail) is not cut
+
+
+@pytest.mark.parametrize("reached", [False, True])
+async def test_a_reset_leaves_the_egress_answer_until_the_next_self_test(reached: bool) -> None:
+    """The rules are the host's: a reset repairs none of them, and an alert it cleared would come back."""
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+    if reached:
+        daemon.reaches.add(BLOCKED[0])
+    await backend.check()
+    for last in (1, 2):
+        resets.last = last
+        assert backend._refusal() is None  # noqa: SLF001
+        assert backend.egress_answer() is (not reached), "the reset changed the answer"
+    daemon.reaches.discard(BLOCKED[0])
+    await backend.check()
+    assert backend.egress_answer() is True
 
 
 @pytest.mark.parametrize(("code", "reason"), [(0, None), (4, None), (137, "backend_down"), (255, "backend_down")])

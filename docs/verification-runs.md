@@ -107,7 +107,7 @@ embry0 --(the repository's forge credential)--> fetch the head into a mirror of 
    ```
 
    With no blocked target the self-test fails and no run starts: it would be testing nothing. `local_probe_image` is what embry0 checks and cleans the daemon with, for every repository, so one repository's image cannot stop the others' runs; without it the deployment's own `runner_image` is used, and with neither no run starts. embry0 keeps a copy of it (under `VERIFICATION_DATA_PATH`, 2 GiB at most: use a small image) and puts it back when a run removed it, as `docker system prune -af` does.
-3. **Give the daemon a runner image**, with the toolchain the command needs, `bash`, `git` and `timeout` (coreutils), named `embry0-verify-runner:<something>`: the sweep keeps that name and removes any other local one. Build it elsewhere, never on the verify daemon, and hand its archive to root, who loads it at every reset:
+3. **Give the daemon a runner image**, with the toolchain the command needs, `bash`, `git` and `timeout` (coreutils), named `embry0-verify-runner:<something>`: the sweep keeps that name and removes any other local one. Build it elsewhere, never on the verify daemon, and hand its archive to root, who loads it at every reset, and within a minute when it is gone from the daemon:
 
    ```bash
    docker build -t embry0-verify-runner:backend path/to/runner
@@ -148,8 +148,8 @@ The command runs as the image's user with no capability and `no-new-privileges`,
 - **The verdict** is the exit code Docker recorded for the container embry0 created, checked to be that one (its image, command and labels): never something the run printed. 0 passes, a code in `error_exit_codes` is an error, any other fails. The daemon must also be clean afterwards: a run that leaves something the sweep cannot remove ends `sweep_failed`, whatever its exit code.
 - **Several at once.** The daemon can only be swept with nothing on it. With `local_max_concurrent` over 1, a run that ends while others go on gives its verdict without waiting for them; no further run starts until those have ended and a sweep is clean.
 - **A restart of embry0** leaves the container running. The next process finds it by its label and follows it to its end, its timeout counted from the container's own start. A run that still waited takes its turn again; one whose container is gone is `runner_lost`.
-- **A reset of the daemon** by root: new runs wait for it to end. It waits for the ones going on, which end as usual, with their verdict, once swept; one it took, or whose cleanup it cut off, is `backend_down`: run it again. What a check or a sweep held against the daemon before the reset is void after it.
-- **A breach of the egress rules**, found while a run is on the daemon or before embry0 followed it again after a restart: the run ends `backend_down`, whatever its exit code.
+- **A reset of the daemon** by root: new runs wait for it to end. It waits for the ones going on, which end as usual, with their verdict, once swept; one it took, or whose cleanup it cut off, is `backend_down`: run it again. The detail names what the cleanup had found by then. What a check or a sweep held against the daemon before the reset is void after it.
+- **A breach of the egress rules**, found by a self-test while a run's container is there: the run ends `backend_down`, whatever its exit code. embry0 keeps the last breach (under `VERIFICATION_DATA_PATH`), so a restart does not lose it.
 
 ### When a local run ends without a verdict
 

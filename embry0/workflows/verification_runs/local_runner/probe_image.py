@@ -5,30 +5,36 @@ Every repository's runs wait on that image, and any one of them can remove it: a
 back on the daemon when the image is gone.
 
 The copy comes from the daemon, which is not trusted, and need not be: an image's id is the digest of its
-configuration, which names the digest of each of its layers. A copy is kept only when all of them match, so it is the
-image the operator named whatever the daemon was made to answer.
+configuration, which names the digest of each of its layers. A copy is kept only when all of them match, and it is an
+archive written here of those parts alone, so it is the image the operator named, and no other, whatever the daemon was
+made to answer.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
+import os
 import re
 import tarfile
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import IO, Any, Final
 
 import structlog
 
-from embry0.workflows.verification_runs.local_runner.docker_api import DockerApi, DockerError
+from embry0.workflows.verification_runs.local_runner.docker_api import AnswerTooLarge, DockerApi, DockerError
 from embry0.workflows.verification_runs.local_runner.sweep import RUNNER_REPOSITORY
 
 logger = structlog.get_logger(__name__)
 
 #: The largest archive kept: bash and coreutils are all the image needs.
 MAX_BYTES: Final = 2 * 1024**3
+#: How long the daemon is not asked again for an image after it gave another, or too much: it can be 2 GiB each time.
+RETRY_SECONDS: Final = 3600.0
 _ID: Final = re.compile(r"sha256:([0-9a-f]{64})")
 _CHUNK: Final = 1024 * 1024
 #: The most of an archive's entries and of its two JSON documents that are read.
@@ -39,10 +45,10 @@ _DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 class KeptImage:
     """The one image kept, as an archive in ``root``. Its calls are not made two at a time: the backend's lock."""
 
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        #: The image no copy could be made of, so that each run does not try again.
-        self._refused = ""
+    def __init__(self, root: Path, clock: Callable[[], float] = time.monotonic) -> None:
+        self.root, self.clock = root, clock
+        #: The image the daemon gave a wrong or oversized archive of, and when that was.
+        self._refused = ("", 0.0)
 
     def _path(self, image: str) -> Path | None:
         found = _ID.fullmatch(image)
@@ -52,23 +58,25 @@ class KeptImage:
         """Copy ``image`` from the daemon, unless there is a copy; it takes the place of another image's. Never
         raises: without one the image cannot be put back, and that is said then."""
         path = self._path(image)
-        if path is None or image == self._refused:
+        if path is None or (image == self._refused[0] and self.clock() - self._refused[1] < RETRY_SECONDS):
             return
         try:
             if await asyncio.to_thread(path.is_file):
                 return
             await asyncio.to_thread(self._clear)
-            part = path.with_suffix(".part")
+            given, part = path.with_suffix(".given.part"), path.with_suffix(".part")
             try:
-                with part.open("wb") as out:
+                with given.open("wb") as out:
                     await api.save_image(image, out.write, limit=MAX_BYTES)
-                if not await asyncio.to_thread(is_image, part, image):
+                if not await asyncio.to_thread(write_image, given, image, part):
                     raise ValueError("the archive is not the image")
                 await asyncio.to_thread(part.replace, path)
             finally:
-                await asyncio.to_thread(part.unlink, missing_ok=True)
+                for left in (given, part):
+                    await asyncio.to_thread(left.unlink, missing_ok=True)
         except (DockerError, OSError, ValueError) as exc:
-            self._refused = image
+            if isinstance(exc, AnswerTooLarge | ValueError):  # anything else may work the next time
+                self._refused = (image, self.clock())
             logger.warning("verification_probe_image_not_kept", image=image[:19], error=f"{type(exc).__name__}: {exc}")
 
     async def restore(self, api: DockerApi, image: str) -> bool:
@@ -100,25 +108,62 @@ async def _read(path: Path) -> AsyncIterator[bytes]:
             yield chunk
 
 
-def is_image(archive: Path, image: str) -> bool:
-    """Whether ``archive``, as ``docker save`` writes one, holds the image of that id and no other: the configuration's
-    digest is the id, and each layer's the one the configuration names."""
+def write_image(archive: Path, image: str, to: Path) -> bool:
+    """Write to ``to`` the image of that id and nothing else, for ``docker load``, out of ``archive``, as ``docker
+    save`` writes one. False when it is not there: the configuration's digest is the id, and each layer's the one the
+    configuration names.
+
+    Never ``archive`` itself: another reader of tar may find other entries in it than this one does, and so other
+    images. What is written has the entries made here, each checked as it is copied, and no image name."""
     try:
-        with archive.open("rb") as handle:
+        with archive.open("rb") as handle, tarfile.open(to, "w", format=tarfile.USTAR_FORMAT) as out:
             entries = _entries(handle)
             (manifest,) = json.loads(_document(handle, entries, "manifest.json"))
             config = _document(handle, entries, manifest["Config"])
-            if f"sha256:{hashlib.sha256(config).hexdigest()}" != image:
-                return False
+            digest = hashlib.sha256(config).hexdigest()
             named: Any = json.loads(config)["rootfs"]["diff_ids"]
             layers = manifest["Layers"]
-            return (
-                isinstance(named, list)
-                and len(layers) == len(named) > 0
-                and all(_digest(handle, *entries[at]) == want for at, want in zip(layers, named, strict=True))
-            )
+            if f"sha256:{digest}" != image or not named:
+                return False
+            names: list[str] = []
+            for at, want in zip(layers, named, strict=True):
+                found = _ID.fullmatch(want)
+                if found is None:
+                    return False
+                name = f"{found[1]}.tar"
+                if name not in names:
+                    layer = _Layer(handle, *entries[at])
+                    _add(out, name, layer.size, layer)
+                    if layer.digest.hexdigest() != found[1]:
+                        return False
+                names.append(name)
+            written = json.dumps([{"Config": f"{digest}.json", "RepoTags": None, "Layers": names}]).encode()
+            for name, data in ((f"{digest}.json", config), ("manifest.json", written)):
+                _add(out, name, len(data), io.BytesIO(data))
+            return True
     except (KeyError, TypeError, ValueError, RecursionError, tarfile.TarError):
         return False
+
+
+def _add(out: tarfile.TarFile, name: str, size: int, data: Any) -> None:
+    entry = tarfile.TarInfo(name)
+    entry.size = size
+    out.addfile(entry, data)
+
+
+class _Layer:
+    """An entry of an archive, digested as it is read."""
+
+    def __init__(self, handle: IO[bytes], at: int, size: int) -> None:
+        if at + size > os.fstat(handle.fileno()).st_size:
+            raise ValueError("an entry past the archive's end")
+        handle.seek(at)
+        self.handle, self.size, self.digest = handle, size, hashlib.sha256()
+
+    def read(self, size: int) -> bytes:
+        data = self.handle.read(size)
+        self.digest.update(data)
+        return data
 
 
 def _entries(handle: IO[bytes]) -> dict[str, tuple[int, int]]:
@@ -147,12 +192,3 @@ def _document(handle: IO[bytes], entries: dict[str, tuple[int, int]], name: str)
         raise ValueError(f"{name} is too large")
     handle.seek(at)
     return handle.read(size)
-
-
-def _digest(handle: IO[bytes], at: int, size: int) -> str:
-    handle.seek(at)
-    digest = hashlib.sha256()
-    while size > 0 and (chunk := handle.read(min(size, _CHUNK))):
-        digest.update(chunk)
-        size -= len(chunk)
-    return f"sha256:{digest.hexdigest()}"

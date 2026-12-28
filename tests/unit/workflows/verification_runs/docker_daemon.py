@@ -390,12 +390,21 @@ class Daemon:
         return httpx.Response(200, content=self.saved[name])
 
     def _load(self, _request: httpx.Request, body: bytes) -> httpx.Response:
-        for identity, archive in self.saved.items():
-            if archive == body and "load" not in self.stuck:
-                self.images.append({"Id": identity, "RepoTags": [], "RepoDigests": []})
-                return httpx.Response(200, json={"stream": f"Loaded image ID: {identity}\n"})
-        # As the daemon does: status 200, and the failure in the body.
-        return httpx.Response(200, json={"errorDetail": {"message": "invalid tar header"}})
+        """As the daemon does: every image of the manifest, with its names, each layer checked against its
+        configuration; and status 200 with the failure in the body."""
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body)) as tar:
+                held = {entry.name: tar.extractfile(entry).read() for entry in tar if entry.isreg()}  # type: ignore[union-attr]
+            for listed in json.loads(held["manifest.json"]):
+                config = held[listed["Config"]]
+                layers = [f"sha256:{hashlib.sha256(held[at]).hexdigest()}" for at in listed["Layers"]]
+                if layers != json.loads(config)["rootfs"]["diff_ids"] or "load" in self.stuck:
+                    raise ValueError("invalid diffID")
+                identity = f"sha256:{hashlib.sha256(config).hexdigest()}"
+                self.images.append({"Id": identity, "RepoTags": list(listed["RepoTags"] or []), "RepoDigests": []})
+        except (KeyError, ValueError, tarfile.TarError) as exc:
+            return httpx.Response(200, json={"errorDetail": {"message": str(exc)}})
+        return httpx.Response(200, json={"stream": "Loaded\n"})
 
     def _tag(self, request: httpx.Request, _body: bytes, name: str) -> httpx.Response:
         image = next(i for i in self.images if i["Id"] == name)

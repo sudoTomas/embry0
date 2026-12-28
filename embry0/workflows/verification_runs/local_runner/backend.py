@@ -79,6 +79,8 @@ _SHUTDOWN_SECONDS: Final = 20.0
 _NO_PROBE_IMAGE: Final = "neither local_probe_image nor the deployment's runner_image is on the verify daemon"
 _RESETTING: Final = "the verify daemon is being reset"
 _RESET: Final = "the verify daemon was reset while the run was on it"
+#: Beside the recognised daemon's id: when the egress self-test last reached a blocked target, and what it said.
+_BREACH_FILE: Final = "egress-breach"
 #: Ends that say only that the run's container or files could not be read, which a reset of the daemon explains.
 _UNREAD: Final = frozenset({"runner_lost", "result_unreadable", "checkout_failed"})
 #: How many ended runs keep their output for a later poll (the engine reads one again when its record did not land).
@@ -157,13 +159,16 @@ class LocalRunnerBackend:
     _daemon: str = ""
     _health: Health | None = None
     _checking: asyncio.Task[None] | None = None
-    #: What the last self-test to reach a blocked target said; "" when none did in this process.
-    _breach: str = ""
+    #: The last self-test to reach a blocked target: when, and what it said. Kept across restarts beside ``recognised``.
+    _breach: tuple[datetime, str] | None = None
+    #: The last self-test's answer before a reset, until one is made after it.
+    _egress: bool | None = None
     #: The daemon's last reset when what is kept of its state here was learnt.
     _learnt: int = 0
 
     def __post_init__(self) -> None:
         self._learnt = self.api.last_reset() if self.api is not None else 0
+        self._breach = self._kept_breach()
 
     @property
     def name(self) -> Backend:
@@ -275,8 +280,9 @@ class LocalRunnerBackend:
         return None if self._health is None else not self._health.daemon and self._health.egress is True
 
     def egress_answer(self) -> bool | None:
-        """Whether the last egress self-test passed; None when none was made."""
-        return None if self._health is None else self._health.egress
+        """Whether the last egress self-test passed; None when it says neither or none was made. A reset of the daemon
+        changes nothing of it until the self-test is made again: the rules are the host's."""
+        return self._egress if self._health is None else self._health.egress
 
     @property
     def paused(self) -> bool:
@@ -336,6 +342,7 @@ class LocalRunnerBackend:
     def _forget(self) -> None:
         """After a reset the daemon is another: what an earlier check or sweep held against it is void."""
         if self.api is not None and (last := self.api.last_reset()) != self._learnt:
+            self._egress = self.egress_answer()
             self._learnt, self._health, self._paused = last, None, ""
 
     async def _prune_mirrors(self) -> None:
@@ -380,8 +387,7 @@ class LocalRunnerBackend:
         """Follow a run an earlier process started; without a container there is nothing left of it."""
         run = self._known.get(request.run_id)
         if run is None:
-            # Its command started before this process did, so before any breach this process found.
-            run = _Run(request, container=container, halted=self._breach if container else "")
+            run = _Run(request, container=container)
             run.since = self.api.last_reset() if self.api is not None else 0
             self._known[request.run_id] = run
             if container:
@@ -428,7 +434,7 @@ class LocalRunnerBackend:
                 logger.error("verification_leave_failed", run_id=run.request.run_id, exc_info=True)
                 left = self._paused = f"the sweep did not run ({type(exc).__name__})"
         if left and isinstance(end, Exited | TimedOut):  # an end with no verdict keeps its own reason
-            end = NoVerdict("backend_down" if left == _RESET else "sweep_failed", left, end.output_tail)
+            end = NoVerdict("backend_down" if left.startswith(_RESET) else "sweep_failed", left, end.output_tail)
         # Read last: the check that finds a breach holds the lock the run has just left the daemon under.
         if run.halted and isinstance(end, Exited | TimedOut):
             end = NoVerdict("backend_down", run.halted, end.output_tail)
@@ -487,6 +493,8 @@ class LocalRunnerBackend:
                 if wrong:
                     return NoVerdict("result_mismatch", wrong)
                 since = started_at(found) or since
+                if self._breach is not None and since <= self._breach[0]:  # found before this process followed the run
+                    run.halted = run.halted or self._breach[1]
                 try:
                     ended = exit_of(found)
                 except NeverRan as exc:
@@ -629,7 +637,8 @@ class LocalRunnerBackend:
         except Exception as exc:  # noqa: BLE001 - an answer that cannot be read is no passed check
             health = Health(self.now(), daemon=f"the daemon could not be checked ({type(exc).__name__})")
         if health.egress is False:
-            self._breach = health.egress_detail
+            self._breach = (self.now(), health.egress_detail)
+            self._keep_breach()
             for run in self._active.values():  # what a run did where it can reach out of bounds is no verdict
                 run.halted = run.halted or health.egress_detail
         if health.refuses:
@@ -638,6 +647,34 @@ class LocalRunnerBackend:
         if health.refuses or health.egress is not True:
             return NoVerdict("backend_down", health.refuses or health.egress_detail)
         return None
+
+    def _kept_breach(self) -> tuple[datetime, str] | None:
+        """The breach an earlier process found: a run it left may have been on the daemon then."""
+        if self.recognised is None:
+            return None
+        try:
+            at, _, detail = self.recognised.with_name(_BREACH_FILE).read_text(encoding="utf-8").partition("\n")
+            return datetime.fromisoformat(at).astimezone(UTC), detail or "a container reached a blocked target"
+        except FileNotFoundError:
+            return None
+        except (
+            OSError,
+            ValueError,
+        ) as exc:  # there was one, and nothing says when: a run going on now is none too many
+            logger.warning("verification_breach_unreadable", error=type(exc).__name__)
+            return self.now(), "a container reached a blocked target"
+
+    def _keep_breach(self) -> None:
+        if self.recognised is None or self._breach is None:
+            return
+        path = self.recognised.with_name(_BREACH_FILE)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_suffix(".part")
+            part.write_text(f"{self._breach[0].isoformat()}\n{self._breach[1]}", encoding="utf-8")
+            part.replace(path)
+        except OSError as exc:
+            logger.warning("verification_breach_not_kept", error=type(exc).__name__)
 
     async def _problems(self, api: DockerApi) -> list[str]:
         """:func:`daemon_problems`, with the daemon that passes them remembered: later, only a run can have put a
@@ -666,28 +703,30 @@ class LocalRunnerBackend:
 
     async def _sweep(self, image: str, keep: frozenset[str]) -> str:
         """Sweep the daemon, with nothing of a live run on it; why it is not clean, which stops new runs. ``_RESET``,
-        which stops none, when a reset cut it off: the reset cleans the daemon."""
+        which stops none, and what was found, when a reset came into it: the reset cleans the daemon."""
         assert self.api is not None
-        since = self.api.last_reset()
+        since, cut, found = self.api.last_reset(), "", tuple[str, ...]()
+        sweeper: Sweeper | None = None
         try:
             # One connection: what is swept is the daemon that was recognised, not one that took its place since.
             async with self.api.one_connection() as api:
                 problems = await self._problems(api)
-                swept = (
-                    Swept(tuple(problems))
-                    if problems
-                    else await Sweeper(api, self.paths, self.now, self.sleep).sweep(
-                        image=image, keep=keep, before=self._before
-                    )
-                )
+                if problems:
+                    found = tuple(problems)
+                else:
+                    sweeper = Sweeper(api, self.paths, self.now, self.sleep)
+                    found = (await sweeper.sweep(image=image, keep=keep, before=self._before)).left
         except DockerError as exc:
-            swept = Swept((f"the sweep did not end: {exc}",))
+            cut = f"the sweep did not end: {exc}"
         except Exception as exc:  # noqa: BLE001 - a daemon that was not swept takes no run
             logger.warning("verification_sweep_failed", error=type(exc).__name__, exc_info=True)
-            swept = Swept((f"the sweep did not end ({type(exc).__name__})",))
+            cut = f"the sweep did not end ({type(exc).__name__})"
+        if cut and sweeper is not None:
+            found = tuple(sweeper.plugins())
+        swept = Swept((cut, *found) if cut else found)
         if not swept.clean and self._reset_since(since):
             self._swept = False
-            return _RESET
+            return f"{_RESET}; the sweep found: {'; '.join(found)}"[:500] if found else _RESET
         self._paused = "" if swept.clean else f"the sweep left: {'; '.join(swept.left)}"[:500]
         if swept.clean:
             self._swept, self._before = True, None
