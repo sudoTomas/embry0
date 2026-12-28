@@ -17,7 +17,7 @@
 #   (nothing)             set it up, or apply changed settings; resets the daemon
 #   --drop NAME=value     with that: take one value off a list setting
 #   --drop NAME           with that: put a single setting back to its default
-#   --add-image <archive> keep a runner image (`docker save`), loaded at each reset
+#   --add-image <archive> keep a runner image (`docker save`), loaded within a minute
 #   --reset               start the daemon again from nothing, now
 #   --check               check every control; do not use a daemon that fails
 #   --remove              take all of it down
@@ -56,14 +56,14 @@ add_image() { # <archive>
   name="${id#sha256:}"
   echo "$id" >"$IMAGES_DIR/$name.id"
   mv "$IMAGES_DIR/new.part" "$IMAGES_DIR/$name.tar"
-  say "kept: runner_image: $id. It is loaded at the next reset: $0 --reset"
+  say "kept: runner_image: $id. It is loaded within a minute, and at each reset"
 }
 
 remove() {
   local uid path tool
   uid="$(id -u "$VERIFY_USER")" || die "no account $VERIFY_USER"
-  systemctl disable --now embry0-verify-reset.timer embry0-verify-egress-again.timer embry0-verify-docker.socket || true
-  systemctl stop embry0-verify-reset.service 2>/dev/null || true
+  systemctl disable --now embry0-verify-reset.timer embry0-verify-images.timer embry0-verify-egress-again.timer embry0-verify-docker.socket || true
+  systemctl stop embry0-verify-reset.service embry0-verify-images.service 2>/dev/null || true
   loginctl disable-linger "$VERIFY_USER" || true
   stop_account "$uid"
   if mountpoint -q "$VERIFY_HOME"; then umount "$VERIFY_HOME"; fi
@@ -133,7 +133,7 @@ provision() {
   systemctl daemon-reload
   systemctl enable embry0-verify-egress.service embry0-verify-docker.socket
   systemctl restart embry0-verify-egress.service
-  systemctl enable --now embry0-verify-egress-again.timer embry0-verify-reset.timer
+  systemctl enable --now embry0-verify-egress-again.timer embry0-verify-images.timer embry0-verify-reset.timer
   loginctl enable-linger "$VERIFY_USER"
   reset_daemon
   say "set up: VERIFY_RUNNER_DOCKER_HOST=unix://$SOCKET, VERIFY_RUNNER_GID=$(id -g "$VERIFY_USER")"

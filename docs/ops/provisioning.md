@@ -880,9 +880,11 @@ daemon then has an image of that id. To stop loading one, delete its `.tar` and
 ### The reset
 
 A run holds the daemon's socket, so it can change anything of the daemon's: an
-image's layers, a cache, the daemon's process itself. **Until the next reset, one
-run can decide what the runs after it do and answer, other repositories'
-included.** What it cannot do is outlast one: the reset stops the account's user
+image's layers, a cache, the daemon's process itself. **Until the next reset, a
+later run, of any repository on this daemon, can be recorded as passed when it
+did not pass, and a passed run is what unlocks the merge button.** Before you
+merge on a verdict that matters, reset the daemon and run the verification again.
+What a run cannot do is outlast a reset: the reset stops the account's user
 manager, kills every process of the account and of its subordinate ids, makes
 the data filesystem anew, and starts the daemon from the units, configuration and
 image archives root keeps.
@@ -895,13 +897,18 @@ sudo infra/rootless/provision-verify-daemon.sh --reset
 journalctl -u embry0-verify-reset.service      # the timer's
 ```
 
-- It waits up to `VERIFY_RESET_DRAIN_MINUTES` for the containers going on; a run
-  it cuts off ends `backend_down` and is run again.
+- It waits up to `VERIFY_RESET_DRAIN_MINUTES` for every container to be gone, a
+  stopped one too: embry0 still reads its output and cleans up after it. A run it
+  cuts off ends `backend_down` and is run again.
 - While it goes on, embry0 starts no run and records no verdict: runs wait.
 - The caches and the images runs pulled are gone after it, so the first run of
   each repository is a slow one.
 - If it fails, the socket stays closed and runs end `backend_down` until a reset
   succeeds.
+
+Between resets `embry0-verify-images.timer` looks each minute whether the runner
+images root keeps are still on the daemon, and loads again one a run removed:
+otherwise every repository that uses it would wait for the reset.
 
 A shorter interval bounds what one run can affect further, at the price of
 colder caches. A reset for every run is not offered: each would wait for the

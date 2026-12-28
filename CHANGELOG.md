@@ -41,7 +41,8 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 - **A Docker daemon for verification runs** (optional):
   `infra/rootless/provision-verify-daemon.sh` sets up a rootless daemon of an
   account of its own, with egress rules, masks, ceilings and a fixed-size
-  filesystem set by root, and starts it again from nothing every day. `--check`
+  filesystem set by root, starts it again from nothing every day, and loads a
+  runner image again within a minute when a run removed it. `--check`
   tests each control, `--add-image` keeps a runner image, `--reset` and
   `--remove` do what they say. `infra/docker-compose.verify.yml` gives the
   orchestrator its socket

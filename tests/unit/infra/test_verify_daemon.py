@@ -30,6 +30,7 @@ from tests.unit.infra.test_rootless_overlay import OVERLAY as SANDBOX_OVERLAY
 ROOTLESS = INFRA / "rootless"
 OVERLAY = INFRA / "docker-compose.verify.yml"
 PROVISION = ROOTLESS / "provision-verify-daemon.sh"
+IMAGES = ROOTLESS / "verify-images.sh"
 LIB = ROOTLESS / "verify-lib.sh"
 SOCKET = "unix:///run/embry0-verify/docker.sock"
 #: What the local runner requires of the daemon and of its work directory (spec 8.1 and 8.2).
@@ -467,11 +468,20 @@ def _installed(script: Script) -> dict[str, str]:
 def test_no_file_of_the_daemon_s_is_the_account_s_to_change(script: Script) -> None:
     """Units, configuration and scripts stand in root's directories: a run that has the account changes none."""
     paths = list(_installed(script))
-    assert len(paths) == len(set(paths)) == 19
+    assert len(paths) == len(set(paths)) == 22
     assert all(path.startswith(("/etc/", "/lib/")) for path in paths), paths
     dockerd = _installed(script)["/etc/systemd/user/embry0-verify-dockerd.service"]
     assert "ConditionUser=990\n" in dockerd and f"--config-file={script.dir}/etc/embry0/verify-daemon.json\n" in dockerd
     assert "%h" not in dockerd, "a file in the account's home"
+
+
+def test_every_timer_is_enabled_checked_and_taken_down(script: Script) -> None:
+    timers = {Path(path).name for path in _installed(script) if path.endswith(".timer")}
+    assert len(timers) == 3
+    lines = PROVISION.read_text().splitlines() + (ROOTLESS / "verify-check.sh").read_text().splitlines()
+    for starts in ("  systemctl enable --now ", "  systemctl disable --now ", "  for unit in "):
+        named = " ".join(line for line in lines if line.startswith(starts)).replace(";", " ").split()
+        assert timers <= set(named), starts
 
 
 def test_the_account_s_manager_sees_nothing_of_the_host_it_does_not_need(script: Script) -> None:
@@ -636,8 +646,8 @@ class Reset:
         info = f'{{"SecurityOptions":["name={mode}"],"CgroupVersion":"2","MemoryLimit":true,"CpuCfsQuota":true,"PidsLimit":true}}'
         self.script.stub(
             "docker",
-            f"""[ -z "$(ls -A "$DOCKER_CONFIG")" ] || echo "docker with logins" >>"{self.script.log}"
-case "$1" in ps) [ -e "{self.front}/resetting" ] || echo "runs were not told" >>"{self.script.log}"; echo "{running}" ;; info) echo '{info}' ;; image) echo "{image or self.id}" ;; esac""",
+            f"""[ -d "$DOCKER_CONFIG" ] && [ -z "$(ls -A "$DOCKER_CONFIG")" ] || echo "docker with logins" >>"{self.script.log}"
+case "$1" in ps) [ -e "{self.front}/resetting" ] || echo "runs were not told" >>"{self.script.log}"; {running or "true"} ;; info) echo '{info}' ;; load) touch "{self.loaded}" ;; image) [ ! -e "{self.loaded}" ] || echo "{image or self.id}" ;; esac""",
         )
 
     def run(self, **env: str) -> subprocess.CompletedProcess[str]:
@@ -654,6 +664,11 @@ case "$1" in ps) [ -e "{self.front}/resetting" ] || echo "runs were not told" >>
         return self.script.log.read_text().splitlines()
 
     @property
+    def loaded(self) -> Path:
+        """There once the image is on the daemon."""
+        return self.script.dir / "loaded"
+
+    @property
     def front(self) -> Path:
         return self.script.dir / "run" / "front"
 
@@ -665,7 +680,8 @@ def test_a_reset_starts_from_nothing_and_opens_the_socket_last(script: Script) -
     done = reset.run()
     assert done.returncode == 0, done.stderr
     steps = [
-        "docker ps -q",
+        "docker ps -aq",
+        "docker ps -aq",
         "systemctl stop embry0-verify-docker.socket embry0-verify-docker.service",
         "systemctl stop user@990.service",
         f"mkfs.ext4 -q -F -E nodiscard {script.dir}/fs.img",
@@ -709,9 +725,62 @@ def test_a_daemon_that_is_not_rootless_gets_no_socket(script: Script) -> None:
 
 def test_a_reset_waits_for_runs_and_no_longer_than_it_is_told(script: Script) -> None:
     reset = Reset(script)
-    reset.docker(running="c1")
+    reset.docker(running="echo c1")
     done = reset.run(VERIFY_RESET_DRAIN_MINUTES="0")
-    assert done.returncode == 0 and "containers still running" in done.stdout
+    assert done.returncode == 0 and "containers still there" in done.stdout
+
+
+def test_a_reset_waits_until_embry0_has_swept(script: Script) -> None:
+    """The command has ended, so nothing runs: embry0 reads its output and sweeps, with a moment of no container
+    before the one it empties the work directories with."""
+    reset = Reset(script)
+    seen = script.dir / "seen"
+    reset.docker(
+        running=f"""echo >>{seen}; case "$(wc -l <{seen})" in
+  1 | 2) [[ "$*" != *a* ]] || echo exited ;; 3) ;; 4) echo cleaning ;; esac"""
+    )
+    done = reset.run()
+    assert done.returncode == 0, done.stderr
+    assert len(seen.read_text()) == 6, "it did not wait for the end of the run's cleanup"
+
+
+def test_an_image_a_run_removed_is_loaded_again_and_only_that(script: Script) -> None:
+    reset = Reset(script)
+    (script.dir / "images" / "y.tar").write_text("")
+    (script.dir / "images" / "y.id").write_text("sha256:" + "b" * 64 + "\n")
+    script.stub(
+        "docker",
+        f"""[ -d "$DOCKER_CONFIG" ] && [ -z "$(ls -A "$DOCKER_CONFIG")" ] || echo "docker with logins" >>"{script.log}"
+case "$*" in *"load "*x.tar) touch "{reset.loaded}" ;; *{"a" * 64}) [ ! -e "{reset.loaded}" ] || echo "{reset.id}" ;;
+*{"b" * 64}) echo sha256:{"b" * 64} ;; esac""",
+    )
+    text = IMAGES.read_text()
+    function = text[text.index("restore_images() {") : text.index("\n}\n") + 3]
+    body = f"LOCK={script.dir}/lock\n{function}restore_images"
+
+    def loads() -> list[str]:
+        done = script.bash(body)
+        assert done.returncode == 0, done.stderr
+        return [line for line in reset.done if line.startswith("docker load")]
+
+    assert loads() == [], "with no daemon there it asked one"
+    (script.dir / "run" / "back").mkdir()
+    (script.dir / "run" / "back" / "docker.sock").touch()
+    held = subprocess.Popen(["flock", str(script.dir / "lock"), "sleep", "60"])
+    try:
+        while subprocess.run(["flock", "-n", str(script.dir / "lock"), "true"]).returncode == 0:
+            assert held.poll() is None
+        assert loads() == [], "beside a reset it loaded one"
+    finally:
+        subprocess.run(["pkill", "-P", str(held.pid)])
+        held.kill()
+        held.wait()
+    assert loads() == [f"docker load -q -i {script.dir}/images/x.tar"]
+    assert len(loads()) == 1, "an image that is there was loaded again"
+    assert "docker with logins" not in reset.done
+    reset.loaded.unlink()
+    reset.docker(image="sha256:" + "c" * 64)
+    assert script.bash(body).returncode != 0, "an image that is not the one kept passed"
 
 
 @pytest.mark.parametrize("why", ["no room", "no fallocate"])

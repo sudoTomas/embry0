@@ -741,7 +741,7 @@ The account is therefore **not** a boundary, and neither is anything it can writ
 - reach the internet, and send there anything it can read: its own source, the caches and images on the daemon, and whatever world-readable files on the host the masks do not cover;
 - spend its CPU, memory and time up to the caps;
 - publish ports on the host's addresses for its own lifetime (8.3);
-- affect the runs after it, **until the next reset**: through the caches and the image store (8.4, 8.5), and, by taking over the account's daemon, whatever those runs do and answer. That includes a repository's run reading as passed. Between resets the daemon's runs trust each other; a repository that must not trust another's changes needs a daemon of its own;
+- affect the runs after it, **until the next reset**: through the caches and the image store (8.4, 8.5), and, by taking over the account's daemon, whatever those runs do and answer. Said plainly: until the next reset a later run, of any repository on that daemon, can be recorded as passed when it did not pass, and that unlocks the merge button. Between resets the daemon's runs trust each other; a repository that must not trust another's changes needs a daemon of its own;
 - hold a port of the host's (8.3);
 - try a kernel exploit. User namespaces widen the kernel's attack surface, and a kernel exploit is outside this design: keep the kernel patched;
 - make its own checks pass (D12).
@@ -781,12 +781,14 @@ It:
    - the user slice's ceilings;
    - the daemon's unit and slice in `/etc/systemd/user` (`ConditionUser=`), and its `daemon.json` in `/etc/embry0`: slirp4netns, the builtin port driver, host loopback off, `DETACH_NETNS=false`; a socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent`, `data-root`, the label and the image store of 8.1;
    - the orchestrator's socket: a socket unit of the system's, `/run/embry0-verify/docker.sock`, `root:<account's group>` mode 0660, in a directory of root's. `systemd-socket-proxyd` passes its connections to the daemon's own socket. It runs as neither root nor the account, with no network, and sees that one socket: if the account puts something else there, it can only be something the account could reach itself;
-   - the reset's script, unit and timer;
+   - the scripts, units and timers of the reset and of the runner images;
 5. resets the daemon.
+
+**The runner images between resets** (`verify-images.sh`, a root timer, every minute). A run can remove any image, and a repository whose image is gone has no runs until it is back. The script loads those of root's archives whose id the daemon does not have. It stands back while the lock of the reset and the provisioning is held, and has 15 minutes at most, since a reset waits for that lock. The image embry0 cleans with it puts back itself, at once (8.5).
 
 **The reset** (`verify-reset.sh`; `--reset`, and a root timer, `VERIFY_RESET_CALENDAR`, daily by default) starts the daemon again from nothing:
 
-1. it writes `resetting` beside the orchestrator's socket, so that embry0's runs wait (8.1), and waits for the containers going on, up to `VERIFY_RESET_DRAIN_MINUTES`;
+1. it writes `resetting` beside the orchestrator's socket, so that embry0's runs wait (8.1), and waits until there is no container, stopped ones included, at two looks five seconds apart, up to `VERIFY_RESET_DRAIN_MINUTES`: a run whose command has ended is still read and swept;
 2. it stops the orchestrator's socket and the account's user manager, and kills every process of the account's uid and subordinate ids until none is left. If one stays, it stops there and the daemon stays off;
 3. it makes the data filesystem again on its fixed-size image (`nodev,nosuid`; its top is root's, with a data root and a `work/` directory of the account's below it), and clears the daemon's socket directory;
 4. it starts the user manager and the daemon, and loads the runner images from the archives root keeps. An archive's image id is the digest of its configuration, taken when the operator adds it (`--add-image`), and the daemon must have an image of that id after the load;

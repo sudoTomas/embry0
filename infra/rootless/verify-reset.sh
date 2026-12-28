@@ -31,16 +31,19 @@ take_lock() {
 }
 
 # The runs going on end first, up to a limit: one that is cut off is run
-# again. Only what the daemon says counts them, and a run can make it say
+# again. A run whose command has ended still has its container: embry0 reads its
+# output, then sweeps, and between that and the container the sweep cleans with
+# there is none for a moment, so none must be seen twice. Only what the daemon says counts them, and a run can make it say
 # anything; the limit is what bounds that.
 drain() {
-  local until=$((SECONDS + VERIFY_RESET_DRAIN_MINUTES * 60)) running
+  local until=$((SECONDS + VERIFY_RESET_DRAIN_MINUTES * 60)) there none=0
   while [ "$SECONDS" -lt "$until" ]; do
-    running="$(DOCKER_HOST="unix://$BACK_DIR/docker.sock" timeout -k 5 20 docker ps -q 2>/dev/null | head -c 100)" || return 0
-    [ -n "$running" ] || return 0
-    sleep 10
+    there="$(DOCKER_HOST="unix://$BACK_DIR/docker.sock" timeout -k 5 20 docker ps -aq 2>/dev/null | head -c 100)" || return 0
+    if [ -n "$there" ]; then none=0; else none=$((none + 1)); fi
+    [ "$none" -lt 2 ] || return 0
+    sleep 5
   done
-  say "note: going on after $VERIFY_RESET_DRAIN_MINUTES minutes with containers still running"
+  say "note: going on after $VERIFY_RESET_DRAIN_MINUTES minutes with containers still there"
 }
 
 # The filesystem the daemon's data and the runs' work directories share, of a
@@ -83,13 +86,17 @@ wait_for_daemon() {
   die "the daemon did not start; see: journalctl _UID=$(id -u "$VERIFY_USER")"
 }
 
+has_image() { [ "$(timeout -k 5 20 docker image inspect -f '{{.Id}}' "$1" 2>/dev/null | head -c 100)" = "$1" ]; }
+
+# The images root keeps that the daemon does not have.
 load_images() {
   local archive id
   for archive in "$IMAGES_DIR"/*.tar; do
     [ -e "$archive" ] || continue
     id="$(cat "${archive%.tar}.id")"
-    docker load -q -i "$archive" >/dev/null || die "the daemon did not load $archive"
-    [ "$(docker image inspect -f '{{.Id}}' "$id" 2>/dev/null)" = "$id" ] || die "$archive did not give the image $id"
+    ! has_image "$id" || continue
+    timeout -k 5 600 docker load -q -i "$archive" >/dev/null || die "the daemon did not load $archive"
+    has_image "$id" || die "$archive did not give the image $id"
   done
 }
 

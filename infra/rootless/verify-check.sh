@@ -63,7 +63,7 @@ shows() { # <unit> <property> <value>
 
 check_units() { # <uid>
   local unit cgroup="/sys/fs/cgroup/user.slice/user-$1.slice" address denied quota
-  for unit in embry0-verify-egress.service embry0-verify-egress-again.timer embry0-verify-reset.timer embry0-verify-docker.socket; do
+  for unit in embry0-verify-egress.service embry0-verify-egress-again.timer embry0-verify-images.timer embry0-verify-reset.timer embry0-verify-docker.socket; do
     shows "$unit" ActiveState active
     shows "$unit" UnitFileState enabled
     shows "$unit" NeedDaemonReload no

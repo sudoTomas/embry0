@@ -258,11 +258,14 @@ files() { # <uid>
 0755 $LIB_DIR/verify-lib.sh cat $HERE/verify-lib.sh
 0755 $LIB_DIR/verify-egress.sh cat $HERE/verify-egress.sh
 0755 $LIB_DIR/verify-reset.sh cat $HERE/verify-reset.sh
+0755 $LIB_DIR/verify-images.sh cat $HERE/verify-images.sh
 0644 $ETC/systemd/system/embry0-verify-egress.service render_egress_service $1
 0644 $ETC/systemd/system/embry0-verify-egress-again.service render_egress_again
 0644 $ETC/systemd/system/embry0-verify-egress-again.timer render_egress_timer
 0644 $ETC/systemd/system/embry0-verify-reset.service render_reset_service
 0644 $ETC/systemd/system/embry0-verify-reset.timer render_reset_timer
+0644 $ETC/systemd/system/embry0-verify-images.service render_images_service
+0644 $ETC/systemd/system/embry0-verify-images.timer render_images_timer
 0644 $ETC/systemd/system/embry0-verify-docker.socket render_socket
 0644 $ETC/systemd/system/embry0-verify-docker.service render_proxy
 0644 $ETC/systemd/system/user@$1.service.d/50-embry0-verify.conf render_manager $1
@@ -367,6 +370,35 @@ Description=embry0 verify daemon: start it again from nothing, regularly
 OnCalendar=$VERIFY_RESET_CALENDAR
 RandomizedDelaySec=10min
 Persistent=yes
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+# It holds the lock a reset waits for, and the daemon it asks may never answer:
+# hence the limit.
+render_images_service() {
+  cat <<EOF
+[Unit]
+Description=embry0 verify daemon: load the runner images that are gone from it
+
+[Service]
+Type=oneshot
+ExecStart=$LIB_DIR/verify-images.sh
+TimeoutStartSec=15min
+EOF
+}
+
+render_images_timer() {
+  cat <<EOF
+[Unit]
+Description=embry0 verify daemon: check its runner images every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target
