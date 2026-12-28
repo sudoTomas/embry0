@@ -193,17 +193,18 @@ _MOVED_ON_LINE_TODAY = (
 #   * a case of another origin counts its own recurrences;
 #   * a signature its evidence does not quote (``fallback``, or unknown: NULL) is another line's, so that line's count
 #     says nothing about this finding;
-#   * a signature with no ledger row.
+#   * a signature with no ledger row, for a case never moved (a moved case gains nothing from one: GREATEST skips NULL).
 # A signature's total is not the case's alone: its row may hold lines from before the case was keyed on it. So a case
 # counts what the ledger added while it was keyed on each id, over the totals its events kept:
 #   * a case with a parent follows a closed one, whose lines the total holds too: it counts one, plus what came after
 #     the total its ``opened`` event kept (``signature_lines``). A case without a parent counts the whole history of the
-#     signature it opened with;
+#     signature it opened with, so its event keeps no total;
 #   * each move to another id (``signature_rekeyed``) kept the total of the id left (``from_signature_lines``) and the
-#     total of the new id the case counts on from (``signature_lines``).
-# So the count is the current id's total now, less the opening's, plus over the moves what was left less what was joined.
-# Where an event did not keep its totals (written before #956, or no ledger row then) nothing says which lines are the
-# case's, and it has the row's own count: too low rather than too high.
+#     total of the new id the case counts on from (``signature_lines``). That one may be above what the id's row holds,
+#     by lines the id left counted and this id is still to be given (WatcherService._moved_lines): until the row passes
+#     it, the case gains nothing there.
+# Where an event did not keep its totals (written before #956) nothing says which lines are the case's, and it has the
+# row's own count: too low rather than too high.
 # A row the ledger stopped writing still gives the count, though the case's own may be larger: that one counts a line
 # again when an analysis reads its window again, and no time on either row tells that from a ledger write that failed.
 SEEN = f"""
@@ -213,23 +214,29 @@ SEEN = f"""
                CASE WHEN c.parent_case_id IS NULL THEN LEAST(ledger.first_seen_at, c.detected_at)
                     ELSE c.detected_at END AS seen_since
         FROM (SELECT) one LEFT JOIN LATERAL (
-            SELECT s.occurrence_count + moves.lines
+            SELECT moves.lines
                        - CASE WHEN c.parent_case_id IS NULL THEN 0 ELSE {_SIGNATURE_LINES_AT_OPENING} - 1 END AS lines,
                    (SELECT o.first_seen_at FROM log_signatures o
                      WHERE o.repo = c.repo AND o.signature_id = COALESCE({_OPENED_ON}, c.signature_id)
                    ) AS first_seen_at
-            FROM log_signatures s
+            FROM (
+                SELECT (SELECT s.occurrence_count FROM log_signatures s
+                         WHERE s.repo = c.repo AND s.signature_id = c.signature_id) AS total
+            ) today
             CROSS JOIN LATERAL (
-                SELECT CASE WHEN COUNT(*) = COUNT(m.left_at - m.joined_at)
-                            THEN COALESCE(SUM(m.left_at - m.joined_at), 0) END AS lines
+                SELECT CASE WHEN COUNT(*) = COUNT(m.left_at + m.joined_at)
+                            THEN COALESCE(SUM(m.left_at) FILTER (WHERE m.nth = 1), today.total)
+                                 + COALESCE(SUM(GREATEST(m.next_left_at - m.joined_at, 0)), 0) END AS lines
                 FROM (
                     SELECT (e.detail ->> 'from_signature_lines')::bigint AS left_at,
-                           (e.detail ->> 'signature_lines')::bigint AS joined_at
+                           (e.detail ->> 'signature_lines')::bigint AS joined_at,
+                           ROW_NUMBER() OVER (ORDER BY e.id) AS nth,
+                           LEAD((e.detail ->> 'from_signature_lines')::bigint, 1, today.total)
+                               OVER (ORDER BY e.id) AS next_left_at
                     FROM healing_case_events e WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
                 ) m
             ) moves
             WHERE c.stage <> 'closed' AND c.origin = 'watcher' AND c.signature_source = 'evidence'
-              AND s.repo = c.repo AND s.signature_id = c.signature_id
         ) ledger ON TRUE
     ) seen ON TRUE
 """
@@ -383,14 +390,14 @@ class LockedCase:
             )
         )
 
-    async def signature_lines(self, signature_id: str | None) -> int | None:
-        """The signature ledger's total for this id in the case's repository, None without a row."""
+    async def signature_lines(self, signature_id: str | None) -> int:
+        """The signature ledger's total for this id in the case's repository: 0 without a row, which holds no line."""
         lines = await self._conn.fetchval(
             "SELECT occurrence_count FROM log_signatures WHERE signature_id = $1 AND repo = $2",
             signature_id,
             self.row["repo"],
         )
-        return None if lines is None else int(lines)
+        return int(lines or 0)
 
     # -- jobs
 
@@ -654,10 +661,8 @@ class HealingCasesRepository:
             }
             detail: dict[str, Any] = {"updates": stored, "effect": "applied"}
             case = LockedCase(conn, dict(row))
-            if row["parent_case_id"] is not None:
-                lines = await case.signature_lines(row["signature_id"])
-                if lines is not None:
-                    detail["signature_lines"] = lines
+            if row["parent_case_id"] is not None and row["signature_id"] is not None:
+                detail["signature_lines"] = await case.signature_lines(row["signature_id"])
             await case.add_event("opened", None, row["stage"], detail, row["detected_at"])
         logger.info(
             "healing_case_opened", case_id=row["id"], repo=row["repo"], origin=row["origin"], stage=row["stage"]
@@ -1099,6 +1104,28 @@ class HealingCasesRepository:
             limit,
         )
         return [dict(r) for r in rows]
+
+    async def closed_watcher_case_moved_from(self, signature_id: str, *, repo: str | None) -> dict[str, Any] | None:
+        """The watcher's most recently closed case of ``repo`` that was keyed on this signature id before a rule
+        change moved it to another (``signature_rekeyed``), if any (#956).
+
+        :meth:`find_by_signature` finds a closed case by the id it closed
+        with. The lines it had under an earlier id were its own too, so a
+        finding on that id follows it.
+        """
+        row = await self._db.fetchrow(
+            """
+            SELECT c.* FROM healing_cases c
+             WHERE c.stage = 'closed' AND c.origin = 'watcher' AND ($2::text IS NULL OR c.repo = $2)
+               AND EXISTS (SELECT 1 FROM healing_case_events e
+                            WHERE e.case_id = c.id AND e.event = 'signature_rekeyed'
+                              AND e.detail ->> 'from_signature_id' = $1)
+             ORDER BY c.closed_at DESC NULLS LAST, c.created_at DESC, c.id DESC LIMIT 1
+            """,
+            signature_id,
+            repo,
+        )
+        return dict(row) if row else None
 
     async def deferred_watcher_findings(self, *, repo: str | None = None) -> list[dict[str, Any]]:
         """Watcher findings that were detected while the draft cap was full and

@@ -832,7 +832,9 @@ class HealingCaseService:
         keyed on it, not what the new id's row held before
         (``storage.repositories.healing_cases.SEEN``). ``moved_lines`` are the
         lines the new id's total already holds that are the case's and no
-        earlier id counted: they stay in its count.
+        earlier id counted: they stay in its count. Below 0, they are lines an
+        earlier id counted that the new id is still to be given: they are not
+        counted again.
         """
         if len(signature) > MAX_SIGNATURE:
             raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
@@ -844,10 +846,8 @@ class HealingCaseService:
                 return dup
             totals = {
                 "from_signature_lines": await case.signature_lines(case.row["signature_id"]),
-                "signature_lines": await case.signature_lines(signature_id),
+                "signature_lines": max(await case.signature_lines(signature_id) - moved_lines, 0),
             }
-            if totals["signature_lines"] is not None:
-                totals["signature_lines"] = max(totals["signature_lines"] - moved_lines, 0)
             return await self._apply(
                 case,
                 CaseEvent.SIGNATURE_REKEYED,
@@ -857,7 +857,7 @@ class HealingCaseService:
                     "from_signature_id": case.row["signature_id"],
                     "from_signature": case.row["signature"],
                     **({"by": by} if by else {}),
-                    **{name: total for name, total in totals.items() if total is not None},
+                    **totals,
                 },
                 delivery=delivery,
             )

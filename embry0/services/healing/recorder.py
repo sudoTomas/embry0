@@ -240,7 +240,8 @@ class CaseRecorder:
         had, and a key on the id would take that move for a redelivery (#956).
         True only when the case was moved: False for a write that failed, or a
         case already on that id. ``moved_lines`` are this window's lines under
-        the new id that the old one never counted. ``by`` names how the line
+        the new id that the old one never counted, or below 0 those it counted
+        that the new id is still to be given. ``by`` names how the line
         was found when it was not by the stored template (``line_today``,
         #835), and is kept on the move.
         """

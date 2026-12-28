@@ -369,6 +369,227 @@ async def test_a_move_whose_window_was_not_written_counts_its_lines_once_when_th
     assert await book.seen(case["id"]) == 6
 
 
+async def test_a_count_does_not_fall_while_the_new_signature_has_no_row(db_with_migrations):
+    """The same failed write, on an id the ledger never held: it holds no line yet, and the case counts on from 0."""
+    book = Ledger(db_with_migrations)
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 3,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 1), MASK)
+    await svc.run_once()
+    [case] = await db_with_migrations.fetch("SELECT id FROM healing_cases")
+    _tick(svc, range(1, 2), ())
+    write, svc._signatures.record_window = svc._signatures.record_window, AsyncMock(side_effect=RuntimeError("down"))
+    await svc.run_once()
+    assert await db_with_migrations.fetchval("SELECT signature_id FROM healing_cases") == signature_id(
+        normalize_line(RAW)
+    ), "the fixture: the case moves on that tick"
+    assert await book.seen(case["id"]) == 3, "the count fell with the move"
+
+    svc._signatures.record_window = write
+    for tick in range(1, 4):
+        _tick(svc, range(tick, tick + 1), ())
+        await svc.run_once()
+        assert await book.seen(case["id"]) == 3 * (tick + 1), f"tick {tick}"
+
+
+@pytest.mark.parametrize("older", [0, 500], ids=["a new row", "an older row"])
+@pytest.mark.parametrize("reread", [True, False], ids=["read again", "never read again"])
+async def test_a_failed_write_never_counts_a_window_the_case_already_counted(db_with_migrations, older, reread):
+    """The tick that moves the case reads a window its old id counted, and cannot write it."""
+    book = Ledger(db_with_migrations)
+    if older:
+        await book.lines(RAW, older, at=FIRST_SEEN - timedelta(days=30))
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 3,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 10), MASK)
+    await svc.run_once()
+    [case] = await db_with_migrations.fetch("SELECT id FROM healing_cases")
+    assert await book.seen(case["id"]) == 30
+
+    _tick(svc, range(0, 11), ())
+    write, svc._signatures.record_window = svc._signatures.record_window, AsyncMock(side_effect=RuntimeError("down"))
+    await svc.run_once()
+    assert await db_with_migrations.fetchval("SELECT signature_id FROM healing_cases") == signature_id(
+        normalize_line(RAW)
+    ), "the fixture: the case moves on that tick"
+    assert await book.seen(case["id"]) == 30
+
+    svc._signatures.record_window = write
+    if reread:
+        await svc.run_once()
+        assert await book.seen(case["id"]) == 33, "30 lines the old id counted, and 3 no id did"
+        _tick(svc, range(11, 12), ())
+        await svc.run_once()
+        assert await book.seen(case["id"]) == 36
+    else:
+        for tick, count in ((20, 30), (30, 60)):
+            _tick(svc, range(tick, tick + 10), ())
+            await svc.run_once()
+            assert await book.seen(case["id"]) == count, "too low by the 30 lines of the window, once"
+
+
+async def test_a_failed_write_leaves_out_only_what_the_next_one_gives_the_new_id(db_with_migrations):
+    """Back on an id that already holds the first of the window's lines: those are not written again."""
+    book = Ledger(db_with_migrations)
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 4,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 1), ())
+    await svc.run_once()
+    [case] = await db_with_migrations.fetch("SELECT id FROM healing_cases")
+    _tick(svc, range(0, 2), MASK)
+    await svc.run_once()
+    assert await book.seen(case["id"]) == 6
+    _tick(svc, range(0, 3), ())
+    write, svc._signatures.record_window = svc._signatures.record_window, AsyncMock(side_effect=RuntimeError("down"))
+    await svc.run_once()
+    assert await db_with_migrations.fetchval("SELECT signature_id FROM healing_cases") == signature_id(
+        normalize_line(RAW)
+    ), "the fixture: the case moves on that tick"
+    svc._signatures.record_window = write
+    await svc.run_once()
+    assert await book.seen(case["id"]) == 9
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["written", "write failed"])
+async def test_a_case_whose_old_id_has_no_row_counts_the_window_that_moves_it(db_with_migrations, fails):
+    """The old id counted nothing, so each of the window's lines is the case's first count of it."""
+    book = Ledger(db_with_migrations)
+    masked = normalize_line(RAW, MASK)
+    await book.lines(masked, 500, at=FIRST_SEEN - timedelta(days=30))
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 3,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 1), ())
+    await svc.run_once()
+    [case] = await db_with_migrations.fetch("SELECT id, signature_id FROM healing_cases")
+    await db_with_migrations.execute("DELETE FROM log_signatures WHERE signature_id = $1", case["signature_id"])
+    _tick(svc, range(1, 2), MASK)
+    if fails:
+        write = svc._signatures.record_window
+        svc._signatures.record_window = AsyncMock(side_effect=RuntimeError("down"))
+        await svc.run_once()
+        assert await book.seen(case["id"]) >= 1, "with nothing recorded for it, a case has its own count, never 0"
+        svc._signatures.record_window = write
+    await svc.run_once()
+    moved = await db_with_migrations.fetchval("SELECT signature_id FROM healing_cases")
+    assert moved == signature_id(masked), "the fixture: the case moves"
+    assert await book.seen(case["id"]) == 3
+
+
+async def test_a_finding_on_an_id_a_closed_case_was_moved_from_follows_that_case(db_with_migrations):
+    """The real watcher: a mask moves the case, the case closes, and the mask is removed again."""
+    book = Ledger(db_with_migrations)
+    svc, _, _ = build_watcher(
+        db_with_migrations,
+        repo=REPO,
+        deliverables=[FINDING.replace(LINE, RAW)] * 5,
+        section_overrides={"skip_unchanged_mode": "on"},
+    )
+    _tick(svc, range(0, 100), ())
+    await svc.run_once()
+    _tick(svc, range(100, 101), MASK)
+    await svc.run_once()
+    [first] = await db_with_migrations.fetch("SELECT id, signature_id FROM healing_cases")
+    assert first["signature_id"] == signature_id(normalize_line(RAW, MASK)), "the fixture: the mask moves the case"
+    assert (await book.close(first["id"]))["occurrence_count"] == 303
+
+    _tick(svc, range(101, 102), ())
+    out = await svc.run_once()
+    assert out["action"] == "proposed", out
+    [again] = await db_with_migrations.fetch(
+        "SELECT id, signature_id, parent_case_id FROM healing_cases WHERE stage <> 'closed'"
+    )
+    assert again["signature_id"] == signature_id(normalize_line(RAW)), "the fixture: back on the id it opened with"
+    assert await book.seen(again["id"]) == 1, "the new case counts the lines of the closed one"
+    assert again["parent_case_id"] == first["id"]
+    _tick(svc, range(102, 103), ())
+    await svc.run_once()
+    assert await book.seen(again["id"]) == 4
+
+
+async def test_only_a_closed_watcher_case_of_this_repository_is_followed_by_an_earlier_id(ledger):
+    """The newest closed one, and never an open one, another repository's or another origin's."""
+    earlier = signature_id(normalize_line(LINE))
+    find = ledger.cases.closed_watcher_case_moved_from
+
+    async def moved(**over: Any) -> str:
+        case_id = await ledger.open(**over)
+        await ledger.move(case_id, RENAMED)
+        return case_id
+
+    never_moved = await ledger.open()
+    await ledger.close(never_moved)
+    await ledger.close(await moved(repo="owner/other"))
+    await ledger.close(await moved(origin=Origin.ALERT))
+    still_open = await moved()
+    assert await find(earlier, repo=REPO) is None
+    older = await moved()
+    await ledger.close(still_open)
+    await ledger.close(older)
+    found = await find(earlier, repo=REPO)
+    assert found is not None and found["id"] == older, "the one closed last"
+    assert await find(signature_id(normalize_line(RENAMED)), repo=REPO) is None, "its last id is find_by_signature's"
+
+
+async def test_a_ledger_of_one_line_is_the_count_whatever_analyses_reported(ledger):
+    """The bound is one line, not two: the ledger's count wins over a larger own one from its first line on."""
+    await ledger.lines(LINE, 1)
+    case_id = await ledger.open()
+    await ledger.service.record_recurrence(case_id, occurrences=4)
+    assert await ledger.seen(case_id) == 1
+
+
+async def test_a_move_never_counts_on_from_below_an_empty_row(ledger):
+    """More lines claimed than the row holds (a write another tick made meanwhile): no start below 0."""
+    await ledger.lines(LINE, 3)
+    case_id = await ledger.open()
+    await ledger.lines(RENAMED, 2)
+    template = normalize_line(RENAMED)
+    await ledger.service.rekey_signature(
+        case_id, signature_id=signature_id(template), signature=template, moved_lines=7
+    )
+    assert await ledger.seen(case_id) == 5, "3 under the old id and the 2 the new one holds"
+
+
+async def test_a_regression_whose_line_has_no_row_yet_counts_on_from_its_opening(ledger):
+    parent = await ledger.open()
+    await ledger.close(parent)
+    child = await ledger.open(parent_case_id=parent)
+    assert await ledger.seen(child) == 1
+    await ledger.lines(LINE, 6)
+    assert await ledger.seen(child) == 7
+
+
+async def test_only_a_case_with_a_parent_keeps_a_total_at_its_opening(ledger):
+    """Nothing reads one on a case that counts its signature's whole history."""
+    await ledger.lines(LINE, 5)
+    parent = await ledger.open()
+    await ledger.close(parent)
+    child = await ledger.open(parent_case_id=parent)
+    kept = {
+        row["case_id"]: row["lines"]
+        for row in await ledger.db.fetch(
+            "SELECT case_id, detail ->> 'signature_lines' AS lines FROM healing_case_events WHERE event = 'opened'"
+        )
+    }
+    assert kept == {parent: None, child: "5"}
+
+
 async def test_a_closed_case_keeps_the_count_it_closed_with(ledger):
     await ledger.lines(LINE, 20)
     case_id = await ledger.open(tracker=None)
