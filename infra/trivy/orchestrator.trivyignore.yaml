@@ -25,7 +25,7 @@ vulnerabilities:
   # infra/trivy/sandbox.trivyignore.yaml, accepts the same finding there).
   # CVE-2026-78661 (x/net/html) is fixed in x/net 0.62.0, which no compose
   # release links yet: v5.8.1, the newest, links 0.60.0, and so does compose's
-  # main branch (both re-checked 2026-12-12). compose builds no x/net/html code
+  # main branch (both re-checked 2026-12-28). compose builds no x/net/html code
   # into the binary: `go tool nm` lists none of its symbols in Docker's Debian
   # package either. Removed by a compose release that links x/net >= 0.62.0.
   # The orchestrator only lists a QA workspace's services and follows its logs
@@ -33,8 +33,8 @@ vulnerabilities:
   - id: CVE-2026-78661
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1, the QA image's release, links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-12); removed by a compose release that links >= 0.62.0
-    expired_at: 2026-12-29
+    statement: compose v5.8.1, the QA image's release, links golang.org/x/net 0.60.0 but no x/net/html code; the fix is in x/net 0.62.0, which no compose release links yet (v5.8.1, the newest, and compose main link 0.60.0 on 2026-12-28); removed by a compose release that links >= 0.62.0
+    expired_at: 2027-01-26
   # compose v5.8.1, the QA image's release, is built with Go 1.27.4 and
   # links golang.org/x/net 0.60.0. The orchestrator runs it as
   # `docker compose -p <project> ps --services` and
@@ -42,35 +42,35 @@ vulnerabilities:
   # The fixes for the six advisories below (CVE-2026-97044, -97047, -97048,
   # -97049, -97050, -97053) are in Go 1.27.5, and for -97044 and -97047 also
   # in golang.org/x/net 0.64.0. No compose release has them as of
-  # 2026-12-17: v5.8.1 is the newest. Re-decided by the expiry; removed by a
+  # 2026-12-28: v5.8.1 is the newest. Re-decided by the expiry; removed by a
   # compose release built with Go >= 1.27.5 that links x/net >= 0.64.0.
   - id: CVE-2026-97044
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-16; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
   - id: CVE-2026-97047
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-16; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
   - id: CVE-2026-97048
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-16; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
   - id: CVE-2026-97049
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-16; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
   - id: CVE-2026-97050
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-17; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
   - id: CVE-2026-97053
     paths:
       - usr/libexec/docker/cli-plugins/docker-compose
-    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-16; re-decide by expiry
-    expired_at: 2026-12-29
+    statement: compose v5.8.1 (Go 1.27.4, golang.org/x/net 0.60.0), which the orchestrator runs as `docker compose ps` and `docker compose logs` against DinD; no fixed upstream release as of 2026-12-28; re-decide by expiry
+    expired_at: 2027-01-26
