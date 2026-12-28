@@ -286,7 +286,8 @@ failed for record <record>: upstream timeout`.
   template against all of those days' lines, however many others the stack
   logged, and only on a tick whose window shows one of the case's lines. A
   closed case keeps its id, and a regression of its line is still linked to
-  it by its template. The same holds when a built-in mask is added.
+  it by its template, or by an id a re-key moved it from. The same holds
+  when a built-in mask is added.
 - **What confirm-healed reads for a watcher case.** Any sighting since the
   deploy is `not_healed`: under the case's id, under an id it had before a
   re-key, or under a line that one of its templates fits, the one it has or
@@ -753,8 +754,38 @@ analysis labelled it fixable by a code change, that has waited `auto_accept_afte
 stack's repository in the last 24 hours; each stack's cap is its own. A retry after a `not_healed` verdict, and a draft an owner declined or
 snoozed as a proposal, are left for a person. The acceptance is the one below,
 recorded as `embry0:auto-accept` with a `case_auto_accepted` audit row; the
-actor is rate-limited and the spend caps apply. Off by default. For every
-stack:
+actor is rate-limited and the spend caps apply. Off by default.
+
+A case's `occurrence_count` counts log lines, not windows or analyses. While a
+watcher case is open it is read from the signature memory (`log_signatures`),
+which counts each line of a recorded window once, whether the window was then
+analysed or skipped (`no_change`, `skipped_known`, a cap or a back-off), and
+closing the case keeps the last count. So it covers the signature's whole
+history, from before the case too. Some cases count less:
+
+- A case that follows a closed one (a regression) counts from its own opening:
+  the lines before it were its parent's. A closed case is found by the
+  signature it closed with, by one a rule change moved it from, or by its line
+  under today's rules. One opened before embry0 kept that start (#956) counts
+  only what analyses report again.
+- A case a rule change moved to another signature counts what each signature
+  gained while the case was on it, not what the new one held before. A case
+  moved before embry0 kept those totals (#956) counts only what analyses report
+  again.
+- A case whose signature its evidence does not quote (`signature_source` is
+  `fallback` or empty) counts only what analyses report again: the signature's
+  count is another line's.
+- **Lines of a quiet window are not counted.** A window under `min_log_lines`
+  (`skipped_quiet`) is not recorded. Its lines count only if a later window
+  that reaches the minimum still holds them, so a fault that logs a line or two
+  at a time on a quiet stack may never reach the bar.
+- If the signature memory cannot be written for a while, the count stays where
+  it was, even when analyses reported the finding again meanwhile. If that
+  happens on the tick that moves a case to another signature, the lines of that
+  window the case had already counted are left out when a later tick reads the
+  window again. If none does, the case counts that many lines too few.
+
+For every stack:
 
 ```yaml
 watcher:

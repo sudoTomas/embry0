@@ -189,7 +189,9 @@ class CaseRecorder:
 
         ``occurrences`` is this window's count for the signature, so the case's
         ``occurrence_count`` tracks how loud the fault actually is rather than
-        how many ticks happened to notice it.
+        how many ticks happened to notice it. Only an analysed window gets
+        here: a case whose line the signature ledger counts is read from there
+        (``storage.repositories.healing_cases.SEEN``, #956).
 
         ``case_id`` names the case outright, for a finding the watcher matched
         to an open case by that case's line under today's rules rather than by
@@ -229,13 +231,17 @@ class CaseRecorder:
         return str(result["id"]) if result is not None else None
 
     async def signature_rekeyed(
-        self, case_id: str, *, signature_id: str, signature: str, by: str | None = None
+        self, case_id: str, *, signature_id: str, signature: str, by: str | None = None, moved_lines: int = 0
     ) -> bool:
         """The case's line has another signature id under today's rules: the case follows it.
 
-        Keyed on the new id, so a tick that sees the line again writes nothing.
-        True only when the case was moved: False for a write that failed, a
-        redelivery, or a case already on that id. ``by`` names how the line
+        A case already on that id writes nothing, so a tick that sees the line
+        again does not either. No event key: a case may come back to an id it
+        had, and a key on the id would take that move for a redelivery (#956).
+        True only when the case was moved: False for a write that failed, or a
+        case already on that id. ``moved_lines`` are this window's lines under
+        the new id that the old one never counted, or below 0 those it counted
+        that the new id is still to be given. ``by`` names how the line
         was found when it was not by the stored template (``line_today``,
         #835), and is kept on the move.
         """
@@ -245,8 +251,8 @@ class CaseRecorder:
                 case_id,
                 signature_id=signature_id,
                 signature=signature,
-                event_key=f"signature-rekeyed:{signature_id}",
                 by=by,
+                moved_lines=moved_lines,
             )
 
         result = await self._guard("signature_rekeyed", write, case_id=case_id, signature_id=signature_id)

@@ -739,8 +739,10 @@ class HealingCaseService:
         event_key: str | None = None,
         judged: tuple[str | None, str | None] | None = None,
     ) -> CaseResult:
-        """The case's signature fired again. Counts it and moves
-        ``last_seen_at`` forward; never moves the case. Every call counts, so
+        """The case's signature fired again. Counts it on the row and moves
+        ``last_seen_at`` forward; never moves the case. While the signature
+        ledger counts the case's line, readers take the ledger's count over
+        the row's (``storage.repositories.healing_cases.SEEN``, #956). Every call counts, so
         pass an ``event_key`` (the tick or alert id) if the source redelivers.
 
         On a CLOSED case the row is frozen, and a signature that keeps firing
@@ -807,6 +809,7 @@ class HealingCaseService:
         at: datetime | None = None,
         event_key: str | None = None,
         by: str | None = None,
+        moved_lines: int = 0,
     ) -> CaseResult:
         """The case's line now has another signature id: follow it.
 
@@ -823,6 +826,15 @@ class HealingCaseService:
         its id. ``by`` (``line_today``, #835) says the line was found from the
         case's raw samples rather than its stored template; confirm-healed
         never reads a case moved that way as settled.
+
+        The history row also keeps both ids' totals in the signature ledger
+        (#956): the case counts what the ledger adds to an id while it is
+        keyed on it, not what the new id's row held before
+        (``storage.repositories.healing_cases.SEEN``). ``moved_lines`` are the
+        lines the new id's total already holds that are the case's and no
+        earlier id counted: they stay in its count. Below 0, they are lines an
+        earlier id counted that the new id is still to be given: they are not
+        counted again.
         """
         if len(signature) > MAX_SIGNATURE:
             raise ValueError(f"signature is {len(signature)} characters (limit {MAX_SIGNATURE})")
@@ -832,6 +844,10 @@ class HealingCaseService:
             case = _require(found, case_id)
             if (dup := await self._duplicate(case, delivery)) is not None:
                 return dup
+            totals = {
+                "from_signature_lines": await case.signature_lines(case.row["signature_id"]),
+                "signature_lines": max(await case.signature_lines(signature_id) - moved_lines, 0),
+            }
             return await self._apply(
                 case,
                 CaseEvent.SIGNATURE_REKEYED,
@@ -841,6 +857,7 @@ class HealingCaseService:
                     "from_signature_id": case.row["signature_id"],
                     "from_signature": case.row["signature"],
                     **({"by": by} if by else {}),
+                    **totals,
                 },
                 delivery=delivery,
             )
@@ -1143,6 +1160,9 @@ class HealingCaseService:
             stamp = f"{result.stage.value}_at"
             if not result.backward or row[stamp] is None:
                 updates[stamp] = when
+            if result.stage is Stage.CLOSED and (seen := await case.seen_count()) != row["occurrence_count"]:
+                # #956: an open case's count is read from the signature ledger; a closed case is frozen with it.
+                updates["occurrence_count"] = seen
         elif result.effect is Effect.REPEAT:
             for name, value in given.items():
                 if row[name] == value:
