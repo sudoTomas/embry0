@@ -96,6 +96,7 @@ MAX_TEXT: dict[str, int] = {
     "reason": 1000,
     "severity": 64,
     "fixability": 64,
+    "action_needed": 500,
 }
 MAX_EVIDENCE_BYTES = 16_384
 # The signature is a HUMAN-READABLE identifier for the fault, not a query:
@@ -254,6 +255,7 @@ class HealingCaseService:
         note: str | None = None,
         at: datetime | None = None,
         work_nature: dict[str, Any] | None = None,
+        action_needed: str | None = None,
     ) -> CaseResult:
         """Open a case, or return the one that already owns this watcher run
         or is OPEN for this tracker ticket. A case opened with a tracker
@@ -311,6 +313,8 @@ class HealingCaseService:
         # out when absent, so a repository without the column still opens cases.
         if work_nature is not None:
             columns["work_nature"] = work_nature
+        if action_needed is not None:
+            columns["action_needed"] = _cap("action_needed", action_needed)
         try:
             created = await self._repo.create_with_history(columns)
         except asyncpg.ForeignKeyViolationError as exc:

@@ -882,7 +882,13 @@ async def case_list(
     open_only (every case whose stage is not closed — that
     includes merged, deployed and verified cases, alerts and findings with no ticket, so
     it answers neither "what is open on the dashboard?", which is
-    issue_list(status="open"), nor "what needs a decision?"). limit max 200."""
+    issue_list(status="open"), nor "what needs a decision?"). limit max 200.
+
+    fixability says what would fix a watcher finding: code, configuration, access or
+    external (an outside service); null when its analysis did not clearly say. For
+    anything but code, action_needed is the step a person must take: tell them that
+    before offering case_accept. auto_accept_blocked says why embry0 never accepts a
+    waiting draft by itself."""
     return await _get_client().case_list(
         repo=repo,
         stage=stage,
@@ -992,6 +998,9 @@ async def case_accept(case_id: str, accepted_by: str, confirm: bool = False) -> 
     ticket — what adding the trigger label in the tracker does. accepted_by: the name of
     the person who said yes, taken only from the relay's own key (a merge- or admin-scope key
     with no user, or the master key); any other key is recorded as itself.
+
+    A finding whose fixability is configuration, access or external is accepted the same
+    way, but a coding job is not expected to fix it: say so, with its action_needed, first.
 
     Works for a GitHub draft and for a Linear draft. For a Linear draft embry0 puts the
     trigger label on the ticket itself and then dispatches it, so the ticket shows the

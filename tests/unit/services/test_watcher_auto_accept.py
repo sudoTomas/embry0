@@ -22,6 +22,7 @@ def _case(case_id: str, **over):
         "origin": "watcher",
         "stage": "tracked",
         "severity": "high",
+        "fixability": "code",
         "occurrence_count": 40,
         "issue_id": None,
         "tracked_at": NOW - timedelta(hours=30),
@@ -40,13 +41,22 @@ def _case(case_id: str, **over):
         ({"severity": None}, "unset"),
         ({"occurrence_count": 3}, "fewer than 10"),
         ({"issue_id": "iss-1"}, "retry"),
+        ({"fixability": "configuration"}, "needs a configuration change"),
+        ({"fixability": "access"}, "needs access"),
+        ({"fixability": "external"}, "needs action at an outside service"),
+        ({"fixability": None}, "not labelled"),
+        ({"fixability": "Code"}, "not labelled"),
+        ({"fixability": "anything"}, "not labelled"),
+        # A label is one more condition: it lifts none of the others.
+        ({"fixability": "code", "severity": "low"}, "below high"),
         ({"stage": "accepted"}, "not a tracked"),
         ({"origin": "human"}, "not a tracked"),
     ],
 )
 def test_the_bar(over, said):
     reason = why_not(_case("c1", **over), BAR, NOW)
-    assert reason is None if said is None else said in reason
+    assert (reason is None) == (said is None), f"{over} cleared the bar" if reason is None else reason
+    assert said is None or said in str(reason)
 
 
 async def test_the_oldest_drafts_go_first_up_to_the_day_s_cap_and_answered_ones_never():
@@ -81,6 +91,31 @@ async def test_the_oldest_drafts_go_first_up_to_the_day_s_cap_and_answered_ones_
         candidates=candidates, bar=BAR, accepted_today=1, answered=lambda _: False, accept=accept, now=NOW
     )
     assert [d["case_id"] for d in one_left] == ["c-declined"], "one slot left today, the oldest draft takes it"
+
+
+async def test_every_draft_left_waiting_is_logged_with_its_reason():
+    from structlog.testing import capture_logs
+
+    old = NOW - timedelta(hours=48)
+    with capture_logs() as logs:
+        await auto_accept(
+            candidates=[
+                _case("c-access", fixability="access"),
+                _case("c-low", severity="low"),
+                _case("c-declined"),
+                _case("c-first", tracked_at=old),
+                _case("c-second"),
+            ],
+            bar=BAR,
+            accepted_today=1,
+            answered=lambda proposal_id: proposal_id == "case:c-declined",
+            accept=AsyncMock(return_value="job-1"),
+            now=NOW,
+        )
+    held = {line["case_id"]: line["reason"] for line in logs if line["event"] == "watcher_auto_accept_held"}
+    assert set(held) == {"c-access", "c-low", "c-declined", "c-second"}, "the accepted one is not among them"
+    assert "needs access" in held["c-access"] and "below high" in held["c-low"]
+    assert "owner" in held["c-declined"] and "cap of 2" in held["c-second"]
 
 
 def _section(**values):

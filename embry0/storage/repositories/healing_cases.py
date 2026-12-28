@@ -839,7 +839,7 @@ class HealingCasesRepository:
         """Watcher drafts waiting at stage ``tracked``, oldest first: what auto-accept weighs (spec 2026-10-25)."""
         rows = await self._db.fetch(
             """
-            SELECT id, repo, title, origin, stage, severity, occurrence_count, tracker, tracker_key,
+            SELECT id, repo, title, origin, stage, severity, fixability, occurrence_count, tracker, tracker_key,
                    issue_id, detected_at, tracked_at
               FROM healing_cases
              WHERE origin = 'watcher' AND stage = 'tracked' AND ($1::text IS NULL OR repo = $1)

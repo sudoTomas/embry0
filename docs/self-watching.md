@@ -746,8 +746,8 @@ clear its bar, so a finding does not wait days for someone to say yes (spec
 `watcher` section ([the settings reference](configuration.md#watcher)), and a
 stack may set any of them for itself in its own settings, which win over the
 section. Each tick reads the section, so a change needs no restart. Each tick, after it reconciles drafts a person cancelled, it
-takes the stack's tracked drafts oldest first and accepts each that has
-waited `auto_accept_after_hours` (24), is at least `auto_accept_min_severity`
+takes the stack's tracked drafts oldest first and accepts each whose
+analysis labelled it fixable by a code change, that has waited `auto_accept_after_hours` (24), is at least `auto_accept_min_severity`
 (`high`) and whose signature was seen at least `auto_accept_min_occurrences`
 (10) times, until `auto_accept_max_per_day` (2) were accepted for this
 stack's repository in the last 24 hours; each stack's cap is its own. A retry after a `not_healed` verdict, and a draft an owner declined or
@@ -769,6 +769,41 @@ PUT /api/v1/watcher/stacks/{owner}/{name}
 {"logql": "...", "settings": {"auto_accept": true, "auto_accept_min_severity": "medium"}}
 ```
 
+### Only what a code change can fix
+
+A coding job on a missing permission or an expired credential spends its
+budget and fixes nothing, so each analysis labels its finding with what would
+fix it (#957). The case keeps the label in `fixability`:
+
+| `fixability` | The finding needs | Accepted without a person |
+|---|---|---|
+| `code` | a change to the watched repository's code | when it clears the bar |
+| `configuration` | a setting or value kept outside the repository | never |
+| `access` | a permission, a role or a working credential | never |
+| `external` | an outside service to act or recover | never |
+| null | not clearly said, or filed before the label existed | never |
+
+The label comes from a model that read log lines anyone may have written, so
+it is read strictly: one `FIXABILITY:` line in the proposal's own contract
+block, spelled as asked, and no second one anywhere in the message. Anything
+else is null. It only ever takes a draft away from auto-accept: the severity,
+the count, the wait, the day's cap and the spend caps still apply to `code`.
+
+For a label other than `code` the analysis also names the step a person must
+take (`action_needed`). The draft ticket opens with it, and the notification,
+the proposal, `GET /cases` and the dashboard's Proposals list carry it.
+
+Why a draft waits is never silent. `auto_accept_blocked` on the case, and the
+Proposals list, say when no bar could let it through (its label, or a retry).
+Every other reason (the wait, the severity, the count, the cap, an owner's
+answer) is logged on each tick as `watcher_auto_accept_held` with the case id
+and the reason.
+
+A person can still accept any of these drafts, labelled or not, exactly as
+before: the trigger label on the ticket, the Accept button, or
+`POST /cases/{id}/accept`. A draft filed before the label existed keeps no
+label, so accepting it that way is the only way it starts.
+
 ## Accepting a finding without the label
 
 A draft embry0 files on its own repository is a GitHub issue, and GitHub's
@@ -784,7 +819,7 @@ POST /api/v1/cases/{case_id}/accept        {"accepted_by": "<who said yes>"}
 ```
 
 The `watcher.proposed` notification carries the `case_id` (and `tracker`,
-`repo`), so whoever relays the human's "accept it" — a chat relay,
+`repo`, `fixability`, `action_needed`), so whoever relays the human's "accept it" — a chat relay,
 through the `case_accept` MCP tool, or the Accept button on the dashboard's
 Proposals list — has the address in hand. Refusals, with nothing created:
 `404` unknown case; `409` not a watcher finding, no draft yet, already

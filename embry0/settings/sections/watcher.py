@@ -66,8 +66,10 @@ class WatcherSettings(SectionModel):
         description=(
             "Whether each tick accepts the stack's tracked drafts that clear the bar below without a person: "
             "through the path POST /cases/{id}/accept takes, as embry0:auto-accept, each with a case_auto_accepted "
-            "audit row. A retry after a fix that did not heal, and a draft an owner declined or snoozed, always "
-            "wait for a person. The actor is rate-limited and the spend caps apply to its jobs."
+            "audit row. Only a finding its analysis labelled fixable by a code change is accepted: one that needs "
+            "configuration, access or an outside service, and one with no label, wait for a person, as do a retry "
+            "after a fix that did not heal and a draft an owner declined or snoozed. "
+            "The actor is rate-limited and the spend caps apply to its jobs."
         ),
     )
     auto_accept_after_hours: float = Field(

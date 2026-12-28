@@ -49,6 +49,11 @@ function onOwner(proposal: HealingCase): boolean {
   return !proposal.repo.includes("/");
 }
 
+/** Whether the watcher labelled the finding as one no code change fixes, so a fix pipeline is likely wasted. */
+function needsNoCode(proposal: HealingCase): boolean {
+  return Boolean(proposal.fixability) && proposal.fixability !== "code";
+}
+
 /** When the draft was filed — for a finding that waited for a slot, later than when it was detected. */
 function filedAt(proposal: HealingCase): string {
   return proposal.timestamps.tracked_at ?? proposal.timestamps.detected_at;
@@ -90,7 +95,9 @@ export function ProposalsSection() {
       tracker && LABELLED_ON_ACCEPT.has(tracker.kind)
         ? `This adds the trigger label to ${tracker.key} in ${trackerName(tracker.kind)} and starts the fix pipeline on ${proposal.repo}.`
         : `This starts the fix pipeline on ${proposal.repo}.`;
-    if (!confirm(`Accept "${proposal.title}"? ${effect}`)) return;
+    const action = proposal.action_needed ? ` Action needed: ${proposal.action_needed}` : "";
+    const warning = needsNoCode(proposal) ? ` The watcher expects no code change to fix this.${action}` : "";
+    if (!confirm(`Accept "${proposal.title}"? ${effect}${warning}`)) return;
     accept.mutate({ caseId: proposal.id, runWith }, {
       onSuccess: (result) => toast.success(`Accepted — job ${result.job_id.slice(0, 12)} started`),
       onError: (e) => toastApiError(e),
@@ -176,6 +183,15 @@ export function ProposalsSection() {
                       </Link>
                     ) : (
                       <div className="truncate font-mono text-xs text-muted-foreground">{proposal.repo}</div>
+                    )}
+                    {proposal.auto_accept_blocked && (
+                      // Wraps: this is what the person has to read, or do.
+                      <div className="whitespace-normal text-xs text-muted-foreground">
+                        Not accepted automatically: {proposal.auto_accept_blocked}.
+                        {proposal.action_needed && (
+                          <span className="text-warning"> Action needed: {proposal.action_needed}</span>
+                        )}
+                      </div>
                     )}
                   </td>
                   <td className="hidden whitespace-nowrap sm:table-cell">

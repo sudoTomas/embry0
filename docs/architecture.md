@@ -1159,7 +1159,8 @@ erDiagram
         string stage "detected → … → closed (services/healing/lifecycle.py)"
         string resolution_path "embry0 | out_of_band | cancelled | non_code | self_resolved | abandoned"
         string severity
-        string fixability
+        string fixability "code | configuration | access | external: what would fix it (#957)"
+        string action_needed "the step a person takes when code would not"
         int occurrence_count "with last_seen_at"
         string signature_id "FK-ready for log_signatures (#289)"
         string signature_source "evidence | fallback: how the watcher chose signature_id (#657)"
@@ -1490,6 +1491,7 @@ The whole pass is serialised across processes by a session-level Postgres adviso
 | 181 | job_logs cleanup and redundant index removal (#894): backfills legacy `job_logs.event_type = ''` rows to `NULL` and drops redundant prefix indexes `idx_job_logs_job_id` (covered by `idx_job_logs_job_id_id`) and `ix_qa_app_results_job` (covered by `uq_qa_app_results_job_app`) | `job_logs`, `qa_app_results` |
 | 182 | decision memory (#897): `repo_decision_memories` stores durable repo-scoped engineering rules distilled from human feedback (`decline_reason`, `send_back`, `ask_answer`, `job_rating`, `operator`) and injected into triage, developer, review, and scout prompts | `repo_decision_memories`, `idx_repo_decision_memories_repo_active` |
 | 183 | two-stage watcher, decoupled alerts, and deploy events (#898): `alert_events` stores raw Alertmanager webhook payloads before promotion to `healing_cases`, and `deploy_events` records idempotent production/staging deploys for immediate healing anchoring and post-deploy verification | `alert_events`, `idx_alert_events_fingerprint_time`, `idx_alert_events_repo_status`, `deploy_events`, `idx_deploy_events_repo_time`, `idx_deploy_events_pending_verify` |
+| 184 | what fixes a finding (#957): the step a person takes on a watcher finding no code change fixes; `healing_cases.fixability`, there since migration 69, is now written by the watcher | `healing_cases.action_needed` |
 
 Note: LangGraph's checkpoint tables (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`) are created and mutated by `langgraph-checkpoint-postgres` / `orchestration/checkpoint.py`, outside `embry0_migrations` entirely — they're excluded from this ledger by design, not an oversight.
 

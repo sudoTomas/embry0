@@ -11,6 +11,13 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 
 ### Changed
 
+- **The watcher accepts by itself only what a code change can fix** (#957).
+  Each analysis labels its finding `code`, `configuration`, `access` or
+  `external` (`fixability` on the case), and auto-accept takes `code` alone.
+  The others reach a person with the action needed, on the draft ticket, the
+  notification, the proposal and the dashboard. A draft with no label, which
+  is every draft filed before this release, is not auto-accepted either;
+  accepting it by hand is unchanged.
 - **One rule for who may answer, for every caller** (question cards step 3b).
   The dashboard, an API key, the chat relay, a forge comment and Telegram are
   all judged on the person behind them:

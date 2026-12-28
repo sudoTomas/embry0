@@ -288,6 +288,7 @@ async def test_the_auto_acceptor_accepts_through_the_case_route_as_its_own_actor
         "origin": "watcher",
         "stage": "tracked",
         "severity": "high",
+        "fixability": "code",
         "occurrence_count": 50,
         "issue_id": None,
         "tracked_at": now - timedelta(days=2),
