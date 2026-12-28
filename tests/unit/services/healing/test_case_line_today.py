@@ -127,7 +127,7 @@ def _watcher(samples: dict[str, list[str]]) -> tuple[Any, list[tuple[str, str, A
     """A watcher's state for :meth:`WatcherService._follow_lines_today` alone, and the moves it records."""
     moves: list[tuple[str, str, Any]] = []
 
-    async def rekeyed(case_id: str, *, signature_id: str, signature: str, by: Any = None) -> bool:
+    async def rekeyed(case_id: str, *, signature_id: str, signature: str, by: Any = None, moved_lines: int = 0) -> bool:
         moves.append((signature_id, signature, by))
         return True
 
@@ -139,6 +139,7 @@ def _watcher(samples: dict[str, list[str]]) -> tuple[Any, list[tuple[str, str, A
         _read_today={},
         _read_under=None,
         _lines_today={},
+        _moved_lines=AsyncMock(return_value=0),
     )
     return fake, moves
 

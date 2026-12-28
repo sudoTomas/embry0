@@ -1161,7 +1161,7 @@ erDiagram
         string severity
         string fixability "code | configuration | access | external: what would fix it (#957)"
         string action_needed "the step a person takes when code would not"
-        int occurrence_count "with last_seen_at"
+        int occurrence_count "its own recurrences; an open watcher case reads log_signatures instead (#956)"
         string signature_id "FK-ready for log_signatures (#289)"
         string signature_source "evidence | fallback: how the watcher chose signature_id (#657)"
         string watcher_run_id FK

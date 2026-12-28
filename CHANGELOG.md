@@ -49,6 +49,16 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   `VERIFY_RUNNER_DOCKER_HOST`, `VERIFY_RUNNER_WORK_PATH` and
   `VERIFICATION_DATA_PATH`, where embry0 also keeps a copy of that image (2 GiB
   at most) to put back when a run removes it.
+- **A Docker daemon for verification runs** (optional):
+  `infra/rootless/provision-verify-daemon.sh` sets up a rootless daemon of an
+  account of its own, with egress rules, masks, ceilings and a fixed-size
+  filesystem set by root, starts it again from nothing every day, and loads a
+  runner image again within a minute when a run removed it. `--check`
+  tests each control, `--add-image` keeps a runner image, `--reset`,
+  `--refresh-addresses` and `--remove` do what they say, and
+  `VERIFY_RESERVED_PORTS` keeps ports for the host's services. `infra/docker-compose.verify.yml` gives the
+  orchestrator its socket
+  ([provisioning §11](docs/ops/provisioning.md#11-a-verification-runner-daemon)).
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question
   that is still pending, under the same rule as an answer.
 - `POST /api/v1/merge-approvals/{approval_id}/acknowledge`: say that you saw a
@@ -191,6 +201,12 @@ The rule takes answers away from some callers who have them today:
   row by its subject, and carries the address embry0 recorded for it only while
   that address is verified. Addresses are compared without case only while
   they are ASCII: one that is not ASCII matches no other.
+- **Watcher drafts can now reach the auto-accept bar.** An open watcher case
+  counts every recorded log line of its signature, in windows no analysis read
+  too (#956). Where `watcher.auto_accept` is on, waiting drafts labelled `code`
+  that stood at a count of 1 may be accepted on the first tick after the
+  upgrade, up to `auto_accept_max_per_day` a stack. Before upgrading, review
+  those drafts and `auto_accept_min_occurrences`, a number of log lines.
 
 ## [0.1.0] - not yet tagged
 

@@ -1,0 +1,13 @@
+# Every container of the verify daemon, the runner and all its tests start,
+# runs in this slice of the account's user manager (the daemon's
+# "cgroup-parent"). The ceiling that holds is the one root sets on the
+# account's own slice; this one, below it, makes an out-of-memory kill pick a
+# container, never dockerd. provision-verify-daemon.sh fills in the limits.
+[Unit]
+Description=embry0 verification runs (collective ceiling)
+
+[Slice]
+MemoryMax=@MEMORY_MAX@
+MemorySwapMax=0
+CPUQuota=@CPU_QUOTA@
+TasksMax=@TASKS_MAX@

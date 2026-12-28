@@ -653,15 +653,19 @@ jobs:
 **How: rules on the host, keyed on the account.**
 
 - Every packet a rootless container sends leaves through slirp4netns, a process of the account. So the host's `OUTPUT` chain sees it as the account's.
-- A root-owned unit installs the chain and jumps to it from `OUTPUT` with `-m owner --uid-owner <account>`.
-- The unit is ordered before the account's user manager and required by it (`Before=` and `RequiredBy=user@<uid>.service`): without the rules, the daemon does not start.
+- A root-owned unit installs the chain and jumps to it from `OUTPUT` with `-m owner --uid-owner`, for the account and for each of its subordinate uid ranges: the account may run a process of the host as any of those.
+- The jumps stay first in `OUTPUT`; a timer runs the unit's script every minute, since another tool can rewrite the host's rules. The chain is replaced in one transaction. The jumps carry one of two tags, and a new set takes the one that is nowhere in `OUTPUT`, so a set goes only once the one that takes its place is in, whatever stands above it.
+- The unit is ordered before the account's user manager and required by it (`Before=` and `RequiredBy=user@<uid>.service`): without the rules, the daemon does not start. It comes after the network is up, since the rules name the host's own addresses and networks.
+- As a second layer the account's slice refuses the host's own addresses and the operator's (`IPAddressDeny=`). That filter also sees the packets between a run's own containers, so it names no network one of them could use.
 - The chain:
   - accepts DNS (udp and tcp 53) to the host's resolver;
-  - rejects `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` and the host's own addresses;
-  - rejects all IPv6, unless the host has global IPv6, in which case it rejects loopback, ULA, link-local and multicast;
+  - rejects `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `0.0.0.0/8`, `192.0.0.0/24`, `198.18.0.0/15`, `224.0.0.0/4`, `240.0.0.0/4`, the host's own addresses, every network the host is directly connected to, and those the operator adds;
+  - rejects all IPv6, unless the host has global IPv6, in which case it rejects loopback, ULA, link-local, multicast, the ranges that carry an IPv4 address (`::ffff:0:0/96`, `64:ff9b::/96`), the host's own addresses and the networks it is on;
   - lets everything else through.
 
 **Why on the host.** Code that holds the socket can start a privileged container on the daemon's host network, with every capability inside the account's user namespace, and rewrite any rule in rootlesskit's namespace. It cannot touch the host's tables.
+
+**Sockets.** Packet rules do not see unix sockets. The account's processes have a `/run` of their own (8.8), so the control sockets there do not exist for them. Abstract sockets belong to the host's network namespace and cannot be hidden: the provisioning check lists every socket the account can connect to and fails on one the operator has not named.
 
 **The daemon's own settings.**
 
@@ -674,6 +678,7 @@ jobs:
 - A run can publish a port of 1024 or above on the host's addresses, for its own lifetime: rootlesskit's port driver binds as the account, and a run may name `0.0.0.0` explicitly.
 - Hosts that can reach the embry0 host can then connect to it. Nothing on the runner is secret, the sweep closes the port, and the host's inbound firewall decides who gets there.
 - The provisioning check reports what a published port reaches.
+- **Not prevented: holding a port another service of the host wants.** A run can bind any free port of 1024 or above for its lifetime, so a service that starts, or restarts, meanwhile and wants that port does not get it. The operator can reserve the ports the host's services need (`VERIFY_RESERVED_PORTS`), which become `SocketBindDeny=` on the account's slice. No more than those: the filter goes by control group, not by network namespace, and every container a run starts is in the account's group, so a reserved port is refused to a test's own server in its own container too. It sees the port a program names, not one the kernel picks for it. Every other port can still be held. What would prevent it for all is a network namespace for the whole account with a routed link of its own (17).
 
 **Self-test.** On every health probe and before every run, a throwaway container on the daemon's default network, then one on the host network a runner gets:
 
@@ -749,18 +754,22 @@ Assume the change under test is hostile: an agent can be steered by what it read
 
 - run containers with every capability inside the account's user namespace;
 - bind-mount any host directory the account can read;
-- reach the account's user manager, and so start host processes as the account.
+- reach the account's user manager, and so start host processes as the account, or as one of its subordinate ids;
+- change anything in the daemon's data, the layers of the images it keeps included, and replace the daemon's process with one of its own.
 
-The account's own configuration (its user units, `daemon.json`) is therefore **not** a boundary.
+The account is therefore **not** a boundary, and neither is anything it can write. Its user units, `daemon.json` and the daemon's binaries are root's, in directories of root's, so a change to the account's daemon lasts until the next reset (8.8) and no longer.
 
 **What holds.** Root sets every control below, and the account cannot change any of them.
 
 | Control | What it stops |
 |---|---|
 | The account itself: an unprivileged uid, a user namespace, in no group that owns another socket | root on the host; other users' private files; the other daemons' sockets |
-| Mount masks on the account's user manager (`InaccessiblePaths=` on `user@<uid>.service`; masks that a user namespace inherits are locked, so they cannot be unmounted) | reading world-readable trees the daemon does not need: other homes, data disks, backups, overlay-network control sockets |
+| What its user manager sees: `ProtectSystem=strict`, a `/run`, `/tmp`, `/var/tmp` and `/dev/shm` of its own, and masks (`InaccessiblePaths=`) on `user@<uid>.service`; a user namespace inherits them locked, so they cannot be unmounted | reading world-readable trees the daemon does not need (other homes, data disks, backups), the control sockets of the host's services, leaving files outside its own filesystem |
 | A device policy on `user@<uid>.service` (`DevicePolicy=closed`, with `/dev/net/tun`, `/dev/fuse` and ptys allowed) | world-accessible devices, such as a GPU node of mode 0666 |
-| The host egress chain, by uid | the LAN, overlay networks, the host's loopback and compose networks, cloud metadata |
+| `cron` and `at` refuse the account | host processes outside the user manager, where the masks and the device policy do not hold |
+| The host egress chain, by uid and subordinate uid range | the LAN, overlay networks, the host's loopback and compose networks, the networks it is on, cloud metadata |
+| The orchestrator's socket is root's, in a directory of root's (8.8) | pointing embry0 at another daemon |
+| The reset, by root, from a root-owned image archive (8.8) | keeping control of the daemon, or of an image, past it |
 | The slices and the fixed-size filesystem | starving the host of CPU, memory, processes or disk |
 | No credential and no route to the proxies | forge tokens, LLM accounts, other repositories' code |
 
@@ -769,7 +778,8 @@ The account's own configuration (its user units, `daemon.json`) is therefore **n
 - reach the internet, and send there anything it can read: its own source, the caches and images on the daemon, and whatever world-readable files on the host the masks do not cover;
 - spend its CPU, memory and time up to the caps;
 - publish ports on the host's addresses for its own lifetime (8.3);
-- affect later runs through the cache and the image store (8.4, 8.5);
+- affect the runs after it, **until the next reset**: through the caches and the image store (8.4, 8.5), and, by taking over the account's daemon, whatever those runs do and answer. Said plainly: until the next reset a later run, of any repository on that daemon, can be recorded as passed when it did not pass, and that unlocks the merge button. Between resets the daemon's runs trust each other; a repository that must not trust another's changes needs a daemon of its own;
+- hold a port of the host's that the operator did not reserve (8.3);
 - try a kernel exploit. User namespaces widen the kernel's attack surface, and a kernel exploit is outside this design: keep the kernel patched;
 - make its own checks pass (D12).
 
@@ -791,41 +801,64 @@ A microVM runner (Kata, Firecracker) would isolate better than either, with a ke
 
 ### 8.8 Provisioning
 
-`infra/rootless/provision-verify-daemon.sh` shares a library with `provision-sandbox-daemon.sh` and is idempotent. Its settings come from the environment:
+`infra/rootless/provision-verify-daemon.sh` shares its checks with `provision-sandbox-daemon.sh` (`lib.sh`), its settings and files with the check, the reset and the egress rules (`verify-lib.sh`), and is idempotent.
 
-- `VERIFY_USER`, default `embry0-verify`;
-- `VERIFY_DATA_SIZE`, default `200G`;
-- `VERIFY_MEMORY_MAX`, `VERIFY_CPU_QUOTA` and `VERIFY_TASKS_MAX`;
-- `VERIFY_ADDRESS_POOL`, default `10.214.0.0/16`;
-- `VERIFY_DNS`.
+**Settings** are environment variables, listed in provisioning.md. Every value that belongs to one site is a setting; none is in the script. They are kept in a root-owned file, `/etc/embry0/verify.conf`: one that is not given stays as it was, a value given for a list (masks, blocked addresses, blocked probes, allowed sockets) is added to it, and only `--drop NAME=value` takes one off. `--check`, `--reset`, `--refresh-addresses` and `--remove` go by that file alone. `--remove` deletes it last, so a removal that stopped half way can be run again. Sizes reach the units in bytes: systemd goes on without a limit it cannot read.
+
+**What the daemon and an archive say.** A run may have taken the daemon over, and an image archive comes from elsewhere, so root's scripts take neither at its word. Every docker command has a time, 512 MiB of memory and 1 MiB of answer; past any of them it has failed. An id, a port or a process number the daemon gives is used only if it is one. Of an archive's names the configuration's alone is used, and only in the two forms Docker writes, each of which holds the digest its content must have.
+
+**The files.** One list names every file the script writes, with what writes it. Setting up installs them, the check compares them and `--remove` deletes them, so none can be forgotten in one of the three.
 
 It:
 
 1. checks the prerequisites: cgroup v2, `newuidmap`, `slirp4netns`, `dockerd-rootless.sh`, iptables, and an AppArmor profile allowing rootlesskit user namespaces where AppArmor restricts them;
-2. creates the account, with no login shell and a home outside `/home`, and refuses one with no subordinate uid and gid range;
-3. creates the data filesystem as a fixed-size image, mounted `nodev,nosuid` at the data root, with a `work/` directory under it;
-4. installs the egress unit, ordered before and required by `user@<uid>.service`;
-5. installs a `user@<uid>.service` drop-in with:
-   - the controller delegation;
-   - `InaccessiblePaths=` for the operator's list (by default `/home`, `/root`, `/srv`, `/mnt`, `/media`, `/opt`, `/var/backups`, `/var/log`, and every mount point under which the host keeps data, which the operator names);
-   - `DevicePolicy=closed`, with `DeviceAllow=` for `/dev/net/tun`, `/dev/fuse` and `char-pts`;
-6. caps the user slice, enables lingering, and installs the user unit and the `daemon.json`:
-   - slirp4netns, the builtin port driver, host loopback off, `DETACH_NETNS=false`;
-   - socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent` and `data-root`.
-7. with `--check`, runs the probes and refuses to report ready unless each passes. Each probe has its positive control:
+2. creates the account, with no login shell and a home outside `/home`, refuses one with no subordinate uid and gid range or in another group, and refuses it `cron` and `at`;
+3. stops everything of the account: its user manager, then every process of its uid and its subordinate ids. Nothing of it runs while the files change, and the script starts no process as the account in the host's own view;
+4. installs, all root's and unwritable by the account:
+   - the egress script, its unit (required by `user@<uid>.service`) and its timer;
+   - a `user@<uid>.service` drop-in: the controller delegation; `ProtectSystem=strict` with only the daemon's filesystem writable; a `/run` of its own that holds the account's runtime directory, the daemon's socket directory, the resolver's file and the sockets of the service manager's notifications and journal; `PrivateTmp=`, `PrivateIPC=`, a `/dev/shm` of its own; `InaccessiblePaths=` for `/home`, `/root`, `/srv`, `/mnt`, `/media`, `/opt`, `/boot`, `/var/backups`, `/var/log`, the host's own Docker data, and every mount the operator names; `DevicePolicy=closed`, with `/dev/net/tun`, `/dev/fuse` and ptys allowed;
+   - the user slice's ceilings;
+   - the daemon's unit and slice in `/etc/systemd/user` (`ConditionUser=`), and its `daemon.json` in `/etc/embry0`: slirp4netns, the builtin port driver, host loopback off, `DETACH_NETNS=false`; a socket-only listener, `ip: 127.0.0.1`, `dns`, `cgroup-parent`, `data-root`, the label and the image store of 8.1;
+   - the orchestrator's socket: a socket unit of the system's, `/run/embry0-verify/docker.sock`, `root:<account's group>` mode 0660, in a directory of root's. `systemd-socket-proxyd` passes its connections to the daemon's own socket. It runs as neither root nor the account, with no network, and sees that one socket: if the account puts something else there, it can only be something the account could reach itself;
+   - the scripts, units and timers of the reset and of the runner images;
+5. resets the daemon.
 
-| Probe | Must | Positive control, which must succeed (the probe can fail) |
+**The runner images between resets** (`verify-images.sh`, a root timer, every minute). A run can remove any image, and a repository whose image is gone has no runs until it is back. The script loads those of root's archives whose id the daemon does not have, through the orchestrator's socket: the daemon's own is in a directory the account can write to, and root uses it only during a reset, once that directory is new and no process of the account's is left. It stands back while the lock of the reset and the provisioning is held, and has 15 minutes at most, since a reset waits for that lock. The image embry0 cleans with it puts back itself, at once (8.5).
+
+**The reset** (`verify-reset.sh`; `--reset`, and a root timer, `VERIFY_RESET_CALENDAR`, daily by default) starts the daemon again from nothing:
+
+1. it writes `resetting` beside the orchestrator's socket, so that embry0's runs wait (8.1), and waits until there is no container, stopped ones included, at two looks five seconds apart, up to `VERIFY_RESET_DRAIN_MINUTES`: a run whose command has ended is still read and swept. Such a run keeps its verdict. A daemon that gives no answer, or one past the limits above, is not waited for;
+2. it stops the orchestrator's socket with its proxy, and goes no further unless both are down; then the account's user manager, and kills every process of the account's uid and subordinate ids until none is left. If one stays, it stops there and the daemon stays off;
+3. once no loop device holds its fixed-size image (it stops there if one does, or if it cannot tell), it makes the data filesystem again on it (`nodev,nosuid`; its top is root's, with a data root and a `work/` directory of the account's below it), and clears the daemon's socket directory;
+4. it starts the user manager and the daemon, and loads the runner images from the archives root keeps. An archive's image id is the digest of its configuration, computed when the operator adds it (`--add-image`), and the daemon must have an image of that id after the load;
+5. it opens the socket, writes `reset` anew, and removes `resetting`. A reset that fails leaves the socket closed: runs are `backend_down`. A file of root's, written to disk before anything is stopped and deleted only here, keeps it so across a reboot: the socket does not start while it is there, and the user manager starts only during a reset.
+
+Everything a run left is gone then, the caches and pulled images with it. Runner images are therefore **not** built on the daemon: the operator builds one elsewhere and adds its archive.
+
+**A reset per run** would close what 8.6 leaves open. It is possible, and not built: it costs each run the restart of the user manager and the daemon, the load of the runner image and every image and dependency it would find in a cache (minutes for a suite that pulls several, not measured), the per-repository caches of 8.4 lose their purpose, and the orchestrator would need a way to ask root for it, which it has none of today. The interval is the operator's: `hourly` bounds a takeover to an hour.
+
+**The check** (`--check`) refuses to say ready unless each of these holds. Whatever cannot be read is a failure:
+
+| Checked | How | Control, which shows it can fail |
 |---|---|---|
-| `docker info` | rootless, cgroup v2, all limits | — |
-| a probe container's cgroup | under the container slice | — |
-| egress: each blocked target | refused or timed out | the same connect from the host as another user succeeds |
-| egress: the open probe | connects | — |
-| a container bind-mounting `/` reads a masked path | fails | it reads `/usr/bin` |
-| a privileged container opens a GPU node, or another 0666 device the host has | fails | the same open by another user succeeds |
-| a runner on the daemon's network reaches a published test container at `localhost` | connects | — |
+| the installed files | each is what the script writes with the kept settings, root's, and not writable by others; so are the daemon's binaries | — |
+| units and ceilings | the egress unit and its timer, the runner images' timer, the reset's timer and the socket are enabled and active, no unit waits for a reload; memory, swap, process and CPU ceilings as the kernel has them, of the account's slice and, while a container runs, of the containers' own; no failed reset is pending | — |
+| the filesystem | its mount is that image, of that size, `nosuid,nodev`, its top root's | — |
+| masks | from the mounts in the user manager's own `mountinfo`, never from a directory that could not be listed; `/run`, `/tmp`, `/var/tmp` and `/dev/shm` are not the host's; every filesystem of the host is masked | a container that mounts `/` reads `/usr/bin` |
+| processes | none of the account's in the host's own mount namespace | — |
+| sockets | every path socket the account may write to and every abstract one, each allowed by name, or by the start of one for an abstract name that changes with its process | the daemon's own socket is among them |
+| the egress rules | both chains and their jumps, for IPv4 and IPv6 | — |
+| egress | each blocked target, an address and a port, from a container on the default and on the host network, and from a host process of the account and of one of its subordinate ids, run in a unit with the account's masks | the host reaches the target; each of the four reaches the open probe |
+| devices | a privileged container opens no world-accessible device | another user of the host opens it |
+| what a run needs | the work directory, the socket as an ordinary user in group 0, a published test container at `localhost` | — |
+| reserved ports | a container listens on none of them | it listens on another |
 | `-p 0.0.0.0:<port>` from a container | reported: what binds where | — |
 
-`docs/ops/provisioning.md` gains §11, "A verification runner daemon": requirements, setup, the overlay, the image build (`DOCKER_HOST=unix:///run/embry0-verify/docker.sock docker build …`, then the image id into `runner_image`), and these probes.
+**The host's addresses** are in the slice's file, and change. `--refresh-addresses` writes that file again and has systemd read it, without a reset; the check names it when they differ. The egress rules, the first layer, follow within a minute by themselves.
+
+No registry login of the caller's reaches the daemon: the script gives the client an empty configuration.
+
+`docs/ops/provisioning.md` gains §11, "A verification runner daemon": requirements, setup, the overlay, the runner images, the reset, and the check.
 
 ## 9. How the result feeds the job
 
@@ -1174,3 +1207,4 @@ Found in review of 14.3, and done in it:
 **Smaller.**
 
 - `credential.bound` audit rows name the credential ids, not the role each was bound with. Recording the role says when a token became a `verify` one.
+- **A network namespace for the verify account** (8.3): a routed link of its own instead of the host's namespace. It would end a run's hold on the host's ports and hide the host's abstract sockets, and the egress rules would go by interface instead of by owner.
