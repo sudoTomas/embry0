@@ -581,7 +581,8 @@ async def test_which_closed_case_a_finding_on_an_id_follows(ledger):
     assert await find(earlier, repo=REPO) is None
     older = await moved()
     on_it = await ledger.open()
-    for closing in (still_open, older, on_it):
+    # Closed in the reverse of the order they were opened in: the last one closed is never the newest.
+    for closing in (on_it, older, still_open):
         await ledger.close(closing)
         found = await find(earlier, repo=REPO)
         assert found is not None and found["id"] == closing, "the one closed last"
