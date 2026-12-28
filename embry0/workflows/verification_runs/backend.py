@@ -149,6 +149,7 @@ ErrorReason = Literal[
     "result_missing",  # the run left no result to read (github_workflow: no verification-result artifact)
     "result_unreadable",  # the result could not be read within its limits (too large, a path leaving it, not JSON)
     "result_disagrees",  # the result's exit code and the run's own conclusion disagree
+    "checkout_failed",  # the local runner could not build the head's work tree on its daemon
     "sweep_failed",  # the local runner's daemon kept something a run left
     "runner_lost",  # the run's container or workflow run is gone with no exit recorded
     "run_ambiguous",  # more than one run carries the run's id, so none is adopted

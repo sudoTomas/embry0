@@ -24,9 +24,9 @@ import pytest
 from structlog.testing import capture_logs
 
 from embry0.api.schemas.repo_path import REPO_PATH_PATTERN
+from embry0.services import git_mirror as mirror_mod
 from embry0.services.areas import Area
 from embry0.services.background_scope import Registered
-from embry0.services.slop_meter import mirror as mirror_mod
 from embry0.services.slop_meter.loop import SlopMeterLimits, SlopMeterLoop
 from embry0.services.slop_meter.mirror import GitError, GitMirror, MirrorRefused
 from tests.fixtures.areas import areas_of

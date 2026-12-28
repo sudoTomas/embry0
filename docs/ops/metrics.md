@@ -311,6 +311,8 @@ The rules and their `promtool` tests are in `infra/prometheus/run-meter.rules*.y
 | `embry0_verification_runs_overdue` | gauge | `backend` |
 | `embry0_verification_backend_in_use` | gauge | `backend` |
 | `embry0_verification_backend_up` | gauge | `backend` |
+| `embry0_verification_backend_paused` | gauge | `backend` |
+| `embry0_verification_egress_selftest_ok` | gauge | none |
 
 The runs embry0 runs on a job's pushed head (the glossary's "Verification
 run"). The counters and histograms move when a run starts and ends; the
@@ -332,6 +334,18 @@ its own pull request). The rules and their `promtool` tests are in
 - `Embry0VerificationRunsErroring`: 3 runs without a verdict in 6 hours, per
   backend;
 - `Embry0VerificationRunsTimingOut`: 2 timeouts in 6 hours, per backend.
+- `Embry0VerificationEgressOpen` (critical): the `local_runner` daemon's last
+  egress self-test reached a target it must not
+  (`embry0_verification_egress_selftest_ok` is 0). The runs going on were
+  ended. The gauge is 1 after a pass and -1 when the test says neither: no
+  verify daemon, no answer from it, no image to test with, no blocked target
+  configured, the open target unreachable, or a test that did not run to its
+  end. No run starts then either, and `Embry0VerificationBackendDown` covers
+  it. A reset of the daemon leaves the gauge as it is until the next self-test,
+  at most ten minutes later: the rules are the host's, and a reset repairs none.
+- `Embry0VerificationSweepFailed`: a run left something on its daemon that the
+  sweep could not remove (`embry0_verification_backend_paused` is 1). No new
+  run starts there until a sweep, tried again every ten minutes, is clean.
 
 ## The snapshot itself
 

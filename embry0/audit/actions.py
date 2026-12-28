@@ -166,6 +166,7 @@ AuditAction = Literal[
     "merge.acknowledged",
     # A person's run again of a merge ask's verification run (spec 2026-12-10, 9.5)
     "merge.verification_run_again",
+    "verification_runs.cache_removed",
     # Owner proposals (spec 2026-10-24)
     "proposal.answered",
     # Job review: a person's verdict on a finished job's work, and what they did with it
@@ -316,6 +317,7 @@ AUDIT_ACTION_LABELS: Final[dict[AuditAction, str]] = {
     "merge.decided": "Merge decided",
     "merge.acknowledged": "Merge approval acknowledged",
     "merge.verification_run_again": "Merge verification run again",
+    "verification_runs.cache_removed": "Verification run cache removed",
     "proposal.answered": "Proposal answered",
     "job.review.evaluated": "Job evaluated",
     "job.review.sent_back": "Job sent back",

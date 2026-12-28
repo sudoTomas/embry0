@@ -1444,11 +1444,20 @@ verification_runs:
   # the verify daemon is replaced: 1 to 90.
   # cache_max_age_days: 7
 
+  # local_runner: the id of the image, on the verify daemon, that embry0
+  # checks and cleans the daemon with: bash and timeout (coreutils) are all it
+  # needs. The deployment's own, so no repository's runner_image can fail a
+  # check every repository depends on. Empty: the deployment's runner_image.
+  # With neither, no local run starts.
+  # local_probe_image: ''
+
   # local_runner: up to 20 host:port targets the egress self-test must find
   # unreachable from a container on the verify daemon, such as the host's LAN
   # address and SSH port: targets the provisioning check showed reachable
-  # without the egress rules. Empty fails the self-test, so a test of nothing
-  # never reads as passing.
+  # without the egress rules. Each names an IP address, never a host name: one
+  # that does not resolve would read as blocked. A list that is empty, or
+  # holds a name, fails the self-test, so a test of nothing never reads as
+  # passing.
   # local_egress_blocked_probes: []
 
   # local_runner: a host:port target the egress self-test must reach.

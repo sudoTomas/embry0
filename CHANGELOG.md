@@ -38,6 +38,17 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 
 ### Added
 
+- **Verification runs on a daemon of your own** (`local_runner`): a
+  repository's command runs in a container on a dedicated rootless Docker
+  daemon of the embry0 host, with that daemon's socket and no credential. Off
+  until an operator sets such a daemon up, names its socket and an image to
+  check it with (`local_probe_image`), and a repository's section names a
+  `runner_image`. New: `DELETE /api/v1/repos/{repo}/-/verification-runs/cache`,
+  the alerts `Embry0VerificationEgressOpen` and
+  `Embry0VerificationSweepFailed`, and the variables
+  `VERIFY_RUNNER_DOCKER_HOST`, `VERIFY_RUNNER_WORK_PATH` and
+  `VERIFICATION_DATA_PATH`, where embry0 also keeps a copy of that image (2 GiB
+  at most) to put back when a run removes it.
 - **A Docker daemon for verification runs** (optional):
   `infra/rootless/provision-verify-daemon.sh` sets up a rootless daemon of an
   account of its own, with egress rules, masks, ceilings and a fixed-size

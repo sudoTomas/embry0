@@ -141,3 +141,33 @@ def test_a_repository_layer_stored_under_an_old_name_reads_its_owner_as_renamed(
         assert verify_repositories(snapshot) == {"acme/checks", "oldco/verify"}
     finally:
         repo_renames.configure_repo_renames("")
+
+
+def test_the_runner_images_are_every_layer_s() -> None:
+    """What the local runner's sweep keeps: an image one layer names is that repository's to run by."""
+    from types import SimpleNamespace
+
+    from embry0.workflows.verification_runs.config import runner_images
+
+    other = "sha256:" + "1" * 64
+    snapshot = SimpleNamespace(
+        data={"verification_runs": {"runner_image": IMAGE}},
+        layers={
+            "acme/app": {"verification_runs": {"runner_image": other}},
+            "acme": {"verification_runs": {"runner_image": ""}},
+            "acme/odd": {"verification_runs": None},
+            "acme/x": {"verification_runs": {"local_probe_image": "sha256:" + "2" * 64}},
+        },
+    )
+    assert runner_images(snapshot) == {IMAGE, other, "sha256:" + "2" * 64}
+
+
+def test_what_a_run_keeps_holds_nothing_the_database_refuses() -> None:
+    from embry0.workflows.verification_runs.backend import OutFile
+    from embry0.workflows.verification_runs.engine import kept_output
+
+    log = "nul \x00\nFAILED tests/test_a.py::test_\x00b - boom\n"
+    kept = kept_output(log + "\udcff", [OutFile("r-\udcff\x00.txt", log)], output_tail_kib=4, scrub_values=())
+    assert kept.failing_tests and kept.out_files, "nothing was read of the output, so nothing is shown"
+    for text in (kept.output_tail, *kept.failing_tests, *(v for out in kept.out_files for v in out.values())):
+        assert "\x00" not in text and text.encode("utf-8"), repr(text)

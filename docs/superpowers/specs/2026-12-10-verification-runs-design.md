@@ -192,6 +192,7 @@ Layers: **D** the deployment's document only, **O** an organization's layer may 
 | `output_tail_kib` | `64` | D | 4–512. How much of the end of the output is kept. |
 | `poll_seconds_min`, `poll_seconds_max` | `15`, `60` | D | 5–600 each, min at most max. GitHub polling backoff (7.3). |
 | `cache_max_age_days` | `7` | D | 1–90. Age at which a repository's local cache volume is replaced (8.4). |
+| `local_probe_image` | `""` | D | The image id embry0 checks and cleans the daemon with (8.1). Empty: the deployment's `runner_image`. |
 | `local_egress_blocked_probes` | `[]` | D | Up to 20 `host:port` targets, each once, the egress self-test must find unreachable (8.3). An IPv6 address goes in brackets. |
 | `local_egress_open_probe` | `registry-1.docker.io:443` | D | A `host:port` target the self-test must reach; never empty. |
 
@@ -563,29 +564,45 @@ jobs:
 - **What it is not.** It is never the DinD service, the rootless sandbox daemon or the host's daemon (D5).
 - **How the orchestrator reaches it.**
   - A compose overlay, `infra/docker-compose.verify.yml`, mounts the socket's directory and adds the socket's group.
+  - That directory and the socket in it are root's, made by the host's service manager, which hands each connection on to the daemon as the verify account. The account's own socket is elsewhere.
+  - At **every connection** embry0 opens the directory and the socket itself, following no link; requires both to be root's, and the directory writable by root alone; connects to the very socket it opened; and requires the listening process to be root's (`SO_PEERCRED`). The kernel names the process that called `listen`, which for a socket the service manager made is the manager (uid 0), not the daemon: so the check is for root, and a socket the account listens on itself is refused. The uid is read as the orchestrator's own user namespace shows it, so an orchestrator whose container's ids are remapped sees no root there and refuses every connection.
+  - The sweep recognises the daemon and removes what it finds over **one connection**: once that ends, the sweep has failed.
   - `VERIFY_RUNNER_DOCKER_HOST` names the socket. It is an infrastructure address, like `DOCKER_HOST`, not policy.
   - With it unset, `local_runner` runs are `error` (`no_runner_daemon`).
 - **Health probe**, at startup and every 10 minutes:
-  - `docker info` must report rootless, cgroup v2 and memory, CPU and process limits;
-  - the daemon must not be one embry0 runs sandboxes or proxies on: no `embry0.role=proxy` or `embry0.role=sandbox` containers, and not the `AGENT_RUNTIME` daemon's socket;
+  - `docker info` must report rootless, cgroup v2 and memory, CPU and process limits, and the label `embry0.daemon=verify`, which the provisioning script puts in the daemon's own configuration. Nothing is created or removed on a daemon that fails this: the sweep removes every container it finds, so an address that names the wrong daemon must do nothing;
+  - it must keep images in Docker's own store, not containerd's (`features.containerd-snapshotter: false`): there an image built locally has a `RepoDigests` entry like a pulled one's, and the sweep (8.5) tells the two apart by that entry;
+  - the daemon must not be one embry0 runs sandboxes or proxies on: no `embry0.role=proxy` or `embry0.role=sandbox` containers, and not the `AGENT_RUNTIME` daemon's socket. The containers are looked at only until a daemon has passed once: its id is kept, in this process and beside the mirrors, and a container of those roles that turns up later is a run's, for the sweep to remove;
   - the egress self-test (8.3) must pass.
+
+  All of it is made again before each run, and the self-test once more right before the command's container is created: a checkout can take minutes.
+
+  The sweep and the self-test run in the deployment's own image, `local_probe_image` or else the deployment's `runner_image`, never a repository's: one repository's image without `bash` or `timeout` must not stop every other's runs. With neither on the daemon no run starts, and no sweep is clean (8.5).
+
+  The self-test answers one of three things: it passed; a container reached a blocked target, which also ends the runs going on (`backend_down`); or nothing, when it did not run to its end, had nothing to test or found no way out. The third starts no run either, but is no breach: the ten-minute check runs beside a live run, which can remove the test's container.
+
+  **After a breach no run on the daemon has a verdict**, one whose output was being read or whose cleanup went on included, nor one an earlier embry0 process left there: its command started before this process found the breach. That the rules hold again by then changes nothing.
+
+  **Nothing the daemon answers is trusted to be small or to end.** Each call has a deadline for the whole of it, and each answer a limit (8 MiB for JSON, 128 MiB for a log), counted on the bytes as they came: embry0 asks for no encoding and refuses an encoded answer. A listing over its limit stops new runs and is not asked for again for an hour, or until the daemon is reset (8.8).
+
+  **A reset.** While root resets the daemon (8.8) the file `resetting` stands beside the socket: new runs wait their turn. The reset first waits for the runs going on, and closes the socket before it stops anything, so one that ends and is swept within that wait keeps its verdict; one whose container, output or cleanup the reset took is `backend_down`, never a verdict and never `sweep_failed`: the reset cleans the daemon, so it pauses nothing. The file `reset`, new at each reset's end, tells of one that began and ended between two calls. No answer from during a reset is kept, and what was held against the daemon before one, a failed check or an unclean sweep, is void after it: the next run makes its own checks. Until a reset, a run may have taken the daemon over (8.6), and then a later run of any repository can be recorded as passed when it did not pass, which unlocks the merge button.
 
   A failure turns the readiness check red, sets `embry0_verification_backend_up{backend="local_runner"}` to 0 and stops new local runs: each is recorded `error` (`backend_down`).
 
 ### 8.2 A run, step by step
 
-1. **Queue.** At most `local_max_concurrent` runs at once; the rest wait first-in, first-out within `queue_timeout_minutes`.
+1. **Queue**, once the head's bundle is ready (step 3), so that a slow forge never holds the queue's head. At most `local_max_concurrent` runs at once; the rest wait first-in, first-out within `queue_timeout_minutes`.
 2. **Sweep** (8.5).
 3. **Checkout.**
-   - The orchestrator fetches the target's head and base branch into its bare mirror:
+   - The orchestrator fetches the target's head and base branch into its bare mirror, before the run queues, so a slow forge holds up no other run:
      - the Slop-O-Meter's `GitMirror`, moved to `embry0/services/git_mirror.py` and shared;
-     - with the job's forge credential, passed through git's environment config so no token is written to disk;
-     - the fetched branch tip must equal the run's sha.
+     - with the job's forge credential, passed through git's environment config so no token is written to disk, and sent to the address the repository has now, never to the mirror's own `origin`;
+     - the fetched branch tip must equal the run's sha (`head_moved` otherwise).
    - It writes a `git bundle` holding the head (as `refs/heads/<branch>`) and the base branch.
-   - The orchestrator writes the bundle into a new work directory, `/var/lib/embry0-verify/work/<run_id>`, through the Docker archive API, owned by the runner image's user.
+   - The orchestrator writes the bundle into a new work directory, `/var/lib/embry0-verify/work/<run_id>`, through the Docker archive API. The daemon makes the directory (`CreateMountpoint` on the helper's bind), so the orchestrator needs no access to the host's path; in it, `w/` has mode 1777, for whatever user the image runs as, and holds `origin.git`, `tree` and `out`.
    - A helper container then runs the runner image as that user, with `--network none` and `--cap-drop ALL`, and builds in the work directory:
      - `origin.git`, a bare repository holding the base branch and the head;
-     - a work tree checked out detached at the sha, whose `HEAD` must equal it.
+     - a work tree checked out detached at the sha, whose `HEAD` must equal it. A checkout that ends any other way is `error` (`checkout_failed`).
    - No credential, network or proxy is involved.
 4. **The runner container.**
    - **Image and mounts:**
@@ -594,23 +611,30 @@ jobs:
      - the working directory set to the work tree.
    - **Docker access:**
      - the daemon's socket mounted at its own path, with `DOCKER_HOST` and `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE` naming that path;
+     - `GroupAdd ["0"]`, since the socket belongs to the account's group, which the user namespace maps to 0, and an image's ordinary user could not open it otherwise;
      - `--network host`, which on this daemon is rootlesskit's own namespace, since the daemon is pinned to `DETACH_NETNS=false`;
      - `TESTCONTAINERS_HOST_OVERRIDE=localhost`, so containers the tests publish are reached on that namespace's loopback.
    - **Limits:** `--cap-drop ALL`, `no-new-privileges`, and `--cpus`, `--memory` and `--pids-limit` from the section.
    - **Labels:** `embry0.managed=true`, `embry0.role=verification_run`, and the run and job ids.
    - **Environment:** `EMBRY0_VERIFY_RUN_ID`, `_HEAD`, `_BRANCH`, `_BASE`, `_PR` and `_OUT`, `CI=true`, and the cache variables (8.4). Nothing else: a test pins that the create payload holds no variable from the job's environment, from the reserved list or from the registry.
-   - **Entry:** an embry0-owned entry script runs `bash -c "$command"` and exits with its status.
+   - **Entry:** an embry0-owned entry script runs `bash -c "$command"` and exits with its status. The script stays process 1: a stop of the container is a signal it never forwards, then a kill, so it cannot reach a command that would answer it with exit 0. An image that cannot start it is that run's failure (`runner_lost`).
 5. **Wait.**
    - On exit, go on.
    - At `timeout_minutes`, kill the container and sweep: `timed_out`.
    - On supersede or job cancel, kill and sweep: `superseded` or `cancelled`.
 6. **Collect.**
-   - The exit code comes from the container's state, never from its output.
+   - The exit code comes from the container's state, never from its output, and only of the container embry0 created: another image, command or label is `error` (`result_mismatch`), since a run can replace its own container. A container that never started is `runner_lost`.
+   - **Exit 0 is a pass only when the daemon has nothing to add.** With `OOMKilled` set (a process of the container was killed at its memory limit; in a pipeline the shell can still answer 0) or an `Error` noted, it is `error` (`result_disagrees`). Any other code keeps its meaning, and the output's end names the memory limit.
+   - **The daemon must be the one the container was started on.** Its default network is made anew at each start of the daemon, and its id is a label of the runner container; another id at the end is `runner_lost`. Docker gives a container it finds dead at its start exit code 255, and one it kills as it shuts down 137: a run that ends in either is asked about again twenty seconds later, once such a daemon is gone.
    - The last `output_tail_kib` of its log is kept.
    - The regular files under `$EMBRY0_VERIFY_OUT` are read through the archive API: at most 1 MiB in all, no links. Everything is scrubbed.
 7. **Clean up.** Sweep, then remove the work directory.
 
-**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`).
+**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`), and so is a run that had none yet, unless its row says it still waited to start: then it takes its turn again.
+
+- The timeout is counted from the container's own `StartedAt`, so a restart does not extend it.
+- Until the engine asks for them, containers of runs still live in the database hold up new runs, and no sweep touches them.
+- A container that cannot be read or killed is followed five minutes past its timeout, then `backend_down`.
 
 **One mechanism to prove.** Step 4's route from the runner to the containers its tests start leans on rootless networking. The provisioning check proves it: a container that a runner on the daemon's network publishes is reached at `localhost`. If it fails there, the fallback is Testcontainers' default, the bridge gateway, proved the same way.
 
@@ -656,12 +680,14 @@ jobs:
 - The provisioning check reports what a published port reaches.
 - **Not prevented: holding a port another service of the host wants.** A run can bind any free port of 1024 or above for its lifetime, so a service that starts, or restarts, meanwhile and wants that port does not get it. The operator can reserve the ports the host's services need (`VERIFY_RESERVED_PORTS`), which become `SocketBindDeny=` on the account's slice. No more than those: the filter goes by control group, not by network namespace, and every container a run starts is in the account's group, so a reserved port is refused to a test's own server in its own container too. It sees the port a program names, not one the kernel picks for it. Every other port can still be held. What would prevent it for all is a network namespace for the whole account with a routed link of its own (17).
 
-**Self-test.** On every health probe, a throwaway container on the daemon's default network:
+**Self-test.** On every health probe and before every run, a throwaway container on the daemon's default network, then one on the host network a runner gets:
 
 - tries each `local_egress_blocked_probes` target, each of which must refuse or time out;
-- tries `local_egress_open_probe`, which must connect.
+- tries `local_egress_open_probe`, which must connect; it is someone else's service, so one refusal is tried once more, five seconds later.
 
-The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green.
+Each target must have been answered for, and the container must have said it was done: a container that did not run fails the test.
+
+The blocked targets are addresses the provisioning check showed reachable without the rules, such as the host's LAN address and SSH port, so a pass is not a target that never answered anyone. An empty blocked list fails the self-test: a check that tests nothing must not read green. So does a target that is a name rather than an address, since a name that does not resolve is as unreachable as a blocked one.
 
 **Allowlist alternative, not built.** An egress proxy that allows only the registries' domains is stricter, but needs upkeep. The maintainer chose the rules above with the public internet open (D16).
 
@@ -676,8 +702,9 @@ The blocked targets are addresses the provisioning check showed reachable withou
   - `GRADLE_USER_HOME=/cache/gradle`;
   - `XDG_CACHE_HOME=/cache/xdg`.
 - **Poisoning.** The volume is writable, so a run can plant something that a later run of the same repository uses. That can change a verdict but never reveals a secret. Two things bound it:
-  - the volume is replaced after `cache_max_age_days`;
-  - `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` (admin) replaces it at once.
+  - the volume is replaced after `cache_max_age_days`, and at once when its date is ahead of the clock;
+  - `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` (admin) removes it at once, or answers 409 while a run of the repository uses it, and 503 when the daemon is being swept for longer than twenty seconds.
+- **Mirrors.** The orchestrator's bare mirrors hold the repositories' code: one no run fetched for `cache_max_age_days` is removed, whether the repository is still registered or not.
 - **Images.** Images pulled from registries are the daemon's image cache (8.5 keeps them).
 - **One daemon is one trust domain.** A run can reach every volume and image on its daemon, another repository's cache included. Repositories that must not be able to affect each other's verdicts need daemons of their own. In this release every `local_runner` repository uses the deployment's one daemon.
 
@@ -696,11 +723,21 @@ The blocked targets are addresses the provisioning check showed reachable withou
 
 - removes every container, and every network the daemon did not create;
 - removes every volume except the cache volumes;
-- removes every image tag whose image was not pulled from that tag's repository (no matching `RepoDigests` entry), and every image built during a run, so a run cannot plant an image under a name a later run pulls;
+- removes every image tag whose image was not pulled from that tag's repository (no matching `RepoDigests` entry), and every image built during a run, so a run cannot plant an image under a name a later run pulls. A digest of a registry on loopback, which a run can serve itself, is no pull. The runner images stay: those a settings layer or a live run names by id, and those tagged `embry0-verify-runner` before the run began. An image pulled and tagged again within its own repository stays too: an accepted residual;
 - removes every plugin (finding one also raises an alarm) and prunes the build cache;
 - checks that swarm mode is inactive.
 
-It then lists everything again and must find nothing left.
+It then empties the work root and lists everything again, and must find nothing left. A daemon can still be at a removal it has answered: the sweep removes and lists again after 1, 2, 4, 8 and 15 seconds before it says something is left.
+
+- **A verdict waits for a clean sweep.** With `local_max_concurrent` over 1 the daemon cannot be swept while another run is on it: such a run's verdict does not wait, and no new run starts until the others have ended and a sweep is clean.
+
+**The image it cleans with** (8.1) can go like any other: `docker system prune -af` in a run takes every image no running container uses, a stopped container's included, since the prune removes that container first. No container of embry0's can hold it, then. So:
+
+- embry0 copies the image from the daemon once and keeps the copy beside the mirrors, 2 GiB at most, and as much again while it is made. A copy that is found damaged when it is needed is deleted, so that it is made again once the daemon has the image. It keeps only what the image's id vouches for: the id is the digest of the image's configuration, which names each layer's, and all of them must match, so the daemon need not be trusted. The copy is an archive embry0 writes itself, of the checked configuration and layers alone and with no name, never the daemon's: another reader of tar could find more in that. An archive that is wrong or too large is asked for again an hour later, after any other failure at the next check;
+- wherever it needs the image and the daemon has none, it loads the copy, once the daemon is recognised, and looks for the image by its id;
+- when it cannot, the sweep is not clean and says so: the work root was not emptied.
+
+The runner images of single repositories are root's to put back (8.8).
 
 - If something is left, the run is `error` (`sweep_failed`) and the backend is paused: new runs are recorded `error` until a sweep comes back clean.
 - That raises `Embry0VerificationSweepFailed`.
@@ -920,7 +957,7 @@ A `failed` or `timed_out` outcome after `fix_rounds` rounds, or an `error` after
 | `job_id`, `repo`, `branch`, `head_sha`, `base_branch`, `pr_number` | what is verified. `job_id` references the job, and a row goes with it. `repo` is stored lowercased, so one repository is one branch key. `head_sha` is 40 lowercase hex. `pr_number` is null or 1 or more |
 | `backend`, `command_digest` (sha256, hex), `round` (0 for a first run), `attempt` (1 for a first try) | |
 | `status` | `queued`, `dispatched`, `running` (active: at most one per branch); `stopping` (asked to stop, not seen ended yet: migration 171); `passed`, `failed`, `error`, `timed_out`, `superseded`, `cancelled` (ended) |
-| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_missing`, `result_unreadable`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `runner_lost`, `run_ambiguous`, `head_unreadable`, `engine_error` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
+| `reason` | set exactly when `status` is `error`, a lowercase word: `not_configured`, `forge_unsupported`, `verify_repository_refused`, `no_verify_credential`, `no_runner_daemon`, `backend_down`, `head_moved`, `queue_timeout`, `error_exit_code`, `result_missing`, `result_unreadable`, `result_mismatch`, `result_disagrees`, `sweep_failed`, `checkout_failed`, `runner_lost`, `run_ambiguous`, `head_unreadable`, `engine_error` (`ErrorReason` in `backend.py`, a closed set since metrics label by it; a backend pull request adds what it needs) |
 | `exit_code` | 0–255; 0 for `passed`, set and not 0 for `failed` |
 | `external_id`, `external_url` | GitHub run id and URL, or container id; null on a `dispatched` row until the backend's `find` names it |
 | `queued_at`, `started_at`, `finished_at`, `deadline_at` | `finished_at` is set exactly when the run has ended; `deadline_at` is set when the row is written |
@@ -1017,7 +1054,7 @@ How it answers (`embry0/workflows/verification_runs/readiness.py`): `{"repo", "e
 | `embry0_verification_runs_overdue` | state gauge | `backend`. Active runs past `deadline_at` plus 15 minutes |
 | `embry0_verification_backend_in_use` | state gauge | `backend`. 1 when any repository's effective section uses it |
 | `embry0_verification_backend_up` | gauge | `backend`. 1 when this process runs the backend (14.2), and, once a backend's pull request adds one, its last health probe passed (8.1), or a GitHub API reachability probe (14.3: `GET /rate_limit` with no token, which no rate limit counts, any answer but a 5xx within 10 seconds, in the background at most once a minute, and only while a repository uses the backend: the gauge reads the last answer, never waits on it within the snapshot's deadline) |
-| `embry0_verification_egress_selftest_ok` | gauge | none. The local runner's (14.4) |
+| `embry0_verification_egress_selftest_ok` | gauge | none. The local runner's (14.4): 1 passed, 0 a container reached a blocked target, -1 neither (no verify daemon, no answer from it, no image to test with, nothing to test, or a test that did not end) |
 | `embry0_verification_backend_paused` | gauge | `backend`. 1 after a failed sweep. The local runner's (14.4) |
 
 State gauges come from Postgres, through the loop snapshot. The snapshot's existing staleness alert covers a gauge that stops being refreshed.
@@ -1028,7 +1065,7 @@ State gauges come from Postgres, through the loop snapshot. The snapshot's exist
 |---|---|---|
 | `Embry0VerificationRunOverdue` | `runs_overdue > 0` for 10 minutes | The dead-man: a run past its own deadline means the waiter or the backend never answered. |
 | `Embry0VerificationBackendDown` | `backend_up == 0 and on(backend) backend_in_use == 1`, for 15 minutes | Both sides carry the `backend` label, which a test pins (the `and on()` trap of #371). |
-| `Embry0VerificationEgressOpen` (critical) | `egress_selftest_ok == 0` | A blocked target answered, or the self-test tested nothing. With the local runner (14.4). |
+| `Embry0VerificationEgressOpen` (critical) | `egress_selftest_ok == 0` | A blocked target answered. A self-test that says nothing is `Embry0VerificationBackendDown`'s. With the local runner (14.4). |
 | `Embry0VerificationRunsErroring` | `increase(runs_total{outcome="error"}[6h]) >= 3`, per backend | |
 | `Embry0VerificationRunsTimingOut` | `increase(runs_total{outcome="timed_out"}[6h]) >= 2`, per backend | |
 | `Embry0VerificationSweepFailed` | `backend_paused == 1` | With the local runner (14.4). |
@@ -1071,7 +1108,7 @@ Every new test is shown failing on the tree before its change, with its own asse
   - the sweep removes each kind of leftover and refuses to pass when one survives;
   - the exit code is taken from container state, never from output.
 
-  Against a real rootless daemon (marked, and skipped when there is none): a probe container cannot read a masked path, and reaches a published container at `localhost`.
+  Against a real rootless daemon, `provision-verify-daemon.sh --check` (8.8), not the test suite: masks, devices and egress need root on the host for their controls.
 - **Egress self-test.** With an empty blocked list it fails. A blocked target that answers fails it. The provisioning `--check` shows each probe's positive control succeeding.
 - **Alerts.** promtool tests for every rule, each shown firing.
 - **The example workflow.** `actionlint` passes on `docs/examples/verify-workflow.yml`, and a test pins that its `run` job has `permissions: {}` and references no `secrets.` expression.
@@ -1095,7 +1132,7 @@ The spec ships on this branch with its implementation; it gets no pull request o
    - **2a, the engine.** The node and its routing, the developer contract, fix rounds, `checked_by` with triage's guide and `covers`, `on_unmet`, job events, the metrics and alerts the engine feeds (section 12 but the local runner's), the section in `job_settings.JOB_SECTIONS` (D13), the table's storage repository, the retention sweep's part (10), the paragraph in `docs/architecture.md`, and section 17's engine items.
    - **2b, what the run shows outside the job.** Merge approvals (9.5, the sweep's run for a head with no run included), the pull request body block and commit statuses (11), and the readiness check of the latest status post (11).
 3. **`github_workflow`.** Dispatch, correlation, the waiter, the result reader, the webhook wake-up and the CI-receiver exclusion, the backend's readiness checks (11), `CredentialHealth` quarantining a verify credential on 401, section 17's `github_workflow` items, `docs/verification-runs.md` and the example workflow.
-4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11.
+4. **`local_runner`.** The shared `git_mirror`, the runner, the sweep, the health probe and egress self-test with the backend's readiness checks, `provision-verify-daemon.sh`, the compose overlay, and provisioning §11. Proved against a fake daemon and recorded API shapes only: before the first repository turns it on, `provision-verify-daemon.sh --check` passes on the real one, and one real run, one that fails, one that times out and one that leaves containers behind are read end to end.
 5. **The dashboard.** The Verification tab's runs, re-run, readiness on the setup checklist, the verify credential on the repository's Accounts section, and the MCP tools.
 
 `docs/configuration.md` gets the section through the generated settings reference (14.1). `docs/architecture.md` gets one paragraph (14.2).

@@ -215,6 +215,8 @@ def verification_runs_state(
             "overdue": await repo.overdue_counts(grace_seconds=900),
             "in_use": sorted(in_use),
             "up": sorted(up),
+            "paused": sorted(name for name, backend in backends.items() if getattr(backend, "paused", False)),
+            "egress": egress() if (egress := getattr(backends.get("local_runner"), "egress_answer", None)) else None,
         }
 
     return fetch

@@ -14,7 +14,7 @@ archive API, so the guard refuses all three:
   container reference is built), passed to ``append`` / ``extend``, or a
   ``docker cp`` / ``docker container cp`` shell string, anywhere;
 * **the archive API** — ``put_archive`` / ``get_archive`` or an Engine
-  ``/archive`` URL, anywhere.
+  ``/archive`` URL, anywhere but on the verify daemon, which runs no sandbox.
 
 Docstrings and bare string statements are documentation, not commands, and
 are skipped. ``test_the_guard_catches_each_form`` pins every form.
@@ -53,10 +53,17 @@ _USER_ALLOWED: dict[str, set[str] | None] = {
     # The verification command's credential check reads a command's flags (curl's -u, sudo's -u) to find a password
     # written in; it runs nothing.
     "embry0/command_credentials.py": {"_command_word", "_a_flag_password"},
+    # The scripts' `set -uo pipefail` and `set -u`; the containers they run in are the verify daemon's, never a sandbox.
+    "embry0/workflows/verification_runs/local_runner/payloads.py": None,
     # The Ring-3 shell analyzer's tables of command flags.
     "embry0/safety/bash_paths.py": None,
     "embry0/safety/shell_commands.py": None,
 }
+
+#: The verify daemon's client and its one writer: embry0's own containers on a daemon that runs no sandbox (the backend
+#: refuses one that does). ``test_only_the_local_runner_talks_to_the_verify_daemon`` keeps the client there.
+_VERIFY_DAEMON = "embry0/workflows/verification_runs/local_runner/"
+_ARCHIVE_ALLOWED = {_VERIFY_DAEMON + "docker_api.py", _VERIFY_DAEMON + "checkout.py"}
 
 _USER_FLAG = re.compile(r"(?:^|\s)(-u\S*|--user(?:=\S*)?|--privileged)(?=\s|$)")
 _DOCKER_CP = re.compile(r"\bdocker\s+(?:container\s+)?cp\b")
@@ -136,7 +143,7 @@ def offenders(rel: str, source: str) -> list[tuple[int, str]]:
     for node, function in _walk_with_function(tree):
         line = getattr(node, "lineno", 0)
         why = _cp_or_archive_offence(node, prose)
-        if why:
+        if why and not (rel in _ARCHIVE_ALLOWED and "archive" in why):
             out.append((line, why))
         user_ok = allowed is None or (function is not None and function in allowed)
         if not user_ok:
@@ -157,6 +164,17 @@ def test_the_invariants_hold_across_the_package():
         "file movement and commands in a sandbox must go through embry0.execution.sandbox_files: no exec as "
         "anyone but the agent, no docker cp and no archive API outside the allowed places:\n" + "\n".join(bad)
     )
+
+
+def test_only_the_local_runner_talks_to_the_verify_daemon() -> None:
+    """The archive API is allowed in it only while nothing that runs sandboxes can reach for its client."""
+    users = {
+        path.relative_to(ROOT).as_posix()
+        for path in PACKAGE.rglob("*.py")
+        if "DockerApi" in path.read_text(encoding="utf-8")
+    }
+    assert users and all(rel.startswith(_VERIFY_DAEMON) for rel in users), users
+    assert _ARCHIVE_ALLOWED <= {p.relative_to(ROOT).as_posix() for p in PACKAGE.rglob("*.py")}
 
 
 _FORMS = """

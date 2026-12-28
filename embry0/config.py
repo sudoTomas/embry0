@@ -588,6 +588,13 @@ class Embry0Config(BaseSettings):
     docker_tls_verify: bool = False
     docker_cert_path: str = ""
 
+    # The verify daemon verification runs on the local_runner backend use (spec 2026-12-10, section 8): an address of
+    # its own, never docker_host's. Empty: this deployment has none. The work path is a directory of the host, as the
+    # daemon sees it; the data path is the orchestrator's own, where it keeps the mirrors it reads heads from.
+    verify_runner_docker_host: str = ""
+    verify_runner_work_path: Annotated[str, NOT_SECRET] = "/var/lib/embry0-verify/work"
+    verification_data_path: Annotated[str, NOT_SECRET] = "/data/embry0/verification"
+
     # Auth proxy (Anthropic API key injection — currently dead path).
     # Defaults False; only set True when wiring the sandbox to consume
     # auth_proxy_url. The container holds ANTHROPIC_API_KEY in its env and

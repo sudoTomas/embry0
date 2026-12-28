@@ -43,7 +43,11 @@ _MODULE = "embry0/execution/sandbox_git.py"
 #: The argv detector still runs on them.
 _SHELL_ALLOWLIST = {
     "embry0/skills/sync.py": "clones skill sources on the orchestrator (GitError messages name git)",
-    "embry0/services/slop_meter/mirror.py": "keeps bare mirrors on the orchestrator (GitError messages name git)",
+    "embry0/services/git_mirror.py": "keeps bare mirrors on the orchestrator (GitError messages name git)",
+    "embry0/workflows/verification_runs/local_runner/payloads.py": (
+        "the checkout on the verify daemon, in a container of its own no agent was ever in: a fresh repository, with "
+        "no configuration but git's defaults"
+    ),
     "embry0/services/context_audit_command.py": "builds the git ls-files command the auditor agent runs itself",
     "embry0/services/slop.py": "the Slopmaster agent's prompt cites git commands as text",
     "embry0/safety/bash_paths.py": "the Ring-3 bash analyzer parses git commands; its error messages name git, but it builds none",

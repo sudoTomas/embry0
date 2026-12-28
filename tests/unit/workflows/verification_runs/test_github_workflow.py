@@ -1281,3 +1281,13 @@ async def test_the_probe_s_answer_is_read_without_waiting_and_refreshed_in_the_b
     assert backend.probe_answer() is True, "a stale answer is read as it was until the probe answers"
     await asyncio.sleep(0.01)
     assert backend.probe_answer() is False and len(asked) == 2, asked
+
+
+async def test_output_no_database_holds_is_read_as_text_one_does() -> None:
+    """JSON can name any character: NUL, or half of a surrogate pair, which UTF-8 cannot encode."""
+    request = _request()
+    tail = "nul \x00 half \ud800 end\n"
+    github = _completed(request, archive=_zip({"result.json": _result(request, tail=tail)}))
+    backend, _ = _backend(github)
+    answer = await backend.poll(request, RunHandle(request.run_id, "42"))
+    assert isinstance(answer, Exited) and answer.output_tail == "nul \ufffd half \ufffd end\n", answer
