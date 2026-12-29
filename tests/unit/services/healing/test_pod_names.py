@@ -1010,7 +1010,7 @@ async def test_a_case_only_some_of_whose_samples_give_its_template_is_not_settle
 def _proposal(title: str, quote: str) -> str:
     return (
         f"TITLE: {title}\nSEVERITY: medium\nFINGERPRINT: {title.lower()}\nRATIONALE: recurring error\n"
-        f"BODY:\n## Evidence\n```\n{quote}\n```\n## Impact\nConnections drop."
+        f"LOG_LINE: {quote}\nBODY:\n## Evidence\n```\n{quote}\n```\n## Impact\nConnections drop."
     )
 
 

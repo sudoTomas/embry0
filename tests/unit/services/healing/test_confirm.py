@@ -195,9 +195,12 @@ def test_the_lower_bound_is_labelled_as_one() -> None:
 # ---- #657: a signature the evidence never quoted proves nothing ------------
 
 
+@pytest.mark.parametrize("source", ["fallback", "named"])
 @pytest.mark.parametrize("seen_since_deploy", [False, True])
-def test_a_fallback_signature_is_inconclusive_whatever_it_did(seen_since_deploy: bool) -> None:
-    """The window's loudest line stopping (or not) says nothing about this case's error."""
+def test_a_signature_not_known_to_be_the_case_s_is_inconclusive_whatever_it_did(
+    seen_since_deploy: bool, source: str
+) -> None:
+    """Another line stopping (or not) says nothing about this case's error, nor one embry0 never found (#975)."""
     j = judge(
         signature_id="sig1",
         repo="owner/repo",
@@ -205,12 +208,12 @@ def test_a_fallback_signature_is_inconclusive_whatever_it_did(seen_since_deploy:
         occurrences_after_at_least=3 if seen_since_deploy else 0,
         prior_rate_per_hour=50.0,
         plan=_ready(),
-        signature_source="fallback",
+        signature_source=source,
     )
     assert j.verdict is Verdict.INCONCLUSIVE, (
-        f"a fallback-anchored case was judged {j.verdict.value} on a line its evidence never quoted"
+        f"a {source}-anchored case was judged {j.verdict.value} on a line its evidence never quoted"
     )
-    assert j.evidence["signature_source"] == "fallback"
+    assert j.evidence["signature_source"] == source
     assert "reason" in j.evidence
     # The counts stay, for a person who wants to read them anyway.
     assert j.evidence["seen_since_deploy"] is seen_since_deploy

@@ -90,7 +90,8 @@ class CaseResponse(BaseModel):
     signature: str | None = None
     signature_id: str | None = None
     # How the watcher chose signature_id (#657): "evidence" (a line the
-    # proposal quotes), "fallback" (the window's loudest line), or None.
+    # proposal quotes), "named" (the line its analysis named, found nowhere),
+    # "fallback" (not known which line; before #975 the window's loudest), or None.
     signature_source: str | None = None
     # Slop dungeon (migration 118): the watcher's slopometer verdict on its
     # finding ({nature, slop_score, kinds, evidence}), None when it gave none.

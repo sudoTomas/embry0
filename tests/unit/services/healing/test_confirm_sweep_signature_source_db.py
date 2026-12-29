@@ -41,11 +41,11 @@ def _still_firing() -> SignatureRow:
     )
 
 
-async def _deployed_case(service: HealingCaseService, source: SignatureSource) -> str:
+async def _deployed_case(
+    service: HealingCaseService, source: SignatureSource | None, origin: Origin = Origin.WATCHER
+) -> str:
     case_id = (
-        await service.open_case(
-            repo=REPO, title="boom", origin=Origin.WATCHER, signature_id="sig1", signature_source=source
-        )
+        await service.open_case(repo=REPO, title="boom", origin=origin, signature_id="sig1", signature_source=source)
     )["id"]
     now = datetime.now(UTC)
     await service.record_merge(
@@ -71,10 +71,12 @@ def _sweep(cases_repo: HealingCasesRepository, service: HealingCaseService, comm
     )
 
 
+# None: a watcher case opened before the source was recorded, by the same rule (#975).
+@pytest.mark.parametrize("source", [SignatureSource.FALLBACK, None])
 async def test_a_fallback_case_is_inconclusive_and_not_sent_back(
-    cases_repo: HealingCasesRepository, service: HealingCaseService
+    cases_repo: HealingCasesRepository, service: HealingCaseService, source: SignatureSource | None
 ) -> None:
-    case_id = await _deployed_case(service, SignatureSource.FALLBACK)
+    case_id = await _deployed_case(service, source)
     comments: list = []
 
     tally = await _sweep(cases_repo, service, comments).run_once()
@@ -104,6 +106,13 @@ async def test_an_evidence_case_is_still_judged(
     [verdict] = [e for e in case["events"] if e["event"] == "verdict_recorded"]
     evidence = verdict["detail"]["updates"]["verdict_evidence"]
     assert evidence["signature_source"] == "evidence", evidence
+
+
+async def test_a_case_of_another_origin_is_judged_without_a_source(
+    cases_repo: HealingCasesRepository, service: HealingCaseService
+) -> None:
+    await _deployed_case(service, None, Origin.ALERT)
+    assert (await _sweep(cases_repo, service, []).run_once())["not_healed"] == 1
 
 
 async def test_open_case_refuses_a_source_outside_the_vocabulary(service: HealingCaseService) -> None:

@@ -11,6 +11,17 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
 
 ### Changed
 
+- **A watcher case is keyed on its finding's own log line, or says that it is
+  not known** (#975). The analysis names the line on a `LOG_LINE:` contract
+  line, and embry0 looks it up in the window and in the job's own log queries.
+  A line the ticket rules out no longer becomes the case's signature, and
+  neither does the window's loudest line when nothing else fits: such a case
+  has no signature, and its count is what analyses report. `signature_source`
+  gains `named`, a line that was found in neither (migration 185). A watcher
+  case opened before the source was recorded reads as `fallback`. Cases already
+  open are not rewritten;
+  [self-watching](docs/self-watching.md#which-log-line-a-case-is-about) says
+  how to mark one keyed on the wrong line.
 - **The watcher accepts by itself only what a code change can fix** (#957).
   Each analysis labels its finding `code`, `configuration`, `access` or
   `external` (`fixability` on the case), and auto-accept takes `code` alone.

@@ -122,6 +122,13 @@ CAP_STAGES: tuple[str, ...] = ("detected", "tracked")
 # restated for the same reason; a test holds them equal.
 OPEN_STAGES: tuple[str, ...] = ("detected", "tracked", "accepted", "pr_open", "merged", "deployed", "verified")
 
+
+def _own_line_sql(alias: str = "healing_cases") -> str:
+    """Whether a case's signature is not merely its window's loudest line, in SQL: that
+    ``lifecycle.signature_source_of`` is not ``fallback``, for a case that has a signature."""
+    return f"NOT ({alias}.origin = 'watcher' AND COALESCE({alias}.signature_source, 'fallback') = 'fallback')"
+
+
 # THE proposal-cap predicate (#283 must use it, via the two methods below).
 # A case holds one of the watcher's draft slots only while ALL of this holds:
 #   * the watcher opened it — a human's or a webhook's ticket stuck at
@@ -1025,11 +1032,15 @@ class HealingCasesRepository:
         Open cases sort before closed ones and the newest wins within each
         group, so a caller handed a closed row knows there is no open one —
         that is the regression-link case.
+
+        A ``fallback`` signature is not the case's own line (#975,
+        ``lifecycle.signature_source_of``), so no
+        finding belongs to a case by it; nor in the three reads below.
         """
         row = await self._db.fetchrow(
-            """
+            f"""
             SELECT * FROM healing_cases
-            WHERE signature_id = $1
+            WHERE signature_id = $1 AND {_own_line_sql()}
               AND ($2::text IS NULL OR repo = $2)
               AND ($3::text IS NULL OR origin = $3)
             ORDER BY (stage <> 'closed') DESC, created_at DESC, id DESC LIMIT 1
@@ -1048,9 +1059,9 @@ class HealingCasesRepository:
         the cost back where that issue is trying to take it from.
         """
         rows = await self._db.fetch(
-            """
+            f"""
             SELECT DISTINCT signature_id FROM healing_cases
-            WHERE signature_id IS NOT NULL
+            WHERE signature_id IS NOT NULL AND {_own_line_sql()}
               AND stage = ANY($1::text[])
               AND ($2::text IS NULL OR repo = $2)
             """,
@@ -1072,7 +1083,7 @@ class HealingCasesRepository:
         rows = await self._db.fetch(
             """
             SELECT id, origin, stage, title, tracker, tracker_key, signature_id, signature,
-                   detected_at, last_seen_at
+                   signature_source, fingerprint, detected_at, last_seen_at
               FROM healing_cases
              WHERE stage = ANY($1::text[]) AND ($2::text IS NULL OR repo = $2)
              ORDER BY COALESCE(last_seen_at, detected_at) DESC, created_at DESC, id DESC
@@ -1092,10 +1103,11 @@ class HealingCasesRepository:
         others is filed without the link, as it was before.
         """
         rows = await self._db.fetch(
-            """
+            f"""
             SELECT id, origin, stage, signature_id, signature, closed_at
               FROM healing_cases
              WHERE stage = 'closed' AND origin = 'watcher' AND signature IS NOT NULL
+               AND {_own_line_sql()}
                AND ($1::text IS NULL OR repo = $1)
              ORDER BY closed_at DESC NULLS LAST, created_at DESC, id DESC
              LIMIT $2
@@ -1113,9 +1125,10 @@ class HealingCasesRepository:
         finding on that id follows it, unless a later case closed on the id.
         """
         row = await self._db.fetchrow(
-            """
+            f"""
             SELECT c.* FROM healing_cases c
              WHERE c.stage = 'closed' AND ($2::text IS NULL OR c.repo = $2)
+               AND {_own_line_sql("c")}
                AND (c.signature_id = $1
                     OR (c.origin = 'watcher'
                         AND EXISTS (SELECT 1 FROM healing_case_events e

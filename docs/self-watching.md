@@ -739,6 +739,65 @@ hand. The line format is pinned to the parser by
 for embry0, so every self case stopped at `merged` — the fix was live and
 the ledger could not know.
 
+## Which log line a case is about
+
+A watcher case is keyed on the signature of its finding's log line: dedup, the
+count above and confirm-healed all read that line. An analysis quotes other
+lines too (what it ruled out, what happened beside it), and its own line may
+come from a log query rather than the window, so it names the line itself, on
+a `LOG_LINE:` contract line copied from the log (#975). The name only points.
+embry0 looks the line up among the lines it has and computes the signature
+from it with the stack's masks. `signature_source` on the case says what came
+of it:
+
+| `signature_source` | The case's signature is | Takes the line's whole count, and is judged by confirm-healed |
+|---|---|---|
+| `evidence` | the finding's own line, which embry0 found: in the window or in the results of the job's own log queries | yes |
+| `named` | the line the analysis named, found nowhere, or only in the signature memory | no: it tells the same finding again, and each time a later analysis does, the case grows by that window's lines of it |
+| `fallback` | none: the finding's line is not known | no |
+
+- **The name is read as strictly as the `FIXABILITY:` line below**, since a log
+  line may carry a contract line of its own: one whole message, one proposal,
+  and `LOG_LINE:` once in it, between `TITLE:` and `BODY:`. Anything else names
+  no line, and so does a line the evidence quotes only among those it rules
+  out.
+- **A line is matched whole first**, then as a shortened copy with no word of
+  its own. So a line from a log query is never taken for a window line it only
+  resembles.
+- **A kept query result is redacted and cut at 4,000 characters.** A line past
+  the cut, or one that lost a token to redaction, is not found there, and the
+  case is `named`. If the signature memory holds exactly one line that reads the
+  same once redacted, the case gets that line's signature, still as `named`: the
+  memory gives the id, never the count, even where the evidence quotes the line.
+- **Without a usable name,** the case takes the line its `## Evidence` quotes
+  that shares the most words with its title. Lines the evidence sets aside
+  ("everything else in this window is known: …", in the analysis's own words, not
+  a log line's) are not read, and a line that
+  shares no telling word with the title is not taken. With none left, the case
+  is `fallback`.
+- **Dedup without a known line** is by the analysis's `FINGERPRINT:`: a finding
+  counts on the open case with the same one when the line of either is not
+  known, and one proposed in the last `proposal_window_days` is not proposed
+  again. A rewording under another fingerprint can file a second ticket: what
+  prevents repeats is the list of open findings in the analysis's prompt, and
+  the old match on the loudest line only ever joined different problems.
+
+**Cases opened before this** are not rewritten. A `fallback` one carries its
+window's loudest line, and so does a watcher case with no source, opened before
+the source was recorded (#657): every reader takes it for `fallback`. No
+finding is matched to either by that line any more, the line is analysed again,
+and confirm-healed answers `inconclusive`. An `evidence` one may be keyed on a line its ticket
+rules out, which cannot be told from its row. When a person finds one, marking
+it is enough, and its count, its dedup and its verdict then leave the line out:
+
+```sql
+UPDATE healing_cases SET signature_source = 'fallback' WHERE id = '<case id>';
+```
+
+The case still does not know its real line. A later finding on that line files
+a new ticket unless its fingerprint is the case's, which is rare, so settle the
+marked case rather than leave it open.
+
 ## Accepting a finding without a person
 
 A stack whose `auto_accept` setting is on accepts its own drafts once they
@@ -772,9 +831,9 @@ history, from before the case too. Some cases count less:
   gained while the case was on it, not what the new one held before. A case
   moved before embry0 kept those totals (#956) counts only what analyses report
   again.
-- A case whose signature its evidence does not quote (`signature_source` is
-  `fallback` or empty) counts only what analyses report again: the signature's
-  count is another line's.
+- A case whose signature is not known to be its own line's (`signature_source`
+  is `named`, `fallback` or empty) counts only what analyses report again
+  ([which line a case is about](#which-log-line-a-case-is-about)).
 - **Lines of a quiet window are not counted.** A window under `min_log_lines`
   (`skipped_quiet`) is not recorded. Its lines count only if a later window
   that reaches the minimum still holds them, so a fault that logs a line or two

@@ -129,15 +129,15 @@ async def test_the_case_records_that_its_signature_came_from_the_evidence(db_wit
     assert case["signature_source"] == "evidence"
 
 
-async def test_nothing_quoted_in_the_window_falls_back_to_the_loudest_line_and_says_so(db_with_migrations) -> None:
+async def test_nothing_quoted_in_the_window_leaves_the_line_unknown_and_says_so(db_with_migrations) -> None:
     svc, _, _ = build_watcher(db_with_migrations, repo=REPO, deliverables=[ABOUT_NOTHING_IN_THE_WINDOW])
     svc._fetch_log_entries = _window((LOUD, 8), (QUIET, 3))  # type: ignore[method-assign]
 
     assert (await svc.run_once())["action"] == "proposed"
     [case] = await _cases(db_with_migrations)
-    assert case["signature_id"] == _sig(LOUD), "the fallback is #290's rule: the window's loudest line"
+    assert (case["signature_id"], case["signature"]) == (None, None), "keyed on a line its evidence never quotes"
     assert case["signature_source"] == "fallback", (
-        "a case anchored to a line its evidence never quotes must say so, or confirm-healed trusts it"
+        "a case whose line is not known must say so, or it reads as one opened before there were signatures"
     )
 
 
@@ -164,4 +164,4 @@ async def test_a_failure_reading_the_evidence_never_costs_the_finding(db_with_mi
 
     assert (await svc.run_once())["action"] == "proposed", "a broken attribution cost the tick its finding"
     [case] = await _cases(db_with_migrations)
-    assert (case["signature_id"], case["signature_source"]) == (_sig(LOUD), "fallback")
+    assert (case["signature_id"], case["signature_source"]) == (None, "fallback")

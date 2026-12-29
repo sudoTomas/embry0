@@ -9,7 +9,7 @@ from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.watcher_runs import WatcherRunsRepository
 
 from .conftest import REPO
-from .watcher_harness import LINES, build_watcher, proposal
+from .watcher_harness import LINES, build_watcher, fault_line, proposal
 
 pytestmark = [pytest.mark.requires_postgres, pytest.mark.asyncio]
 
@@ -29,8 +29,8 @@ async def test_full_cap_defers_then_files_oldest_first_one_per_tick(db_with_migr
         deliverables=[
             proposal("A"),
             proposal("B"),
-            proposal("C"),
-            proposal("C"),
+            proposal("C", line=fault_line("C")),
+            proposal("C", line=fault_line("C")),
             proposal("D"),
             "NO_ISSUE",
             "NO_ISSUE",
@@ -54,10 +54,9 @@ async def test_full_cap_defers_then_files_oldest_first_one_per_tick(db_with_migr
             "C": ("detected", None),
             "D": ("detected", None),
         }
-        # 1 at open + the 3 lines of the recurring window. Since #290 a
-        # recurrence counts the signature's OCCURRENCES in that window, not
-        # the number of ticks that happened to notice it.
-        assert cases["C"]["occurrence_count"] == 4
+        # The lines the signature memory holds of it, not the number of ticks
+        # that happened to notice it: both ticks read the same 3.
+        assert cases["C"]["occurrence_count"] == 3
         # Deferred findings hold no slot.
         assert await cases_repo.count_open_unaccepted_watcher_cases(days=7, repo=REPO) == 2
 

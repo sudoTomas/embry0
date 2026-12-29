@@ -50,7 +50,7 @@ from embry0.services.healing.confirm import (
     judge,
     plan_verification,
 )
-from embry0.services.healing.lifecycle import Stage, Verdict
+from embry0.services.healing.lifecycle import Stage, Verdict, signature_source_of
 from embry0.services.log_signatures import (
     EarlierTemplate,
     FoldedPlaces,
@@ -983,7 +983,7 @@ class ConfirmHealedSweep:
             plan=plan,
             last_seen_at=last_seen,
             deployed_at=deployed_at,
-            signature_source=case.get("signature_source"),
+            signature_source=signature_source_of(case),
             settled=settled,
             similar_since_deploy=bool(similar and similar.lines) or bool(fold_seen),
         )
