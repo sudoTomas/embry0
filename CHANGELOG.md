@@ -70,7 +70,8 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   `--refresh-addresses` and `--remove` do what they say, and
   `VERIFY_RESERVED_PORTS` keeps ports for the host's services where its
   systemd can (`+BPF_FRAMEWORK`; refused elsewhere). A port a run publishes
-  is reached from the run alone and does not listen on the host. `infra/docker-compose.verify.yml` gives the
+  is reached from the run alone and does not listen on the host. It needs
+  Docker 29.10.0 or later. `infra/docker-compose.verify.yml` gives the
   orchestrator its socket
   ([provisioning §11](docs/ops/provisioning.md#11-a-verification-runner-daemon)).
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question

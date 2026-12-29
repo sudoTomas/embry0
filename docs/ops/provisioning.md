@@ -782,6 +782,18 @@ network namespace) and its requirements. On top of those it needs `ip6tables`,
 (`kernel.apparmor_restrict_unprivileged_userns=1`), a profile that allows
 rootlesskit.
 
+**Docker Engine 29.10.0 or later.** The daemon's data filesystem is mounted
+`nosuid,nodev`. To copy a file into a container that has a read-only bind mount
+(`docker cp`, or a test library's copy), Docker mounts that directory once more,
+and before 29.10.0 it left those two flags out. The kernel refuses that in a user
+namespace, so the copy failed with `remount-ro …: operation not permitted`, and a
+test that passes elsewhere failed here
+([moby/moby#53981](https://github.com/moby/moby/pull/53981)). The flags stay.
+The script does not set up a new daemon on an older Docker. Where one is set up
+already it says so and goes on, so that a setting can still be changed;
+`--reset`, `--refresh-addresses`, `--add-image` and `--remove` work as before, and
+`--check` fails until Docker is upgraded.
+
 ### Set up the verify daemon
 
 Find three things first:
@@ -1007,6 +1019,10 @@ ready unless all of it passes. Whatever cannot be read is a failure:
   open the socket, and a runner reaches a container published on `127.0.0.1` and
   on `0.0.0.0` at `localhost`, while nothing of the account's listens on the
   host;
+- a file can be copied into a container that has a read-only bind mount, and is
+  there when the container starts;
+- the daemon runs Docker 29.10.0 or later, and so does what is installed for its
+  next start;
 - each reserved port, a range by its first, is refused to a container.
 
 **When the host's addresses change** (a new Docker network, an IPv6 address that
@@ -1020,6 +1036,35 @@ sudo infra/rootless/provision-verify-daemon.sh --refresh-addresses
 
 Run it again after a kernel, Docker, systemd, network or firewall change, and
 with no verification run going on.
+
+### Upgrade the host's Docker
+
+The verify daemon runs the host's Docker programs, from the same packages. An
+upgrade replaces them under it, but the daemon that runs stays the old one until
+it is reset. So:
+
+1. Set the deployment's `local_max_concurrent` to 0: new runs wait, and end as
+   `queue_timeout` if that takes too long. Wait until this prints nothing:
+
+   ```bash
+   sudo docker -H unix:///run/embry0-verify/docker.sock ps -aq
+   ```
+
+2. Keep the daily reset out of it:
+   `sudo systemctl stop embry0-verify-reset.timer`.
+3. Upgrade the packages together: `docker-ce`, `docker-ce-cli`,
+   `docker-ce-rootless-extras` and `containerd.io`. This restarts the host's own
+   daemon, and with it, unless it has `live-restore`, every container on it,
+   embry0's too.
+4. Run the script again, with no settings: they are kept. It starts the verify
+   daemon from nothing on the new Docker, and the timer again. Then check it:
+
+   ```bash
+   sudo infra/rootless/provision-verify-daemon.sh
+   sudo infra/rootless/provision-verify-daemon.sh --check
+   ```
+
+5. Put `local_max_concurrent` back.
 
 ### Point embry0 at the verify daemon
 

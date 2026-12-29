@@ -133,6 +133,19 @@ require_host() {
     grep -q rootlesskit /sys/kernel/security/apparmor/profiles ||
       die "AppArmor restricts user namespaces and no profile allows rootlesskit; add one (https://docs.docker.com/engine/security/rootless/troubleshoot/)"
   fi
+  require_docker_version
+}
+
+# A new daemon is not set up on a Docker that is too old. One that is there may
+# still have its settings changed, which can be to close something; --check fails
+# until Docker is upgraded. --reset, --remove and the rest never ask.
+require_docker_version() {
+  local version why
+  version="$(installed_docker || true)"
+  ! docker_is_enough "$version" || return 0
+  why="this host's Docker is ${version:-of a version that cannot be read}, and the verify daemon needs $MIN_DOCKER or later: upgrade Docker Engine (docs/ops/provisioning.md, \"Upgrade the host's Docker\")"
+  [ -e "$CONF" ] || die "$why"
+  say "note: $why. Going on, since a daemon is set up here already; --check fails until then"
 }
 
 provision() {
