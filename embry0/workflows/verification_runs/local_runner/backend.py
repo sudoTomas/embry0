@@ -405,6 +405,8 @@ class LocalRunnerBackend:
             self._known[request.run_id] = run
             if container:
                 self._active[request.run_id] = run
+                # Nothing here says what ended on the daemon before it: no run joins it until a sweep is clean.
+                self._draining = True
                 run.task = asyncio.create_task(self._drive(run))
             else:
                 self._ended(run, NoVerdict("runner_lost", "no container of the run is on the verify daemon"))

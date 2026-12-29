@@ -437,6 +437,54 @@ async def test_a_cleaning_that_did_not_say_it_is_done_is_not_clean(said: tuple[i
     assert not (await _sweep(Daemon(Clock().now, helper=lambda _payload: said))).clean
 
 
+@pytest.mark.parametrize("ever", [True, False])
+async def test_a_cleaning_container_that_was_not_removed_is_no_clean_sweep(ever: bool) -> None:
+    """A later try that empties the directory says nothing of the container an earlier one left."""
+    daemon, refused = Daemon(Clock().now), list[str]()
+
+    def refuse(request: httpx.Request) -> httpx.Response | None:
+        identity = request.url.path.rpartition("/")[2]
+        if request.method != "DELETE" or (refused and (ever or identity != refused[0])):
+            return None
+        refused.append(identity)
+        return httpx.Response(500, json={"message": "device or resource busy"})
+
+    daemon.broken = refuse
+    swept = await _sweep(daemon)
+    assert refused and swept.clean is (daemon.containers == {}), "clean, with a container still there"
+    assert swept.clean is ever, swept
+    assert ever or swept.left == (f"container {refused[0][:12]}",)
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+async def test_the_cleaning_ends_in_time_however_often_it_is_tried(hangs: bool) -> None:
+    """The engine gives a run ten minutes past its timeout."""
+    clock = Clock()
+    daemon, tries = Daemon(clock.now), list[str]()
+
+    def slow(_payload: dict[str, Any]) -> tuple[int, str]:
+        clock.at += timedelta(seconds=200 if hangs else 299)
+        return 0, "embry0-left 1\n"
+
+    def start(request: httpx.Request) -> httpx.Response | None:
+        if not request.url.path.endswith("/start"):
+            return None
+        tries.append(request.url.path.split("/")[-2])
+        if not hangs or len(tries) == 1:
+            return None
+        daemon.containers[tries[-1]]["State"].update(Status="running", Running=True)
+        return httpx.Response(204)
+
+    daemon.helper, daemon.broken, begun = slow, start, clock.at
+    sweeper = Sweeper(daemon.api(), PATHS, clock.now, clock.sleep)
+    if hangs:
+        with pytest.raises(DockerError, match="did not end"):
+            await sweeper.sweep(image=IMAGE, keep=frozenset({IMAGE}))
+    else:
+        assert not (await sweeper.sweep(image=IMAGE, keep=frozenset({IMAGE}))).clean
+    assert clock.at - begun <= timedelta(seconds=310) and len(tries) == 1 + hangs, "tried past its time"
+
+
 async def test_a_sweep_with_no_image_to_empty_the_work_root_with_is_not_clean() -> None:
     daemon = Daemon(Clock().now)
     _dirty(daemon)

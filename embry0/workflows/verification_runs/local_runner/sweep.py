@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final
 
 import structlog
@@ -34,6 +34,7 @@ _LEFT: Final = re.compile(r"^embry0-left (\d+)$", re.MULTILINE)
 #: How long it waits before it removes and lists again: a container can start another while it is being removed, and
 #: the daemon is still at some removals (409) when it has answered them.
 _AGAIN_AFTER: Final = (1.0, 2.0, 4.0, 8.0, 15.0)
+#: How long emptying the work root may take, every try together: the engine gives a run ten minutes past its timeout.
 _CLEAN_SECONDS: Final = 300.0
 #: What a sweep with no image to work with says was left.
 NO_IMAGE: Final = (
@@ -209,13 +210,21 @@ class Sweeper:
 
     async def _emptied(self, image: str) -> list[str]:
         """Empty the work root, tried again as a removal is: right after a run that used up the daemon's processes or
-        disk, the container that does it may not start yet."""
+        disk, the container that does it may not start yet. The tries share :data:`_CLEAN_SECONDS`."""
         left: list[str] = []
+        until = self.now() + timedelta(seconds=_CLEAN_SECONDS)
         for wait in (0.0, *_AGAIN_AFTER):
             if wait:
+                if self.now() + timedelta(seconds=wait) >= until:
+                    break
                 await self.sleep(wait)
             try:
-                left = await self._empty_work_root(image)
+                if wait:  # the last try's own container may still be there
+                    for container in await self.api.containers():
+                        await self._try(self.api.remove, str(container.get("Id")))
+                left = await self._empty_work_root(image, (until - self.now()).total_seconds())
+                if wait and not left:
+                    left = [f"container {str(c.get('Id'))[:12]}" for c in await self.api.containers()]
             except DockerError as exc:
                 if exc.status is None:
                     raise
@@ -224,12 +233,12 @@ class Sweeper:
                 break
         return left
 
-    async def _empty_work_root(self, image: str) -> list[str]:
+    async def _empty_work_root(self, image: str, seconds: float) -> list[str]:
         try:
             code, said = await run_helper(
                 self.api,
                 payloads.clean_payload(image, self.paths),
-                seconds=_CLEAN_SECONDS,
+                seconds=seconds,
                 now=self.now,
                 sleep=self.sleep,
             )

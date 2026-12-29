@@ -629,7 +629,7 @@ jobs:
    - **The daemon must be the one the container was started on.** Its default network is made anew at each start of the daemon, and its id is a label of the runner container; another id at the end is `runner_lost`. Docker gives a container it finds dead at its start exit code 255, and one it kills as it shuts down 137: a run that ends in either is asked about again twenty seconds later, once such a daemon is gone.
    - The last `output_tail_kib` of its log is kept.
    - The regular files under `$EMBRY0_VERIFY_OUT` are read through the archive API: at most 1 MiB in all, no links. Everything is scrubbed.
-7. **Clean up.** Sweep, then remove the work directory. The container that empties it is tried again as a removal is (8.5): right after a run that used up the daemon's processes or its disk it may not start at once.
+7. **Clean up.** Sweep, then remove the work directory. The container that empties it is tried again as a removal is (8.5): right after a run that used up the daemon's processes or its disk it may not start at once. All tries together have five minutes, and after a second try the daemon must list no container.
 8. **The egress self-test, once more**, on the daemon the sweep left clean, and before the run's end is a verdict, `timed_out` included. Rules lost while the command ran would otherwise be found by the next run's test, with this one already `passed`.
    - If a container reaches a blocked target, or the test cannot be made, the run is `backend_down`. A breach is the reason given even while the daemon is being reset. It holds for a run a restart left too.
    - **The sweep comes first** because what a run left can keep the test's container from starting, and that is no word on the rules: a command that exited 1 has `failed`, and the next run is not refused for it.
@@ -637,7 +637,7 @@ jobs:
    - **Several at once:** with another run on the daemon there is no sweep, and the test is made beside it. A live run, or what the ended one left, can then keep the test from ending, and the run that ended has no verdict; that is the safe side.
    - **Not covered:** rules that were out and are back before this test: within the run, or while the sweep went on. The rules' timer puts them back within a minute, so it is bounded by that and by the ten-minute check, not excluded.
 
-**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`), and so is a run that had none yet, unless its row says it still waited to start: then it takes its turn again.
+**After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`), and so is a run that had none yet, unless its row says it still waited to start: then it takes its turn again. With `local_max_concurrent` above 1, no run is admitted beside one a restart left: another may have ended before it, with nothing swept since.
 
 - The timeout is counted from the container's own `StartedAt`, so a restart does not extend it.
 - Until the engine asks for them, containers of runs still live in the database hold up new runs, and no sweep touches them.

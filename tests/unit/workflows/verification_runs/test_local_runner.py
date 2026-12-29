@@ -1589,6 +1589,43 @@ async def test_a_new_run_waits_for_one_a_restart_left_and_sweeps_one_nobody_wait
     assert isinstance(await _until(backend, request), Exited) and daemon.containers == {}
 
 
+@pytest.mark.parametrize("ended", ["before the restart", "after it"])
+async def test_no_run_starts_beside_one_a_restart_left_once_another_ended(ended: str) -> None:
+    """The other left things nobody could sweep, whichever process saw it end."""
+    clock, settings = Clock(), Store(local_max_concurrent=2)
+    backend, daemon, _ = _backend(Daemon(clock.now, runner_ends=None), settings=settings)
+    stays, ends, third = _request(), _request(), _request()
+    for request in (stays, ends):
+        await backend.start(request)
+        await _until(backend, request, Running)
+    if ended == "before the restart":
+        daemon.finish(1)
+        assert await _until(backend, ends) == Exited(1)
+    tasks = [run.task for run in backend._known.values() if run.task is not None]  # noqa: SLF001
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    live = {stays.run_id} | ({ends.run_id} if ended == "after it" else set())
+    backend, _, _ = _backend(daemon, settings=settings, runs=Runs(live))
+    if ended == "after it":
+        daemon.finish(1)
+        assert await _until(backend, ends) == Exited(1)
+    daemon.volumes["left"] = {"Name": "left", "Driver": "local", "Options": None, "Labels": None}
+    assert isinstance(await _step(backend, stays), Running)
+    await backend.start(third)
+    for _ in range(300):
+        await asyncio.sleep(0.001)
+    assert isinstance(await _step(backend, third), Queued) and "left" in daemon.volumes, "started beside what was left"
+    state = next(c for c in daemon.containers.values() if c["State"]["Running"])["State"]
+    state.update(Status="exited", Running=False, ExitCode=0, FinishedAt=state["StartedAt"])
+    assert isinstance(await _until(backend, stays), Exited)
+    await _until(backend, third, Running)
+    assert "left" not in daemon.volumes
+    fourth = _request()
+    await backend.start(fourth)
+    assert isinstance(await _until(backend, fourth, Running), Running), "after a clean sweep two run at once again"
+
+
 async def test_two_containers_with_a_run_s_id_are_ambiguous_and_a_cancel_removes_both() -> None:
     daemon, clock, request = await _interrupted()
     copy = {**daemon.runner, "Id": "f" * 64}
