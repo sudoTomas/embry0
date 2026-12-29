@@ -449,7 +449,7 @@ copied() { # <file> <image> <docker create's options...>
   local file=$1 image=$2 said code
   shift 2
   docker rm -fv "$PROBE" >/dev/null 2>&1 || true
-  if ! said="$(docker create --name "$PROBE" "$@" "$image" bash -c \
+  if ! said="$(docker create --user 0:0 --name "$PROBE" "$@" "$image" bash -c \
     'cat /embry0-copy; ! grep -q " /embry0-ro ro[, ]" /proc/self/mountinfo || echo beside a read-only mount' 2>&1)"; then
     said="no container was made: $said"
   elif said="$(docker cp "$file" "$PROBE:/embry0-copy" 2>&1)"; then

@@ -1052,10 +1052,19 @@ it is reset. So:
 
 2. Keep the daily reset out of it:
    `sudo systemctl stop embry0-verify-reset.timer`.
-3. Upgrade the packages together: `docker-ce`, `docker-ce-cli`,
-   `docker-ce-rootless-extras` and `containerd.io`. This restarts the host's own
-   daemon, and with it, unless it has `live-restore`, every container on it,
-   embry0's too.
+3. Upgrade `docker-ce`, `docker-ce-cli` and `docker-ce-rootless-extras`
+   together, and nothing else with them:
+
+   - `containerd.io` is a step of its own, one minor release at a time, since
+     containerd does not support skipping one. The verify daemon does not need it.
+   - Upgrade the Compose plugin separately too: 5.5.0 and later may recreate
+     containers that did not change.
+
+   This restarts the host's own daemon, and with it every container on it,
+   embry0's too, unless it has `live-restore`. Docker documents that for patch
+   releases only, and even with it connections to ports published on `127.0.0.1`
+   drop once, DNS in the containers fails for a few seconds, and a container that
+   mounts `docker.sock` has to be restarted.
 4. Run the script again, with no settings: they are kept. It starts the verify
    daemon from nothing on the new Docker, and the timer again. Then check it:
 

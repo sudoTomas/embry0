@@ -1691,6 +1691,8 @@ def test_a_copy_into_a_container_with_a_read_only_bind_mount_is_tried(
     work = f"{script.dir}/home/work"
     beside = f"-v {work}/check-copy:/embry0-ro:ro"
     assert (beside in asked) is ("control" not in out)
+    made = [line for line in asked.splitlines() if line.startswith("docker create ")]
+    assert made and all(" --user 0:0 " in line for line in made), "it goes by the image's own user"
     assert (f"-v {work}:{work} image rm -rf {work}/check-copy" in asked) is (beside in asked), "its directory stays"
     assert asked.count("docker rm -fv embry0-check-probe") >= 2 and not list(script.dir.glob("tmp.*"))
 
