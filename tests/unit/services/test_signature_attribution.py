@@ -14,7 +14,6 @@ from embry0.services.signature_attribution import (
     AnchorMatch,
     _Vocabulary,
     anchor_signature,
-    evidence_quotes,
     evidence_text,
     map_evidence,
     map_named,
@@ -379,12 +378,25 @@ def test_a_log_line_that_says_so_itself_is_not_set_aside(quote: str) -> None:
     assert not sets_aside(body, line)
 
 
-def test_the_evidence_quotes_a_line_whole_or_shortened_and_not_where_it_sets_it_aside() -> None:
-    [cluster] = _window((REJECTED, 1))[0]
-    assert evidence_quotes(_body(f"- `[svc] {REJECTED}` (4x)"), cluster)
-    assert evidence_quotes(_body(f"- `{CUT_QUOTE}`"), cluster)
-    assert not evidence_quotes(_body(f"Everything else is known: `{REJECTED}`"), cluster)
-    assert not evidence_quotes(_body(f"- `{DENIED}`"), cluster)
-    # Too few words to be told by them, so only as the line itself.
-    [short] = _window(("Broken pipe", 1))[0]
-    assert evidence_quotes(_body("- `Broken pipe`"), short)
+def test_what_follows_a_set_aside_fence_is_read_again() -> None:
+    text = f"Everything else is known:\n```\n{DENIED}\n```\n- `{ENUM}`"
+    assert DENIED not in own_evidence(text) and ENUM in own_evidence(text)
+
+
+def test_a_log_line_among_those_embry0_has_sets_nothing_aside_after_it() -> None:
+    """Quoted bare, one that reads like the start of a list of known lines does not take the next quote away."""
+    line = "WARN Audit : every other rule is handled:"
+    clusters, _ = _window((line, 1))
+    body = _body(f"- {line}\n- `{ENUM}`")
+    assert sets_aside(body, ENUM)
+    assert not sets_aside(body, ENUM, clusters)
+
+
+def test_the_named_line_quoted_bare_does_not_set_itself_aside() -> None:
+    line = "ERROR Importer : every other row was handled, but type ordersource was ruled out by the cast"
+    assert not sets_aside(_body(f"- {line}"), line)
+
+
+def test_a_fenced_line_embry0_does_not_have_sets_nothing_aside() -> None:
+    line = "WARN Audit : every other rule is handled:"
+    assert line in own_evidence(f"What it logs:\n```\n{line}\n```")

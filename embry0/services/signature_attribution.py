@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -101,7 +101,7 @@ class AnchorMatch(StrEnum):
     SIMILARITY = "similarity"
     #: A named line (#975): in the results of the analysis's own log queries.
     DRILL_DOWN = "drill_down"
-    #: A named line in neither, that the signature memory holds; evidence only where the proposal quotes it too.
+    #: A named line in neither, that the signature memory holds: :attr:`SignatureSource.NAMED`, on its signature.
     RECORDED = "recorded"
     #: A named line embry0 has nowhere: :attr:`SignatureSource.NAMED`, on that line's own signature.
     UNVERIFIED = "unverified"
@@ -176,13 +176,23 @@ _SET_ASIDE = re.compile(
 _EMPHASIS = re.compile(r"[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}")
 
 
-def own_evidence(text: str) -> str:
-    """``text`` without the lines it sets aside: each line that says so, and the list or fence it introduces with ":"."""
-    return _split_evidence(text)[0]
+def own_evidence(text: str, log_ids: Collection[str] = (), masks: SignatureMasks = ()) -> str:
+    """``text`` without the lines it sets aside: each line that says so, and the list or fence it introduces with ":".
+
+    Only the analysis's own words set a line aside, never those of a log line it quotes: in a code span, in a fence,
+    or bare, where the whole line has one of ``log_ids``, the signatures of the lines embry0 has.
+    """
+    return _split_evidence(text, log_ids, masks)[0]
 
 
-def _split_evidence(text: str) -> tuple[str, str]:
-    """The lines of ``text`` it does not set aside, and those it does."""
+def _split_evidence(text: str, log_ids: Collection[str], masks: SignatureMasks) -> tuple[str, str]:
+    """The lines of ``text`` it does not set aside, and those it does (:func:`own_evidence`)."""
+
+    def logged(line: str) -> bool:
+        bare = _DECORATION.sub("", line.strip(), count=1).strip()
+        forms = (bare, _CONTAINER_PREFIX.sub("", bare, count=1))
+        return any(signature_id(normalize_line(form, masks)) in log_ids for form in forms)
+
     kept: list[str] = []
     aside: list[str] = []
     introduced = fenced = False
@@ -196,8 +206,8 @@ def _split_evidence(text: str) -> tuple[str, str]:
             aside.append(line)
             continue
         introduced = False
-        # Only the analysis's own words set a line aside, never those of a log line it quotes.
-        if not fenced and _SET_ASIDE.search(_EMPHASIS.sub("", _CODE_SPAN.sub(" ", line))):
+        said = "" if fenced else _EMPHASIS.sub("", _CODE_SPAN.sub(" ", line))
+        if _SET_ASIDE.search(said) and not logged(line):
             introduced = bare.rstrip("*_ ").endswith(":")
             aside.append(line)
             continue
@@ -343,28 +353,23 @@ def _map_evidence(
     vocabulary: _Vocabulary,
     masks: SignatureMasks,
 ) -> dict[str, AnchorMatch]:
-    return _map_text(own_evidence(evidence_text(body or "")), clusters, redact, vocabulary, masks)
+    text = own_evidence(evidence_text(body or ""), _ids_of_lines(clusters, redact, masks), masks)
+    return _map_text(text, clusters, redact, vocabulary, masks)
 
 
-def sets_aside(body: str, line: str, masks: SignatureMasks = ()) -> bool:
-    """Whether a proposal's evidence quotes ``line`` only where it sets lines aside."""
+def sets_aside(body: str, line: str, clusters: Sequence[LogCluster] = (), masks: SignatureMasks = ()) -> bool:
+    """Whether a proposal's evidence quotes ``line`` only where it sets lines aside. ``clusters`` are the lines
+    embry0 has, whose own words set nothing aside."""
     template = normalize_line(line, masks)
     cluster = [LogCluster(signature_id(template), template, 1, [line])]
     vocabulary = _Vocabulary(cluster, masks)
     own, aside = (
         bool(_map_text(text, cluster, redact_log_text, vocabulary, masks))
-        for text in _split_evidence(evidence_text(body or ""))
+        for text in _split_evidence(
+            evidence_text(body or ""), _ids_of_lines([*cluster, *clusters], redact_log_text, masks), masks
+        )
     )
     return aside and not own
-
-
-def evidence_quotes(body: str, cluster: LogCluster, masks: SignatureMasks = ()) -> bool:
-    """Whether a proposal's evidence quotes a line of ``cluster``, whole or shortened, where it sets nothing aside."""
-    return any(
-        map_named(quoted, [cluster], exact=exact, masks=masks) is not None
-        for quoted in quoted_lines(own_evidence(evidence_text(body or "")))
-        for exact in (True, False)
-    )
 
 
 def _map_text(

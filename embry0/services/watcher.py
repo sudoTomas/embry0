@@ -91,7 +91,6 @@ from embry0.services.signature_attribution import (
     AnchorMatch,
     SignatureAnchor,
     anchor_signature,
-    evidence_quotes,
     map_named,
     sets_aside,
     unknown_anchor,
@@ -1353,11 +1352,11 @@ class WatcherService:
         """The signature a proposal is filed under: its named line's, else what its evidence and title say.
 
         A named line (#975) is looked for among the lines embry0 has: as one
-        of the window's, of the results of its job's log queries, or, when the
-        evidence quotes it too, of the signature memory, and only then as a shortened copy of one of the
-        first two, so a drill-down line is never taken for a window line it
-        resembles. One found nowhere is not known to be its line: its
-        signature serves the dedupe alone (:attr:`SignatureSource.NAMED`).
+        of the window's, or of the results of its job's log queries, and then
+        as a shortened copy of one of those, so a drill-down line is never
+        taken for a window line it resembles. One found nowhere, or only in
+        the signature memory, is not known to be its line: its signature
+        serves the dedupe alone (:attr:`SignatureSource.NAMED`).
         """
         line = proposal.get("log_line")
         if delta is None or delta.primary is None or not line:
@@ -1373,11 +1372,11 @@ class WatcherService:
 
         services = {service for cluster in clusters for service in cluster.services}
         forms = named_forms(line, services)
-        if sets_aside(proposal["body"], forms[0], masks):
+        queried = cluster_entries(await self._queried_lines(job_id), masks=masks)
+        if sets_aside(proposal["body"], forms[0], [*clusters, *queried], masks):
             return unknown_anchor()  # it names a line its own evidence rules out: neither can be believed
         if hit := named(clusters, exact=True):
             return found(hit, AnchorMatch.LINE, hit.count)
-        queried = cluster_entries(await self._queried_lines(job_id), masks=masks)
         # What the job kept of a result is redacted: a line that lost a token to that has an id no line logged later
         # gets, so only the memory's raw samples can say which line it is.
         whole = [cluster for cluster in queried if REDACTED not in cluster.template]
@@ -1385,12 +1384,8 @@ class WatcherService:
             return found(hit, AnchorMatch.DRILL_DOWN)
         for form in forms:
             if hit := await self._recorded_line(form, masks):
-                if evidence_quotes(proposal["body"], hit, masks):
-                    return found(hit, AnchorMatch.RECORDED)
-                # A line this job neither read nor quotes: that it was logged once does not make it the finding's.
-                return SignatureAnchor(
-                    hit.signature_id, hit.template, 1, SignatureSource.NAMED, AnchorMatch.RECORDED, ()
-                )
+                # Logged once, but nothing this job read shows it: its history is not known to be the finding's.
+                return SignatureAnchor(hit.signature_id, hit.template, 1, SignatureSource.NAMED, AnchorMatch.RECORDED)
         if hit := named(clusters, exact=False):
             return found(hit, AnchorMatch.SIMILARITY, hit.count)
         if hit := named(whole, exact=False):
@@ -1416,7 +1411,7 @@ class WatcherService:
         try:
             row = await self._signatures.get(signature_id(template), repo=repo)
             if row is not None:
-                return LogCluster(row.signature_id, row.template, 1, row.sample_lines)
+                return LogCluster(row.signature_id, row.template, 1)
             if REDACTED not in template:
                 return None
             rows = await self._signatures.templates_matching(redacted_pattern(template), repo=repo)

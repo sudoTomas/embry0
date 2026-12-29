@@ -123,6 +123,12 @@ CAP_STAGES: tuple[str, ...] = ("detected", "tracked")
 OPEN_STAGES: tuple[str, ...] = ("detected", "tracked", "accepted", "pr_open", "merged", "deployed", "verified")
 
 
+def _own_line_sql(alias: str = "healing_cases") -> str:
+    """Whether a case's signature is not merely its window's loudest line, in SQL: that
+    ``lifecycle.signature_source_of`` is not ``fallback``, for a case that has a signature."""
+    return f"NOT ({alias}.origin = 'watcher' AND COALESCE({alias}.signature_source, 'fallback') = 'fallback')"
+
+
 # THE proposal-cap predicate (#283 must use it, via the two methods below).
 # A case holds one of the watcher's draft slots only while ALL of this holds:
 #   * the watcher opened it — a human's or a webhook's ticket stuck at
@@ -134,12 +140,6 @@ OPEN_STAGES: tuple[str, ...] = ("detected", "tracked", "accepted", "pr_open", "m
 #   * it is inside the caller's age window (RAV-1073: a stale draft must age
 #     out of the cap). Reconcile does not use this window. A case outlives it,
 #     and a ticket cancelled afterwards must still close (#415).
-def _own_line_sql(alias: str = "healing_cases") -> str:
-    """Whether a case's signature is not merely its window's loudest line, in SQL: that
-    ``lifecycle.signature_source_of`` is not ``fallback``, for a case that has a signature."""
-    return f"NOT ({alias}.origin = 'watcher' AND COALESCE({alias}.signature_source, 'fallback') = 'fallback')"
-
-
 _CAP_PREDICATE = """
     c.origin = 'watcher'
     AND c.tracker_key IS NOT NULL

@@ -752,8 +752,8 @@ of it:
 
 | `signature_source` | The case's signature is | Takes the line's whole count, and is judged by confirm-healed |
 |---|---|---|
-| `evidence` | the finding's own line, which embry0 found: in the window, in the results of the job's own log queries, or in the signature memory when the evidence quotes it too | yes |
-| `named` | the line the analysis named, found nowhere, or only in the signature memory without a quote of it | no: it tells the same finding again, and each time a later analysis does, the case grows by that window's lines of it |
+| `evidence` | the finding's own line, which embry0 found: in the window or in the results of the job's own log queries | yes |
+| `named` | the line the analysis named, found nowhere, or only in the signature memory | no: it tells the same finding again, and each time a later analysis does, the case grows by that window's lines of it |
 | `fallback` | none: the finding's line is not known | no |
 
 - **The name is read as strictly as the `FIXABILITY:` line below**, since a log
@@ -765,12 +765,14 @@ of it:
   its own. So a line from a log query is never taken for a window line it only
   resembles.
 - **A kept query result is redacted and cut at 4,000 characters.** A line past
-  the cut is not found there. One that lost a token to redaction is found only
-  if the signature memory holds exactly one line that reads the same once
-  redacted. Otherwise the case is `named`.
+  the cut, or one that lost a token to redaction, is not found there, and the
+  case is `named`. If the signature memory holds exactly one line that reads the
+  same once redacted, the case gets that line's signature, still as `named`: the
+  memory gives the id, never the count, even where the evidence quotes the line.
 - **Without a usable name,** the case takes the line its `## Evidence` quotes
   that shares the most words with its title. Lines the evidence sets aside
-  ("everything else in this window is known: …") are not read, and a line that
+  ("everything else in this window is known: …", in the analysis's own words, not
+  a log line's) are not read, and a line that
   shares no telling word with the title is not taken. With none left, the case
   is `fallback`.
 - **Dedup without a known line** is by the analysis's `FINGERPRINT:`: a finding

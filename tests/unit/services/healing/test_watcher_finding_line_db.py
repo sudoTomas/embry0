@@ -197,6 +197,35 @@ async def test_a_named_line_its_own_evidence_rules_out_is_not_believed(db_with_m
     assert await _cases(db) == [(None, "fallback")]
 
 
+@pytest.mark.parametrize("quote", ["- {}", "> {}", "- [svc] {}", "{}"])
+@pytest.mark.parametrize("queried", [False, True])
+async def test_a_bare_quote_of_a_log_line_is_not_read_as_setting_it_aside(db_with_migrations, quote, queried) -> None:
+    db = db_with_migrations
+    line = "ERROR Importer : every other row was handled, but type ordersource was ruled out by the cast"
+    svc = _watcher(
+        db,
+        _deliverable(quote.format(line), title="Fix the ordersource cast", line=line if queried else None),
+        window=((KNOWN, 8),) if queried else ((KNOWN, 8), (line, 3)),
+        calls=({"content": _result(line)},) if queried else (),
+    )
+    assert await _act(svc) == "proposed"
+    assert await _cases(db) == [(_sig(line), "evidence")]
+
+
+@pytest.mark.parametrize("queried", [False, True])
+async def test_a_log_line_quoted_bare_above_the_named_one_does_not_set_it_aside(db_with_migrations, queried) -> None:
+    db = db_with_migrations
+    above = "WARN Audit : every other rule is handled:"
+    svc = _watcher(
+        db,
+        _deliverable(f"- {above}\n- `{QUIET}`", line=QUIET),
+        window=((QUIET, 8),) if queried else ((QUIET, 8), (above, 1)),
+        calls=({"content": _result(above)},) if queried else (),
+    )
+    assert await _act(svc) == "proposed"
+    assert await _cases(db) == [(_sig(QUIET), "evidence")]
+
+
 async def test_a_named_line_that_opens_with_a_bracket_is_read_whole(db_with_migrations) -> None:
     db = db_with_migrations
     line = "[scheduler] tick failed: no worker answered"
@@ -212,10 +241,11 @@ async def test_a_shortened_copy_of_a_window_line_is_that_line(db_with_migrations
     assert await _cases(db) == [(_sig(QUIET), "evidence")]
 
 
-async def test_a_line_only_the_memory_holds_is_not_known_to_be_the_finding_s(db_with_migrations) -> None:
-    """Neither in the window, nor in a query, nor quoted: its history is not this finding's count."""
+@pytest.mark.parametrize("evidence", ["- it stopped", f"- `{DRILLED}`", f"- `ERROR Relay : got {{{DRILLED}}}`"])
+async def test_a_line_only_the_memory_holds_is_not_known_to_be_the_finding_s(db_with_migrations, evidence) -> None:
+    """Neither in the window nor in a query: its history is not this finding's count, quoted or not."""
     db = db_with_migrations
-    svc = _watcher(db, "NO_ISSUE", _deliverable("- it stopped", line=DRILLED), window=((DRILLED, 45),))
+    svc = _watcher(db, "NO_ISSUE", _deliverable(evidence, line=DRILLED), window=((DRILLED, 45),))
     assert await _act(svc) == "no_issue"
     _logs(svc, (KNOWN, 8))
     assert await _act(svc) == "proposed"
@@ -228,17 +258,19 @@ SIBLING = "INFO CreditMeter : scoring resumed for the provider"
 
 
 @pytest.mark.parametrize(
-    ("line", "window", "returned", "key", "match"),
+    ("line", "window", "returned", "key", "match", "source"),
     [
-        pytest.param(QUIET, QUIET, DRILLED, QUIET, "line", id="the-window"),
-        pytest.param(DRILLED, QUIET, DRILLED, DRILLED, "drill_down", id="a-query"),
-        pytest.param(SIBLING, QUIET, DRILLED, SIBLING, "recorded", id="the-memory"),
-        pytest.param(DRILLED[:-12], QUIET, DRILLED, DRILLED, "drill_down", id="a-copy-of-a-query-s"),
+        pytest.param(QUIET, QUIET, DRILLED, QUIET, "line", "evidence", id="the-window"),
+        pytest.param(DRILLED, QUIET, DRILLED, DRILLED, "drill_down", "evidence", id="a-query"),
+        pytest.param(SIBLING, QUIET, DRILLED, SIBLING, "recorded", "named", id="the-memory"),
+        pytest.param(DRILLED[:-12], QUIET, DRILLED, DRILLED, "drill_down", "evidence", id="a-copy-of-a-query-s"),
         # A copy of the window's line that a query returned whole: it is the query's.
-        pytest.param(QUIET[:-16], QUIET, QUIET[:-16], QUIET[:-16], "drill_down", id="whole-before-shortened"),
+        pytest.param(
+            QUIET[:-16], QUIET, QUIET[:-16], QUIET[:-16], "drill_down", "evidence", id="whole-before-shortened"
+        ),
     ],
 )
-async def test_where_a_named_line_is_looked_for(db_with_migrations, line, window, returned, key, match) -> None:
+async def test_where_a_named_line_is_looked_for(db_with_migrations, line, window, returned, key, match, source) -> None:
     db = db_with_migrations
     svc = _watcher(
         db,
@@ -251,7 +283,7 @@ async def test_where_a_named_line_is_looked_for(db_with_migrations, line, window
     _logs(svc, (KNOWN, 8), (window, 3))
     with structlog.testing.capture_logs() as logs:
         assert await _act(svc) == "proposed"
-    assert await _cases(db) == [(_sig(key), "evidence")]
+    assert await _cases(db) == [(_sig(key), source)]
     [anchored] = [entry for entry in logs if entry["event"] == "watcher_signature_anchored"]
     assert (anchored["match"], anchored["signature_id"]) == (match, _sig(key))
 
@@ -335,7 +367,7 @@ async def test_a_redacted_line_is_found_by_the_one_recorded_line_it_was(db_with_
     assert await _act(svc) == "no_issue"
     _logs(svc, (KNOWN, 8))
     assert await _act(svc) == "proposed"
-    assert await _cases(db) == [(_sig(shown), "named") if alike else (_sig(one), "evidence")]
+    assert await _cases(db) == [(_sig(shown) if alike else _sig(one), "named")]
 
 
 async def test_results_that_cannot_be_read_cost_no_finding(db_with_migrations) -> None:

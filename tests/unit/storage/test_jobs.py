@@ -798,4 +798,5 @@ async def test_what_a_tool_answered_is_read_back_from_the_job_s_events(jobs_repo
     first, second, *odd = await jobs_repo.tool_results(job_id, "logs")
     assert first == ("first", False)
     assert [cut for _, cut in odd] == [False, False]
+    assert await jobs_repo.tool_results(job_id, "logs", limit=1) == [first], "the oldest, no more than asked for"
     assert second[1] is True and set(second[0][:100]) == {"x"}
