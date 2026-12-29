@@ -1025,11 +1025,14 @@ class HealingCasesRepository:
         Open cases sort before closed ones and the newest wins within each
         group, so a caller handed a closed row knows there is no open one —
         that is the regression-link case.
+
+        A ``fallback`` signature is not the case's own line (#975), so no
+        finding belongs to a case by it; nor in the three reads below.
         """
         row = await self._db.fetchrow(
             """
             SELECT * FROM healing_cases
-            WHERE signature_id = $1
+            WHERE signature_id = $1 AND signature_source IS DISTINCT FROM 'fallback'
               AND ($2::text IS NULL OR repo = $2)
               AND ($3::text IS NULL OR origin = $3)
             ORDER BY (stage <> 'closed') DESC, created_at DESC, id DESC LIMIT 1
@@ -1050,7 +1053,7 @@ class HealingCasesRepository:
         rows = await self._db.fetch(
             """
             SELECT DISTINCT signature_id FROM healing_cases
-            WHERE signature_id IS NOT NULL
+            WHERE signature_id IS NOT NULL AND signature_source IS DISTINCT FROM 'fallback'
               AND stage = ANY($1::text[])
               AND ($2::text IS NULL OR repo = $2)
             """,
@@ -1072,7 +1075,7 @@ class HealingCasesRepository:
         rows = await self._db.fetch(
             """
             SELECT id, origin, stage, title, tracker, tracker_key, signature_id, signature,
-                   detected_at, last_seen_at
+                   signature_source, fingerprint, detected_at, last_seen_at
               FROM healing_cases
              WHERE stage = ANY($1::text[]) AND ($2::text IS NULL OR repo = $2)
              ORDER BY COALESCE(last_seen_at, detected_at) DESC, created_at DESC, id DESC
@@ -1096,6 +1099,7 @@ class HealingCasesRepository:
             SELECT id, origin, stage, signature_id, signature, closed_at
               FROM healing_cases
              WHERE stage = 'closed' AND origin = 'watcher' AND signature IS NOT NULL
+               AND signature_source IS DISTINCT FROM 'fallback'
                AND ($1::text IS NULL OR repo = $1)
              ORDER BY closed_at DESC NULLS LAST, created_at DESC, id DESC
              LIMIT $2
@@ -1116,6 +1120,7 @@ class HealingCasesRepository:
             """
             SELECT c.* FROM healing_cases c
              WHERE c.stage = 'closed' AND ($2::text IS NULL OR c.repo = $2)
+               AND c.signature_source IS DISTINCT FROM 'fallback'
                AND (c.signature_id = $1
                     OR (c.origin = 'watcher'
                         AND EXISTS (SELECT 1 FROM healing_case_events e

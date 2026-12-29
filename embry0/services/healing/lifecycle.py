@@ -131,11 +131,15 @@ class SignatureSource(StrEnum):
     signature, and every case opened before this was recorded.
     """
 
-    # A window cluster the proposal's own evidence quotes.
+    # The finding's own line, found among the lines embry0 has itself: the one
+    # its analysis named, or without a name one its evidence quotes.
     EVIDENCE = "evidence"
-    # Nothing the proposal quotes is a line of the window: the window's
-    # loudest line (#290's rule), which says nothing about this finding, so
-    # confirm-healed answers ``inconclusive`` for it.
+    # The line its analysis named, which embry0 has nowhere (#975). Its id
+    # tells the same finding again; nothing is counted or judged on it.
+    NAMED = "named"
+    # Not known which line the finding is about, so there is no signature. A
+    # case opened before #975 carries its window's loudest line instead, which
+    # says nothing about the finding: no reader takes it for the case's own.
     FALLBACK = "fallback"
 
 

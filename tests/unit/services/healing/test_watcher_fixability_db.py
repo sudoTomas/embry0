@@ -14,7 +14,7 @@ from embry0.api.schemas.cases import CaseDetailResponse
 from embry0.services.watcher_auto_accept import AutoAcceptBar, auto_accept
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.proposals import ProposalsRepository
-from tests.unit.services.healing.watcher_harness import build_watcher
+from tests.unit.services.healing.watcher_harness import LINES, build_watcher
 
 REPO = "acme/backend"
 ACTION = "Renew the expired registry credential"
@@ -141,7 +141,12 @@ async def test_an_unlabelled_action_reaches_the_person(db_with_migrations, monke
 async def test_a_later_analysis_of_the_same_line_takes_code_away(db_with_migrations, later, label, action) -> None:
     db = db_with_migrations
     svc, *_ = build_watcher(
-        db, repo=REPO, deliverables=[_finding("Retry loop", "FIXABILITY: code"), _finding("Pulls fail", *later)]
+        db,
+        repo=REPO,
+        deliverables=[
+            _finding("Retry loop", "FIXABILITY: code", f"LOG_LINE: {LINES[0]}"),
+            _finding("Pulls fail", *later, f"LOG_LINE: {LINES[1]}"),
+        ],
     )
     assert (await svc.run_once())["action"] == "proposed"
     assert (await svc.run_once())["action"] == "skipped_duplicate"

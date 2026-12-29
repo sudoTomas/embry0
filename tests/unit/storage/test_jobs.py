@@ -767,3 +767,30 @@ async def test_a_run_s_events_of_given_types_are_read_in_the_order_kept(db_with_
     got = await repo.run_events("run-1", ("turn_usage", "cost_update"))
     assert [(e["type"], e["cost_usd"]) for e in got] == [("turn_usage", 0.1), ("cost_update", 0.3), ("turn_usage", 0.2)]
     assert await repo.run_events("run-9", ("turn_usage",)) == []
+
+
+@pytest.mark.asyncio
+async def test_what_a_tool_answered_is_read_back_from_the_job_s_events(jobs_repo: JobsRepository):
+    """#975: paired by the call's id within its run, so no other output is taken for the tool's."""
+    from embry0.execution import events
+
+    job_id, other = [await jobs_repo.create(repo="a/b", task="t") for _ in range(2)]
+
+    async def answer(tool: str, content: str, *, job: str = job_id, run: str = "run-1", error: bool = False) -> None:
+        base = {"run_id": run, "node": "agent", "agent": "analysis", "tool_id": "t1"}
+        await jobs_repo.append_log_event(job, events.tool_call(tool_name=tool, summary="", tool_input={}, **base))
+        await jobs_repo.append_log_event(job, events.tool_result(content=content, is_error=error, **base))
+
+    await answer("logs", "first")
+    # The same call id, in another run and by another tool.
+    await answer("Bash", "not the tool's", run="run-2")
+    await answer("logs", "failed", run="run-3", error=True)
+    await answer("logs", "x" * (events.TOOL_RESULT_CAP + 1), run="run-4")
+    await answer("logs", "another job's", job=other)
+    await jobs_repo._db.execute(
+        "INSERT INTO job_logs (job_id, stream, text, event_type) VALUES ($1, 'pipeline', 'no json', 'tool_result')",
+        job_id,
+    )
+    first, second = await jobs_repo.tool_results(job_id, "logs")
+    assert first == ("first", False)
+    assert second[1] is True and set(second[0][:100]) == {"x"}

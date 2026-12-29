@@ -99,7 +99,7 @@ def _word_mentions(folded: str) -> int:
     )
 
 
-def _marker_lines(name: str) -> re.Pattern[str]:
+def marker_lines(name: str) -> re.Pattern[str]:
     """Where a text has a ``name`` line or something close to one: the word in capitals at a line's start or before
     a colon anywhere, or in any case with a colon at a line's start, behind markdown or a quote mark."""
     lead = r"^[ \t>*_#`~+|\-]*"
@@ -109,7 +109,7 @@ def _marker_lines(name: str) -> re.Pattern[str]:
     )
 
 
-_TITLES, _BODIES = _marker_lines("TITLE"), _marker_lines("BODY")
+_TITLES, _BODIES = marker_lines("TITLE"), marker_lines("BODY")
 
 
 def _one_proposal(text: str, folded: str) -> bool:
@@ -120,6 +120,13 @@ def _one_proposal(text: str, folded: str) -> bool:
         and len(_BODIES.findall(folded)) == 1
         and "no_issue" not in folded.casefold()
     )
+
+
+def one_proposal(text: str, *, also_once: re.Pattern[str]) -> bool:
+    """Whether the lines of ``text`` are the analysis's own (:func:`_one_proposal`) and ``also_once``, another
+    contract line's marker (:func:`marker_lines`), stands in it exactly once, however it is written."""
+    folded = _folded(text)
+    return _one_proposal(text, folded) and len(also_once.findall(folded)) == 1
 
 
 def parse_fixability(text: str, block: str) -> tuple[str | None, str | None]:

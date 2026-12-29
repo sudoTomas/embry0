@@ -760,6 +760,7 @@ def test_parse_line_format_basic():
         "work_nature": None,
         "fixability": None,
         "action_needed": None,
+        "log_line": None,
     }
 
 

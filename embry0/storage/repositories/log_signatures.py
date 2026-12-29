@@ -558,6 +558,23 @@ class LogSignaturesRepository:
             for r in rows
         ]
 
+    async def templates_matching(
+        self, pattern: str, *, repo: str | None = None, limit: int = 50
+    ) -> list[tuple[str, str, list[str]]]:
+        """This repo's signatures whose template matches a ``LIKE`` pattern, the most recently seen first: id, template
+        and raw samples. For a template whose redacted parts are not known (#975)."""
+        rows = await self._db.fetch(
+            """
+            SELECT signature_id, template, sample_lines FROM log_signatures
+             WHERE repo = $1 AND template LIKE $2
+             ORDER BY last_seen_at DESC, signature_id LIMIT $3
+            """,
+            repo or "",
+            pattern,
+            limit,
+        )
+        return [(r["signature_id"], r["template"], [str(s) for s in r["sample_lines"] or []]) for r in rows]
+
     async def similar_lines(
         self,
         asks: Sequence[SimilarAsk],

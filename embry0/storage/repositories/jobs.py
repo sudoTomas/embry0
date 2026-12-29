@@ -1213,6 +1213,33 @@ class JobsRepository:
                 events.append(event)
         return events
 
+    async def tool_results(self, job_id: str, tool_name: str, *, limit: int = 100) -> list[tuple[str, bool]]:
+        """What this tool answered the job's agents, oldest first: each kept text, and whether it was cut short.
+
+        Paired by the call's id within its run, so another tool's output is
+        never taken for this one's; errors are left out. The events are
+        redacted and cut when they are kept (``events.TOOL_RESULT_CAP``).
+        """
+        rows = await self._db.fetch(
+            """
+            WITH kept AS (
+                SELECT id, run_id, event_type, text::jsonb AS event FROM job_logs
+                 WHERE job_id = $1 AND event_type IN ('tool_call', 'tool_result') AND text IS JSON OBJECT
+            )
+            SELECT r.event ->> 'content' AS content, COALESCE((r.event ->> 'truncated')::boolean, FALSE) AS cut
+              FROM kept r
+             WHERE r.event_type = 'tool_result' AND r.event ->> 'is_error' = 'false'
+               AND EXISTS (SELECT 1 FROM kept c
+                            WHERE c.event_type = 'tool_call' AND c.run_id IS NOT DISTINCT FROM r.run_id
+                              AND c.event ->> 'tool_id' = r.event ->> 'tool_id' AND c.event ->> 'tool_name' = $2)
+             ORDER BY r.id LIMIT $3
+            """,
+            job_id,
+            tool_name,
+            limit,
+        )
+        return [(str(row["content"] or ""), bool(row["cut"])) for row in rows]
+
     async def fetch_active_sandbox_containers(self) -> set[str]:
         """Return the set of `sandbox-<job_id>` container names that back
         currently-active jobs (any non-terminal status).
