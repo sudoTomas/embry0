@@ -138,7 +138,7 @@ class Sweeper:
         if not image:
             left.append(NO_IMAGE)
         elif not left:
-            left = await self._empty_work_root(image)
+            left = await self._emptied(image)
         left += self.plugins()
         if left:
             logger.error("verification_sweep_left", left=left[:20])
@@ -206,6 +206,23 @@ class Sweeper:
         if swarm != "inactive":
             left.append(f"swarm mode is {swarm or 'unknown'}")
         return [entry[:200] for entry in left]
+
+    async def _emptied(self, image: str) -> list[str]:
+        """Empty the work root, tried again as a removal is: right after a run that used up the daemon's processes or
+        disk, the container that does it may not start yet."""
+        left: list[str] = []
+        for wait in (0.0, *_AGAIN_AFTER):
+            if wait:
+                await self.sleep(wait)
+            try:
+                left = await self._empty_work_root(image)
+            except DockerError as exc:
+                if exc.status is None:
+                    raise
+                left = [f"the work directories could not be removed: {exc}"[:200]]
+            if not left:
+                break
+        return left
 
     async def _empty_work_root(self, image: str) -> list[str]:
         try:

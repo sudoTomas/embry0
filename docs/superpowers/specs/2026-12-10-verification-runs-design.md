@@ -82,7 +82,7 @@ Non-goals:
   - Failing that, it says one of the section's `covers` phrases: its condition or its "shown by", whole or one of its clauses (9.3).
 - **D10. When fix rounds run out, `done_when.on_unmet` decides.**
   - A run that gives no verdict is retried `error_retries` times.
-  - After that, `on_unmet` applies directly, with no fix rounds: the code was never judged, so a developer cannot fix it.
+  - After that, `on_unmet` applies directly, with no fix rounds: there is no verdict, so nothing says what a developer should fix. The command may have run all the same, its result not to be trusted (8.2, step 8).
 - **D11. One active run per branch.** Per repository and branch, a newer run supersedes the older one, which is cancelled.
 - **D12. A verdict is evidence, not proof.**
   - A passed run says the change passes its own checks. A change can make its own checks pass in any CI, for example by editing a test.
@@ -575,7 +575,7 @@ jobs:
   - the daemon must not be one embry0 runs sandboxes or proxies on: no `embry0.role=proxy` or `embry0.role=sandbox` containers, and not the `AGENT_RUNTIME` daemon's socket. The containers are looked at only until a daemon has passed once: its id is kept, in this process and beside the mirrors, and a container of those roles that turns up later is a run's, for the sweep to remove;
   - the egress self-test (8.3) must pass.
 
-  All of it is made again before each run, and the self-test once more right before the command's container is created: a checkout can take minutes. The self-test is made a last time once the command has ended (8.2, step 6).
+  All of it is made again before each run, and the self-test once more right before the command's container is created: a checkout can take minutes. The self-test is made a last time once the command has ended and the daemon is swept (8.2, step 8).
 
   The sweep and the self-test run in the deployment's own image, `local_probe_image` or else the deployment's `runner_image`, never a repository's: one repository's image without `bash` or `timeout` must not stop every other's runs. With neither on the daemon no run starts, and no sweep is clean (8.5).
 
@@ -626,10 +626,15 @@ jobs:
    - The exit code comes from the container's state, never from its output, and only of the container embry0 created: another image, command or label is `error` (`result_mismatch`), since a run can replace its own container. A container that never started is `runner_lost`.
    - **Exit 0 is a pass only when the daemon has nothing to add.** With `OOMKilled` set (a process of the container was killed at its memory limit; in a pipeline the shell can still answer 0) or an `Error` noted, it is `error` (`result_disagrees`). Any other code keeps its meaning, and the output's end names the memory limit.
    - **The daemon must be the one the container was started on.** Its default network is made anew at each start of the daemon, and its id is a label of the runner container; another id at the end is `runner_lost`. Docker gives a container it finds dead at its start exit code 255, and one it kills as it shuts down 137: a run that ends in either is asked about again twenty seconds later, once such a daemon is gone.
-   - **The egress self-test passes once more**, after the command ended and before its end is a verdict, `timed_out` included. If a container reaches a blocked target, or the test cannot be made, the run is `backend_down`: rules lost while the command ran would otherwise be found by the next run's test, with this one already `passed`. It holds for a run a restart left too. Several at once: a live run can remove the test's container, and then the one that ended has no verdict; that is the safe side. **Not covered:** rules that went and came back within the run. The rules' timer puts them back within a minute, so it is bounded by that and by the ten-minute check, not excluded.
    - The last `output_tail_kib` of its log is kept.
    - The regular files under `$EMBRY0_VERIFY_OUT` are read through the archive API: at most 1 MiB in all, no links. Everything is scrubbed.
-7. **Clean up.** Sweep, then remove the work directory.
+7. **Clean up.** Sweep, then remove the work directory. The container that empties it is tried again as a removal is (8.5): right after a run that used up the daemon's processes or its disk it may not start at once.
+8. **The egress self-test, once more**, on the daemon the sweep left clean, and before the run's end is a verdict, `timed_out` included. Rules lost while the command ran would otherwise be found by the next run's test, with this one already `passed`.
+   - If a container reaches a blocked target, or the test cannot be made, the run is `backend_down`. A breach is the reason given even while the daemon is being reset. It holds for a run a restart left too.
+   - **The sweep comes first** because what a run left can keep the test's container from starting, and that is no word on the rules: a command that exited 1 has `failed`, and the next run is not refused for it.
+   - **A last test that says nothing is held against this run alone**: it is not kept as the daemon's health, since each run makes its own test before it starts. A breach is kept.
+   - **Several at once:** with another run on the daemon there is no sweep, and the test is made beside it. A live run, or what the ended one left, can then keep the test from ending, and the run that ended has no verdict; that is the safe side.
+   - **Not covered:** rules that were out and are back before this test: within the run, or while the sweep went on. The rules' timer puts them back within a minute, so it is bounded by that and by the ten-minute check, not excluded.
 
 **After an orchestrator restart**, the waiter re-attaches by label. A container that is gone with no recorded exit is `error` (`runner_lost`), and so is a run that had none yet, unless its row says it still waited to start: then it takes its turn again.
 
@@ -787,7 +792,7 @@ The account is therefore **not** a boundary, and neither is anything it can writ
 - spend its CPU, memory and time up to the caps;
 - affect the runs after it, **until the next reset**: through the caches and the image store (8.4, 8.5), and, by taking over the account's daemon, whatever those runs do and answer. Said plainly: until the next reset a later run, of any repository on that daemon, can be recorded as passed when it did not pass, and that unlocks the merge button. Between resets the daemon's runs trust each other; a repository that must not trust another's changes needs a daemon of its own;
 - hold a port of the host's that the operator did not reserve, and answer nobody on it (8.3);
-- go unnoticed where the egress rules were out and back within its own time (8.2, step 6);
+- go unnoticed where the egress rules were out and back before the last self-test (8.2, step 8);
 - try a kernel exploit. User namespaces widen the kernel's attack surface, and a kernel exploit is outside this design: keep the kernel patched;
 - make its own checks pass (D12).
 

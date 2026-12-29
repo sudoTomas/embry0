@@ -21,6 +21,7 @@ from embry0.storage.database import DatabasePool, StoredValueTooDeep
 from embry0.storage.repositories.verification_runs import VerificationRunsRepository
 from embry0.workflows.verification_runs.backend import (
     ACTIVE_STATUSES,
+    Cancelled,
     Exited,
     NoVerdict,
     OutFile,
@@ -216,6 +217,19 @@ async def test_a_start_the_backend_misdates_is_held_between_the_queue_and_now(
     await engine.run(_request(), round=0, attempt=1)
     (row,) = await _rows(db_with_migrations)
     assert row["queued_at"] <= row["started_at"] <= row["finished_at"], row
+
+
+async def test_a_run_its_backend_cancelled_before_it_was_seen_started_has_no_start(
+    db_with_migrations: DatabasePool,
+) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Queued(), Cancelled())
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    assert verdict.status == row["status"] == "cancelled", row
+    assert row["started_at"] is None and counted.started == []
 
 
 async def test_a_run_that_never_started_has_no_start(db_with_migrations: DatabasePool) -> None:
