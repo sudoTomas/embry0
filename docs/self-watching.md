@@ -750,10 +750,10 @@ embry0 looks the line up among the lines it has and computes the signature
 from it with the stack's masks. `signature_source` on the case says what came
 of it:
 
-| `signature_source` | The case's signature is | Counted and judged on it |
+| `signature_source` | The case's signature is | Takes the line's whole count, and is judged by confirm-healed |
 |---|---|---|
-| `evidence` | the finding's own line, which embry0 found: in the window, in the results of the job's own log queries, or in the signature memory | yes |
-| `named` | the line the analysis named, found nowhere | no: it only tells the same finding again |
+| `evidence` | the finding's own line, which embry0 found: in the window, in the results of the job's own log queries, or in the signature memory when the evidence quotes it too | yes |
+| `named` | the line the analysis named, found nowhere, or only in the signature memory without a quote of it | no: it tells the same finding again, and each time a later analysis does, the case grows by that window's lines of it |
 | `fallback` | none: the finding's line is not known | no |
 
 - **The name is read as strictly as the `FIXABILITY:` line below**, since a log
@@ -776,17 +776,25 @@ of it:
 - **Dedup without a known line** is by the analysis's `FINGERPRINT:`: a finding
   counts on the open case with the same one when the line of either is not
   known, and one proposed in the last `proposal_window_days` is not proposed
-  again.
+  again. A rewording under another fingerprint can file a second ticket: what
+  prevents repeats is the list of open findings in the analysis's prompt, and
+  the old match on the loudest line only ever joined different problems.
 
 **Cases opened before this** are not rewritten. A `fallback` one carries its
-window's loudest line. No finding is matched to it by that line any more, and
-the line is analysed again. An `evidence` one may be keyed on a line its ticket
+window's loudest line, and so does a watcher case with no source, opened before
+the source was recorded (#657): every reader takes it for `fallback`. No
+finding is matched to either by that line any more, the line is analysed again,
+and confirm-healed answers `inconclusive`. An `evidence` one may be keyed on a line its ticket
 rules out, which cannot be told from its row. When a person finds one, marking
 it is enough, and its count, its dedup and its verdict then leave the line out:
 
 ```sql
 UPDATE healing_cases SET signature_source = 'fallback' WHERE id = '<case id>';
 ```
+
+The case still does not know its real line. A later finding on that line files
+a new ticket unless its fingerprint is the case's, which is rare, so settle the
+marked case rather than leave it open.
 
 ## Accepting a finding without a person
 

@@ -617,7 +617,7 @@ async def test_a_quiet_window_s_sighting_of_the_case_since_its_deploy_is_not_hea
     """The review's Q1: a line in a quiet window is never written to the memory. A sighting the tick kept, under the
     case's id, one it had before a move, or a line its template fits, is the case firing; another fault's is not,
     nor one before the deploy. Its service logged throughout."""
-    case = _case(rekeyed_from=["sig0"], origin="watcher")
+    case = _case(rekeyed_from=["sig0"], origin="watcher", signature_source="evidence")
     deployed = case["deployed_at"]
     live = {"backend": [(deployed - HOUR, NOW)]}
     seen = deployed + timedelta(minutes=minutes_after_deploy)

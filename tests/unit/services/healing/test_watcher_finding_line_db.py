@@ -21,6 +21,7 @@ from embry0.safety.redaction import redact_log_text
 from embry0.services.healing.lifecycle import Origin, ResolutionPath
 from embry0.services.healing.service import HealingCaseService, TrackerRef
 from embry0.services.log_signatures import cluster_entries, normalize_line, signature_id
+from embry0.services.watcher import proposal_fingerprint
 from embry0.storage.repositories.healing_cases import HealingCasesRepository
 from embry0.storage.repositories.jobs import JobsRepository
 from embry0.storage.repositories.log_signatures import LogSignaturesRepository
@@ -211,6 +212,18 @@ async def test_a_shortened_copy_of_a_window_line_is_that_line(db_with_migrations
     assert await _cases(db) == [(_sig(QUIET), "evidence")]
 
 
+async def test_a_line_only_the_memory_holds_is_not_known_to_be_the_finding_s(db_with_migrations) -> None:
+    """Neither in the window, nor in a query, nor quoted: its history is not this finding's count."""
+    db = db_with_migrations
+    svc = _watcher(db, "NO_ISSUE", _deliverable("- it stopped", line=DRILLED), window=((DRILLED, 45),))
+    assert await _act(svc) == "no_issue"
+    _logs(svc, (KNOWN, 8))
+    assert await _act(svc) == "proposed"
+    assert await _cases(db) == [(_sig(DRILLED), "named")]
+    [draft] = await HealingCasesRepository(db).tracked_watcher_drafts(repo=REPO)
+    assert draft["occurrence_count"] == 1, "the case counts a line nothing ties to it"
+
+
 SIBLING = "INFO CreditMeter : scoring resumed for the provider"
 
 
@@ -230,7 +243,7 @@ async def test_where_a_named_line_is_looked_for(db_with_migrations, line, window
     svc = _watcher(
         db,
         "NO_ISSUE",
-        _deliverable("- see above", line=line),
+        _deliverable(f"- `[svc] {line}`", line=line),
         window=((SIBLING, 3),),
         calls=({"content": _result(returned)},),
     )
@@ -315,7 +328,7 @@ async def test_a_redacted_line_is_found_by_the_one_recorded_line_it_was(db_with_
     svc = _watcher(
         db,
         "NO_ISSUE",
-        _deliverable(SET_ASIDE, line=shown),
+        _deliverable(f"- `{shown}`\n\n{SET_ASIDE}", line=shown),
         window=((one, 3), (two, 3 if alike else 0)),
         calls=({"content": _result(shown)},),
     )
@@ -377,6 +390,17 @@ async def test_a_closed_case_without_a_line_does_not_hold_its_finding_for_good(d
     assert parent is None, "a slug the model chose does not make it that case's regression"
 
 
+async def test_a_named_line_and_a_known_one_with_one_fingerprint_are_one_finding(db_with_migrations) -> None:
+    db = db_with_migrations
+    svc = _watcher(
+        db,
+        _deliverable("- one", line=DRILLED, fingerprint="credits"),
+        _deliverable("- two", title="Another", line=QUIET, fingerprint="credits"),
+    )
+    assert [await _act(svc), await _act(svc)] == ["proposed", "skipped_duplicate"]
+    assert await _cases(db) == [(_sig(DRILLED), "named")]
+
+
 async def test_two_known_lines_with_one_fingerprint_are_two_findings(db_with_migrations) -> None:
     db = db_with_migrations
     svc = _watcher(
@@ -387,26 +411,37 @@ async def test_two_known_lines_with_one_fingerprint_are_two_findings(db_with_mig
     assert [await _act(svc), await _act(svc)] == ["proposed", "proposed"]
 
 
-async def _case_on_the_loudest_line(db: Any) -> tuple[HealingCaseService, str]:
+#: How a case that carries its window's loudest line says so: nothing, before #657 recorded it.
+LOUDEST = pytest.mark.parametrize("source", ["fallback", None])
+
+
+async def _case_on_the_loudest_line(
+    db: Any, source: str | None, origin: Origin = Origin.WATCHER, **over: Any
+) -> tuple[HealingCaseService, str]:
     """A case opened before #975 whose line was not known: it carries its window's loudest."""
     service = HealingCaseService(HealingCasesRepository(db))
-    case = await service.open_case(
-        repo=REPO,
-        origin=Origin.WATCHER,
-        title="Something else",
-        fingerprint="something-else",
-        signature_id=_sig(KNOWN),
-        signature=normalize_line(KNOWN),
-        signature_source="fallback",
-        tracker=TrackerRef("linear", "ENG-900", None),
-    )
+    fields: dict[str, Any] = {
+        "repo": REPO,
+        "origin": origin,
+        "title": "Something else",
+        "fingerprint": proposal_fingerprint("something else"),
+        "signature_id": _sig(KNOWN),
+        "signature": normalize_line(KNOWN),
+        "signature_source": source,
+        "tracker": TrackerRef("linear", "ENG-900", None),
+        **over,
+    }
+    case = await service.open_case(**fields)
     return service, str(case["id"])
 
 
+@LOUDEST
 @pytest.mark.parametrize("closed", [False, True])
-async def test_an_earlier_case_on_its_window_s_loudest_line_holds_no_finding_on_it(db_with_migrations, closed) -> None:
+async def test_an_earlier_case_on_its_window_s_loudest_line_holds_no_finding_on_it(
+    db_with_migrations, closed, source
+) -> None:
     db = db_with_migrations
-    service, old = await _case_on_the_loudest_line(db)
+    service, old = await _case_on_the_loudest_line(db, source)
     if closed:
         await service.close(old, resolution_path=ResolutionPath.OUT_OF_BAND)
     svc = _watcher(
@@ -418,13 +453,46 @@ async def test_an_earlier_case_on_its_window_s_loudest_line_holds_no_finding_on_
     assert await _act(svc) == "proposed", "the finding was swallowed by a case that is not about its line"
     row = await db.fetchrow("SELECT parent_case_id, signature_source FROM healing_cases WHERE id <> $1", old)
     assert dict(row) == {"parent_case_id": None, "signature_source": "evidence"}, "it is no regression of that case"
+    [draft] = [d for d in await HealingCasesRepository(db).tracked_watcher_drafts(repo=REPO) if d["id"] != old]
+    assert draft["occurrence_count"] == 8, "it does not count its line's whole history"
 
 
-async def test_a_closed_case_on_its_window_s_loudest_line_is_no_parent_by_its_template_either(
-    db_with_migrations,
+@LOUDEST
+async def test_an_earlier_case_on_its_window_s_loudest_line_is_found_by_its_fingerprint(
+    db_with_migrations, source
 ) -> None:
     db = db_with_migrations
-    service, old = await _case_on_the_loudest_line(db)
+    await _case_on_the_loudest_line(db, source)
+    svc = _watcher(db, _deliverable("- see above", line=QUIET, fingerprint="something else"))
+    assert await _act(svc) == "skipped_duplicate"
+
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_a_case_of_another_origin_still_holds_its_signature(db_with_migrations, closed) -> None:
+    """Its signature was never the watcher's guess, though it records no source either."""
+    db = db_with_migrations
+    service, old = await _case_on_the_loudest_line(db, None, Origin.ALERT)
+    if closed:
+        await service.close(old, resolution_path=ResolutionPath.OUT_OF_BAND)
+    svc = _watcher(db, _deliverable("- see above", line=KNOWN), window=((KNOWN, 8),))
+    assert await _act(svc) == ("proposed" if closed else "skipped_duplicate")
+    if closed:
+        assert await db.fetchval("SELECT parent_case_id FROM healing_cases WHERE id <> $1", old) == old
+
+
+async def test_an_earlier_case_without_a_signature_is_not_matched_to_a_known_line(db_with_migrations) -> None:
+    db = db_with_migrations
+    await _case_on_the_loudest_line(db, None, signature_id=None, signature=None)
+    svc = _watcher(db, _deliverable("- see above", line=QUIET, fingerprint="something else"))
+    assert await _act(svc) == "proposed"
+
+
+@LOUDEST
+async def test_a_closed_case_on_its_window_s_loudest_line_is_no_parent_by_its_template_either(
+    db_with_migrations, source
+) -> None:
+    db = db_with_migrations
+    service, old = await _case_on_the_loudest_line(db, source)
     # As a rule added since would leave it: today's rules read its template as this line's.
     line = f"{KNOWN} 12"
     await db.execute("UPDATE healing_cases SET signature = $2, signature_id = 'old' WHERE id = $1", old, line)
@@ -434,9 +502,10 @@ async def test_a_closed_case_on_its_window_s_loudest_line_is_no_parent_by_its_te
     assert await db.fetchval("SELECT parent_case_id FROM healing_cases WHERE id <> $1", old) is None
 
 
-async def test_an_earlier_case_on_its_window_s_loudest_line_follows_no_line(db_with_migrations) -> None:
+@LOUDEST
+async def test_an_earlier_case_on_its_window_s_loudest_line_follows_no_line(db_with_migrations, source) -> None:
     db = db_with_migrations
-    _, old = await _case_on_the_loudest_line(db)
+    _, old = await _case_on_the_loudest_line(db, source)
     # As a rule added since would leave it: its template is one today's rules read as KNOWN's.
     await db.execute("UPDATE healing_cases SET signature = $2, signature_id = 'old' WHERE id = $1", old, KNOWN + " 12")
     svc = _watcher(db, "NO_ISSUE", window=((KNOWN + " 12", 8),))

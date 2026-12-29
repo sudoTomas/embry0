@@ -56,7 +56,11 @@ async def test_production_reaches_reopen_then_stops_at_the_budget(
     cases_repo: HealingCasesRepository, service: HealingCaseService
 ) -> None:
     assert MAX_NOT_HEALED_RETRIES == 1, "this test walks a budget of exactly one retry"
-    case_id = (await service.open_case(repo=REPO, title="boom", origin=Origin.WATCHER, signature_id="sig1"))["id"]
+    case_id = (
+        await service.open_case(
+            repo=REPO, title="boom", origin=Origin.WATCHER, signature_id="sig1", signature_source="evidence"
+        )
+    )["id"]
     await _ship_a_fix(service, case_id, "d1", hours_ago=6)
 
     sweep = ConfirmHealedSweep(
@@ -85,7 +89,11 @@ async def test_a_second_failed_fix_spends_the_budget_and_stays_put(
     from embry0.services.healing.lifecycle import Verdict
 
     assert MAX_NOT_HEALED_RETRIES == 1, "this test walks a budget of exactly one retry"
-    case_id = (await service.open_case(repo=REPO, title="boom", origin=Origin.WATCHER, signature_id="sig1"))["id"]
+    case_id = (
+        await service.open_case(
+            repo=REPO, title="boom", origin=Origin.WATCHER, signature_id="sig1", signature_source="evidence"
+        )
+    )["id"]
     # Attempt 1 failed and was reopened a day ago; the retry shipped since.
     await _ship_a_fix(service, case_id, "d1", hours_ago=30)
     await service.record_verdict(case_id, Verdict.NOT_HEALED, evidence={})
@@ -151,6 +159,7 @@ async def test_a_reopened_case_waits_for_a_person_and_accepting_it_dispatches_th
             origin=Origin.WATCHER,
             title="boom",
             signature_id="sig1",
+            signature_source="evidence",
             watcher_run_id=run_id,
             tracker=ticket,
             at=now - timedelta(days=21),

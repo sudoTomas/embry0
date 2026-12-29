@@ -14,6 +14,7 @@ from embry0.services.signature_attribution import (
     AnchorMatch,
     _Vocabulary,
     anchor_signature,
+    evidence_quotes,
     evidence_text,
     map_evidence,
     map_named,
@@ -366,3 +367,24 @@ def test_a_title_may_name_a_word_past_the_template_s_cut() -> None:
     assert "lockfile" not in clusters[0].template, "fixture: the template must be cut before it"
     anchor = anchor_signature("Stop logging lockfile_probe_missed as an error", _body(line), clusters, delta)
     assert anchor is not None and anchor.signature_id == _sig(line)
+
+
+@pytest.mark.parametrize("quote", ["- `{line}` (3x)", "```\n{line}\n```", "~~~\n{line}\n~~~"])
+def test_a_log_line_that_says_so_itself_is_not_set_aside(quote: str) -> None:
+    """The phrases are the analysis's, not those of a log line it quotes."""
+    line = "ERROR Importer : every other row was handled, but type ordersource was ruled out by the cast"
+    clusters, _ = _window((line, 3), (DENIED, 30))
+    body = _body(quote.format(line=line))
+    assert set(map_evidence(body, clusters)) == {_sig(line)}
+    assert not sets_aside(body, line)
+
+
+def test_the_evidence_quotes_a_line_whole_or_shortened_and_not_where_it_sets_it_aside() -> None:
+    [cluster] = _window((REJECTED, 1))[0]
+    assert evidence_quotes(_body(f"- `[svc] {REJECTED}` (4x)"), cluster)
+    assert evidence_quotes(_body(f"- `{CUT_QUOTE}`"), cluster)
+    assert not evidence_quotes(_body(f"Everything else is known: `{REJECTED}`"), cluster)
+    assert not evidence_quotes(_body(f"- `{DENIED}`"), cluster)
+    # Too few words to be told by them, so only as the line itself.
+    [short] = _window(("Broken pipe", 1))[0]
+    assert evidence_quotes(_body("- `Broken pipe`"), short)

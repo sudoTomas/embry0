@@ -59,7 +59,7 @@ from embry0.services.finding_line import CONTRACT_LINE as FINDING_LINE_CONTRACT
 from embry0.services.finding_line import LOGS_TOOL, named_forms, parse_log_line, queried_lines, redacted_pattern
 from embry0.services.healing.confirm import KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
-from embry0.services.healing.lifecycle import Origin, SignatureSource
+from embry0.services.healing.lifecycle import Origin, SignatureSource, signature_source_of
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
@@ -91,6 +91,7 @@ from embry0.services.signature_attribution import (
     AnchorMatch,
     SignatureAnchor,
     anchor_signature,
+    evidence_quotes,
     map_named,
     sets_aside,
     unknown_anchor,
@@ -1191,7 +1192,7 @@ class WatcherService:
             open_cases = [
                 case
                 for case in await self._cases.open_cases_of(repo=self._repo)
-                if case.get("signature_source") != SignatureSource.FALLBACK
+                if signature_source_of(case) != SignatureSource.FALLBACK
             ]
             followed = await self._follow_lines_today(open_cases, window, masks, entries, recorded)
             candidates = [
@@ -1352,10 +1353,10 @@ class WatcherService:
         """The signature a proposal is filed under: its named line's, else what its evidence and title say.
 
         A named line (#975) is looked for among the lines embry0 has: as one
-        of the window's, of the results of its job's log queries, or of the
-        signature memory, and only then as a shortened copy of one of the
+        of the window's, of the results of its job's log queries, or, when the
+        evidence quotes it too, of the signature memory, and only then as a shortened copy of one of the
         first two, so a drill-down line is never taken for a window line it
-        resembles. One found nowhere is not known to be a line at all: its
+        resembles. One found nowhere is not known to be its line: its
         signature serves the dedupe alone (:attr:`SignatureSource.NAMED`).
         """
         line = proposal.get("log_line")
@@ -1384,7 +1385,12 @@ class WatcherService:
             return found(hit, AnchorMatch.DRILL_DOWN)
         for form in forms:
             if hit := await self._recorded_line(form, masks):
-                return found(hit, AnchorMatch.RECORDED)
+                if evidence_quotes(proposal["body"], hit, masks):
+                    return found(hit, AnchorMatch.RECORDED)
+                # A line this job neither read nor quotes: that it was logged once does not make it the finding's.
+                return SignatureAnchor(
+                    hit.signature_id, hit.template, 1, SignatureSource.NAMED, AnchorMatch.RECORDED, ()
+                )
         if hit := named(clusters, exact=False):
             return found(hit, AnchorMatch.SIMILARITY, hit.count)
         if hit := named(whole, exact=False):
@@ -1410,7 +1416,7 @@ class WatcherService:
         try:
             row = await self._signatures.get(signature_id(template), repo=repo)
             if row is not None:
-                return LogCluster(row.signature_id, row.template, 1)
+                return LogCluster(row.signature_id, row.template, 1, row.sample_lines)
             if REDACTED not in template:
                 return None
             rows = await self._signatures.templates_matching(redacted_pattern(template), repo=repo)
@@ -1426,7 +1432,7 @@ class WatcherService:
         if case is None or case["stage"] == "closed":
             return None
         unsure = {SignatureSource.NAMED, SignatureSource.FALLBACK}
-        return case if source in unsure or case.get("signature_source") in unsure else None
+        return case if source in unsure or signature_source_of(case) in unsure else None
 
     async def _closed_case_holding(self, template: str | None, masks: SignatureMasks) -> dict[str, Any] | None:
         """The closed case whose stored template is ``template``'s line under today's rules, if any.

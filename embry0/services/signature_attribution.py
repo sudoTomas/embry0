@@ -101,7 +101,7 @@ class AnchorMatch(StrEnum):
     SIMILARITY = "similarity"
     #: A named line (#975): in the results of the analysis's own log queries.
     DRILL_DOWN = "drill_down"
-    #: A named line in neither, that the signature memory holds.
+    #: A named line in neither, that the signature memory holds; evidence only where the proposal quotes it too.
     RECORDED = "recorded"
     #: A named line embry0 has nowhere: :attr:`SignatureSource.NAMED`, on that line's own signature.
     UNVERIFIED = "unverified"
@@ -188,16 +188,16 @@ def _split_evidence(text: str) -> tuple[str, str]:
     introduced = fenced = False
     for line in text.splitlines():
         bare = line.strip()
-        if introduced:
-            if bare.startswith(("```", "~~~")):
-                fenced = not fenced
-                introduced = fenced
-                continue
-            if fenced or not bare or _LISTED.match(line):
-                aside.append(line)
-                continue
-            introduced = False
-        if _SET_ASIDE.search(_EMPHASIS.sub("", line)):
+        if bare.startswith(("```", "~~~")):
+            fenced = not fenced
+            introduced = introduced and fenced
+            continue
+        if introduced and (fenced or not bare or _LISTED.match(line)):
+            aside.append(line)
+            continue
+        introduced = False
+        # Only the analysis's own words set a line aside, never those of a log line it quotes.
+        if not fenced and _SET_ASIDE.search(_EMPHASIS.sub("", _CODE_SPAN.sub(" ", line))):
             introduced = bare.rstrip("*_ ").endswith(":")
             aside.append(line)
             continue
@@ -356,6 +356,15 @@ def sets_aside(body: str, line: str, masks: SignatureMasks = ()) -> bool:
         for text in _split_evidence(evidence_text(body or ""))
     )
     return aside and not own
+
+
+def evidence_quotes(body: str, cluster: LogCluster, masks: SignatureMasks = ()) -> bool:
+    """Whether a proposal's evidence quotes a line of ``cluster``, whole or shortened, where it sets nothing aside."""
+    return any(
+        map_named(quoted, [cluster], exact=exact, masks=masks) is not None
+        for quoted in quoted_lines(own_evidence(evidence_text(body or "")))
+        for exact in (True, False)
+    )
 
 
 def _map_text(

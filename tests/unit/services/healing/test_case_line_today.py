@@ -206,7 +206,7 @@ def test_a_case_followed_on_its_line_today_is_not_moved_again_by_its_stored_temp
     assert again != raw and EarlierTemplate.read(stored, masks) is not None, "the fixture: #793's check applies"
     fake, moves = _watcher({signature_id(stored): [sample]})
     fake._ledger_on = lambda: True
-    fake._cases = SimpleNamespace(open_cases_of=AsyncMock(return_value=[_case(stored)]))
+    fake._cases = SimpleNamespace(open_cases_of=AsyncMock(return_value=[_case(stored, signature_source="evidence")]))
     fake._now = lambda: datetime.now(UTC)
     fake._signatures.lines_like = AsyncMock(return_value=[])
     fake._follow_lines_today = lambda *args: WatcherService._follow_lines_today(fake, *args)

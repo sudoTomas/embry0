@@ -785,12 +785,17 @@ async def test_what_a_tool_answered_is_read_back_from_the_job_s_events(jobs_repo
     # The same call id, in another run and by another tool.
     await answer("Bash", "not the tool's", run="run-2")
     await answer("logs", "failed", run="run-3", error=True)
+    await answer("not-logs", "a tool with a longer name", run="run-5")
     await answer("logs", "x" * (events.TOOL_RESULT_CAP + 1), run="run-4")
     await answer("logs", "another job's", job=other)
     await jobs_repo._db.execute(
         "INSERT INTO job_logs (job_id, stream, text, event_type) VALUES ($1, 'pipeline', 'no json', 'tool_result')",
         job_id,
     )
-    first, second = await jobs_repo.tool_results(job_id, "logs")
+    # What jsonb refuses costs none of the others.
+    for number, content in enumerate(("nul \x00 inside", "half a pair \ud800")):
+        await answer("logs", content, run=f"run-odd-{number}")
+    first, second, *odd = await jobs_repo.tool_results(job_id, "logs")
     assert first == ("first", False)
+    assert [cut for _, cut in odd] == [False, False]
     assert second[1] is True and set(second[0][:100]) == {"x"}

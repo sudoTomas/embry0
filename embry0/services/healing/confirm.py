@@ -261,8 +261,7 @@ def judge(
     A ``fallback`` signature is its window's loudest line, not the finding's
     own, and a ``named`` one is a line embry0 never found: whether either
     stopped says nothing about this fix, so the verdict is ``inconclusive``
-    and the counts stay in the evidence for a person to read. ``None`` (any other origin, or a case opened before the
-    source was recorded) is judged as before.
+    and the counts stay in the evidence for a person to read. ``None`` (any other origin) is judged by its counts.
 
     The evidence dict is counts and rates only, never log lines: it is served
     by the API and the ledger refuses anything over 16 KiB.

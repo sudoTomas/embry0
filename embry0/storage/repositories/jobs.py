@@ -1220,25 +1220,35 @@ class JobsRepository:
         never taken for this one's; errors are left out. The events are
         redacted and cut when they are kept (``events.TOOL_RESULT_CAP``).
         """
+        import json as json_mod
+
+        # Decoded here, not in SQL: jsonb refuses a NUL or a lone surrogate, and one such event would hide the rest.
         rows = await self._db.fetch(
             """
-            WITH kept AS (
-                SELECT id, run_id, event_type, text::jsonb AS event FROM job_logs
-                 WHERE job_id = $1 AND event_type IN ('tool_call', 'tool_result') AND text IS JSON OBJECT
-            )
-            SELECT r.event ->> 'content' AS content, COALESCE((r.event ->> 'truncated')::boolean, FALSE) AS cut
-              FROM kept r
-             WHERE r.event_type = 'tool_result' AND r.event ->> 'is_error' = 'false'
-               AND EXISTS (SELECT 1 FROM kept c
-                            WHERE c.event_type = 'tool_call' AND c.run_id IS NOT DISTINCT FROM r.run_id
-                              AND c.event ->> 'tool_id' = r.event ->> 'tool_id' AND c.event ->> 'tool_name' = $2)
-             ORDER BY r.id LIMIT $3
+            SELECT run_id, event_type, text FROM job_logs
+             WHERE job_id = $1
+               AND (event_type = 'tool_result' OR (event_type = 'tool_call' AND strpos(text, $2) > 0))
+             ORDER BY id
             """,
             job_id,
             tool_name,
-            limit,
         )
-        return [(str(row["content"] or ""), bool(row["cut"])) for row in rows]
+        calls: set[tuple[str | None, str]] = set()
+        results: list[tuple[str, bool]] = []
+        for row in rows:
+            try:
+                event = json_mod.loads(row["text"])
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            call = (row["run_id"], str(event.get("tool_id")))
+            if row["event_type"] == "tool_call":
+                if event.get("tool_name") == tool_name:
+                    calls.add(call)
+            elif call in calls and event.get("is_error") is False:
+                results.append((str(event.get("content") or ""), bool(event.get("truncated"))))
+        return results[:limit]
 
     async def fetch_active_sandbox_containers(self) -> set[str]:
         """Return the set of `sandbox-<job_id>` container names that back
