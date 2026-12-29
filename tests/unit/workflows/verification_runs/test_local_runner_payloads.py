@@ -84,6 +84,7 @@ def test_the_runner_s_payload_whole() -> None:
                 f"DOCKER_HOST=unix://{sock}",
                 f"TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE={sock}",
                 "TESTCONTAINERS_HOST_OVERRIDE=localhost",
+                "TESTCONTAINERS_CONNECTION_MODE=docker_host",
                 "MAVEN_ARGS=-Dmaven.repo.local=/cache/m2",
                 "npm_config_cache=/cache/npm",
                 "PIP_CACHE_DIR=/cache/pip",

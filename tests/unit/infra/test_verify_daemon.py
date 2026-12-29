@@ -931,9 +931,30 @@ def test_a_reset_stops_nothing_while_the_orchestrator_s_socket_is_open(script: S
     reset = Reset(script)
     (script.dir / unit).write_text(state)
     done = reset.run()
-    assert done.returncode != 0 and f"{unit} did not stop" in done.stderr, done
+    assert done.returncode != 0 and re.search(rf"{unit} .*did not stop", done.stderr), done
     assert not any("user@" in line or line.startswith(("kill", "mkfs", "umount")) for line in reset.done), reset.done
     assert (script.dir / "needs-reset").exists()
+    said = done.stderr.splitlines()[-1]
+    assert "the daemon is still up" in said and f"{unit} (" in said, "it says the daemon is off"
+    assert "systemctl start embry0-verify-reset.service" in said, "it does not say what to do"
+    assert (reset.front / "resetting").exists(), "embry0 may start a run on the daemon that is still up"
+    (script.dir / unit).unlink()
+    assert reset.run().returncode == 0
+    assert not (reset.front / "resetting").exists(), "runs still wait after a reset that ended well"
+
+
+def test_a_socket_that_stops_at_the_second_try_leaves_no_marker(script: Script) -> None:
+    """What the message and the marker go by is how it is at the end."""
+    reset = Reset(script)
+    unit = script.dir / "embry0-verify-docker.socket"
+    unit.write_text("active")
+    tries = script.dir / "tries"
+    script.stub(
+        "systemctl", f'[ "$1" != stop ] || {{ echo >>{tries}; [ "$(wc -l <{tries})" -lt 2 ] || rm -f {unit}; }}'
+    )
+    done = reset.run()
+    assert done.returncode != 0 and "is closed, and no run starts" in done.stderr.splitlines()[-1], done
+    assert not (reset.front / "resetting").exists()
 
 
 @pytest.mark.parametrize("losetup", ['echo "/dev/loop7: []: (fs.img)"', "exit 1"])
@@ -1551,11 +1572,11 @@ def test_a_published_port_is_reached_at_localhost_and_listens_nowhere_on_the_hos
 @pytest.mark.parametrize("built", ["+", "-"])
 def test_reserved_ports_are_refused_where_systemd_would_not_hold_them(script: Script, built: str) -> None:
     """At provisioning, before anything is made: a systemd without BPF takes the setting and does nothing."""
-    text = PROVISION.read_text()
-    provision = text[text.index("\nprovision() {") : text.index("\n}\n", text.index("\nprovision() {")) + 3]
     script.stub("systemctl", f"echo 'systemd 255 (255.4)'; echo '+PAM {built}BPF_FRAMEWORK -XKBCOMMON'", logged=False)
-    script.stub("systemd-analyze", "exit 1")
-    call = f"require_rootless_host() {{ :; }}\n{provision}\nprovision"
+    for name in ("systemd-analyze", "useradd"):
+        script.stub(name, "exit 1")
+    text, lock = PROVISION.read_text(), script.dir / "lock"
+    call = f"require_rootless_host() {{ :; }}\n{text[text.index('provision() {') :]}"
     done = _provision(script, call, VERIFY_RESERVED_PORTS="8080 9000-9010")
     assert done.returncode != 0
     refused = "VERIFY_RESERVED_PORTS: this host's systemd is built without BPF" in done.stderr
@@ -1565,8 +1586,12 @@ def test_reserved_ports_are_refused_where_systemd_would_not_hold_them(script: Sc
         assert "systemd-analyze" not in script.log.read_text(), "it went on"
     else:
         assert "VERIFY_RESET_CALENDAR" in done.stderr
+    assert not lock.exists(), "a provisioning that was refused left the lock's file"
     done = _provision(script, call)
     assert "VERIFY_RESET_CALENDAR" in done.stderr, "with no such setting the host will do"
+    fit = 'require_host() { :; }; provision() { echo went on; }\nload_settings "${drops[@]}"\n'
+    done = _provision(script, call.replace('load_settings "${drops[@]}"\n', fit))
+    assert done.stdout == "went on\n" and lock.exists(), "control: one that is not refused takes the lock"
 
 
 def test_a_lock_whose_file_a_removal_took_is_taken_again(script: Script) -> None:

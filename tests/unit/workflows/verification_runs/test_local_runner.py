@@ -1178,6 +1178,27 @@ async def test_a_reset_leaves_the_egress_answer_until_the_next_self_test(reached
     assert backend.egress_answer() is True
 
 
+@pytest.mark.parametrize("reset", [True, False])
+async def test_no_command_starts_once_a_reset_has_begun(reset: bool) -> None:
+    """The run had its turn before it. A reset that could not close the socket leaves its file there for good."""
+    backend, daemon, _ = _backend()
+    resets, checkouts = Resets(backend), list[str]()
+
+    def checking_out(request: httpx.Request) -> None:
+        if request.method == "PUT" and request.url.path.endswith("/archive"):
+            checkouts.append(request.url.path)
+            resets.on = reset
+
+    daemon.broken = checking_out  # type: ignore[assignment]
+    end = await _run(backend, _request())
+    assert checkouts, "the reset came at no checkout"
+    if not reset:
+        assert isinstance(end, Exited), "control: nothing else ends it"
+        return
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "before the run's command" in end.detail, end
+    assert not backend.paused
+
+
 @pytest.mark.parametrize(("code", "reason"), [(0, None), (4, None), (137, "backend_down"), (255, "backend_down")])
 async def test_a_run_that_ends_while_a_reset_waits_for_it_keeps_its_verdict(code: int, reason: str | None) -> None:
     """The reset stops nothing before the runs going on have ended and been swept. A code the daemon gives a container

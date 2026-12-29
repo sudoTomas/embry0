@@ -120,8 +120,9 @@ remove_account() { # <uid>
   userdel "$VERIFY_USER"
 }
 
-provision() {
-  local uid tool mode path writer
+# All that refuses the host as it is: asked before the lock, whose file would
+# be the first change.
+require_host() {
   require_rootless_host ip6tables iptables-restore ip6tables-restore ip mkfs.ext4 setpriv ss flock findmnt losetup systemd-run
   [ -x /usr/lib/systemd/systemd-socket-proxyd ] || die "missing: /usr/lib/systemd/systemd-socket-proxyd, of systemd"
   # shellcheck disable=SC2086 # one --drop for each
@@ -132,7 +133,10 @@ provision() {
     grep -q rootlesskit /sys/kernel/security/apparmor/profiles ||
       die "AppArmor restricts user namespaces and no profile allows rootlesskit; add one (https://docs.docker.com/engine/security/rootless/troubleshoot/)"
   fi
+}
 
+provision() {
+  local uid tool mode path writer
   # --- the account, stopped while anything of it changes ---
   if ! id "$VERIFY_USER" >/dev/null 2>&1; then
     useradd --no-create-home --home-dir "$VERIFY_HOME" --user-group --shell /usr/sbin/nologin "$VERIFY_USER"
@@ -204,6 +208,7 @@ if [ "$mode" != provision ]; then
 fi
 load_settings "${drops[@]}"
 check_settings
+[ "$mode" != provision ] || require_host
 take_lock
 # What it waited for may have been a removal.
 [ "$mode" = provision ] || require_provisioned

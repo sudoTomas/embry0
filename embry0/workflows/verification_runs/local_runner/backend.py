@@ -77,7 +77,8 @@ _DAEMON_CODES: Final = frozenset({137, 255})
 #: How long a daemon that is shutting down may still answer: its own time for stopping containers, and some.
 _SHUTDOWN_SECONDS: Final = 20.0
 _NO_PROBE_IMAGE: Final = "neither local_probe_image nor the deployment's runner_image is on the verify daemon"
-_RESETTING: Final = "the verify daemon is being reset"
+_RESETTING: Final = "the verify daemon is being reset, or its last reset did not end: no run starts until one does"
+_NOT_STARTED: Final = "a reset of the verify daemon began before the run's command did"
 _RESET: Final = "the verify daemon was reset while the run was on it"
 #: Beside the recognised daemon's id: when the egress self-test last reached a blocked target, and what it said.
 _BREACH_FILE: Final = "egress-breach"
@@ -484,6 +485,8 @@ class LocalRunnerBackend:
                 return Cancelled()
             if run.halted:
                 return NoVerdict("backend_down", run.halted)
+            if self.api.resetting():  # it came after the run's turn; and one that failed may leave the daemon up
+                return NoVerdict("backend_down", _NOT_STARTED)
             payload = payloads.runner_payload(request, self.paths, instance=await self.api.instance())
             container = await self.api.create(payload, name=f"embry0-verify-{request.run_id}")
             try:

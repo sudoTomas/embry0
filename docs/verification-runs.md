@@ -134,7 +134,7 @@ embry0 --(the repository's forge credential)--> fetch the head into a mirror of 
 ### What the command gets
 
 - **Its working directory** is a clone of the repository, detached at the head, with `origin` a bare repository beside it that holds the head's branch and the base branch: `git diff origin/<base>...HEAD` works, and nothing can be pushed anywhere. Submodules and LFS objects are not fetched.
-- **Environment:** `CI=true`; `EMBRY0_VERIFY_RUN_ID`, `_HEAD`, `_BRANCH`, `_BASE`, `_PR` and `_OUT`; `DOCKER_HOST` and Testcontainers' variables; the caches' paths. Nothing else but what the image sets.
+- **Environment:** `CI=true`; `EMBRY0_VERIFY_RUN_ID`, `_HEAD`, `_BRANCH`, `_BASE`, `_PR` and `_OUT`; `DOCKER_HOST`; `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE`, `TESTCONTAINERS_HOST_OVERRIDE=localhost` and `TESTCONTAINERS_CONNECTION_MODE=docker_host`; the caches' paths. Nothing else but what the image sets.
 - **`$EMBRY0_VERIFY_OUT`**, a directory: regular files left there, at most 1 MiB in all, are kept as the run's report.
 - **A cache per repository** at `/cache`, for Maven, npm, pip, Poetry, Go, Gradle and `XDG_CACHE_HOME`. It is replaced after `cache_max_age_days`; `DELETE /api/v1/repos/{owner}/{repo}/-/verification-runs/cache` removes it at once.
 - **Docker:** containers the command starts share the daemon's ceilings, and their published ports are at `localhost`. Bind mounts from the work tree resolve, since it has the same path on the host.
@@ -182,7 +182,7 @@ What is left:
 - It can send what it can read to the internet: its own source, the caches and images on the daemon, and any world-readable file of the host the masks do not cover.
 - **One daemon is one trust domain.** A run can reach every volume and image on it, so it can leave something in another repository's cache that changes that repository's verdict. Repositories that must not affect each other's verdicts do not share a deployment's verify daemon.
 - **It can take the daemon over until the next reset**: replace its process or change an image's layers, and so decide what later runs do and answer. **Until that reset, a later run of any repository on the daemon can be recorded as passed when it did not pass, and a passed run is what unlocks the merge button.** The reset ([provisioning.md](ops/provisioning.md), daily by default) kills everything of the account and starts the daemon again from what root keeps. Reset by hand when a run looks wrong, and before you trust a verdict that matters after one.
-- What its containers publish is reached from the run alone: none of it listens on the host. A process it starts as the account outside them can hold a free port of the host's, 1024 or above, until the next reset, and answers nobody there.
+- What its containers publish is reached from the run alone: none of it listens on the host. A process it starts as the account outside them can hold a free port of the host's, 1024 or above, until the next reset. It serves no TCP connection there; over UDP it can send only where a run may send anyway.
 - **Egress rules that are out and back before a run's last self-test are not noticed.** The self-test is made before the command and once more after its sweep, so rules that are still out then, or that the ten-minute check finds out, end the run without a verdict; in between, only the timer that puts them back every minute bounds it.
 - An image it pulls and tags again under another tag of the same repository stays.
 - It can make its own checks pass: the verdict says what the command answered, as on any CI.

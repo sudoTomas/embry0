@@ -12,7 +12,9 @@
 #
 # Nor may the account answer: a packet that replies to a connection somebody
 # else opened is refused first of all, wherever it goes. So a process of the
-# account's that listens on the host itself talks to nobody.
+# account's that listens on the host itself serves no TCP connection. UDP has
+# none: an answer sent from another address than the one that was asked is a new
+# flow to conntrack, and goes where the rules below let the account send.
 #
 # Each run replaces the whole chain in one transaction, and only then puts the
 # jumps to it first in OUTPUT, so there is no moment with half the rules.

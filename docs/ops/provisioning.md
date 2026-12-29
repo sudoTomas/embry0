@@ -843,9 +843,12 @@ Setting up again **resets the daemon**: its caches and images go.
 of its addresses: rootlesskit runs with no port driver, so it is in the daemon's
 own network namespace alone, where the run reaches it at `localhost`. What can
 still take a port of the host's is a process a run starts as the account outside
-its containers: a free one, 1024 or above, until the next reset. It can answer
-nobody there, since the egress rules refuse whatever of the account's replies to
-a connection from elsewhere, but a service that starts meanwhile and wants that
+its containers: a free one, 1024 or above, until the next reset. It serves no TCP
+connection there, since the egress rules refuse whatever of the account's replies
+to a connection from elsewhere. UDP has no connections: an answer from the address
+that was asked is refused too, but one sent from another of the host's addresses
+counts as a packet of the account's own, and the other rules decide where it may
+go, as for anything a run sends. A service that starts meanwhile and wants that
 port does not get it.
 
 **Reserved ports.** Name the ports your services must not lose that way in
@@ -874,7 +877,7 @@ The script:
 4. installs the egress rules on the host's `OUTPUT` chain
    (`embry0-verify-egress.service`), for the account and its subordinate ids:
    no private range, no address of the host's, no network it is directly
-   connected to, and no answer to a connection from elsewhere. The account's user manager requires them: with no rules there
+   connected to, and no reply to a connection from elsewhere. The account's user manager requires them: with no rules there
    is no daemon. A timer puts them back every minute if another tool rewrote the
    chain. While the host's networks cannot be listed the rules stay as they are:
    one it joined since is not in them until the listing works again, but the
@@ -939,7 +942,10 @@ journalctl -u embry0-verify-reset.service      # the timer's
 - The caches and the images runs pulled are gone after it, so the first run of
   each repository is a slow one.
 - If it fails, the socket stays closed and runs end `backend_down` until a reset
-  succeeds. A reboot does not open it: `/var/lib/embry0-verify.needs-reset` is
+  succeeds. If the socket itself, or its proxy, would not stop, the daemon is
+  still up and the message says so: runs going on go on, and new ones wait, and
+  time out in the queue, for as long as `/run/embry0-verify/resetting` is there.
+  Leave that file: a reset that succeeds removes it. A reboot does not open it: `/var/lib/embry0-verify.needs-reset` is
   there until then, and neither the socket nor the account's user manager starts
   beside it.
 - It makes no filesystem in an image file something still has mounted: it stops
