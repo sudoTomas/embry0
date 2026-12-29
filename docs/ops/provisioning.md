@@ -809,7 +809,9 @@ sudo infra/rootless/provision-verify-daemon.sh --check
 script again with the one you change; the others stay as they were. What you give
 for a list is added to it, so leaving a value out never takes a control away.
 `--drop VERIFY_MASKED_PATHS=/backup` takes one value off a list, and
-`--drop VERIFY_DNS` puts a single setting back to its default. `--check`,
+`--drop VERIFY_DNS` puts a single setting back to its default. Only root reads
+the file, and the drop-in of the account's slice: both name addresses of your
+network, and a run can mount `/etc`. `--check`,
 `--reset`, `--refresh-addresses` and `--remove` go by that file, whatever the
 environment says.
 
@@ -837,10 +839,25 @@ Setting up again **resets the daemon**: its caches and images go.
 | `VERIFY_OPEN_PROBE` | `registry-1.docker.io:443` | `--check` only: what it must reach |
 | `VERIFY_PROBE_IMAGE` | `debian:bookworm-slim` | `--check` only: an image with bash and perl |
 
-**Reserved ports.** A run can hold any free port of the host's, 1024 or above,
-while it goes on, and a service that starts meanwhile and wants that port does
-not get it. Name the ports your services must not lose in
-`VERIFY_RESERVED_PORTS`. Three limits:
+**Ports.** A port a run's containers publish does not listen on the host, on any
+of its addresses: rootlesskit runs with no port driver, so it is in the daemon's
+own network namespace alone, where the run reaches it at `localhost`. What can
+still take a port of the host's is a process a run starts as the account outside
+its containers: a free one, 1024 or above, until the next reset. It serves no TCP
+connection there, since the egress rules refuse whatever of the account's replies
+to a connection from elsewhere. UDP has no connections: an answer from the address
+that was asked is refused too, but one sent from another of the host's addresses
+counts as a packet of the account's own, and the other rules decide where it may
+go, as for anything a run sends. A service that starts meanwhile and wants that
+port does not get it.
+
+**Reserved ports.** Name the ports your services must not lose that way in
+`VERIFY_RESERVED_PORTS`. It takes a systemd built with BPF: `systemctl --version`
+says `+BPF_FRAMEWORK`. Ubuntu 24.04's says `-BPF_FRAMEWORK`, takes the setting
+and refuses nothing, so there the script refuses the setting before it changes
+anything; one kept from before goes with `--drop VERIFY_RESERVED_PORTS=<port>`.
+Without it, give such a service a number below 1024 or start it before the
+daemon. Three limits where it does work:
 
 - **a reserved port is refused inside the runs' containers too**, whatever
   their network: reserve 5432 and a test's PostgreSQL cannot listen on 5432 in
@@ -860,11 +877,12 @@ The script:
 4. installs the egress rules on the host's `OUTPUT` chain
    (`embry0-verify-egress.service`), for the account and its subordinate ids:
    no private range, no address of the host's, no network it is directly
-   connected to. The account's user manager requires them: with no rules there
+   connected to, and no reply to a connection from elsewhere. The account's user manager requires them: with no rules there
    is no daemon. A timer puts them back every minute if another tool rewrote the
    chain. While the host's networks cannot be listed the rules stay as they are:
    one it joined since is not in them until the listing works again, but the
-   private ranges always are. The account's slice refuses the host's own addresses as well;
+   private ranges always are. At boot they come after the host's own Docker,
+   whose networks they name. The account's slice refuses the host's own addresses as well;
 5. gives the account's user manager a view of its own: the host read-only, the
    directories above masked, its own `/run`, `/tmp` and `/dev/shm`, and no
    device a daemon does not need;
@@ -924,7 +942,10 @@ journalctl -u embry0-verify-reset.service      # the timer's
 - The caches and the images runs pulled are gone after it, so the first run of
   each repository is a slow one.
 - If it fails, the socket stays closed and runs end `backend_down` until a reset
-  succeeds. A reboot does not open it: `/var/lib/embry0-verify.needs-reset` is
+  succeeds. If the socket itself, or its proxy, would not stop, the daemon is
+  still up and the message says so: runs going on go on, and new ones wait, and
+  time out in the queue, for as long as `/run/embry0-verify/resetting` is there.
+  Leave that file: a reset that succeeds removes it. A reboot does not open it: `/var/lib/embry0-verify.needs-reset` is
   there until then, and neither the socket nor the account's user manager starts
   beside it.
 - It makes no filesystem in an image file something still has mounted: it stops
@@ -953,10 +974,22 @@ ready unless all of it passes. Whatever cannot be read is a failure:
   slice and of the containers' slice are in force in the kernel, no failed reset
   waits to be done again, and the data filesystem is the fixed-size image;
 - the masks are in the user manager's own mounts, every filesystem of the host
-  is covered, and no process of the account is outside that view;
+  is covered, and no process of the account is outside that view, but for the
+  helper systemd itself keeps beside the manager (`(sd-pam)`), told by what the
+  account cannot imitate: its parent, and that the kernel lets no process of the
+  account into it;
+- a process it starts to try things as the account, and one as a subordinate id,
+  is that id, with no capability, in the account's slice and view: a probe that
+  did not start says nothing, and so fails;
 - every unix socket the account can connect to is one it needs, or one you named
   in `VERIFY_ALLOWED_SOCKETS`. Abstract sockets, which start with `@`, cannot be
-  hidden from it: close the service's, or look at what it offers and name it. A
+  hidden from it: a failure says which process listens; stop that service, close
+  its socket to other users, or look at what it offers and name it. Three that a
+  stock host has pass without being named, while the program they are for is what
+  listens there: multipathd's, which lets a user who is not root list the host's
+  disks and no more; the iSCSI service's, which refuses whoever is not root; and
+  the one a `docker` command listens on while a plugin of it runs, to tell the
+  plugin to end. A
   service whose socket's name changes with its process, as a GPU driver's does,
   is named by its start: `@some-service-*`. The start has at least eight
   characters and ends in `-`, and what follows it is letters, digits, `.`, `_`
@@ -971,13 +1004,10 @@ ready unless all of it passes. Whatever cannot be read is a failure:
 - a privileged container opens no world-accessible device that another user can;
 - `cron` and `at` refuse the account;
 - a container can write to the work directory, an ordinary user in group 0 can
-  open the socket, and a runner reaches a published container at `localhost`;
+  open the socket, and a runner reaches a container published on `127.0.0.1` and
+  on `0.0.0.0` at `localhost`, while nothing of the account's listens on the
+  host;
 - each reserved port, a range by its first, is refused to a container.
-
-It also reports where a port published on `0.0.0.0` listens: the host's inbound
-firewall decides who reaches it. A port that is not reserved can be held by a
-run: reserve it, give the service a number below 1024, or start it before the
-daemon.
 
 **When the host's addresses change** (a new Docker network, an IPv6 address that
 rotates), the check says that the account's slice does not name them. The egress
@@ -1017,4 +1047,5 @@ sudo infra/rootless/provision-verify-daemon.sh --remove
 It stops everything of the account, then removes the egress rules, the units and
 drop-ins, the settings, the modules and `fstab` lines, the `cron` and `at`
 entries, the image archives, the data filesystem and the account. The settings go
-last: if it stops half way, run it again.
+last, with the scripts' lock (`/run/embry0-verify.lock`) and systemd's record of
+the last reset: if it stops half way, run it again.

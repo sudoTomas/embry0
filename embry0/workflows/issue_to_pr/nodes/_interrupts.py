@@ -438,7 +438,7 @@ async def max_retries_node(state: dict[str, Any], config: RunnableConfig) -> dic
             updates["verification_extra_rounds"] = int(state.get("verification_extra_rounds") or 0) + 1
             updates["verification_fix_rounds"] = int(state.get("verification_fix_rounds") or 0) + 1
         elif arrival == "verification_run_errored":
-            # One more run of the same head, no coding run: the code was never judged.
+            # One more run of the same head, no coding run: there is no verdict to fix.
             updates["current_stage"] = "verification_run_retry"
             updates["verification_extra_attempts"] = int(state.get("verification_extra_attempts") or 0) + 1
         if merge_failed:

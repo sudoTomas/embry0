@@ -10,6 +10,12 @@
 # account, so the rules match by owner. The account's subordinate ids are
 # matched too: newuidmap lets it run a process of the host as any of them.
 #
+# Nor may the account answer: a packet that replies to a connection somebody
+# else opened is refused first of all, wherever it goes. So a process of the
+# account's that listens on the host itself serves no TCP connection. UDP has
+# none: an answer sent from another address than the one that was asked is a new
+# flow to conntrack, and goes where the rules below let the account send.
+#
 # Each run replaces the whole chain in one transaction, and only then puts the
 # jumps to it first in OUTPUT, so there is no moment with half the rules.
 #
@@ -75,6 +81,7 @@ look() {
 
 rules() { # <4 or 6>
   local address proto
+  [ "$1$own6" = 6 ] || echo "-A $CHAIN -m conntrack --ctdir REPLY -j REJECT"
   if [ "$1" = 4 ]; then
     for address in $(resolvers); do
       for proto in udp tcp; do echo "-A $CHAIN -d $address/32 -p $proto -m $proto --dport 53 -j RETURN"; done
@@ -156,16 +163,27 @@ printed() { # <4 or 6>
   fi
 }
 
+# What two sets of rules do not share, 20 of them at most, on one line.
+differ() { # <the rules there should be> <those there are>
+  {
+    grep -vxFf <(echo "$2") <<<"$1" | sed 's/^-A [^ ]*/missing:/' || true
+    grep -vxFf <(echo "$1") <<<"$2" | sed 's/^-A [^ ]*/too many:/' || true
+  } | head -n 20 | paste -sd';'
+}
+
 check() {
-  local family command fails=0
+  local family command want have wrong fails=0
   for family in 4 6; do
     command="$(tables "$family")"
     if ! in_place "$command" a && ! in_place "$command" b; then
       echo "the jumps to $CHAIN are not first in $command's OUTPUT"
       fails=1
     fi
-    if [ "$(rules "$family" | printed "$family")" != "$("$command" -S "$CHAIN" 2>/dev/null | grep '^-A' || true)" ]; then
-      echo "$command's $CHAIN does not hold the rules it should"
+    want="$(rules "$family" | printed "$family")"
+    have="$("$command" -S "$CHAIN" 2>/dev/null | grep '^-A' || true)"
+    if [ "$want" != "$have" ]; then
+      wrong="$(differ "$want" "$have")"
+      echo "$command's $CHAIN does not hold the rules it should for the host's addresses and networks as they are now, and embry0-verify-egress-again.timer puts that right within a minute (${wrong:-they are in another order})"
       fails=1
     fi
   done

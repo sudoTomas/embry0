@@ -59,7 +59,8 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   `Embry0VerificationSweepFailed`, and the variables
   `VERIFY_RUNNER_DOCKER_HOST`, `VERIFY_RUNNER_WORK_PATH` and
   `VERIFICATION_DATA_PATH`, where embry0 also keeps a copy of that image (2 GiB
-  at most) to put back when a run removes it.
+  at most) to put back when a run removes it. The egress self-test is made
+  before the command and again after it: a verdict needs both.
 - **A Docker daemon for verification runs** (optional):
   `infra/rootless/provision-verify-daemon.sh` sets up a rootless daemon of an
   account of its own, with egress rules, masks, ceilings and a fixed-size
@@ -67,7 +68,9 @@ Until `v0.1.0` is tagged, everything on `main` is part of 0.1.0.
   runner image again within a minute when a run removed it. `--check`
   tests each control, `--add-image` keeps a runner image, `--reset`,
   `--refresh-addresses` and `--remove` do what they say, and
-  `VERIFY_RESERVED_PORTS` keeps ports for the host's services. `infra/docker-compose.verify.yml` gives the
+  `VERIFY_RESERVED_PORTS` keeps ports for the host's services where its
+  systemd can (`+BPF_FRAMEWORK`; refused elsewhere). A port a run publishes
+  is reached from the run alone and does not listen on the host. `infra/docker-compose.verify.yml` gives the
   orchestrator its socket
   ([provisioning §11](docs/ops/provisioning.md#11-a-verification-runner-daemon)).
 - `POST /api/v1/jobs/{job_id}/inputs/{input_id}/skip`: skip an agent's question

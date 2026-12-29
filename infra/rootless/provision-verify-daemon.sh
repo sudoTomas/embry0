@@ -67,11 +67,10 @@ refresh_addresses() {
   uid="$(id -u "$VERIFY_USER")" || die "no account $VERIFY_USER"
   path="$ETC/systemd/system/user-$uid.slice.d/50-embry0-verify.conf"
   [ -e "$path" ] || die "no $path: set the daemon up again"
-  if ! render_user_slice >"$path.new"; then
+  if ! (umask 077 && render_user_slice >"$path.new"); then
     rm -f -- "${path:?}.new"
     die "$path stays as it was"
   fi
-  chmod 0644 "$path.new"
   mv "$path.new" "$path"
   systemctl daemon-reload
   systemctl start embry0-verify-egress-again.service
@@ -94,8 +93,11 @@ remove() {
   rm -rf -- "${FRONT_DIR:?}"
   rm -rf -- "${BACK_DIR:?}"
   rm -f -- "${NEEDS_RESET:?}"
+  # systemd's record of the last reset, for Persistent=.
+  rm -f -- "${TIMER_STAMPS:?}/stamp-embry0-verify-reset.timer"
   rm -f -- "${CONF:?}"
   rmdir --ignore-fail-on-non-empty "$CONF_DIR" "$VERIFY_HOME" 2>/dev/null || true
+  rm -f -- "${LOCK:?}"
   say "removed. Take the overlay and VERIFY_RUNNER_GID out of infra/.env too"
 }
 
@@ -118,16 +120,23 @@ remove_account() { # <uid>
   userdel "$VERIFY_USER"
 }
 
-provision() {
-  local uid tool mode path writer
+# All that refuses the host as it is: asked before the lock, whose file would
+# be the first change.
+require_host() {
   require_rootless_host ip6tables iptables-restore ip6tables-restore ip mkfs.ext4 setpriv ss flock findmnt losetup systemd-run
   [ -x /usr/lib/systemd/systemd-socket-proxyd ] || die "missing: /usr/lib/systemd/systemd-socket-proxyd, of systemd"
+  # shellcheck disable=SC2086 # one --drop for each
+  [ -z "$VERIFY_RESERVED_PORTS" ] || denies_ports ||
+    die "VERIFY_RESERVED_PORTS: this host's systemd is built without BPF (systemctl --version says -BPF_FRAMEWORK) and would refuse the account none of them. Provision again without, and with this if they were kept before:$(printf ' --drop VERIFY_RESERVED_PORTS=%s' $VERIFY_RESERVED_PORTS). A port a run publishes does not listen on the host in any case"
   systemd-analyze calendar "$VERIFY_RESET_CALENDAR" >/dev/null || die "VERIFY_RESET_CALENDAR: systemd does not read '$VERIFY_RESET_CALENDAR'"
   if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
     grep -q rootlesskit /sys/kernel/security/apparmor/profiles ||
       die "AppArmor restricts user namespaces and no profile allows rootlesskit; add one (https://docs.docker.com/engine/security/rootless/troubleshoot/)"
   fi
+}
 
+provision() {
+  local uid tool mode path writer
   # --- the account, stopped while anything of it changes ---
   if ! id "$VERIFY_USER" >/dev/null 2>&1; then
     useradd --no-create-home --home-dir "$VERIFY_HOME" --user-group --shell /usr/sbin/nologin "$VERIFY_USER"
@@ -151,7 +160,7 @@ provision() {
   while read -r mode path writer; do
     install -d -m 0755 "$(dirname "$path")"
     # shellcheck disable=SC2086 # the writer is its words
-    $writer >"$path.new"
+    (umask 077 && $writer >"$path.new")
     chmod "$mode" "$path.new"
     mv "$path.new" "$path"
   done < <(files "$uid")
@@ -199,7 +208,10 @@ if [ "$mode" != provision ]; then
 fi
 load_settings "${drops[@]}"
 check_settings
+[ "$mode" != provision ] || require_host
 take_lock
+# What it waited for may have been a removal.
+[ "$mode" = provision ] || require_provisioned
 case "$mode" in
   provision) provision ;;
   reset)

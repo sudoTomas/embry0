@@ -66,11 +66,13 @@ from embry0.workflows.verification_runs.backend import (
     ENDED_STATUSES,
     STOPPING,
     Backends,
+    Cancelled,
     ErrorReason,
     Exited,
     NoVerdict,
     Observation,
     OutFile,
+    Queued,
     RunHandle,
     Running,
     RunRequest,
@@ -639,7 +641,8 @@ class VerificationRunEngine:
 
     def wake(self, run_id: str) -> bool:
         """Wake the waiter of ``run_id`` at once, if this process has one: a webhook delivery about its workflow run
-        (spec 7.3). The waiter then reads the run as on any poll: the delivery decides nothing. Whether one was woken."""
+        (spec 7.3), or the local runner, whose run started or ended (8.2). The waiter then reads the run as on any
+        poll: what woke it decides nothing. Whether one was woken."""
         event = self._wakers.get(run_id)
         if event is None:
             return False
@@ -728,12 +731,17 @@ class VerificationRunEngine:
                 last_error = type(exc).__name__
                 logger.warning("verification_run_poll_raised", run_id=request.run_id, exc_info=True)
             now = self.now()
-            if isinstance(observation, Running) and not started:
+            # A run may end between two polls, never seen running: its end then says when it started.
+            began = (
+                None if observation is None or isinstance(observation, Queued | Cancelled) else observation.started_at
+            )
+            if not started and (isinstance(observation, Running) or began is not None):
                 started = True
-                await self.repo.started(request.run_id, started_at=now)
+                began = min(max(began or now, queued_at), now)  # a backend's clock, held to what this one saw
+                await self.repo.started(request.run_id, started_at=began)
                 if self.metrics is not None:
                     self.metrics.verification_run_started(
-                        backend=settings.backend, queue_seconds=max(0.0, (now - queued_at).total_seconds())
+                        backend=settings.backend, queue_seconds=(began - queued_at).total_seconds()
                     )
                 say(f"Verification run {request.run_id}: the command started.")
             if isinstance(observation, ENDED):

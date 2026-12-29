@@ -877,6 +877,31 @@ async def test_a_failed_run_is_its_command_s_exit_code() -> None:
     assert isinstance(answer, Exited) and (answer.exit_code, answer.output_tail) == (3, "2 tests failed\n"), answer
 
 
+@pytest.mark.parametrize(
+    ("said", "read"),
+    [
+        ("2026-12-10T10:00:07Z", datetime(2026, 12, 10, 10, 0, 7, tzinfo=UTC)),
+        ("2026-12-10T10:00:07", None),
+        ("soon", None),
+        (None, None),
+        (7, None),
+    ],
+)
+async def test_an_end_says_when_its_job_started(said: Any, read: datetime | None) -> None:
+    """A short run ends between two polls: its row's start is only here. An older end keeps it without its output."""
+    request = _request()
+    github = _completed(request, archive=_zip({"result.json": _result(request)}))
+    github.jobs = [{"name": "run", "conclusion": "success", "started_at": said}]
+    backend, _clock = _backend(github)
+    for _ in range(2):
+        answer = await backend.poll(request, RunHandle(request.run_id, "501"))
+        assert isinstance(answer, Exited) and answer.started_at == read, answer
+        for i in range(FULL_ENDS_KEPT):
+            other = _request()
+            github.archive = _zip({"result.json": _result(other)})
+            await backend.poll(other, RunHandle(other.run_id, str(600 + i)))
+
+
 def _bomb(result: bytes) -> bytes:
     """A valid result beside an entry that inflates past 32 MiB from a few KiB."""
     out = io.BytesIO()

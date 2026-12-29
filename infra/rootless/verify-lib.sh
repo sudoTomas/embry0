@@ -20,6 +20,7 @@ SLICE=embry0-verify.slice
 # There from the moment a reset stops the daemon until one has ended well, a
 # reboot in between included: nothing of the daemon starts beside it.
 NEEDS_RESET=/var/lib/embry0-verify.needs-reset
+TIMER_STAMPS=/var/lib/systemd/timers
 PROC=/proc
 CGROUPS=/sys/fs/cgroup
 MASKED=(/boot /home /root /srv /mnt /media /opt /var/backups /var/log /var/lib/docker /var/lib/containerd)
@@ -180,17 +181,25 @@ account_pids() { # <uid>
 
 # Stop everything of the account and see that nothing is left. Its manager is
 # stopped first, and cron and at refuse it, so nothing starts another.
-stop_account() { # <uid>
-  local pids try unit state
-  systemctl stop embry0-verify-docker.socket embry0-verify-docker.service 2>/dev/null || true
-  # Before anything else is stopped: what embry0 reads of a run must not be this shutdown.
+# What of the orchestrator's socket and its proxy is not down, one to a line. A
+# state that cannot be read is not down.
+socket_units_up() {
+  local unit state
   for unit in embry0-verify-docker.socket embry0-verify-docker.service; do
     state="$(systemctl show -P ActiveState "$unit")" || state=""
     case "$state" in
       inactive | failed) ;;
-      *) die "$unit did not stop (${state:-its state cannot be read}): nothing else was stopped" ;;
+      *) echo "$unit (${state:-its state cannot be read})" ;;
     esac
   done
+}
+
+stop_account() { # <uid>
+  local pids try up
+  systemctl stop embry0-verify-docker.socket embry0-verify-docker.service 2>/dev/null || true
+  # Before anything else is stopped: what embry0 reads of a run must not be this shutdown.
+  up="$(socket_units_up)"
+  [ -z "$up" ] || die "$(paste -sd' ' <<<"$up") did not stop: nothing else was stopped"
   systemctl stop "user@$1.service" 2>/dev/null || true
   systemctl stop "user-runtime-dir@$1.service" 2>/dev/null || true
   for try in $(seq 1 60); do
@@ -273,9 +282,10 @@ slice_denied() {
 # --- the files ------------------------------------------------------------------
 # Every file that sets the daemon up: its mode, its path and what writes it. The
 # same list installs, checks and removes them, so the three cannot drift apart.
+# The two that name the host's addresses are root's to read: a run can mount /etc.
 files() { # <uid>
   cat <<EOF
-0644 $CONF render_settings
+0600 $CONF render_settings
 0644 $CONF_DIR/verify-daemon.json render_daemon_json
 0644 $ETC/modules-load.d/embry0-verify.conf render_modules
 0644 $ETC/tmpfiles.d/embry0-verify.conf render_tmpfiles
@@ -294,7 +304,7 @@ files() { # <uid>
 0644 $ETC/systemd/system/embry0-verify-docker.socket render_socket
 0644 $ETC/systemd/system/embry0-verify-docker.service render_proxy
 0644 $ETC/systemd/system/user@$1.service.d/50-embry0-verify.conf render_manager $1
-0644 $ETC/systemd/system/user-$1.slice.d/50-embry0-verify.conf render_user_slice
+0600 $ETC/systemd/system/user-$1.slice.d/50-embry0-verify.conf render_user_slice
 0644 $ETC/systemd/user/embry0-verify-dockerd.service render_dockerd $1
 0644 $ETC/systemd/user/$SLICE render_container_slice
 EOF
@@ -323,19 +333,26 @@ render_container_slice() {
 # The sandbox daemon's unit: slirp4netns, no route to the host's loopback, and
 # one network namespace for the daemon, its bridges and the host network. Root
 # keeps it, with its configuration, where the account cannot change either.
+# With no port driver: rootlesskit listens nowhere on the host for a container's
+# published port, which is then in the daemon's own network namespace alone,
+# where the runners are too.
 render_dockerd() { # <uid>
   sed -e "s/^Description=.*/Description=embry0 verify Docker daemon (rootless)\nConditionUser=$1/" \
+    -e "s/_PORT_DRIVER=.*/_PORT_DRIVER=none/" \
     -e "s|--config-file=[^ ]*|--config-file=$CONF_DIR/verify-daemon.json|" "$HERE/docker.service"
 }
 
 # After network-online: the rules name the host's own addresses and networks,
-# and before that it may have none yet.
+# and before that it may have none yet. After the host's own Docker too, which
+# makes its bridges as it starts: before it, their networks and addresses were
+# in the rules only once the timer had run. An order alone: a host without it
+# waits for nothing.
 render_egress_service() { # <uid>
   cat <<EOF
 [Unit]
 Description=embry0 verify daemon: the host's egress rules for $VERIFY_USER
 Wants=network-online.target
-After=network-online.target
+After=network-online.target docker.service
 Before=user@$1.service
 
 [Service]
@@ -490,6 +507,10 @@ render_manager() { # <uid>
   echo "Delegate=cpu cpuset io memory pids"
   view_properties "$1"
 }
+
+# Whether this host's systemd can refuse the account a port. One built without
+# BPF takes SocketBindDeny= and does nothing, with no more than a line in its log.
+denies_ports() { [[ " $(systemctl --version) " == *" +BPF_FRAMEWORK "* ]]; }
 
 render_user_slice() {
   local port denied

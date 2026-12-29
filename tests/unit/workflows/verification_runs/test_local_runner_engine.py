@@ -33,7 +33,9 @@ def _engine(db: DatabasePool, daemon: Daemon, clock: Clock) -> VerificationRunEn
     backend = LocalRunnerBackend(
         PATHS, daemon.api(), Fetched(), settings=Store(), runs=repo, now=clock.now, sleep=clock.sleep
     )
-    return VerificationRunEngine(repo, {"local_runner": backend}, now=clock.now, sleep=clock.sleep)
+    engine = VerificationRunEngine(repo, {"local_runner": backend}, now=clock.now, sleep=clock.sleep)
+    backend.wake = engine.wake
+    return engine
 
 
 async def _verdict(db: DatabasePool, daemon: Daemon, clock: Clock, **over: Any) -> tuple[str, str | None, int | None]:
@@ -53,6 +55,25 @@ async def test_a_run_s_row_says_what_its_container_s_state_said(
     daemon = Daemon(clock.now, runner_ends=(code, b"ok\n", 40))
     assert await _verdict(db_with_migrations, daemon, clock) == (status, None, code)
     assert daemon.containers == {}
+
+
+async def test_a_short_run_s_verdict_waits_for_no_poll_and_has_its_start(db_with_migrations: DatabasePool) -> None:
+    """Its engine would next look a quarter of an hour later; the backend's own clock is another, which does not wait
+    for it."""
+    await _job(db_with_migrations)
+    clock, slow = Clock(), Clock()
+    daemon = Daemon(clock.now, runner_ends=(0, b"ok\n", 3))
+    engine, request = _engine(db_with_migrations, daemon, clock), _local(poll_seconds_min=600, poll_seconds_max=600)
+    asleep = asyncio.Event()
+
+    async def never(_seconds: float) -> None:
+        await asleep.wait()
+
+    engine.sleep = never
+    engine.now = slow.now
+    verdict = await asyncio.wait_for(engine.run(request, round=0, attempt=1), 20)
+    row = await engine.repo.get(request.run_id) or {}
+    assert verdict.status == "passed" and row["started_at"] is not None, row
 
 
 async def test_a_run_whose_output_no_database_holds_still_ends(db_with_migrations: DatabasePool) -> None:

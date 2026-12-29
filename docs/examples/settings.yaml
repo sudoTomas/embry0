@@ -1372,8 +1372,9 @@ verification_runs:
   # error_retries_max: 2
 
   # How many times a run that ended with no verdict (error) runs again before
-  # done_when.on_unmet applies, with no fix round: the code was never judged.
-  # 0 to 3, and at most error_retries_max.
+  # done_when.on_unmet applies, with no fix round: there is no verdict to fix,
+  # whether the command never ran or its result could not be trusted. 0 to 3,
+  # and at most error_retries_max.
   # error_retries: 1
 
   # Up to 10 exit codes, 1 to 255, each named once, that mean the command

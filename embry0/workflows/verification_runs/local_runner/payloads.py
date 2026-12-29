@@ -188,6 +188,9 @@ def runner_environment(request: RunRequest, paths: Paths) -> dict[str, str]:
         "DOCKER_HOST": f"unix://{paths.socket}",
         "TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE": paths.socket,
         "TESTCONTAINERS_HOST_OVERRIDE": "localhost",
+        # Python's alone: in a container it takes the bridge's gateway instead of a local host override, and nothing is
+        # published there.
+        "TESTCONTAINERS_CONNECTION_MODE": "docker_host",
         **CACHE_ENV,
     }
 

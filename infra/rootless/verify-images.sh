@@ -16,7 +16,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 
 restore_images() {
   exec 9>"$LOCK"
-  flock -n 9 || return 0
+  flock -n 9 && [ "$LOCK" -ef /dev/fd/9 ] || return 0
   [ -e "$SOCKET" ] || return 0
   DOCKER_CONFIG="$(mktemp -d)" # empty, as at a reset
   export DOCKER_CONFIG DOCKER_HOST="unix://$SOCKET"

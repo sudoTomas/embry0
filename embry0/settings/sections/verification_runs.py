@@ -267,7 +267,8 @@ class VerificationRunsSettings(SectionModel):
         validate_default=True,
         description=(
             "How many times a run that ended with no verdict (error) runs again before done_when.on_unmet "
-            "applies, with no fix round: the code was never judged. 0 to 3, and at most error_retries_max."
+            "applies, with no fix round: there is no verdict to fix, whether the command never ran or its result could "
+            "not be trusted. 0 to 3, and at most error_retries_max."
         ),
     )
     error_exit_codes: tuple[int, ...] = Field(

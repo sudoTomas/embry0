@@ -60,7 +60,7 @@ def test_the_daemon_is_what_the_health_probe_recognises() -> None:
 def test_the_daemon_s_unit_keeps_the_network_the_runner_leans_on() -> None:
     """The verify daemon runs the sandbox daemon's unit: on another network path, ``host`` would be the real host's."""
     unit = (ROOTLESS / "docker.service").read_text()
-    for line in ("_NET=slirp4netns", "_DISABLE_HOST_LOOPBACK=true", "_DETACH_NETNS=false"):
+    for line in ("_NET=slirp4netns", "_DISABLE_HOST_LOOPBACK=true", "_DETACH_NETNS=false", "_PORT_DRIVER=builtin"):
         assert f"Environment=DOCKERD_ROOTLESS_ROOTLESSKIT{line}\n" in unit, line
     assert '"$HERE/docker.service"' in LIB.read_text()
 
@@ -209,11 +209,16 @@ class Host:
         lines = (self.dir / str(family)).read_text().splitlines()
         return [line.removeprefix(f"-A {chain} ") for line in lines if line.startswith(f"-A {chain} ")]
 
-    def verdict(self, address: str, port: int = 443) -> str:
-        """What becomes of a TCP connect of the account's to ``address``."""
+    def verdict(self, address: str, port: int = 443, *, reply: bool = False) -> str:
+        """What becomes of a TCP connect of the account's to ``address``, or of its ``reply`` to one from there."""
         target = ipaddress.ip_address(address)
         for rule in self.rules(target.version, "EMBRY0-VERIFY-OUT"):
             words = rule.split()
+            if "--ctdir" in words:
+                assert words[:4] == ["-m", "conntrack", "--ctdir", "REPLY"], rule
+                if reply:
+                    return words[words.index("-j") + 1]
+                continue
             given = dict(zip(words[::2], words[1::2], strict=True))
             if "-d" in given and target not in ipaddress.ip_network(given["-d"]):
                 continue
@@ -253,6 +258,32 @@ def test_the_rules_let_the_internet_and_the_host_s_dns_through_and_nothing_near(
     assert not [rule for rule in chain if re.search(r"-d [a-z]", rule)], "a route's type was read as its network"
     assert host.verdict("127.0.0.53", 53) == "RETURN" and host.verdict("127.0.0.53", 80) == "REJECT"
     assert host.verdict("127.0.0.1", 53) == "REJECT"
+
+
+def test_the_account_answers_nobody_wherever_they_connect_from(host: Host) -> None:
+    """A process of the account's may listen on the host itself: what it would answer goes nowhere, not even to where
+    it may connect itself."""
+    host.apply(global6="2001:db8::5")
+    for peer in ("8.8.8.8", "203.0.113.10", "127.0.0.53", "2606:4700::1"):
+        assert host.verdict(peer, 53, reply=True) == "REJECT", f"the account answers {peer}"
+    assert host.verdict("8.8.8.8") == host.verdict("2606:4700::1") == "RETURN"
+    host.apply()
+    assert host.verdict("2606:4700::1", reply=True) == "REJECT", "with no IPv6 of the host's all of it is refused"
+
+
+def test_a_rule_that_is_not_there_yet_is_named_and_so_is_what_puts_it_right(host: Host) -> None:
+    """As after a start of the host: its other networks came after the rules."""
+    host.apply()
+    ip = (host.bin / "ip").read_text()
+    more = "    echo '198.51.99.0/24 dev docker0 proto kernel scope link src 198.51.99.1'\n    echo \"default via"
+    (host.bin / "ip").write_text(ip.replace('    echo "default via', more))
+    done = host.apply("--check")
+    assert done.returncode != 0 and "missing: -d 198.51.99.0/24" in done.stdout, done.stdout
+    assert "embry0-verify-egress-again.timer puts that right within a minute" in done.stdout
+    host.apply()
+    assert host.apply("--check").returncode == 0
+    (host.bin / "ip").write_text(ip)
+    assert "too many: -d 198.51.99.0/24" in host.apply("--check").stdout
 
 
 def test_the_rules_hold_the_account_and_every_id_it_can_take(host: Host) -> None:
@@ -418,7 +449,7 @@ HERE={ROOTLESS}
 . "$HERE/lib.sh"; . "$HERE/verify-lib.sh"; . "$HERE/verify-reset.sh"; . "$HERE/verify-check.sh"
 ETC={t}/etc CONF_DIR={t}/etc/embry0 CONF={t}/etc/embry0/verify.conf LIB_DIR={t}/lib IMAGES_DIR={t}/images PROC={t}/proc
 FRONT_DIR={t}/run/front BACK_DIR={t}/run/back SOCKET={t}/run/front/docker.sock
-NEEDS_RESET={t}/needs-reset CGROUPS={t}/cgroup
+NEEDS_RESET={t}/needs-reset CGROUPS={t}/cgroup TIMER_STAMPS={t}/stamps LOCK={t}/lock
 kill() {{ echo "kill $*" >>"{self.log}"; }}  # not bash's own: these tests' process ids are other processes'
 """
         full = {"PATH": f"{self.bin}:{os.environ['PATH']}", **env}
@@ -550,6 +581,25 @@ def test_no_file_of_the_daemon_s_is_the_account_s_to_change(script: Script) -> N
     assert "%h" not in dockerd, "a file in the account's home"
 
 
+def test_a_port_a_container_publishes_listens_nowhere_on_the_host(script: Script) -> None:
+    """rootlesskit's own forwarding of ports is off: they are in the daemon's network namespace, and so is a runner."""
+    dockerd = _installed(script)["/etc/systemd/user/embry0-verify-dockerd.service"]
+    found = re.findall(r"^Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=(.*)$", dockerd, re.MULTILINE)
+    assert found == ["none"], found
+
+
+def test_no_file_that_names_the_host_s_addresses_is_a_run_s_to_read(script: Script) -> None:
+    """A container can mount the host's /etc."""
+    files = _installed(script)
+    listed = script.loaded("files 990").splitlines()
+    modes = {path.replace(str(script.dir), ""): mode for mode, path, *_ in map(str.split, listed)}
+    naming = {path for path, text in files.items() if "198.51.100.7" in text or "203.0.113.9" in text}
+    assert (
+        "/etc/embry0/verify.conf" in naming and "/etc/systemd/system/user-990.slice.d/50-embry0-verify.conf" in naming
+    )
+    assert {path for path in naming if modes[path] != "0600"} == set()
+
+
 def test_every_timer_is_enabled_checked_and_taken_down(script: Script) -> None:
     timers = {Path(path).name for path in _installed(script) if path.endswith(".timer")}
     assert len(timers) == 3
@@ -574,7 +624,9 @@ def test_the_account_s_manager_sees_nothing_of_the_host_it_does_not_need(script:
     assert {b for b in bound if not b.startswith("-/run/systemd/resolve/")} == shared, "more of /run is let through"
     egress = files["/etc/systemd/system/embry0-verify-egress.service"]
     assert "Before=user@990.service" in egress and "RequiredBy=user@990.service" in egress
-    assert "After=network-online.target" in egress and "Wants=network-online.target" in egress
+    after = re.findall(r"^After=(.*)$", egress, re.MULTILINE)
+    assert after == ["network-online.target docker.service"], "Docker's own networks come with it"
+    assert "Wants=network-online.target\n" in egress and "Requires" not in egress, "a host need not have it"
 
 
 def test_the_slice_refuses_the_host_s_addresses_and_no_container_s(script: Script) -> None:
@@ -879,9 +931,30 @@ def test_a_reset_stops_nothing_while_the_orchestrator_s_socket_is_open(script: S
     reset = Reset(script)
     (script.dir / unit).write_text(state)
     done = reset.run()
-    assert done.returncode != 0 and f"{unit} did not stop" in done.stderr, done
+    assert done.returncode != 0 and re.search(rf"{unit} .*did not stop", done.stderr), done
     assert not any("user@" in line or line.startswith(("kill", "mkfs", "umount")) for line in reset.done), reset.done
     assert (script.dir / "needs-reset").exists()
+    said = done.stderr.splitlines()[-1]
+    assert "the daemon is still up" in said and f"{unit} (" in said, "it says the daemon is off"
+    assert "systemctl start embry0-verify-reset.service" in said, "it does not say what to do"
+    assert (reset.front / "resetting").exists(), "embry0 may start a run on the daemon that is still up"
+    (script.dir / unit).unlink()
+    assert reset.run().returncode == 0
+    assert not (reset.front / "resetting").exists(), "runs still wait after a reset that ended well"
+
+
+def test_a_socket_that_stops_at_the_second_try_leaves_no_marker(script: Script) -> None:
+    """What the message and the marker go by is how it is at the end."""
+    reset = Reset(script)
+    unit = script.dir / "embry0-verify-docker.socket"
+    unit.write_text("active")
+    tries = script.dir / "tries"
+    script.stub(
+        "systemctl", f'[ "$1" != stop ] || {{ echo >>{tries}; [ "$(wc -l <{tries})" -lt 2 ] || rm -f {unit}; }}'
+    )
+    done = reset.run()
+    assert done.returncode != 0 and "is closed, and no run starts" in done.stderr.splitlines()[-1], done
+    assert not (reset.front / "resetting").exists()
 
 
 @pytest.mark.parametrize("losetup", ['echo "/dev/loop7: []: (fs.img)"', "exit 1"])
@@ -1176,6 +1249,395 @@ def test_the_listing_finds_a_path_and_an_abstract_socket(script: Script, tmp_pat
     ] == "embry0: that is all"
 
 
+class Probes:
+    """The check over a daemon and a systemd-run that do what a stand-in says, and no more."""
+
+    #: What probe_as gives systemd-run: its options, then the command.
+    RUN = 'while [ "$1" != -- ]; do shift; done; shift; [ "$1" != setpriv ] || shift 6; exec "$@"'
+
+    def __init__(self, script: Script) -> None:
+        self.script = script
+        script.stub("systemd-run", self.RUN)
+
+    def docker(self, runs: str) -> None:
+        """A daemon behind systemd-socket-proxyd: an attached run's output is lost, and its code reads 0. ``runs``
+        gets the container's command, after ``run -d --name <name>``."""
+        made = self.script.dir / "made"
+        self.script.stub(
+            "docker",
+            f"""case "$1" in
+run) [ "$2" = -d ] || exit 0; shift 4; rc=0; ( {runs} ) >{made} || rc=$?; echo $rc >{made}.rc; echo {"c" * 64} ;;
+wait) cat {made}.rc ;; logs) cat {made} ;; port) echo 127.0.0.1:32768 ;; esac""",
+        )
+
+
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_container_s_output_and_code_are_read_after_it_ended(script: Script, code: int) -> None:
+    Probes(script).docker(f"echo said; exit {code}")
+    said = script.loaded("contained --network none image command || echo code=$?")
+    assert said == "said\n" + (f"code={code}\n" if code else "")
+    asked = [line for line in script.log.read_text().splitlines() if line.startswith("docker")]
+    name = "embry0-check-probe"
+    assert asked == [
+        f"docker rm -fv {name}",
+        f"docker run -d --name {name} --network none image command",
+        f"docker wait {name}",
+        f"docker logs {name}",
+        f"docker rm -fv {name}",
+    ]
+
+
+@pytest.mark.parametrize("fails", ["run", "wait", "logs", "rm", "code"])
+def test_a_container_that_cannot_be_read_is_none_that_succeeded(script: Script, fails: str) -> None:
+    said = "wait) echo '0; x' ;;" if fails == "code" else f"{fails}) exit 1 ;; wait) echo 0 ;;"
+    script.stub("docker", f'case "$1" in {said} esac')
+    assert script.loaded("contained image command || echo code=$?") == "code=125\n"
+    assert script.log.read_text().splitlines()[-1] == "docker rm -fv embry0-check-probe", "it stays"
+
+
+def test_no_script_reads_a_container_over_an_attached_client() -> None:
+    """What carries the orchestrator's socket ends a connection whole once one side has closed its own half, as an
+    attached client does: the output is lost, and the code reads 0."""
+    asked = re.compile(r"\bdocker (run|exec|attach|start|create|build)\b(?! -d )")
+    found = [
+        (path.name, line.strip())
+        for path in sorted(ROOTLESS.glob("*verify*.sh"))
+        for line in path.read_text().splitlines()
+        if asked.search(line.partition("#")[0]) and "`" not in line
+    ]
+    assert found == []
+
+
+def test_the_mounts_are_tried_over_such_a_socket(script: Script) -> None:
+    (script.dir / "secret").mkdir()
+    (script.dir / "secret" / "file").touch()
+    probes = Probes(script)
+    check = f"masked_paths() {{ echo {script.dir}/secret; }}; check_mounts image; echo failed=$checks_failed"
+    for says, failed in {"empty": 0, "seen": 1, "": 1}.items():
+        probes.docker(f'case "$*" in *" ls "*) ;; *) echo "{says}" ;; esac')
+        assert f"failed={failed}" in script.loaded(check), says
+
+
+def test_a_probe_is_the_account_in_its_slice_with_its_view(script: Script) -> None:
+    """User= of a unit knows no id without a name, and a subordinate one never has one."""
+    Probes(script)
+    assert script.loaded("probe_as 300000 300001 990 echo here") == "here\n"
+    (line,) = [line for line in script.log.read_text().splitlines() if line.startswith("systemd-run")]
+    options, _, command = line.partition(" -- ")
+    assert command == "setpriv --reuid 300000 --regid 300001 --clear-groups echo here"
+    assert "User=" not in options and "Group=" not in options, options
+    assert "--slice=user-990.slice" in options and "RuntimeMaxSec=300" in options
+    for held in script.loaded("view_properties 990").splitlines():
+        assert f"-p {held}" in options, held
+
+
+_WHO = """990 990 991 991 991
+no capability
+0::/user.slice/user-990.slice/run-1.service
+30 1 0:26 / /run rw - tmpfs tmpfs rw
+31 1 0:27 / /dev/shm rw - tmpfs tmpfs rw
+32 1 0:28 / /tmp rw - tmpfs tmpfs rw
+33 1 0:29 / /var/tmp rw - tmpfs tmpfs rw
+34 1 0:25 /systemd/inaccessible/dir {secret} ro - tmpfs tmpfs rw
+embry0: that is all"""
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "says"),
+    [
+        ("", "", "no capability"),
+        ("embry0: that is all", "", "did not run"),
+        ("990 990 991", "0 0 0", "is another"),
+        ("991 991 991", "991 991 991 27", "is another"),
+        ("no capability", "capabilities", "has capabilities"),
+        ("user-990.slice", "user-9901.slice", "not in the account's slice"),
+        ("0::/user.slice/user-990.slice", "0::/system.slice", "not in the account's slice"),
+        ("/systemd/inaccessible/dir", "/secret", "sees the host's own"),
+        ("0:28 / /tmp", "8:1 /tmp /tmp", "sees the host's own /tmp"),
+    ],
+)
+def test_a_probe_that_is_not_the_account_as_it_runs_says_nothing(
+    script: Script, before: str, after: str, says: str
+) -> None:
+    secret = script.dir / "secret"
+    secret.mkdir()
+    (script.dir / "proc" / "1").mkdir()
+    (script.dir / "proc" / "1" / "mountinfo").write_text("20 1 8:1 /tmp /tmp rw - ext4 /dev/sda1 rw\n")
+    whole = _WHO.format(secret=secret)
+    for user, name in {"990": "one", "300000": "two"}.items():
+        text = whole.replace("990 990 991 991 991", "300000 300000 300001 300001 300001") if name == "two" else whole
+        (script.dir / name).write_text((text.replace(before, after) if name == "one" and before else text) + "\n")
+        assert user
+    script.stub(
+        "systemd-run",
+        f'case "$*" in *"--reuid 990 "*) cat {script.dir}/one ;; *"--reuid 300000 "*) cat {script.dir}/two ;; esac',
+    )
+    said = script.loaded(
+        f"masked_paths() {{ echo {secret}; }}; check_probes 990 991 300000 300001; echo failed=$checks_failed"
+    )
+    assert says in said and f"failed={int(bool(before))}" in said, said
+    assert "ok: a process of uid 300000 runs" in said
+
+
+def test_the_probe_that_says_who_it_is_reads_itself(script: Script) -> None:
+    said = script.loaded('bash -c "$WHO"').splitlines()
+    ids = f"{os.getuid()} {os.getuid()} {os.getgid()} {os.getgid()} "
+    assert said[0].startswith(ids) and said[-1] == "embry0: that is all"
+    assert said[1] == ("no capability" if os.getuid() else "capabilities") and said[2].startswith("0::/")
+    assert any(re.match(r"\d+ \d+ \d+:\d+ / / ", line) for line in said[3:-1]), "no mounts"
+
+
+@pytest.fixture
+def listening() -> Any:
+    """A port of this host's that answers."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        yield server.getsockname()[1]
+
+
+def _egress(script: Script, port: int) -> str:
+    (script.dir / "here").mkdir(exist_ok=True)
+    (script.dir / "here" / "verify-egress.sh").write_text("#!/bin/sh\n")
+    (script.dir / "here" / "verify-egress.sh").chmod(0o755)
+    return script.loaded(
+        f"HERE={script.dir}/here; check_egress 990 991 300000 300001 image; echo failed=$checks_failed",
+        VERIFY_BLOCKED_PROBES=f"127.0.0.1:{port}",
+        VERIFY_OPEN_PROBE=f"127.0.0.1:{port}",
+    )
+
+
+def test_a_probe_that_never_started_is_not_a_target_out_of_reach(script: Script, listening: int) -> None:
+    probes = Probes(script)
+    probes.docker('exec "${@:4}"')
+    script.stub("systemd-run", "exit 217")
+    said = _egress(script, listening)
+    for uid in ("990", "300000"):
+        assert f"a process of uid {uid} and 127.0.0.1:{listening}: did not run" in said, said
+        assert f"a process of uid {uid} cannot reach" not in said
+    assert f"a container on the bridge network and 127.0.0.1:{listening}: open" in said
+
+
+@pytest.mark.parametrize("wrote", ["", "trying", "done", "open", "trying open", "open done"])
+def test_only_a_probe_that_was_there_to_try_and_ended_says_anything(script: Script, wrote: str) -> None:
+    assert script.loaded(f"answer \"$(printf '%s\\n' {wrote})\"") == "did not run\n"
+
+
+def test_what_a_probe_finds_is_what_is_there(script: Script, listening: int) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as gone:
+        closed = gone.getsockname()[1]
+    body = 'answer "$(bash -c "$CONNECT" 127.0.0.1 {})"'
+    assert script.loaded(body.format(listening)) == "open\n" and script.loaded(body.format(closed)) == "closed\n"
+
+
+def _pam(script: Script, pid: int, *, name: str = "(sd-pam)", parent: int = 40, owner: int = 0) -> None:
+    here = script.dir / "proc" / str(pid)
+    here.mkdir()
+    (here / "status").write_text(f"Name:\t{name}\nPPid:\t{parent}\nUid:\t990\t990\t990\t990\n")
+    (here / "ns").mkdir()
+    (here / "ns" / "mnt").symlink_to("mnt:[1]")
+    (here / "owner").write_text(str(owner))
+
+
+@pytest.mark.parametrize(
+    ("processes", "flagged"),
+    [
+        ([{}], []),
+        ([{"name": "(sd-pam)x"}], [50]),
+        ([{"name": "sleep"}], [50]),
+        ([{"name": "x\nName:\t(sd-pam)", "parent": 41}], [50]),
+        ([{"parent": 41}], [50]),  # under a process of the account's
+        ([{"parent": 1}], [50]),  # what is left of one, taken over by the host's first process
+        ([{"owner": 990}], [50]),  # one the account may look into, so one it could have started
+        ([{}, {}], [51]),
+    ],
+)
+def test_only_the_manager_s_own_pam_helper_may_have_the_host_s_view(
+    script: Script, processes: list[dict[str, Any]], flagged: list[int]
+) -> None:
+    for pid, view in {1: "mnt:[1]", 40: "mnt:[2]"}.items():
+        (script.dir / "proc" / str(pid) / "ns").mkdir(parents=True)
+        (script.dir / "proc" / str(pid) / "ns" / "mnt").symlink_to(view)
+    (script.dir / "proc" / "40" / "mountinfo").write_text("")
+    (script.dir / "proc" / "40" / "status").write_text("Name:\tsystemd\nUid:\t990\t990\t990\t990\n")
+    for n, given in enumerate(processes):
+        _pam(script, 50 + n, **given)
+    script.stub("systemctl", "echo 40", logged=False)
+    script.stub("findmnt", logged=False)
+    script.stub("stat", 'case "$3" in */ns) cat "${3%ns}owner" ;; *) exec /usr/bin/stat "$@" ;; esac', logged=False)
+    said = script.loaded("check_view 990")
+    assert [int(p) for p in re.findall(r"process (\d+) of the account sees", said)] == flagged, said
+
+
+MULTIPATH, ISCSI = "@/org/kernel/linux/storage/multipathd", "@ISCSIADM_ABSTRACT_NAMESPACE"
+CLIENT = "@docker_cli_" + "0f" * 16
+
+
+def _listens(script: Script, name: str, *pids: int, cgroup: str = "", exe: str = "", uid: int = 0) -> None:
+    users = ",".join(f'("x",pid={pid},fd=3)' for pid in pids)
+    script.stub("ss", f"""echo 'u_str LISTEN 0 5 {name} 12 * 0 users:({users})'""", logged=False)
+    for pid in pids:
+        _process(script, pid, uid)
+        (script.dir / "proc" / str(pid) / "cgroup").write_text(f"0::{cgroup}\n")
+        (script.dir / "proc" / str(pid) / "comm").write_text("some\x1b[2Jthing\n")
+        if exe:
+            (script.dir / "proc" / str(pid) / "exe").symlink_to(exe)
+
+
+def _harmless(script: Script, name: str) -> bool:
+    (script.dir / "proc" / "net").mkdir(exist_ok=True)
+    (script.dir / "proc" / "net" / "unix").touch()
+    said = script.loaded(f"if harmless_socket 990 '{name}'; then echo yes; else echo no; fi")
+    return said.strip() == "yes"
+
+
+@pytest.mark.parametrize(("name", "service"), [(MULTIPATH, "multipathd"), (ISCSI, "iscsid")])
+@pytest.mark.parametrize("who", ["service", "systemd", "another", "both", "nobody", "systemd for another"])
+def test_a_stock_service_s_socket_is_harmless_only_while_that_service_has_it(
+    script: Script, name: str, service: str, who: str
+) -> None:
+    script.stub("systemctl", f"[ \"$4\" != {service}.socket ] || echo '{name} (Stream)'", logged=False)
+    ours = f"/system.slice/{service}.service"
+    if who == "systemd for another":
+        script.stub("systemctl", "echo /run/some.socket '(Stream)'", logged=False)
+    _listens(script, name, *{"nobody": (), "both": (70, 71)}.get(who, (1 if "systemd" in who else 70,)), cgroup=ours)
+    if who in ("another", "both"):
+        pid = 70 if who == "another" else 71
+        (script.dir / "proc" / str(pid) / "cgroup").write_text("0::/user.slice/user-990.slice/x.service\n")
+    assert _harmless(script, name) is (who in ("service", "systemd"))
+
+
+@pytest.mark.parametrize("who", ["docker", "gone", "another program", "the account's docker", "unknown holder"])
+def test_the_docker_client_s_own_socket_is_harmless_only_while_that_client_has_it(script: Script, who: str) -> None:
+    script.stub("docker")
+    program = script.dir / "bin" / ("docker" if "docker" in who else "ip")
+    if who in ("gone", "unknown holder"):
+        script.stub("ss", logged=False)
+        (script.dir / "proc" / "net").mkdir()
+        listed = f"0000: 00000002 00000000 00010000 0001 01 9 {CLIENT}\n" if who == "unknown holder" else ""
+        (script.dir / "proc" / "net" / "unix").write_text(listed)
+    else:
+        _listens(script, CLIENT, 70, exe=str(program), uid=300000 if "account" in who else 1000)
+    assert _harmless(script, CLIENT) is (who in ("docker", "gone"))
+
+
+@pytest.mark.parametrize("name", ["@docker_cli_x", CLIENT + "0", MULTIPATH + "x", "/run/multipathd.sock"])
+def test_a_name_that_only_looks_like_a_harmless_one_is_none(script: Script, name: str) -> None:
+    script.stub("ss", logged=False)
+    assert not _harmless(script, name)
+
+
+def test_a_socket_the_account_should_not_have_is_said_with_who_has_it_and_what_to_do(script: Script) -> None:
+    _listens(script, "@some-service", 70)
+    listed = f"{script.dir}/run/front/docker.sock\n@some-service\nembry0: that is all"
+    script.stub("systemd-run", f"printf '%s\n' '{listed}'")
+    said = script.loaded("check_sockets 990 990; echo failed=$checks_failed")
+    assert "failed=1" in said and "@some-service, where some[2Jthing (process 70) listens" in said, said
+    assert "Stop that service" in said and "VERIFY_ALLOWED_SOCKETS=@some-service" in said
+
+
+def test_what_the_account_listens_on_itself_is_found_by_every_id_it_can_take(script: Script) -> None:
+    script.stub(
+        "ss",
+        """echo 'LISTEN 0 5 127.0.0.1:22 0.0.0.0:* ino:1 sk:1 <->'
+echo 'LISTEN 0 5 0.0.0.0:80 0.0.0.0:* uid:1000 ino:1 sk:1 <->'
+echo 'LISTEN 0 5 127.0.0.1:81 0.0.0.0:* uid:990 ino:1 sk:1 <->'
+echo 'LISTEN 0 5 [::]:82 [::]:* uid:365535 ino:1 sk:1 <->'
+echo 'LISTEN 0 5 [::]:83 [::]:* uid:365536 ino:1 sk:1 <->'""",
+        logged=False,
+    )
+    assert script.loaded("account_listeners 990").split() == ["127.0.0.1:81", "[::]:82"]
+    script.stub("ss", "exit 1", logged=False)
+    assert script.loaded("account_listeners 990 || echo none") == "none\n"
+
+
+@pytest.mark.parametrize(
+    ("answers", "listener", "failed"),
+    [("embry0", "", 0), ("", "", 2), ("embry0", "0.0.0.0:32768", 2), ("embry0", "exit", 2)],
+)
+def test_a_published_port_is_reached_at_localhost_and_listens_nowhere_on_the_host(
+    script: Script, answers: str, listener: str, failed: int
+) -> None:
+    (script.dir / "home" / "work" / "check").mkdir(parents=True)
+    (script.dir / "home" / "work" / "check" / "file").touch()
+    script.stub("sleep", logged=False)
+    Probes(script).docker(f'case "$*" in *localhost*) echo "{answers}" ;; esac')
+    line = f"echo 'LISTEN 0 5 {listener} 0.0.0.0:* uid:990 ino:1'" if listener else ""
+    script.stub("ss", "exit 1" if listener == "exit" else line, logged=False)
+    said = script.loaded(f"VERIFY_HOME={script.dir}/home; check_run_needs 990 image; echo failed=$checks_failed")
+    assert f"failed={failed}" in said, said
+    asked = script.log.read_text()
+    assert " -p 127.0.0.1::8000 " in asked and " -p 0.0.0.0::8000 " in asked
+    assert asked.count("docker rm -fv embry0-check-probe-port") == 2
+
+
+@pytest.mark.parametrize("built", ["+", "-"])
+def test_reserved_ports_are_refused_where_systemd_would_not_hold_them(script: Script, built: str) -> None:
+    """At provisioning, before anything is made: a systemd without BPF takes the setting and does nothing."""
+    script.stub("systemctl", f"echo 'systemd 255 (255.4)'; echo '+PAM {built}BPF_FRAMEWORK -XKBCOMMON'", logged=False)
+    for name in ("systemd-analyze", "useradd"):
+        script.stub(name, "exit 1")
+    text, lock = PROVISION.read_text(), script.dir / "lock"
+    call = f"require_rootless_host() {{ :; }}\n{text[text.index('provision() {') :]}"
+    done = _provision(script, call, VERIFY_RESERVED_PORTS="8080 9000-9010")
+    assert done.returncode != 0
+    refused = "VERIFY_RESERVED_PORTS: this host's systemd is built without BPF" in done.stderr
+    assert refused is (built == "-"), done.stderr
+    if refused:
+        assert "--drop VERIFY_RESERVED_PORTS=8080 --drop VERIFY_RESERVED_PORTS=9000-9010" in done.stderr
+        assert "systemd-analyze" not in script.log.read_text(), "it went on"
+    else:
+        assert "VERIFY_RESET_CALENDAR" in done.stderr
+    assert not lock.exists(), "a provisioning that was refused left the lock's file"
+    done = _provision(script, call)
+    assert "VERIFY_RESET_CALENDAR" in done.stderr, "with no such setting the host will do"
+    fit = 'require_host() { :; }; provision() { echo went on; }\nload_settings "${drops[@]}"\n'
+    done = _provision(script, call.replace('load_settings "${drops[@]}"\n', fit))
+    assert done.stdout == "went on\n" and lock.exists(), "control: one that is not refused takes the lock"
+
+
+def test_a_lock_whose_file_a_removal_took_is_taken_again(script: Script) -> None:
+    """One who waited for it would hold a file that is gone, beside one who holds the new one."""
+    lock = script.dir / "lock"
+    waiting = script.dir / "waiting"
+    script.stub(
+        "flock",
+        f'[ -e {waiting} ] || {{ touch {waiting}; /usr/bin/mv {lock} {lock}.gone; }}; exec {shutil.which("flock")} "$@"',
+        logged=False,
+    )
+    done = script.bash(f"take_lock; flock -n {lock} true && echo free || echo held")
+    assert done.returncode == 0 and done.stdout == "held\n", done
+
+
+def test_no_file_can_be_read_before_it_has_its_mode() -> None:
+    """Each is written beside its place first, and gets its mode only then."""
+    written = [line for line in PROVISION.read_text().splitlines() if '>"$path.new"' in line]
+    assert len(written) == 2 and all("(umask 077 && " in line for line in written), written
+
+
+def test_the_images_timer_stands_back_beside_a_lock_whose_file_is_gone(script: Script) -> None:
+    text = IMAGES.read_text()
+    function = text[text.index("restore_images() {") : text.index("\n}\n") + 3]
+    (script.dir / "run" / "front").mkdir()
+    (script.dir / "run" / "front" / "docker.sock").touch()
+    (script.dir / "images" / "x.tar").touch()
+    (script.dir / "images" / "x.id").write_text("sha256:" + "a" * 64)
+    script.stub("docker")
+    script.stub("flock", f"/usr/bin/mv {script.dir}/lock {script.dir}/gone", logged=False)
+    done = script.bash(f"{function}restore_images")
+    assert done.returncode == 0 and "docker" not in script.log.read_text(), done
+    script.stub("flock", logged=False)
+    script.bash(f"{function}restore_images")
+    assert "docker image inspect" in script.log.read_text(), "control: with the lock it looks"
+
+
+def test_a_step_that_waited_for_a_removal_stops_there(script: Script) -> None:
+    text = PROVISION.read_text()
+    after = text[text.index("\ntake_lock\n") : text.index('\ncase "$mode" in\n', text.index("\ntake_lock\n"))]
+    script.settings()
+    call = f'mode=reset; take_lock() {{ rm "{script.dir}/etc/embry0/verify.conf"; }}\n{after}\necho went on'
+    done = _provision(script, call)
+    assert done.returncode != 0 and "went on" not in done.stdout, done
+
+
 def test_a_check_that_lists_no_socket_at_all_fails(script: Script) -> None:
     script.stub("systemd-run", 'echo "embry0: that is all"')
     said = script.loaded("check_sockets 990 990; echo failed=$checks_failed")
@@ -1197,6 +1659,8 @@ def test_an_installed_file_that_is_not_what_the_settings_say_fails_the_check(scr
     dropin.write_text(dropin.read_text().replace("InaccessiblePaths=-/home\n", ""))
     assert f"FAILED: {dropin}" in script.loaded(check), "a mask that was taken out passes"
     conf = script.dir / "etc/embry0/verify.conf"
+    conf.chmod(0o644)
+    assert f"FAILED: {conf} is root 644, not root 600" in script.loaded(check), "a run may read it"
     conf.chmod(0o666)
     assert f"FAILED: {conf} is root 666" in script.loaded(check), "anyone may change it"
 
@@ -1240,10 +1704,11 @@ def test_the_check_reads_the_containers_ceilings_from_the_kernel(script: Script)
 )
 def test_the_check_tries_each_reserved_port(script: Script, answers: dict[str, str], failed: int) -> None:
     cases = " ".join(f"{port}) echo '{said}' ;;" for port, said in answers.items())
-    script.stub("docker", f'case "${{@: -1}}" in {cases} esac')
+    Probes(script).docker(f'case "${{@: -1}}" in {cases} esac')
     check = "check_reserved_ports image; echo failed=$checks_failed"
     said = script.loaded(check, VERIFY_RESERVED_PORTS="8080 9000-9010")
     assert f"failed={failed}" in said, said
+    assert ("--drop VERIFY_RESERVED_PORTS=" in said) is (answers["0"] == "open" and failed > 0), said
 
 
 def test_a_reset_that_failed_fails_the_check(script: Script) -> None:
@@ -1303,6 +1768,7 @@ def test_the_host_s_addresses_are_taken_in_without_a_reset(script: Script) -> No
     done = _provision(script, "refresh_addresses")
     assert done.returncode == 0, done.stderr
     assert path.read_text() == before.replace("203.0.113.9", "203.0.113.44") != before
+    assert path.stat().st_mode & 0o777 == 0o600, "a run may read the host's addresses"
     done_ = [line for line in script.log.read_text().splitlines() if line.startswith("systemctl")]
     assert done_ == ["systemctl daemon-reload", "systemctl start embry0-verify-egress-again.service"]
 
@@ -1364,6 +1830,10 @@ def test_a_removal_that_failed_is_run_again(script: Script) -> None:
     (script.dir / "etc" / "cron.deny").write_text("someone\nembry0-other\n")
     (script.dir / "etc" / "subuid").write_text("embry0-other:300000:65536\n")
     (script.dir / "needs-reset").touch()
+    (script.dir / "lock").touch()
+    (script.dir / "stamps").mkdir()
+    for timer in ("embry0-verify-reset", "another"):
+        (script.dir / "stamps" / f"stamp-{timer}.timer").touch()
     for name in ("systemctl", "loginctl", "umount", "rmdir"):
         script.stub(name)
     script.stub("mountpoint", "exit 1", logged=False)
@@ -1387,6 +1857,8 @@ def test_a_removal_that_failed_is_run_again(script: Script) -> None:
     done = _provision(script, call)
     assert done.returncode == 0, done.stderr
     assert not conf.exists() and not (script.dir / "needs-reset").exists()
+    assert not (script.dir / "lock").exists(), "its lock stays"
+    assert [p.name for p in (script.dir / "stamps").iterdir()] == ["stamp-another.timer"], "its timer's stamp stays"
     assert (script.dir / "etc" / "cron.deny").read_text() == "someone\n"
 
 
@@ -1394,10 +1866,11 @@ def test_the_check_goes_by_what_is_installed_and_starts_nothing_in_the_host_s_vi
     script = PROVISION.read_text()
     assert script.index('unset "${!DEFAULTS[@]}"') < script.index('load_settings "${drops[@]}"')
     check = (ROOTLESS / "verify-check.sh").read_text()
-    assert re.findall(r"setpriv --reuid=(\S+)", check) == ["65534"], "the account's processes go through probe_as"
+    assert re.findall(r"setpriv --reuid[= ](\S+)", check) == ['"$user"', "65534"], "the account's go through probe_as"
+    assert "setpriv" not in check.split("probe_as() {")[1].split("}")[0].replace("-- setpriv", ""), "outside a unit"
     everything = "".join(path.read_text() for path in ROOTLESS.glob("*verify*.sh"))
     assert "runuser" not in everything and "--machine=" not in everything
-    assert "docker rm -f embry0-check-port" in check[check.index("check_ended()") :].split("}")[0]
+    assert 'docker rm -fv "$PROBE" "$PROBE-port"' in check[check.index("check_ended()") :].split("}")[0]
 
 
 # ---- the scripts --------------------------------------------------------------------------------------------------

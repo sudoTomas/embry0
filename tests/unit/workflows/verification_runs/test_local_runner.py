@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import subprocess
 from collections.abc import AsyncIterator
@@ -164,6 +165,8 @@ async def test_a_run_is_checked_swept_checked_out_run_read_and_swept_again() -> 
         payloads.PROBE,
         payloads.ENTRY,
         payloads.CLEAN,
+        payloads.PROBE,
+        payloads.PROBE,
     ]
     assert [path for path, _ in daemon.archives] == [PATHS.run(request.run_id), "/cache"]
     assert b"a bundle" in daemon.archives[0][1]
@@ -372,7 +375,7 @@ async def test_a_daemon_that_stops_being_the_verify_daemon_during_a_run_is_not_s
 
     daemon.leaves = another
     end = await _run(backend, _request())
-    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed", end
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and "label" in end.detail, end
     assert "someone-s" in daemon.volumes, "the sweep removed what is on a daemon that is not the verify daemon"
 
 
@@ -573,8 +576,277 @@ async def test_a_self_test_that_a_live_run_broke_says_nothing_and_ends_nothing()
     assert backend.egress_answer() is None and daemon.runner["State"]["Running"]
     end = await _run(backend, second)
     assert isinstance(end, NoVerdict) and "did not run to its end" in end.detail, "a run started on an unproven daemon"
+    daemon.helper = None
     daemon.finish(0)
     assert isinstance(await _until(backend, first), Exited)
+
+
+@pytest.mark.parametrize("ends", [(0, b"ok\n", 30.0), (1, b"broken\n", 30.0), None])
+@pytest.mark.parametrize("how", ["rules gone", "no answer", "no daemon"])
+async def test_a_verdict_needs_the_self_test_to_pass_once_more_after_the_command(
+    ends: tuple[int, bytes, float] | None, how: str
+) -> None:
+    """What the command did while the rules were out is judged by nobody, and no other test is made before the next run
+    or the next ten minutes."""
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=ends))
+
+    def after_it_started(found: Daemon) -> None:
+        if how == "rules gone":
+            found.reaches.add(BLOCKED[0])
+        elif how == "no answer":
+            found.helper = lambda p: (137, "") if p["Entrypoint"][2] == payloads.PROBE else None
+        else:
+
+            def no_probe(asked: httpx.Request) -> httpx.Response | None:
+                made = asked.url.path.endswith("/containers/create") and payloads.PROBE in _script(asked)
+                return httpx.Response(500, json={"message": "no space left"}) if made else None
+
+            found.broken = no_probe
+
+    daemon.leaves = after_it_started
+    end = await _run(backend, _request(timeout_minutes=5))
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down", end
+    why = {"rules gone": BLOCKED[0], "no answer": "did not run to its end", "no daemon": "no space left"}[how]
+    assert why in end.detail and end.output_tail == (ends[1].decode() if ends else ""), end
+    refused = await backend.start(_request("acme/other"))
+    assert isinstance(refused, NoVerdict) == (how == "rules gone"), "the next run's own first self-test still decides"
+
+
+def _script(asked: httpx.Request) -> list[str]:
+    """What the container a create asks for would run."""
+    return list(json.loads(asked.content)["Entrypoint"])
+
+
+def _used_up(daemon: Daemon, *, refusals: int = 0) -> list[str]:
+    """The run leaves a container that uses the daemon up: none starts beside it, nor the first ``refusals`` after it
+    is gone. The scripts of those that were refused."""
+    refused: list[str] = []
+    gone: list[str] = []
+
+    def leave(found: Daemon) -> None:
+        body = b'{"Image": "i", "Entrypoint": ["hog"], "Labels": {}}'
+        found._create(httpx.Request("POST", "http://d"), body)  # noqa: SLF001
+        hog = list(found.containers)[-1]
+
+        def no_more(asked: httpx.Request) -> httpx.Response | None:
+            if not asked.url.path.endswith("/containers/create"):
+                return None
+            if hog not in found.containers:
+                gone.append("")
+                if len(gone) > refusals:
+                    return None
+            refused.append(_script(asked)[2])
+            return httpx.Response(500, json={"message": "resource temporarily unavailable"})
+
+        found.leaves, found.broken = None, no_more
+
+    daemon.leaves = leave
+    return refused
+
+
+@pytest.mark.parametrize("refusals", [0, 1, 4])
+@pytest.mark.parametrize("ends", [(1, b"1 failed\n", 30.0), (0, b"ok\n", 30.0), None])
+async def test_a_run_that_used_the_daemon_up_keeps_its_verdict_and_holds_up_nobody(
+    ends: tuple[int, bytes, float] | None, refusals: int
+) -> None:
+    """What it left is swept before anything of embry0's has to start there, and the sweep's own container is tried
+    again: the daemon may take a moment."""
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=ends))
+    refused = _used_up(daemon, refusals=refusals)
+    end = await _run(backend, _request(timeout_minutes=5))
+    assert (end == Exited(ends[0], ends[1].decode())) if ends else isinstance(end, TimedOut), end
+    assert refused == [payloads.CLEAN] * refusals
+    assert backend.probe_answer() is True and not backend.paused
+    daemon.runner_ends = (0, b"ok\n", 30.0)
+    for request in (_request(), _request("acme/other")):
+        assert isinstance(await _run(backend, request), Exited)
+
+
+async def test_a_daemon_that_stays_used_up_is_swept_no_further_and_takes_no_run() -> None:
+    backend, daemon, _ = _backend()
+    refused = _used_up(daemon, refusals=1000)
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and "temporarily unavailable" in end.detail, end
+    assert set(refused) == {payloads.CLEAN} and backend.paused
+
+
+async def test_a_self_test_that_could_not_be_made_beside_another_run_is_held_against_no_other() -> None:
+    """The daemon cannot be swept then: the run that ended has no verdict, and the next makes its own test."""
+    settings = Store(local_max_concurrent=3)
+    backend, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None), settings=settings)
+    first, second = _request(), _request()
+    for request in (first, second):
+        await backend.start(request)
+        await _until(backend, request, Running)
+    daemon.broken = lambda asked: (
+        httpx.Response(500, json={"message": "resource temporarily unavailable"})
+        if asked.url.path.endswith("/containers/create")
+        else None
+    )
+    daemon.finish(1)
+    end = await _until(backend, second)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "unavailable" in end.detail, end
+    for repo in ("acme/widgets", "acme/other"):
+        assert isinstance(await backend.start(_request(repo)), RunHandle), repo
+
+
+async def test_a_run_that_ends_sweeps_nothing_of_another_a_restart_left() -> None:
+    """The engine has yet to ask for the other: its container goes on, and the one that ended has its verdict."""
+    settings = Store(local_max_concurrent=2)
+    before, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None), settings=settings)
+    first, second = _request(), _request()
+    for request in (first, second):
+        await before.start(request)
+        await _until(before, request, Running)
+        task = before._known[request.run_id].task  # noqa: SLF001
+        assert task is not None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    after, _, _ = _backend(daemon, settings=settings, runs=Runs(live={first.run_id, second.run_id}))
+    daemon.finish(1)
+    end = await _until(after, second)
+    assert isinstance(end, Exited) and end.exit_code == 1, end
+    there = [c for c in daemon.containers.values() if c["Config"]["Labels"].get(payloads.RUN_LABEL) == first.run_id]
+    assert [c["State"]["Running"] for c in there] == [True], "the other run's container was swept"
+
+
+async def test_a_daemon_that_is_another_after_the_sweep_takes_no_run() -> None:
+    backend, daemon, _ = _backend()
+
+    def another(_asked: httpx.Request) -> None:
+        if daemon.created[-1]["Entrypoint"][2] == payloads.CLEAN and not daemon.containers:
+            daemon.info["Labels"] = []
+
+    daemon.leaves = lambda found: setattr(found, "broken", another)
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "label" in end.detail, end
+    assert isinstance(await backend.start(_request("acme/other")), NoVerdict), "what is known of it was not kept"
+
+
+async def test_a_daemon_that_answers_nothing_is_not_asked_again_and_again_by_the_sweep() -> None:
+    backend, daemon, _ = _backend()
+    asked: list[str] = []
+
+    def silent(request: httpx.Request) -> httpx.Response | None:
+        if request.url.path.endswith("/containers/create"):
+            asked.append(_script(request)[2])
+            raise httpx.ConnectError("nobody there")
+        return None
+
+    daemon.leaves = lambda found: setattr(found, "broken", silent)
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "sweep_failed" and asked == [payloads.CLEAN], (end, asked)
+
+
+async def test_an_end_that_no_self_test_followed_is_no_verdict() -> None:
+    """Whatever way a run came to it: the test is asked for, never assumed."""
+    backend, _, _ = _backend()
+
+    async def ends(_run: Any) -> Exited:
+        return Exited(0)
+
+    backend._carry = ends  # type: ignore[method-assign]  # noqa: SLF001
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "no egress self-test" in end.detail, end
+
+
+async def test_a_breach_the_last_self_test_finds_during_a_reset_is_said_to_be_one() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def leave(found: Daemon) -> None:
+        resets.on = True
+        found.reaches.add(BLOCKED[0])
+
+    daemon.leaves = leave
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down", end
+    assert BLOCKED[0] in end.detail and "was reset" not in end.detail, end
+
+
+@pytest.mark.parametrize("what", ["/info", "/images/"])
+async def test_a_daemon_that_does_not_answer_for_the_last_self_test_gives_no_verdict(what: str) -> None:
+    """For a moment alone, once the sweep was clean: nothing else would say so."""
+    backend, daemon, _ = _backend()
+    refused: list[str] = []
+
+    def once(asked: httpx.Request) -> httpx.Response | None:
+        swept = daemon.created[-1]["Entrypoint"][2] == payloads.CLEAN and not daemon.containers
+        if refused or not swept or what not in asked.url.path:
+            return None
+        refused.append(asked.url.path)
+        return httpx.Response(500, json={"message": "try later"})
+
+    daemon.leaves = lambda found: setattr(found, "broken", once)
+    end = await _run(backend, _request())
+    assert refused and isinstance(end, NoVerdict) and end.reason == "backend_down" and "try later" in end.detail, end
+
+
+async def test_the_last_self_test_is_made_for_a_run_a_restart_left() -> None:
+    first, daemon, _ = _backend(Daemon(Clock().now, runner_ends=None))
+    request = _request()
+    await first.start(request)
+    await _until(first, request, Running)
+    task = first._known[request.run_id].task  # noqa: SLF001
+    assert task is not None
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    second, _, _ = _backend(daemon, runs=Runs(live={request.run_id}))
+    daemon.reaches.add(BLOCKED[0])
+    daemon.finish(0)
+    end = await _until(second, request)
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and BLOCKED[0] in end.detail, end
+
+
+async def test_a_reset_that_cuts_the_last_self_test_off_is_the_reason() -> None:
+    backend, daemon, _ = _backend()
+    resets = Resets(backend)
+
+    def leave(found: Daemon) -> None:
+        def reset(payload: dict[str, Any]) -> tuple[int, str] | None:
+            if payload["Entrypoint"][2] != payloads.PROBE:
+                return None
+            resets.last += 1
+            return 137, ""
+
+        found.helper = reset
+
+    daemon.leaves = leave
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "was reset while" in end.detail, end
+
+
+async def test_a_run_says_when_it_started_and_wakes_the_engine_as_it_starts_and_ends() -> None:
+    backend, daemon, clock = _backend(Daemon(Clock().now, runner_ends=None))
+    woken: list[tuple[str, type]] = []
+
+    def wake(run_id: str) -> None:
+        run = backend._known[run_id]  # noqa: SLF001
+        woken.append((run_id, type(run.end) if run.end is not None else Running if run.started else Queued))
+
+    backend.wake = wake
+    request = _request()
+    await backend.start(request)
+    seen = await _until(backend, request, Running)
+    for _ in range(1000):
+        if woken:
+            break
+        await asyncio.sleep(0.001)
+    seen = await _step(backend, request)
+    at = datetime.fromisoformat(daemon.runner["State"]["StartedAt"][:26] + "+00:00")
+    assert isinstance(seen, Running) and seen.started_at == at
+    daemon.finish(1)
+    end = await _until(backend, request)
+    assert isinstance(end, Exited) and end.started_at == at
+    assert woken == [(request.run_id, Running), (request.run_id, Exited)]
+
+
+async def test_a_run_that_never_started_says_so() -> None:
+    fetcher = Fetched()
+    fetcher.refuses = NoVerdict("head_moved", "the branch moved")
+    backend, _, _ = _backend(fetcher=fetcher)
+    end = await _run(backend, _request())
+    assert isinstance(end, NoVerdict) and end.reason == "head_moved" and end.started_at is None
 
 
 async def test_a_self_test_that_reaches_out_of_bounds_ends_the_runs_going_on() -> None:
@@ -904,6 +1176,27 @@ async def test_a_reset_leaves_the_egress_answer_until_the_next_self_test(reached
     daemon.reaches.discard(BLOCKED[0])
     await backend.check()
     assert backend.egress_answer() is True
+
+
+@pytest.mark.parametrize("reset", [True, False])
+async def test_no_command_starts_once_a_reset_has_begun(reset: bool) -> None:
+    """The run had its turn before it. A reset that could not close the socket leaves its file there for good."""
+    backend, daemon, _ = _backend()
+    resets, checkouts = Resets(backend), list[str]()
+
+    def checking_out(request: httpx.Request) -> None:
+        if request.method == "PUT" and request.url.path.endswith("/archive"):
+            checkouts.append(request.url.path)
+            resets.on = reset
+
+    daemon.broken = checking_out  # type: ignore[assignment]
+    end = await _run(backend, _request())
+    assert checkouts, "the reset came at no checkout"
+    if not reset:
+        assert isinstance(end, Exited), "control: nothing else ends it"
+        return
+    assert isinstance(end, NoVerdict) and end.reason == "backend_down" and "before the run's command" in end.detail, end
+    assert not backend.paused
 
 
 @pytest.mark.parametrize(("code", "reason"), [(0, None), (4, None), (137, "backend_down"), (255, "backend_down")])
@@ -1294,6 +1587,43 @@ async def test_a_new_run_waits_for_one_a_restart_left_and_sweeps_one_nobody_wait
     runs.clear()  # the engine ended the row
     daemon.runner_ends = (0, b"", 1)
     assert isinstance(await _until(backend, request), Exited) and daemon.containers == {}
+
+
+@pytest.mark.parametrize("ended", ["before the restart", "after it"])
+async def test_no_run_starts_beside_one_a_restart_left_once_another_ended(ended: str) -> None:
+    """The other left things nobody could sweep, whichever process saw it end."""
+    clock, settings = Clock(), Store(local_max_concurrent=2)
+    backend, daemon, _ = _backend(Daemon(clock.now, runner_ends=None), settings=settings)
+    stays, ends, third = _request(), _request(), _request()
+    for request in (stays, ends):
+        await backend.start(request)
+        await _until(backend, request, Running)
+    if ended == "before the restart":
+        daemon.finish(1)
+        assert await _until(backend, ends) == Exited(1)
+    tasks = [run.task for run in backend._known.values() if run.task is not None]  # noqa: SLF001
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    live = {stays.run_id} | ({ends.run_id} if ended == "after it" else set())
+    backend, _, _ = _backend(daemon, settings=settings, runs=Runs(live))
+    if ended == "after it":
+        daemon.finish(1)
+        assert await _until(backend, ends) == Exited(1)
+    daemon.volumes["left"] = {"Name": "left", "Driver": "local", "Options": None, "Labels": None}
+    assert isinstance(await _step(backend, stays), Running)
+    await backend.start(third)
+    for _ in range(300):
+        await asyncio.sleep(0.001)
+    assert isinstance(await _step(backend, third), Queued) and "left" in daemon.volumes, "started beside what was left"
+    state = next(c for c in daemon.containers.values() if c["State"]["Running"])["State"]
+    state.update(Status="exited", Running=False, ExitCode=0, FinishedAt=state["StartedAt"])
+    assert isinstance(await _until(backend, stays), Exited)
+    await _until(backend, third, Running)
+    assert "left" not in daemon.volumes
+    fourth = _request()
+    await backend.start(fourth)
+    assert isinstance(await _until(backend, fourth, Running), Running), "after a clean sweep two run at once again"
 
 
 async def test_two_containers_with_a_run_s_id_are_ambiguous_and_a_cancel_removes_both() -> None:

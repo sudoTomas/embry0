@@ -11,8 +11,9 @@
 # filesystem anew, starts the daemon and loads the runner images from the
 # archives root keeps. While it does, the file `resetting` beside the socket
 # tells embry0 that runs wait; at its end `reset` is written anew. If it fails
-# there is no socket, so no run starts, and a file of root's keeps it so across
-# a reboot until a reset ends well.
+# there is no socket, or `resetting` stays where the socket could not be closed,
+# so no run starts, and a file of root's keeps it so across a reboot until a
+# reset ends well.
 set -euo pipefail
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -25,9 +26,14 @@ fi
 
 LOCK=/run/embry0-verify.lock
 
+# Of the file that is there now: a removal takes the file with it, and one who
+# waited for it would hold a lock nobody else sees.
 take_lock() {
-  exec 9>"$LOCK"
-  flock -w 7200 9 || die "another provisioning or reset has held $LOCK for two hours"
+  while :; do
+    exec 9>"$LOCK"
+    flock -w 7200 9 || die "another provisioning or reset has held $LOCK for two hours"
+    ! [ "$LOCK" -ef /dev/fd/9 ] || return 0
+  done
 }
 
 # The runs going on end first, up to a limit: one that is cut off is run
@@ -121,14 +127,21 @@ mark_needs_reset() {
   sync "$NEEDS_RESET" "$(dirname "$NEEDS_RESET")"
 }
 
-# With the daemon ready runs go on; without, they find no socket.
+# With the daemon ready runs go on; without, they find no socket. While the
+# socket is not down, `resetting` stays and holds them.
 reset_ended() {
+  local up=""
   if [ -z "$reset_done" ]; then
     mark_needs_reset || true
     systemctl stop embry0-verify-docker.socket embry0-verify-docker.service || true
-    echo "$PROG: the reset did not end: the verify daemon stays off until one does" >&2
+    up="$(socket_units_up)"
+    if [ -n "$up" ]; then
+      echo "$PROG: the reset did not end, and the daemon is still up: $(paste -sd' ' <<<"$up"). embry0 starts no new run while $FRONT_DIR/resetting is there; leave it. See why with systemctl status embry0-verify-docker.socket embry0-verify-docker.service, then reset again: systemctl start embry0-verify-reset.service" >&2
+    else
+      echo "$PROG: the reset did not end: embry0's socket to the daemon is closed, and no run starts until a reset ends well" >&2
+    fi
   fi
-  rm -f -- "${FRONT_DIR:?}/resetting"
+  [ -n "$up" ] || rm -f -- "${FRONT_DIR:?}/resetting"
   rm -rf -- "${DOCKER_CONFIG:?}"
 }
 
@@ -166,10 +179,10 @@ reset_daemon() {
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   [ "$(id -u)" = 0 ] || die "run as root"
+  take_lock
   [ -e "$CONF" ] || die "no $CONF: run provision-verify-daemon.sh"
   load_settings
   check_settings
-  take_lock
   begin_reset
   reset_daemon
   say "the verify daemon was started again from nothing"
