@@ -427,6 +427,65 @@ check_devices() { # <image>
   done < <(find /dev -maxdepth 2 -type c -perm -0666 ! -path '/dev/net/*' ! -name fuse ! -name ptmx ! -name tty ! -name null ! -name zero ! -name full ! -name random ! -name urandom ! -path '/dev/pts/*' -print)
 }
 
+# The daemon that runs, which goes on as it was when the host's Docker is
+# upgraded, and the program the next reset starts.
+check_version() {
+  local running installed
+  running="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+  installed="$(installed_docker || true)"
+  if ! docker_is_enough "$installed"; then
+    bad "the Docker installed here is ${installed:-of a version that cannot be read}, not $MIN_DOCKER or later: $UPGRADE"
+  elif ! docker_is_enough "$running"; then
+    bad "the daemon still runs Docker ${running:-of a version that cannot be read}, not $MIN_DOCKER or later, though $installed is installed: $0 --reset"
+  else
+    ok "the daemon runs Docker $running, and $installed is installed: $MIN_DOCKER or later"
+  fi
+}
+UPGRADE="upgrade the host's Docker Engine (docs/ops/provisioning.md, \"Upgrade the host's Docker\"), then $0 --reset"
+
+# Copy a file into a container that is made and not started, as test libraries
+# do, then have the container read it: what it wrote, or why there is nothing.
+copied() { # <file> <image> <docker create's options...>
+  local file=$1 image=$2 said code
+  shift 2
+  docker rm -fv "$PROBE" >/dev/null 2>&1 || true
+  if ! said="$(docker create --user 0:0 --name "$PROBE" "$@" "$image" bash -c \
+    'cat /embry0-copy; ! grep -q " /embry0-ro ro[, ]" /proc/self/mountinfo || echo beside a read-only mount' 2>&1)"; then
+    said="no container was made: $said"
+  elif said="$(docker cp "$file" "$PROBE:/embry0-copy" 2>&1)"; then
+    code="$(docker start "$PROBE" >/dev/null && docker wait "$PROBE")" || code=""
+    said="$(docker logs "$PROBE" 2>&1)" || code=""
+    [ "$code" = 0 ] || said="the container did not run to its end: $said"
+  fi
+  # A name that stays would be the next probe's.
+  docker rm -fv "$PROBE" >/dev/null 2>&1 || said="the container was not removed: $said"
+  paste -sd' ' <<<"$said"
+}
+
+# Docker mounts a container's bind mounts anew for a copy. Before MIN_DOCKER it
+# did so without the flags of the filesystem they are on, which the kernel
+# refuses in a user namespace.
+check_copy() { # <image>
+  local from="$VERIFY_HOME/work/check-copy" file said
+  file="$(mktemp)" && echo "embry0 copy" >"$file" || {
+    bad "no file could be made to copy"
+    return
+  }
+  said="$(copied "$file" "$1")"
+  if [ "$said" != "embry0 copy" ]; then
+    bad "control: a file cannot be copied into a container at all: ${said:-it was not there}"
+  else
+    said="$(copied "$file" "$1" -v "$from:/embry0-ro:ro")"
+    if [ "$said" = "embry0 copy beside a read-only mount" ]; then
+      ok "a file is copied into a container that has a read-only bind mount"
+    else
+      bad "a file cannot be copied into a container that has a read-only bind mount: ${said:-it was not there}. The likely cause is a daemon that runs a Docker before $MIN_DOCKER: $UPGRADE"
+    fi
+    contained --user 0:0 -v "$VERIFY_HOME/work:$VERIFY_HOME/work" "$1" rm -rf "$from" || bad "$from could not be removed"
+  fi
+  rm -f -- "${file:?}"
+}
+
 # What a run needs: a work directory the daemon can make, the socket as an
 # image's ordinary user, and the ports its tests' containers publish.
 check_run_needs() { # <uid> <image>
@@ -528,6 +587,7 @@ check_daemon() {
 
   require_rootless_daemon
   ok "the daemon is rootless, on cgroup v2, and enforces memory, CPU and process limits"
+  check_version
   said="$(docker info --format '{{json .Labels}} {{json .DriverStatus}}')"
   if [[ "$said" == *embry0.daemon=verify* && "$said" != *containerd* ]]; then
     ok "it says it is the verify daemon, with Docker's own image store"
@@ -545,6 +605,7 @@ check_daemon() {
   check_mounts "$image"
   check_devices "$image"
   check_run_needs "$uid" "$image"
+  check_copy "$image"
   check_reserved_ports "$image"
 
   if [ "$checks_failed" -gt 0 ]; then die "$checks_failed checks failed: do not use this daemon"; fi

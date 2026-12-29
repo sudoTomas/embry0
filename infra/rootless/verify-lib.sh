@@ -512,6 +512,29 @@ render_manager() { # <uid>
 # BPF takes SocketBindDeny= and does nothing, with no more than a line in its log.
 denies_ports() { [[ " $(systemctl --version) " == *" +BPF_FRAMEWORK "* ]]; }
 
+# Before it a rootless daemon refuses to copy a file into a container that has a
+# read-only bind mount from this data filesystem, which is nosuid and nodev.
+MIN_DOCKER=29.10.0
+
+# Whether a Docker version is MIN_DOCKER or a later one. A distribution's suffix
+# changes nothing; a pre-release of MIN_DOCKER itself is earlier. What cannot be
+# read as a version is not enough.
+docker_is_enough() { # <version>
+  local -a have want
+  local i rest
+  [[ "$1" =~ ^([0-9]+:)?v?([0-9]{1,6})\.([0-9]{1,6})(\.([0-9]{1,6}))?([-+~].*)?$ ]] || return 1
+  have=("${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[5]:-0}")
+  rest="${BASH_REMATCH[6]}"
+  IFS=. read -ra want <<<"$MIN_DOCKER"
+  for i in 0 1 2; do
+    [ $((10#${have[i]})) = $((10#${want[i]})) ] || { [ $((10#${have[i]})) -gt $((10#${want[i]})) ]; return; }
+  done
+  [[ ! "$rest" =~ ^[-+~](alpha|beta|dev|nightly|pre|rc|tp) ]]
+}
+
+# The version of the daemon's program on the host, which the next reset starts.
+installed_docker() { dockerd --version 2>/dev/null | sed -n 's/^Docker version \([^ ,]*\).*/\1/p'; }
+
 render_user_slice() {
   local port denied
   denied="$(slice_denied)" || return 1

@@ -1298,7 +1298,7 @@ def test_a_container_that_cannot_be_read_is_none_that_succeeded(script: Script, 
 def test_no_script_reads_a_container_over_an_attached_client() -> None:
     """What carries the orchestrator's socket ends a connection whole once one side has closed its own half, as an
     attached client does: the output is lost, and the code reads 0."""
-    asked = re.compile(r"\bdocker (run|exec|attach|start|create|build)\b(?! -d )")
+    asked = re.compile(r"\bdocker ((run|exec|attach|build)\b(?! -d )|start\b.* (-\w*[ai]|--attach|--interactive))")
     found = [
         (path.name, line.strip())
         for path in sorted(ROOTLESS.glob("*verify*.sh"))
@@ -1567,6 +1567,134 @@ def test_a_published_port_is_reached_at_localhost_and_listens_nowhere_on_the_hos
     asked = script.log.read_text()
     assert " -p 127.0.0.1::8000 " in asked and " -p 0.0.0.0::8000 " in asked
     assert asked.count("docker rm -fv embry0-check-probe-port") == 2
+
+
+def _enough(script: Script, version: str) -> bool:
+    said = script.bash('docker_is_enough "$V" && echo yes || echo no', V=version)
+    assert not said.stderr and said.stdout in ("yes\n", "no\n"), said
+    return said.stdout == "yes\n"
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["29.10.0", "29.10", "29.10.2", "29.11.0", "30.0.0", "100.1.1", "29.010.0", "29.10.0-ce", "29.10.0+dfsg1"]
+    + ["29.10.0-0ubuntu1~24.04.1", "5:29.10.2-1~ubuntu.24.04~noble", "29.10.1-rc.1", "30.0.0-rc.1"],
+)
+def test_a_docker_that_copies_beside_a_read_only_mount_is_enough(script: Script, version: str) -> None:
+    assert _enough(script, version)
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["29.4.0", "29.9.9", "28.99.99", "9.10.0", "5:29.9.3-1~ubuntu.24.04~noble", "29.9.0+dfsg1", "2.29.10"]
+    + ["29.10.0-rc.1", "29.10.0~rc1-1", "29.10.0-beta.2", "29.10.0-dev", "", "29", "dev", "29.10.0x", "a29.10.0"],
+)
+def test_an_older_docker_and_one_that_cannot_be_told_are_not(script: Script, version: str) -> None:
+    assert not _enough(script, version)
+
+
+def _dockerd(script: Script, version: str) -> None:
+    script.stub("dockerd", f'[ "$*" = --version ] && echo "Docker version {version}, build abc"', logged=False)
+
+
+@pytest.mark.parametrize(
+    ("running", "installed", "said"),
+    [
+        ("29.10.2", "29.10.2", ""),
+        ("29.4.0", "29.4.0", "the Docker installed here is 29.4.0, not 29.10.0 or later: upgrade the host's Docker"),
+        ("29.4.0", "29.10.2", "the daemon still runs Docker 29.4.0, not 29.10.0 or later, though 29.10.2 is installed"),
+        ("29.10.2", "29.4.0", "the Docker installed here is 29.4.0"),
+        ("", "29.10.2", "of a version that cannot be read"),
+    ],
+)
+def test_the_check_fails_on_a_docker_that_is_too_old(script: Script, running: str, installed: str, said: str) -> None:
+    script.stub("docker", f'[ "$1" = version ] && echo "{running}"')
+    _dockerd(script, installed)
+    out = script.loaded("check_version; echo failed=$checks_failed")
+    assert f"failed={int(bool(said))}" in out and said in out, out
+    assert ("--reset" in out) is bool(said), "it does not say what to do"
+
+
+@pytest.mark.parametrize("there", [True, False])
+@pytest.mark.parametrize("version", ["29.4.0", "29.10.0"])
+def test_only_a_new_daemon_is_refused_on_an_old_docker(script: Script, version: str, there: bool) -> None:
+    """One that is set up keeps every mode: a setting may have to change to close something."""
+    done = _mode(script, "provision", version, there=there)
+    old = version == "29.4.0"
+    said = done.stdout + done.stderr
+    assert ("provision went on" in done.stdout) is (there or not old), f"provisioning on Docker {version}: {said}"
+    assert (f"this host's Docker is {version}, and" in said and "upgrade Docker Engine" in said) is old, said
+    assert (script.dir / "lock").exists() is (there or not old), "a provisioning that was refused left the lock's file"
+
+
+@pytest.mark.parametrize("mode", ["reset", "refresh-addresses", "remove", "check"])
+def test_no_other_mode_is_held_up_by_an_old_docker(script: Script, mode: str) -> None:
+    done = _mode(script, mode, "29.4.0", there=True)
+    assert done.returncode == 0 and f"{mode} went on" in done.stdout and "29.4.0" not in done.stdout + done.stderr, done
+
+
+def _mode(script: Script, mode: str, version: str, *, there: bool) -> subprocess.CompletedProcess[str]:
+    """provision-verify-daemon.sh from its settings on, on a host that has all else, without each mode's own work."""
+    _dockerd(script, version)
+    script.stub("systemd-analyze")
+    apparmor = "apparmor_restrict_unprivileged_userns"
+    script.stub("cat", f'[ "${{1##*/}}" != {apparmor} ] || {{ echo 0; exit; }}; exec /usr/bin/cat "$@"', logged=False)
+    if there:
+        script.settings()
+    text = PROVISION.read_text()
+    works = "provision", "begin_reset", "reset_daemon", "refresh_addresses", "check_daemon", "remove"
+    left_out = "require_rootless_host() { :; }\n" + "".join(f'{name}() {{ echo "$mode went on"; }}\n' for name in works)
+    whole = text[text.index('\nload_settings "${drops[@]}"\n') :]
+    return _provision(script, f"drops=(); mode={mode}\n{left_out}{whole}")
+
+
+@pytest.mark.parametrize("name", ["check_version", "check_copy"])
+def test_the_whole_check_asks_for_it(name: str) -> None:
+    text = (ROOTLESS / "verify-check.sh").read_text()
+    assert f"\n  {name}" in text[text.index("\ncheck_daemon() {") :]
+
+
+COPIES = """case "$1" in
+create) case "$*" in *:ro*) echo ro >{t}/kind ;; *) echo plain >{t}/kind ;; esac; echo {id} ;;
+cp) cat "$2" >{t}/file; [ "$(cat {t}/kind)" != "{refused}" ] || {{ echo 'remount-ro /x, flags: 0x5021: operation not permitted' >&2; exit 1; }}; echo 'Successfully copied' >&2 ;;
+rm) [ -z "{stays}" ] || [ ! -e {t}/kind ] || exit 1 ;;
+wait) echo {code} ;;
+logs) [ -z "{lost}" ] || exit 0; cat {t}/file; [ "$(cat {t}/kind)" != ro ] || [ -n "{writable}" ] || echo 'beside a read-only mount' ;;
+esac"""
+
+
+@pytest.mark.parametrize(
+    ("fault", "said"),
+    [
+        ({}, "ok: a file is copied into a container that has a read-only bind mount"),
+        ({"refused": "ro"}, "0x5021: operation not permitted. The likely cause is a daemon that runs a Docker before"),
+        ({"refused": "plain"}, "FAILED: control: a file cannot be copied into a container at all: remount-ro"),
+        ({"lost": "yes"}, "FAILED: control: a file cannot be copied into a container at all: it was not there"),
+        ({"writable": "yes"}, "FAILED: a file cannot be copied into a container that has a read-only bind mount"),
+        ({"code": "1"}, "FAILED: control: a file cannot be copied"),
+        ({"stays": "yes"}, "at all: the container was not removed: embry0 copy"),
+    ],
+)
+def test_a_copy_into_a_container_with_a_read_only_bind_mount_is_tried(
+    script: Script, fault: dict[str, str], said: str
+) -> None:
+    given = {"refused": "", "lost": "", "writable": "", "stays": "", "code": "0", **fault}
+    script.stub("docker", COPIES.format(t=script.dir, id="c" * 64, **given))
+    out = script.loaded(
+        f"VERIFY_HOME={script.dir}/home; check_copy image; echo failed=$checks_failed",
+        TMPDIR=str(script.dir),
+    )
+    assert f"failed={int(bool(fault))}" in out and said in out, out
+    if fault == {"refused": "ro"}:
+        assert "upgrade the host's Docker Engine" in out and "--reset" in out, "it does not say what to do"
+    asked = script.log.read_text()
+    work = f"{script.dir}/home/work"
+    beside = f"-v {work}/check-copy:/embry0-ro:ro"
+    assert (beside in asked) is ("control" not in out)
+    made = [line for line in asked.splitlines() if line.startswith("docker create ")]
+    assert made and all(" --user 0:0 " in line for line in made), "it goes by the image's own user"
+    assert (f"-v {work}:{work} image rm -rf {work}/check-copy" in asked) is (beside in asked), "its directory stays"
+    assert asked.count("docker rm -fv embry0-check-probe") >= 2 and not list(script.dir.glob("tmp.*"))
 
 
 @pytest.mark.parametrize("built", ["+", "-"])
