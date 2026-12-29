@@ -1213,6 +1213,43 @@ class JobsRepository:
                 events.append(event)
         return events
 
+    async def tool_results(self, job_id: str, tool_name: str, *, limit: int = 100) -> list[tuple[str, bool]]:
+        """What this tool answered the job's agents, oldest first: each kept text, and whether it was cut short.
+
+        Paired by the call's id within its run, so another tool's output is
+        never taken for this one's; errors are left out. The events are
+        redacted and cut when they are kept (``events.TOOL_RESULT_CAP``).
+        """
+        import json as json_mod
+
+        # Decoded here, not in SQL: jsonb refuses a NUL or a lone surrogate, and one such event would hide the rest.
+        rows = await self._db.fetch(
+            """
+            SELECT run_id, event_type, text FROM job_logs
+             WHERE job_id = $1
+               AND (event_type = 'tool_result' OR (event_type = 'tool_call' AND strpos(text, $2) > 0))
+             ORDER BY id
+            """,
+            job_id,
+            tool_name,
+        )
+        calls: set[tuple[str | None, str]] = set()
+        results: list[tuple[str, bool]] = []
+        for row in rows:
+            try:
+                event = json_mod.loads(row["text"])
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            call = (row["run_id"], str(event.get("tool_id")))
+            if row["event_type"] == "tool_call":
+                if event.get("tool_name") == tool_name:
+                    calls.add(call)
+            elif call in calls and event.get("is_error") is False:
+                results.append((str(event.get("content") or ""), bool(event.get("truncated"))))
+        return results[:limit]
+
     async def fetch_active_sandbox_containers(self) -> set[str]:
         """Return the set of `sandbox-<job_id>` container names that back
         currently-active jobs (any non-terminal status).

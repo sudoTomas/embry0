@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from tests.unit.services.healing.watcher_harness import (
+    LINES,
     FakeLinear,
     build_watcher,
     proposal,
@@ -27,9 +28,9 @@ REPO = "owner/repo"
 # The same fault, described three different ways — the exact shape that
 # defeated the title hash.
 WORDINGS = [
-    proposal("LazyInitializationException on deal serialization"),
-    proposal("Hibernate session closed while serializing a Deal"),
-    proposal("Deal serialization fails: no Session"),
+    proposal("LazyInitializationException on deal serialization", line=LINES[0]),
+    proposal("Hibernate session closed while serializing a Deal", line=LINES[1]),
+    proposal("Deal serialization fails: no Session", line=LINES[2]),
 ]
 
 
@@ -143,7 +144,7 @@ async def test_a_genuinely_different_signature_still_gets_its_own_case(db_with_m
     svc, linear, _ = build_watcher(
         db_with_migrations,
         repo=REPO,
-        deliverables=[WORDINGS[0], proposal("Redis connection refused")],
+        deliverables=[WORDINGS[0], proposal("Redis connection refused", line="[redis] connection refused 1")],
         max_open=4,
     )
 

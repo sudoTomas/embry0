@@ -1163,7 +1163,7 @@ erDiagram
         string action_needed "the step a person takes when code would not"
         int occurrence_count "its own recurrences; an open watcher case reads log_signatures instead (#956)"
         string signature_id "FK-ready for log_signatures (#289)"
-        string signature_source "evidence | fallback: how the watcher chose signature_id (#657)"
+        string signature_source "evidence | named | fallback: how the watcher chose signature_id (#657, #975)"
         string watcher_run_id FK
         string tracker_key "with tracker + tracker_url; one OPEN case per ticket"
         string issue_id FK
@@ -1492,6 +1492,7 @@ The whole pass is serialised across processes by a session-level Postgres adviso
 | 182 | decision memory (#897): `repo_decision_memories` stores durable repo-scoped engineering rules distilled from human feedback (`decline_reason`, `send_back`, `ask_answer`, `job_rating`, `operator`) and injected into triage, developer, review, and scout prompts | `repo_decision_memories`, `idx_repo_decision_memories_repo_active` |
 | 183 | two-stage watcher, decoupled alerts, and deploy events (#898): `alert_events` stores raw Alertmanager webhook payloads before promotion to `healing_cases`, and `deploy_events` records idempotent production/staging deploys for immediate healing anchoring and post-deploy verification | `alert_events`, `idx_alert_events_fingerprint_time`, `idx_alert_events_repo_status`, `deploy_events`, `idx_deploy_events_repo_time`, `idx_deploy_events_pending_verify` |
 | 184 | what fixes a finding (#957): the step a person takes on a watcher finding no code change fixes; `healing_cases.fixability`, there since migration 69, is now written by the watcher | `healing_cases.action_needed` |
+| 185 | a third way the watcher may have chosen a case's signature (#975): `named`, the line its analysis named and embry0 found nowhere | `healing_cases.signature_source` |
 
 Note: LangGraph's checkpoint tables (`checkpoints`, `checkpoint_blobs`, `checkpoint_writes`) are created and mutated by `langgraph-checkpoint-postgres` / `orchestration/checkpoint.py`, outside `embry0_migrations` entirely — they're excluded from this ledger by design, not an oversight.
 

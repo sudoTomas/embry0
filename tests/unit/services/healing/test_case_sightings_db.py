@@ -36,6 +36,7 @@ FIRST_SEEN = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 
 FINDING = (
     "TITLE: The export job reads a column that does not exist\nSEVERITY: high\nRATIONALE: deterministic\nFIXABILITY: code\n"
+    f"LOG_LINE: {LINE}\n"
     f"BODY:\n## Evidence\n- `[svc] {LINE}` (3x)\n\n## Impact\nEvery export fails."
 )
 

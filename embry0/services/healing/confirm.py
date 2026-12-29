@@ -257,12 +257,11 @@ def judge(
     a sighting, but the case's silence is then not sure: the verdict without
     a sighting is ``inconclusive``, never ``healed``.
 
-    ``signature_source`` is how the watcher chose the signature (#657). A
-    ``fallback`` signature is the window's loudest line, not one the case's
-    evidence quotes: whether it stopped says nothing about this fix, so the
-    verdict is ``inconclusive`` and the counts stay in the evidence for a
-    person to read. ``None`` (any other origin, or a case opened before the
-    source was recorded) is judged as before.
+    ``signature_source`` is how the watcher chose the signature (#657, #975).
+    A ``fallback`` signature is its window's loudest line, not the finding's
+    own, and a ``named`` one is a line embry0 never found: whether either
+    stopped says nothing about this fix, so the verdict is ``inconclusive``
+    and the counts stay in the evidence for a person to read. ``None`` (any other origin) is judged by its counts.
 
     The evidence dict is counts and rates only, never log lines: it is served
     by the API and the ledger refuses anything over 16 KiB.
@@ -291,6 +290,13 @@ def judge(
     if signature_id is None:
         evidence["reason"] = "the case carries no signature id, so nothing can be counted"
         return Judgement(Verdict.INCONCLUSIVE, evidence, "no signature to verify against")
+
+    if signature_source == SignatureSource.NAMED:
+        evidence["reason"] = (
+            "the signature is of the log line the analysis named, which embry0 found neither in its window nor in the "
+            "log queries of its job, so its silence says nothing"
+        )
+        return Judgement(Verdict.INCONCLUSIVE, evidence, "the finding's log line was never found")
 
     if signature_source == SignatureSource.FALLBACK:
         evidence["reason"] = (

@@ -55,9 +55,11 @@ merge takes a ``tracked`` case straight to ``merged``. The rules:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class Stage(StrEnum):
@@ -128,15 +130,34 @@ class SignatureSource(StrEnum):
     """How the watcher chose a case's ``signature_id`` (#657).
 
     NULL on a case the watcher did not anchor: other origins, cases with no
-    signature, and every case opened before this was recorded.
+    signature, and every case opened before this was recorded, which reads as
+    ``fallback`` (:func:`signature_source_of`).
     """
 
-    # A window cluster the proposal's own evidence quotes.
+    # The finding's own line, found among the lines embry0 has itself: the one
+    # its analysis named, or without a name one its evidence quotes.
     EVIDENCE = "evidence"
-    # Nothing the proposal quotes is a line of the window: the window's
-    # loudest line (#290's rule), which says nothing about this finding, so
-    # confirm-healed answers ``inconclusive`` for it.
+    # The line its analysis named, which embry0 has nowhere (#975). Its id
+    # tells the same finding again; nothing is counted or judged on it.
+    NAMED = "named"
+    # Not known which line the finding is about, so there is no signature. A
+    # case opened before #975 carries its window's loudest line instead, which
+    # says nothing about the finding: no reader takes it for the case's own.
     FALLBACK = "fallback"
+
+
+def signature_source_of(case: Mapping[str, Any]) -> str | None:
+    """How a case's signature was chosen, as every reader takes it (#975).
+
+    A watcher case opened before the source was recorded (#657) carries its
+    window's loudest line by the same old rule, so it is a ``fallback`` too.
+    The stored value for any other case, and for one with no signature.
+    ``storage.repositories.healing_cases`` asks the same in SQL.
+    """
+    source = case.get("signature_source")
+    if source is None and case.get("signature_id") and case.get("origin") == Origin.WATCHER:
+        return SignatureSource.FALLBACK
+    return source
 
 
 class Effect(StrEnum):

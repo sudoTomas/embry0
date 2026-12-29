@@ -53,10 +53,13 @@ from embry0.config_redaction import mask_url_credentials
 from embry0.json_text import json_objects_in
 from embry0.metrics import NULL_METRICS, LoopMetrics
 from embry0.orchestration import dispatch_actors
-from embry0.safety.redaction import redact_bounded, redact_log_text
+from embry0.safety.redaction import REDACTED, redact_bounded, redact_log_text
 from embry0.services import fixability
+from embry0.services.finding_line import CONTRACT_LINE as FINDING_LINE_CONTRACT
+from embry0.services.finding_line import LOGS_TOOL, named_forms, parse_log_line, queried_lines, redacted_pattern
 from embry0.services.healing.confirm import KEPT_FOR
 from embry0.services.healing.deploys import DeployMarker, parse_deploy_marker
+from embry0.services.healing.lifecycle import Origin, SignatureSource, signature_source_of
 from embry0.services.healing.recorder import DEFERRED_EXPIRED_NOTE, DEFERRED_UNRECOVERABLE_NOTE
 from embry0.services.healing.service import TrackerRef
 from embry0.services.log_levels import is_noise_line
@@ -84,7 +87,15 @@ from embry0.services.log_signatures import (
 from embry0.services.logql_check import LogQLCheck, LogQLStatus, check_logql
 from embry0.services.loop_schedule import seconds_until_next_run
 from embry0.services.run_with import apply_run_with
-from embry0.services.signature_attribution import anchor_signature, fallback_anchor
+from embry0.services.signature_attribution import (
+    AnchorMatch,
+    SignatureAnchor,
+    anchor_signature,
+    map_named,
+    sets_aside,
+    unknown_anchor,
+    unverified_anchor,
+)
 from embry0.services.signature_delta import (
     DEFAULT_REGRESSION_SILENCE_SECONDS,
     DEFAULT_SPIKE_FACTOR,
@@ -191,6 +202,7 @@ FINGERPRINT: <stable slug of the dominant error signature, e.g. \
 same fingerprint across runs; never include counts, durations, or timestamps>
 {slop_lines}
 {fixability_lines}
+{log_line}
 BODY:
 <markdown, everything until the end of the message: ## Evidence (quoted log \
 lines + container + count), ## Impact, ## Suspected cause, ## Suggested next step>
@@ -293,8 +305,9 @@ def _parse_line_format(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> 
     fp_m = re.search(r"^FINGERPRINT:[ \t]*(.+)$", text, re.MULTILINE)
     # The proposal's own lines, TITLE: to BODY: (empty when they are the other way round).
     label, action = fixability.parse_fixability(text, text[title_m.start() : body_m.start()])
+    log_line = parse_log_line(text, text[title_m.start() : body_m.start()])
     if _parse_json_fallback(text) is not None:
-        label = action = None  # a second proposal, in the old shape: whose lines these are cannot be told
+        label = action = log_line = None  # a second proposal, in the old shape: whose lines these are cannot be told
     return {
         "title": title[:200],
         "body": body[:20000],
@@ -305,6 +318,8 @@ def _parse_line_format(text: str, *, kinds: Collection[str] = DEFAULT_KINDS) -> 
         # #957: what would fix it, and the step a person takes when code would not; None when not clearly said.
         "fixability": label,
         "action_needed": action,
+        # #975: the log line it is about, as the analysis copied it; None when not clearly said.
+        "log_line": log_line,
     }
 
 
@@ -1172,7 +1187,12 @@ class WatcherService:
             return
         try:
             window = {cluster.signature_id: cluster.template for cluster in clusters}
-            open_cases = await self._cases.open_cases_of(repo=self._repo)
+            # A fallback signature is not the case's own line (#975): there is nothing to follow.
+            open_cases = [
+                case
+                for case in await self._cases.open_cases_of(repo=self._repo)
+                if signature_source_of(case) != SignatureSource.FALLBACK
+            ]
             followed = await self._follow_lines_today(open_cases, window, masks, entries, recorded)
             candidates = [
                 (case, earlier)
@@ -1320,6 +1340,94 @@ class WatcherService:
                 by="line_today",
             )
         return looked
+
+    async def _anchor(
+        self,
+        proposal: dict[str, Any],
+        job_id: str | None,
+        clusters: Sequence[LogCluster],
+        delta: WindowDelta | None,
+        masks: SignatureMasks,
+    ) -> SignatureAnchor | None:
+        """The signature a proposal is filed under: its named line's, else what its evidence and title say.
+
+        A named line (#975) is looked for among the lines embry0 has: as one
+        of the window's, or of the results of its job's log queries, and then
+        as a shortened copy of one of those, so a drill-down line is never
+        taken for a window line it resembles. One found nowhere, or only in
+        the signature memory, is not known to be its line: its signature
+        serves the dedupe alone (:attr:`SignatureSource.NAMED`).
+        """
+        line = proposal.get("log_line")
+        if delta is None or delta.primary is None or not line:
+            return anchor_signature(proposal["title"], proposal["body"], clusters, delta, masks=masks)
+
+        def found(cluster: LogCluster, match: AnchorMatch, count: int = 1) -> SignatureAnchor:
+            return SignatureAnchor(
+                cluster.signature_id, cluster.template, count, SignatureSource.EVIDENCE, match, (cluster.signature_id,)
+            )
+
+        def named(among: Sequence[LogCluster], *, exact: bool) -> LogCluster | None:
+            return next((hit for form in forms if (hit := map_named(form, among, exact=exact, masks=masks))), None)
+
+        services = {service for cluster in clusters for service in cluster.services}
+        forms = named_forms(line, services)
+        queried = cluster_entries(await self._queried_lines(job_id), masks=masks)
+        if sets_aside(proposal["body"], forms[0], [*clusters, *queried], masks):
+            return unknown_anchor()  # it names a line its own evidence rules out: neither can be believed
+        if hit := named(clusters, exact=True):
+            return found(hit, AnchorMatch.LINE, hit.count)
+        # What the job kept of a result is redacted: a line that lost a token to that has an id no line logged later
+        # gets, so only the memory's raw samples can say which line it is.
+        whole = [cluster for cluster in queried if REDACTED not in cluster.template]
+        if hit := named(whole, exact=True):
+            return found(hit, AnchorMatch.DRILL_DOWN)
+        for form in forms:
+            if hit := await self._recorded_line(form, masks):
+                # Logged once, but nothing this job read shows it: its history is not known to be the finding's.
+                return SignatureAnchor(hit.signature_id, hit.template, 1, SignatureSource.NAMED, AnchorMatch.RECORDED)
+        if hit := named(clusters, exact=False):
+            return found(hit, AnchorMatch.SIMILARITY, hit.count)
+        if hit := named(whole, exact=False):
+            return found(hit, AnchorMatch.DRILL_DOWN)
+        return unverified_anchor(forms[0], masks)
+
+    async def _queried_lines(self, job_id: str | None) -> list[LogEntry]:
+        """The log lines this job's own log queries returned; none when they cannot be read."""
+        if not job_id:
+            return []
+        try:
+            return queried_lines(await self._jobs.tool_results(job_id, LOGS_TOOL))
+        except Exception:
+            logger.warning("watcher_queried_lines_unreadable", job_id=job_id, exc_info=True)
+            return []
+
+    async def _recorded_line(self, line: str, masks: SignatureMasks) -> LogCluster | None:
+        """The recorded signature a line is one of, by its id or, where the line is redacted, by the one signature
+        whose raw sample reads the same once redacted; None when neither or several are."""
+        if self._signatures is None:
+            return None
+        repo, template = self._repo or None, normalize_line(line, masks)
+        try:
+            row = await self._signatures.get(signature_id(template), repo=repo)
+            if row is not None:
+                return LogCluster(row.signature_id, row.template, 1)
+            if REDACTED not in template:
+                return None
+            rows = await self._signatures.templates_matching(redacted_pattern(template), repo=repo)
+        except Exception:
+            logger.warning("watcher_recorded_line_unreadable", exc_info=True)
+            return None
+        return map_named(line, [LogCluster(sid, text, 1, kept) for sid, text, kept in rows], exact=True, masks=masks)
+
+    async def _open_case_named_alike(self, fingerprint: str, source: str | None) -> dict[str, Any] | None:
+        """The open case with this finding's fingerprint, where the line of one of the two is not known for sure
+        (#975): then no signature can tell that they are one finding. Two known lines are two findings."""
+        case = await self._cases.find_by_fingerprint(fingerprint, origin=Origin.WATCHER, repo=self._repo or None)
+        if case is None or case["stage"] == "closed":
+            return None
+        unsure = {SignatureSource.NAMED, SignatureSource.FALLBACK}
+        return case if source in unsure or signature_source_of(case) in unsure else None
 
     async def _closed_case_holding(self, template: str | None, masks: SignatureMasks) -> dict[str, Any] | None:
         """The closed case whose stored template is ``template``'s line under today's rules, if any.
@@ -2889,6 +2997,7 @@ class WatcherService:
                         slop_lines=WATCHER_CONTRACT_LINES,
                         fixability_guide=fixability.GUIDE,
                         fixability_lines=fixability.CONTRACT_LINES,
+                        log_line=FINDING_LINE_CONTRACT,
                         **sections,
                     )
                     + stage1_context
@@ -2943,22 +3052,22 @@ class WatcherService:
                 # re-detection was worded differently, so the same
                 # LazyInitializationException was filed three times.
                 #
-                # The signature is chosen deterministically from the clusters
-                # rather than asked of the model, because an attribution that
-                # changes with the wording is the bug being fixed. #657: it is
-                # a cluster the proposal's own evidence quotes; only when none
-                # is does it fall back to the window's loudest (notable) line,
-                # and the case records which. ``anchor`` is None when
-                # clustering is off or nothing has been recorded yet, and then
-                # this degrades to exactly the old behaviour.
+                # The signature is one embry0 computes from a line it has,
+                # never the model's words, because an attribution that changes
+                # with the wording is the bug being fixed. The analysis only
+                # points at the line (#975); without that, its evidence and
+                # title decide (#657), and when neither does the case says the
+                # line is not known. ``anchor`` is None when clustering is off
+                # or nothing has been recorded yet, and then this degrades to
+                # exactly the old behaviour.
                 try:
-                    anchor = anchor_signature(proposal["title"], proposal["body"], clusters, delta, masks=masks)
+                    anchor = await self._anchor(proposal, job_id, clusters, delta, masks)
                 except Exception:
                     # Reading the evidence is an observation like the
                     # clustering itself: it must never cost the tick its
-                    # finding. The loudest line, marked as such, is the old rule.
+                    # finding.
                     logger.warning("watcher_signature_anchor_failed", exc_info=True)
-                    anchor = fallback_anchor(delta)
+                    anchor = unknown_anchor() if delta is not None and delta.primary is not None else None
                 signature_id = anchor.signature_id if anchor else None
                 signature_template = anchor.template if anchor else None
                 signature_source = anchor.source.value if anchor else None
@@ -2989,6 +3098,9 @@ class WatcherService:
                         prior_case = await self._cases.last_closed_case_keyed_on(
                             signature_id, repo=self._repo or None
                         ) or await self._closed_case_holding(signature_template, masks)
+                by_line = prior_case is not None and prior_case["stage"] != "closed"
+                if not by_line and self._ledger_on():
+                    prior_case = await self._open_case_named_alike(fingerprint, signature_source) or prior_case
 
                 # An OPEN case for this signature means the finding is already
                 # held: count the recurrence, file nothing. No 7-day expiry and
@@ -2998,12 +3110,12 @@ class WatcherService:
                         "skipped_duplicate",
                         log_lines=len(lines),
                         fingerprint=fingerprint,
-                        detail=f"signature {signature_id} already open as {prior_case['id']}",
+                        detail=f"{f'signature {signature_id}' if by_line else 'finding'} already open as {prior_case['id']}",
                     )
                     await self._recorder.finding_recurred(
                         signature_id=signature_id,
                         fingerprint=fingerprint,
-                        occurrences=anchor.count if anchor else 1,
+                        occurrences=anchor.count if anchor and by_line else 1,
                         repo=self._repo,
                         watcher_run_id=result["run_id"],
                         case_id=str(prior_case["id"]),
@@ -3015,10 +3127,9 @@ class WatcherService:
                 # case, linked to the one that was supposed to have fixed it.
                 parent_case_id = prior_case["id"] if prior_case is not None else None
 
-                # Legacy path, kept for cases opened before signatures existed
-                # (they carry a fingerprint and no signature_id, so the lookup
-                # above cannot find them). Bounded by the old window on
-                # purpose: it is a bridge, not the rule.
+                # Without a signature the fingerprint is all there is: one
+                # proposed within the window is not proposed again, whatever
+                # became of its case.
                 if signature_id is None and await self._runs.fingerprint_exists(
                     fingerprint, days=window_days, repo=self._repo
                 ):

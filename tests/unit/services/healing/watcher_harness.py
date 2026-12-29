@@ -31,8 +31,16 @@ def _as_entries(lines, *, base=None):
 LINES = ["[backend] boom 1", "[backend] boom 2", "[backend] boom 3"]
 
 
-def proposal(title: str, severity: str = "medium") -> str:
-    return f"TITLE: {title}\nSEVERITY: {severity}\nRATIONALE: recurring\nBODY:\n## Evidence\n{title} x40"
+def proposal(title: str, severity: str = "medium", line: str | None = None) -> str:
+    """A deliverable, naming ``line`` as the log line it is about (#975) when given one."""
+    named = f"LOG_LINE: {line}\n" if line else ""
+    return f"TITLE: {title}\nSEVERITY: {severity}\nRATIONALE: recurring\n{named}BODY:\n## Evidence\n{title} x40"
+
+
+def fault_line(title: str) -> str:
+    """The line a ``distinct_windows`` tick logs for the finding with this title."""
+    tag = "".join(ch for ch in title if ch.isalpha()).lower() or "untitled"
+    return f"[backend] Zed{tag}Exception: the {tag} subsystem refused"
 
 
 class ScriptedJobs:
@@ -49,6 +57,9 @@ class ScriptedJobs:
 
     async def get(self, job_id: str) -> dict[str, Any] | None:
         return self.rows.get(job_id)
+
+    async def tool_results(self, job_id: str, tool_name: str) -> list[tuple[str, bool]]:
+        return []
 
 
 class FakeLinear:
@@ -152,16 +163,12 @@ def build_watcher(
         # Distinct WORDS, not distinct numbers: normalize_line() masks digits
         # by design, so "fault 1" and "fault 2" would collapse to one template
         # and the windows would not be distinct at all after clustering.
-        def _tag() -> str:
+        def _title() -> str:
             nxt = jobs.deliverables[0] if jobs.deliverables else "quiet"
-            for line in nxt.splitlines():
-                if line.startswith("TITLE:"):
-                    return "".join(ch for ch in line[6:] if ch.isalpha()).lower() or "untitled"
-            return "quiet"
+            return next((line[6:] for line in nxt.splitlines() if line.startswith("TITLE:")), "quiet")
 
         async def _window(*_a: Any, **_k: Any):
-            tag = _tag()
-            return _as_entries([f"[backend] Zed{tag}Exception: the {tag} subsystem refused" for _ in range(3)])
+            return _as_entries([fault_line(_title())] * 3)
 
         svc._fetch_log_entries = _window  # type: ignore[method-assign]
     else:

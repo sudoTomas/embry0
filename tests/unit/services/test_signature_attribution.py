@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from embry0.services.healing.lifecycle import SignatureSource
 from embry0.services.log_signatures import LogCluster, LogEntry, cluster_entries, normalize_line, signature_id
 from embry0.services.signature_attribution import (
@@ -13,9 +15,13 @@ from embry0.services.signature_attribution import (
     _Vocabulary,
     anchor_signature,
     evidence_text,
-    fallback_anchor,
     map_evidence,
+    map_named,
+    own_evidence,
     quoted_lines,
+    sets_aside,
+    unknown_anchor,
+    unverified_anchor,
     words,
 )
 from embry0.services.signature_delta import Change, SignatureChange, WindowDelta
@@ -84,25 +90,23 @@ def test_the_anchor_is_the_quoted_error_not_the_loudest_line() -> None:
     assert anchor.count == 3
 
 
-def test_nothing_quoted_falls_back_to_primary_and_says_so() -> None:
+def test_nothing_quoted_means_the_line_is_not_known() -> None:
     clusters, delta = _window((LOUD, 40), (COLUMN, 3))
     anchor = anchor_signature(
         "Breaker keeps opening", _body("- scorer breaker OPEN for 900s (drill-down)"), clusters, delta
     )
     assert anchor is not None
     assert (anchor.signature_id, anchor.source, anchor.match) == (
-        _sig(LOUD),
+        None,
         SignatureSource.FALLBACK,
-        AnchorMatch.PRIMARY,
+        AnchorMatch.UNKNOWN,
     )
     assert anchor.mapped == ()
-    assert anchor == fallback_anchor(delta)
 
 
 def test_no_delta_means_no_anchor() -> None:
     clusters, _ = _window((LOUD, 4))
     assert anchor_signature("t", _body(LOUD), clusters, None) is None
-    assert fallback_anchor(None) is None
 
 
 # ---- the three ways a quote maps -------------------------------------------
@@ -110,7 +114,9 @@ def test_no_delta_means_no_anchor() -> None:
 
 def test_a_quoted_signature_id_maps() -> None:
     clusters, delta = _window((LOUD, 40), (COLUMN, 3))
-    anchor = anchor_signature("t", _body(f"The second row of the table, sig={_sig(COLUMN)}."), clusters, delta)
+    anchor = anchor_signature(
+        "Fix the column alias", _body(f"The second row of the table, sig={_sig(COLUMN)}."), clusters, delta
+    )
     assert anchor is not None
     assert (anchor.signature_id, anchor.match) == (_sig(COLUMN), AnchorMatch.SIGNATURE_ID)
 
@@ -223,17 +229,17 @@ def test_a_line_ruled_out_in_the_evidence_does_not_win() -> None:
     assert anchor.signature_id == _sig(ENUM), f"anchored to {anchor.template!r}"
 
 
-def test_without_a_telling_title_290s_rule_decides_among_the_mapped() -> None:
+def test_a_title_that_names_two_lines_alike_leaves_290s_rule_to_decide() -> None:
     """Loudest notable first, then loudest — restricted to what the evidence quotes."""
     clusters, delta = _window((LOUD, 40), (COLUMN, 5), (ENUM, 3), notable=frozenset({ENUM}))
     body = _body(f"- `{COLUMN}`\n- `{ENUM}`")
 
-    anchor = anchor_signature("Something broke", body, clusters, delta)
+    anchor = anchor_signature("A thing that does not exist", body, clusters, delta)
     assert anchor is not None
     assert anchor.signature_id == _sig(ENUM), "the notable cluster outranks a louder steady one"
 
     clusters, delta = _window((LOUD, 40), (COLUMN, 5), (ENUM, 3))
-    anchor = anchor_signature("Something broke", body, clusters, delta)
+    anchor = anchor_signature("A thing that does not exist", body, clusters, delta)
     assert anchor is not None
     assert anchor.signature_id == _sig(COLUMN), "with nothing notable, the louder mapped cluster wins"
 
@@ -241,8 +247,8 @@ def test_without_a_telling_title_290s_rule_decides_among_the_mapped() -> None:
 def test_the_choice_is_deterministic() -> None:
     clusters, delta = _window((LOUD, 40), (COLUMN, 3), (ENUM, 3))
     body = _body(f"- `{COLUMN}`\n- `{ENUM}`")
-    first = anchor_signature("Something broke", body, clusters, delta)
-    assert all(anchor_signature("Something broke", body, clusters, delta) == first for _ in range(5))
+    first = anchor_signature("A thing that does not exist", body, clusters, delta)
+    assert all(anchor_signature("A thing that does not exist", body, clusters, delta) == first for _ in range(5))
 
 
 # ---- reading the proposal ---------------------------------------------------
@@ -263,3 +269,134 @@ def test_quoted_lines_strip_markdown_and_the_container_prefix() -> None:
     for expected in ("[svc] ERROR boom", "ERROR boom", "plain line", "fenced line"):
         assert expected in lines, (expected, lines)
     assert "```" not in lines
+
+
+# ---- lines a proposal sets aside, and a title that names none of them (#975) --
+
+
+@pytest.mark.parametrize(
+    "passage",
+    [
+        "**Everything else in this window is known noise**: `{line}`",
+        "Every other line is a benign, already ticketed one:\n- `{line}`",
+        "The rest of the window is unrelated:\n\n```\n{line}\n```",
+        "Known signals:\n1. {line}",
+        "- `{line}` is not the subject of this ticket",
+        "- `{line}` was ruled out",
+    ],
+)
+def test_a_line_set_aside_is_not_read(passage: str) -> None:
+    clusters, delta = _window((DENIED, 30), (ENUM, 2), notable=frozenset({DENIED}))
+    body = _body(f"- `{ENUM}`\n\n{passage.format(line=DENIED)}\n\nAfter it.")
+    assert set(map_evidence(body, clusters)) == {_sig(ENUM)}
+    # However well the title names it.
+    anchor = anchor_signature("Access denied: not allowed to view this account", body, clusters, delta)
+    assert anchor is not None and (anchor.signature_id, anchor.match) == (None, AnchorMatch.UNKNOWN)
+
+
+def test_what_follows_a_set_aside_list_is_read_again() -> None:
+    text = f"Everything else is known:\n- `{DENIED}`\n\nThe error itself:\n- `{ENUM}`"
+    assert DENIED not in own_evidence(text) and ENUM in own_evidence(text)
+
+
+@pytest.mark.parametrize("title", ["Something broke", "Fix the WARN log line", "Fix api failures"])
+def test_a_quoted_line_the_title_does_not_name_is_not_claimed(title: str) -> None:
+    """Not by a word every line has, nor by the name of the service it came from."""
+    line = "WARN api GlobalExceptionHandler : Access denied: Not allowed to view this account"
+    clusters = cluster_entries([LogEntry(line=line, service="api")] * 3)
+    _, delta = _window((line, 3))
+    anchor = anchor_signature(title, _body(f"- `{line}`"), clusters, delta)
+    assert anchor is not None and (anchor.signature_id, anchor.source) == (None, SignatureSource.FALLBACK)
+
+
+# ---- the line an analysis names (#975) --------------------------------------
+
+RULE = "WARN FeedAudit : audit failed for thread 12 (rule {rule}): request to the classifier timed out after 30s"
+
+
+def test_a_shortened_copy_of_one_line_is_that_line() -> None:
+    clusters, _ = _window((REJECTED, 4), (DENIED, 30))
+    for copy in (CUT_QUOTE, REJECTED[: REJECTED.index("documentation") + 6]):
+        assert map_named(copy, clusters, exact=True) is None
+        hit = map_named(copy, clusters, exact=False)
+        assert hit is not None and hit.signature_id == _sig(REJECTED), copy
+
+
+def test_a_line_with_a_word_of_its_own_is_another_line() -> None:
+    clusters, _ = _window((RULE.format(rule="tender"), 4), (DENIED, 30))
+    assert map_named(RULE.format(rule="tender"), clusters, exact=False) is not None, "fixture: the line itself maps"
+    assert map_named(RULE.format(rule="invitation"), clusters, exact=False) is None
+
+
+def test_a_copy_that_fits_two_lines_is_neither() -> None:
+    clusters, _ = _window((RULE.format(rule="tender"), 4), (RULE.format(rule="invitation"), 2))
+    copy = "WARN FeedAudit : audit failed for thread 12: request to the classifier timed out after 30s"
+    assert map_named(copy, clusters[:1], exact=False) is not None, "fixture: alone, it maps"
+    assert map_named(copy, clusters, exact=False) is None
+
+
+def test_a_redacted_line_that_two_lines_read_as_is_neither() -> None:
+    one, two = "export stopped for key 4f1c2d9ab37e", "export stopped for key owner@example.test"
+    clusters, _ = _window((one, 2), (two, 2))
+    assert len(clusters) == 2, "fixture: two lines"
+
+    def redact(text: str) -> str:
+        return text.split("key ")[0] + "key ***REDACTED***"
+
+    assert map_named(redact(one), clusters[:1], exact=True, redact=redact) is not None, "fixture: alone, it maps"
+    assert map_named(redact(one), clusters, exact=True, redact=redact) is None
+
+
+def test_a_line_quoted_for_itself_and_set_aside_as_well_is_not_ruled_out() -> None:
+    aside = f"Everything else is known: `{DENIED}`"
+    assert sets_aside(_body(aside), DENIED)
+    assert not sets_aside(_body(f"- `{DENIED}`\n\n{aside}"), DENIED)
+    assert not sets_aside(_body(aside), ENUM)
+
+
+def test_a_line_of_one_word_tells_no_findings_apart() -> None:
+    assert unverified_anchor("timeout 30") == unknown_anchor()
+    assert unverified_anchor("scoring timeout 30").signature_id == _sig("scoring timeout 30")
+
+
+def test_a_title_may_name_a_word_past_the_template_s_cut() -> None:
+    """A structured line often names its event last."""
+    line = '{"cmd": "' + "run it again " * 40 + '", "event": "lockfile_probe_missed"}'
+    clusters, delta = _window((line, 3))
+    assert "lockfile" not in clusters[0].template, "fixture: the template must be cut before it"
+    anchor = anchor_signature("Stop logging lockfile_probe_missed as an error", _body(line), clusters, delta)
+    assert anchor is not None and anchor.signature_id == _sig(line)
+
+
+@pytest.mark.parametrize("quote", ["- `{line}` (3x)", "```\n{line}\n```", "~~~\n{line}\n~~~"])
+def test_a_log_line_that_says_so_itself_is_not_set_aside(quote: str) -> None:
+    """The phrases are the analysis's, not those of a log line it quotes."""
+    line = "ERROR Importer : every other row was handled, but type ordersource was ruled out by the cast"
+    clusters, _ = _window((line, 3), (DENIED, 30))
+    body = _body(quote.format(line=line))
+    assert set(map_evidence(body, clusters)) == {_sig(line)}
+    assert not sets_aside(body, line)
+
+
+def test_what_follows_a_set_aside_fence_is_read_again() -> None:
+    text = f"Everything else is known:\n```\n{DENIED}\n```\n- `{ENUM}`"
+    assert DENIED not in own_evidence(text) and ENUM in own_evidence(text)
+
+
+def test_a_log_line_among_those_embry0_has_sets_nothing_aside_after_it() -> None:
+    """Quoted bare, one that reads like the start of a list of known lines does not take the next quote away."""
+    line = "WARN Audit : every other rule is handled:"
+    clusters, _ = _window((line, 1))
+    body = _body(f"- {line}\n- `{ENUM}`")
+    assert sets_aside(body, ENUM)
+    assert not sets_aside(body, ENUM, clusters)
+
+
+def test_the_named_line_quoted_bare_does_not_set_itself_aside() -> None:
+    line = "ERROR Importer : every other row was handled, but type ordersource was ruled out by the cast"
+    assert not sets_aside(_body(f"- {line}"), line)
+
+
+def test_a_fenced_line_embry0_does_not_have_sets_nothing_aside() -> None:
+    line = "WARN Audit : every other rule is handled:"
+    assert line in own_evidence(f"What it logs:\n```\n{line}\n```")

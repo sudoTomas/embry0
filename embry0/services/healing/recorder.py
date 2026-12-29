@@ -114,8 +114,8 @@ class CaseRecorder:
 
         ``signature_id`` is #290's deterministic dedup key: the clustered log
         line the finding is about, stable across however the model happened to
-        word the title. ``signature_source`` says whether that line is one
-        the proposal's evidence quotes or only the window's loudest (#657).
+        word the title. ``signature_source`` says whether embry0 found that
+        line itself, and a finding whose line is not known has none (#975).
         ``parent_case_id`` links a regression back to the closed case that
         carried the same signature. ``work_nature`` is the watcher's slopometer
         verdict (spec 2026-10-25, slop dungeon), None when it gave none.
