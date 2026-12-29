@@ -235,6 +235,7 @@ def test_production_hands_the_local_runner_what_it_cannot_work_without() -> None
     assert isinstance(backend, LocalRunnerBackend) and backend.api is not None and backend.problem == ""
     assert (backend.paths.socket, backend.paths.work_root) == ("/run/some-verify/docker.sock", "/srv/verify/work")
     assert backend.settings is app.state.settings and isinstance(backend.runs, VerificationRunsRepository)
+    assert backend.wake == app.state.verification_runs.wake, "a run that ended waits for the engine's next poll"
     app.state.credential_resolver = MagicMock(resolve_forge=AsyncMock(return_value=MagicMock(secret="forge-secret")))
     assert backend.fetcher is not None
     assert asyncio.run(backend.fetcher.token_for("acme/app", "gitlab")) == "forge-secret"

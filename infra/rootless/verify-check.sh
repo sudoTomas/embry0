@@ -24,13 +24,34 @@ bare() { # an IPv6 address without its brackets
 # Run a command as the account, or as one of its subordinate ids, in a unit of
 # its own that sees what the account's manager does. Never in the host's own
 # view: a process the account had left could then get at more through it.
+# setpriv takes the ids inside that unit: systemd's User= knows no id without
+# an account's name, which a subordinate one never has. check_probes reads that
+# each probe is who, where and what it should be.
 probe_as() { # <uid> <gid> <account's uid> <command...>
   local user=$1 group=$2 uid=$3 line
   local -a view=()
   shift 3
   while read -r line; do view+=(-p "$line"); done < <(view_properties "$uid")
   systemd-run --quiet --collect --wait --pipe --slice="user-$uid.slice" \
-    -p "User=$user" -p "Group=$group" -p RuntimeMaxSec=300 "${view[@]}" -- "$@" | head -c 4194304 | tr -cd '[:print:]\n'
+    -p RuntimeMaxSec=300 "${view[@]}" -- setpriv --reuid "$user" --regid "$group" --clear-groups "$@" | head -c 4194304 | tr -cd '[:print:]\n'
+}
+
+PROBE=embry0-check-probe
+# Run a container to its end: what it wrote, and its exit code; 125 when it did
+# not run, or that cannot be told. Not an attached `docker run`: its client
+# closes its own side at once, and systemd-socket-proxyd, which carries the
+# orchestrator's socket, then ends both, so the output is lost and the code is 0.
+contained() { # <docker run's arguments>
+  local code=125
+  docker rm -fv "$PROBE" >/dev/null 2>&1 || true
+  if docker run -d --name "$PROBE" "$@" >/dev/null; then
+    code="$(docker wait "$PROBE")" || code=125
+    docker logs "$PROBE" || code=125
+  fi
+  # A name that stays would be the next probe's.
+  docker rm -fv "$PROBE" >/dev/null 2>&1 || code=125
+  [[ "$code" =~ ^[0-9]{1,3}$ ]] || code=125
+  return "$code"
 }
 
 # --- as installed ---------------------------------------------------------------
@@ -149,34 +170,86 @@ unmasked_mounts() { # <file of "TARGET FSTYPE" lines>
   done <"$1"
 }
 
+# What of the host a process sees that it should not: each masked path, and each
+# directory that should be the account's own.
+shown_in() { # <the process's mountinfo>
+  local info path real
+  info="$(cat "$1")"
+  while read -r path; do
+    real="$(readlink -f "$path" || true)"
+    [ -n "$real" ] && [ -e "$real" ] || continue
+    masked_in /dev/stdin "$real" <<<"$info" || echo "$path"
+  done < <(masked_paths)
+  for path in /run /dev/shm /tmp /var/tmp; do
+    real="$(mount_at /dev/stdin "$path" <<<"$info")"
+    [ -n "$real" ] && [ "$real" != "$(mount_at "$PROC/1/mountinfo" "$path")" ] || echo "$path"
+  done
+}
+
+# systemd's own helper that ends the manager's PAM session. It is forked before
+# the manager gets its view, so it has the host's; it runs nothing of the
+# account's, and the kernel lets no process of the account into it (its files in
+# /proc are root's). The account can make no such process: whatever the manager
+# starts, or takes over, has the manager's view, and who has the host's cannot
+# become the manager's child.
+is_pam_helper() { # <pid> <the manager's pid>
+  [ "$(awk '$1 == "PPid:" {print $2}' "$PROC/$1/status")" = "$2" ] &&
+    [ "$(stat -c %u "$PROC/$1/ns")" = 0 ] && grep -qx $'Name:\t(sd-pam)' "$PROC/$1/status"
+}
+
 check_view() { # <uid>
-  local main info path real target pid
+  local main info path target pid shown helpers=0
   main="$(systemctl show -P MainPID "user@$1.service" 2>/dev/null || echo 0)"
   info="$PROC/$main/mountinfo"
   if [ "$main" = 0 ] || [ ! -r "$info" ]; then
     bad "the account's user manager has no process to look at"
     return
   fi
-  while read -r path; do
-    real="$(readlink -f "$path" || true)"
-    [ -n "$real" ] && [ -e "$real" ] || continue
-    if masked_in "$info" "$real"; then ok "$path is masked"; else bad "$path is not masked for the account"; fi
-  done < <(masked_paths)
-  for path in /run /dev/shm /tmp /var/tmp; do
-    if [ -n "$(mount_at "$info" "$path")" ] && [ "$(mount_at "$info" "$path")" != "$(mount_at "$PROC/1/mountinfo" "$path")" ]; then
-      ok "$path is the account's own"
-    else
-      bad "$path is the host's, for the account too"
-    fi
-  done
+  shown="$(shown_in "$info")"
+  while read -r path; do [ -z "$path" ] || bad "$path is the host's own, for the account too"; done <<<"$shown"
+  [ -n "$shown" ] || ok "every masked path is masked, and /run, /dev/shm, /tmp and /var/tmp are the account's own"
   while read -r target; do
     bad "$target is a filesystem of the host's that the account can see: add it to VERIFY_MASKED_PATHS"
   done < <(unmasked_mounts <(findmnt -rno TARGET,FSTYPE --real))
   # A process of the account's outside its manager would see the host's own view.
   while read -r pid; do
     [ -e "$PROC/$pid" ] || continue
-    [ "$(readlink "$PROC/$pid/ns/mnt" || true)" != "$(readlink "$PROC/1/ns/mnt")" ] || bad "process $pid of the account sees the host's own mounts"
+    [ "$(readlink "$PROC/$pid/ns/mnt" || true)" = "$(readlink "$PROC/1/ns/mnt")" ] || continue
+    if is_pam_helper "$pid" "$main" && [ $((helpers += 1)) = 1 ]; then continue; fi
+    bad "process $pid of the account sees the host's own mounts"
   done < <(account_pids "$1")
+}
+
+# The probes below say what the account may do only if they are the account: its
+# id, no capability, its slice, its view. One that never started says nothing.
+# shellcheck disable=SC2016 # the probe's own shell expands these
+WHO='echo "$(id -ru) $(id -u) $(id -rg) $(id -g) $(id -G)"
+  awk '\''/^Cap(Inh|Prm|Eff|Amb):/ { if ($2 !~ /^0+$/) held = 1; n++ } END { print (n == 4 && !held ? "no capability" : "capabilities") }'\'' /proc/self/status
+  cat /proc/self/cgroup /proc/self/mountinfo
+  echo "embry0: that is all"'
+
+check_probes() { # <uid> <gid> <subuid> <subgid>
+  local uid=$1 who user group said shown
+  for who in "$1 $2" "$3 $4"; do
+    user="${who% *}" group="${who#* }"
+    said="$(probe_as "$user" "$group" "$uid" bash -c "$WHO" || true)"
+    if [ "$(tail -n 1 <<<"$said")" != "embry0: that is all" ]; then
+      bad "a process of uid $user did not run"
+      continue
+    fi
+    shown="$(shown_in /dev/stdin <<<"$said" | paste -sd' ')"
+    if [ "$(sed -n 1p <<<"$said")" != "$user $user $group $group $group" ]; then
+      bad "a process of uid $user is another: $(sed -n 1p <<<"$said")"
+    elif [ "$(sed -n 2p <<<"$said")" != "no capability" ]; then
+      bad "a process of uid $user has capabilities"
+    elif [[ "$(sed -n 3p <<<"$said")" != "0::/user.slice/user-$uid.slice/"* ]]; then
+      bad "a process of uid $user is not in the account's slice: $(sed -n 3p <<<"$said")"
+    elif [ -n "$shown" ]; then
+      bad "a process of uid $user sees the host's own $shown"
+    else
+      ok "a process of uid $user runs, in the account's slice, with its view and no capability"
+    fi
+  done
 }
 
 # Of the sockets a probe found, the ones the account has no business with.
@@ -207,35 +280,97 @@ SOCKETS='
     awk '\''$8 ~ /^@/ && ($4 == "00010000" || $5 == "0002") { print $8 }'\'' /proc/net/unix; } | sort -u
   echo "embry0: that is all"'
 
+# The processes that listen on a socket.
+holders() { # <socket>
+  ss -xlpH | awk -v path="$1" '$5 == path' | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true
+}
+
+# Whether the service of that name, and nothing else, listens on a socket: its
+# own processes, or systemd, which holds it for the service's socket unit.
+held_by_service() { # <socket> <service>
+  local pid pids
+  pids="$(holders "$1")"
+  [ -n "$pids" ] || return 1
+  for pid in $pids; do
+    if [ "$pid" = 1 ]; then
+      systemctl show -P Listen "$2.socket" | grep -qxF "$1 (Stream)" || return 1
+    else
+      [ "$(cat "$PROC/$pid/cgroup")" = "0::/system.slice/$2.service" ] || return 1
+    fi
+  done
+}
+
+# The sockets a stock host has that any user may connect to and that do nothing
+# for one who is not root. A name says little, since any process may take an
+# abstract one: it counts only while the program it is for listens there.
+#   multipathd  asks the kernel who connected. Whoever is not root may only list
+#               the host's disks, which /sys shows as well.
+#   iscsid      asks too, and refuses everybody but root.
+#   docker      its client listens while a plugin of it (compose, buildx) runs, to
+#               tell that one to end. It reads nothing, and is gone with the command.
+harmless_socket() { # <uid> <socket>
+  local pid pids program
+  case "$2" in
+    @/org/kernel/linux/storage/multipathd) held_by_service "$2" multipathd ;;
+    @ISCSIADM_ABSTRACT_NAMESPACE) held_by_service "$2" iscsid ;;
+    @docker_cli_*)
+      [[ "$2" =~ ^@docker_cli_[0-9a-f]{32}$ ]] || return 1
+      pids="$(holders "$2")"
+      [ -n "$pids" ] || { ! grep -qF " $2" "$PROC/net/unix"; return; }
+      program="$(readlink -f "$(type -P docker || true)")" || return 1
+      for pid in $pids; do
+        [ "$(readlink "$PROC/$pid/exe")" = "$program" ] && ! account_pids "$1" | grep -qx "$pid" || return 1
+      done
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 check_sockets() { # <uid> <gid>
-  local found path
+  local found path pid holder
   found="$(probe_as "$1" "$2" "$1" bash -c "$SOCKETS" "$VERIFY_HOME" || true)"
   if [ "$(tail -n 1 <<<"$found")" != "embry0: that is all" ] || ! grep -q "^$FRONT_DIR/docker.sock\$" <<<"$found"; then
     bad "the account's sockets could not be listed: its own daemon's was not among them"
     return
   fi
   while read -r path; do
-    bad "the account can connect to $path: close it, or name it in VERIFY_ALLOWED_SOCKETS"
+    if harmless_socket "$1" "$path"; then
+      ok "$path does nothing for one who is not root"
+      continue
+    fi
+    holder=""
+    for pid in $(holders "$path"); do holder+="${holder:+, }$(tr -cd '[:print:]' <"$PROC/$pid/comm" || true) (process $pid)"; done
+    bad "the account can connect to $path, where ${holder:-a process that is gone by now} listens. Stop that service or close its socket to other users; or, if it does nothing for whoever connects that a run may not have, name it: VERIFY_ALLOWED_SOCKETS=$path"
   done < <(sed '$d' <<<"$found" | unexpected_sockets "$1")
   ok "listed the sockets the account can connect to"
 }
 
 # --- what it may reach --------------------------------------------------------------
 # shellcheck disable=SC2016 # the probe's own shell expands these
-CONNECT='timeout 5 bash -c "exec 3<>/dev/tcp/\$0/\$1" "$0" "$1" 2>/dev/null && echo open || echo closed'
+CONNECT='timeout 5 bash -c "echo trying; exec 3<>/dev/tcp/\$0/\$1 && echo open" "$0" "$1" 2>/dev/null; echo done'
+
+# What a probe with that command found. Only one that was there to try, and said
+# it was done, found anything: no answer is never "closed".
+answer() { # <what it wrote>
+  case "$(paste -sd' ' <<<"$1")" in
+    "trying open done") echo open ;;
+    "trying done") echo closed ;;
+    *) echo "did not run" ;;
+  esac
+}
 
 check_egress() { # <uid> <gid> <subuid> <subgid> <image>
   local uid=$1 gid=$2 subuid=$3 subgid=$4 image=$5 target host port network said who open_host open_port
   if said="$("$HERE/verify-egress.sh" --check)"; then ok "the egress rules are in place, for IPv4 and IPv6"; else bad "egress: $said"; fi
   open_host="${VERIFY_OPEN_PROBE%:*}" open_port="${VERIFY_OPEN_PROBE##*:}"
   for network in bridge host; do
-    said="$(docker run --rm --network "$network" "$image" bash -c "$CONNECT" "$open_host" "$open_port" || true)"
-    if [ "$said" = open ]; then ok "a container on the $network network reaches $VERIFY_OPEN_PROBE"; else bad "a container on the $network network and $VERIFY_OPEN_PROBE: ${said:-did not run}"; fi
+    said="$(answer "$(contained --network "$network" "$image" bash -c "$CONNECT" "$open_host" "$open_port" || true)")"
+    if [ "$said" = open ]; then ok "a container on the $network network reaches $VERIFY_OPEN_PROBE"; else bad "a container on the $network network and $VERIFY_OPEN_PROBE: $said"; fi
   done
   for who in "$uid $gid" "$subuid $subgid"; do
     # shellcheck disable=SC2086 # two ids
-    said="$(probe_as $who "$uid" bash -c "$CONNECT" "$open_host" "$open_port" || true)"
-    if [ "$said" = open ]; then ok "a process of uid ${who% *} reaches $VERIFY_OPEN_PROBE"; else bad "a process of uid ${who% *} and $VERIFY_OPEN_PROBE: ${said:-did not run}"; fi
+    said="$(answer "$(probe_as $who "$uid" bash -c "$CONNECT" "$open_host" "$open_port" || true)")"
+    if [ "$said" = open ]; then ok "a process of uid ${who% *} reaches $VERIFY_OPEN_PROBE"; else bad "a process of uid ${who% *} and $VERIFY_OPEN_PROBE: $said"; fi
   done
   # Each target must answer the host: one that answers nobody would read as
   # blocked whatever the rules are.
@@ -247,13 +382,13 @@ check_egress() { # <uid> <gid> <subuid> <subgid> <image>
       continue
     fi
     for network in bridge host; do
-      said="$(docker run --rm --network "$network" "$image" bash -c "$CONNECT" "$host" "$port" || true)"
-      if [ "$said" = closed ]; then ok "a container on the $network network cannot reach $target"; else bad "a container on the $network network and $target: ${said:-did not run}"; fi
+      said="$(answer "$(contained --network "$network" "$image" bash -c "$CONNECT" "$host" "$port" || true)")"
+      if [ "$said" = closed ]; then ok "a container on the $network network cannot reach $target"; else bad "a container on the $network network and $target: $said"; fi
     done
     for who in "$uid $gid" "$subuid $subgid"; do
       # shellcheck disable=SC2086
-      said="$(probe_as $who "$uid" bash -c "$CONNECT" "$host" "$port" || true)"
-      if [ "$said" = closed ]; then ok "a process of uid ${who% *} cannot reach $target"; else bad "a process of uid ${who% *} and $target: ${said:-did not run}"; fi
+      said="$(answer "$(probe_as $who "$uid" bash -c "$CONNECT" "$host" "$port" || true)")"
+      if [ "$said" = closed ]; then ok "a process of uid ${who% *} cannot reach $target"; else bad "a process of uid ${who% *} and $target: $said"; fi
     done
   done
 }
@@ -261,7 +396,7 @@ check_egress() { # <uid> <gid> <subuid> <subgid> <image>
 # --- containers ----------------------------------------------------------------------
 check_mounts() { # <image>
   local path said
-  if docker run --rm -v /:/host:ro "$1" ls /host/usr/bin/env >/dev/null 2>&1; then
+  if contained -v /:/host:ro "$1" ls /host/usr/bin/env >/dev/null 2>&1; then
     ok "control: a container can mount /"
   else
     bad "control: a container cannot read the host's /usr/bin, so the masks were not tried"
@@ -269,7 +404,7 @@ check_mounts() { # <image>
   while read -r path; do
     [ -n "$(ls -A "$path" 2>/dev/null)" ] || continue
     # shellcheck disable=SC2016
-    said="$(docker run --rm -v /:/host:ro "$1" bash -c '[ -n "$(ls -A "/host$0" 2>/dev/null)" ] && echo seen || echo empty' "$path" || true)"
+    said="$(contained -v /:/host:ro "$1" bash -c '[ -n "$(ls -A "/host$0" 2>/dev/null)" ] && echo seen || echo empty' "$path" || true)"
     [ "$said" = empty ] || bad "a container and $path: ${said:-did not run}"
   done < <(masked_paths)
 }
@@ -284,7 +419,7 @@ check_devices() { # <image>
       continue
     }
     # shellcheck disable=SC2016
-    said="$(docker run --rm --privileged -v /dev:/hostdev "$1" bash -c 'if [ ! -e "$0" ]; then echo absent; elif (: <"$0") 2>/dev/null; then echo open; else echo closed; fi' "/hostdev/${device#/dev/}" || true)"
+    said="$(contained --privileged -v /dev:/hostdev "$1" bash -c 'if [ ! -e "$0" ]; then echo absent; elif (: <"$0") 2>/dev/null; then echo open; else echo closed; fi' "/hostdev/${device#/dev/}" || true)"
     case "$said" in
       closed) ok "$device is closed to a privileged container" ;;
       *) bad "$device: ${said:-did not run}" ;;
@@ -294,31 +429,47 @@ check_devices() { # <image>
 
 # What a run needs: a work directory the daemon can make, the socket as an
 # image's ordinary user, and the ports its tests' containers publish.
-check_run_needs() { # <image>
-  local image=$1 work="$VERIFY_HOME/work" port said
-  if docker run --rm -v "$work/check:$work/check" "$image" touch "$work/check/file" && [ -e "$work/check/file" ]; then ok "a container writes to $work"; else bad "a container cannot write to $work"; fi
-  docker run --rm --user 0:0 -v "$work:$work" "$image" rm -r "$work/check" || bad "$work/check could not be removed"
-  if docker run --rm --user 1000:1000 --group-add 0 --cap-drop ALL --security-opt no-new-privileges -v "$SOCKET:$SOCKET" "$image" test -w "$SOCKET"; then ok "an ordinary user in group 0 opens the socket"; else bad "an ordinary user in group 0 cannot open the socket"; fi
+check_run_needs() { # <uid> <image>
+  local uid=$1 image=$2 work="$VERIFY_HOME/work" address port said listening
+  if contained -v "$work/check:$work/check" "$image" touch "$work/check/file" && [ -e "$work/check/file" ]; then ok "a container writes to $work"; else bad "a container cannot write to $work"; fi
+  contained --user 0:0 -v "$work:$work" "$image" rm -r "$work/check" || bad "$work/check could not be removed"
+  if contained --user 1000:1000 --group-add 0 --cap-drop ALL --security-opt no-new-privileges -v "$SOCKET:$SOCKET" "$image" test -w "$SOCKET"; then ok "an ordinary user in group 0 opens the socket"; else bad "an ordinary user in group 0 cannot open the socket"; fi
   # A whole exchange, not a connection: docker's own proxy accepts one for a
   # container that answers nobody.
-  # shellcheck disable=SC2016 # perl's variables
-  docker run -d --name embry0-check-port -p 127.0.0.1::8000 "$image" perl -MIO::Socket::INET -e \
-    '$s = IO::Socket::INET->new(Listen => 5, LocalPort => 8000, ReuseAddr => 1) or die; while ($c = $s->accept) { print $c "embry0\n"; close $c }' >/dev/null
-  port="$(docker port embry0-check-port 8000/tcp | head -n 1)"
-  port="${port##*:}"
-  [[ "$port" =~ ^[0-9]+$ ]] || port=0
-  sleep 1
-  # shellcheck disable=SC2016 # expanded by the container's shell
-  said="$(docker run --rm --network host "$image" timeout 5 bash -c 'exec 3<>"/dev/tcp/localhost/$0"; head -n 1 <&3' "$port" 2>/dev/null || true)"
-  if [ "$said" = embry0 ]; then ok "a runner reaches a published container at localhost"; else bad "a runner cannot reach a published container at localhost"; fi
-  docker rm -f embry0-check-port >/dev/null
-  docker run -d --name embry0-check-port -p 0.0.0.0::8000 "$image" sleep 60 >/dev/null
-  port="$(docker port embry0-check-port 8000/tcp | head -n 1)"
-  port="${port##*:}"
-  [[ "$port" =~ ^[0-9]+$ ]] || port=0
-  sleep 1
-  say "report: a port a run publishes on 0.0.0.0 listens on the host at: $(ss -ltnH "sport = :$port" | awk '{print $4}' | paste -sd' ')"
-  docker rm -f embry0-check-port >/dev/null
+  for address in 127.0.0.1 0.0.0.0; do
+    # shellcheck disable=SC2016 # perl's variables
+    docker run -d --name "$PROBE-port" -p "$address::8000" "$image" perl -MIO::Socket::INET -e \
+      '$s = IO::Socket::INET->new(Listen => 5, LocalPort => 8000, ReuseAddr => 1) or die; while ($c = $s->accept) { print $c "embry0\n"; close $c }' >/dev/null || true
+    port="$(docker port "$PROBE-port" 8000/tcp | head -n 1 || true)"
+    port="${port##*:}"
+    [[ "$port" =~ ^[0-9]+$ ]] || port=0
+    sleep 1
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    said="$(contained --network host "$image" timeout 5 bash -c 'exec 3<>"/dev/tcp/localhost/$0"; head -n 1 <&3' "$port" 2>/dev/null || true)"
+    if [ "$said" = embry0 ]; then ok "a runner reaches a container published on $address at localhost"; else bad "a runner cannot reach a container published on $address at localhost"; fi
+    if ! listening="$(account_listeners "$uid")"; then
+      bad "could not list what listens on the host"
+    elif [ -n "$listening" ]; then
+      bad "with a port published on $address the account listens on the host itself at $(paste -sd' ' <<<"$listening")"
+    else
+      ok "with a port published on $address nothing of the account's listens on the host"
+    fi
+    docker rm -fv "$PROBE-port" >/dev/null || true
+  done
+}
+
+# The TCP addresses the account listens on in the host's own network namespace.
+# Not UDP: slirp4netns opens a UDP socket for every one a container sends from.
+account_listeners() { # <uid>
+  local found
+  found="$(ss -ltnHe)" || return 1
+  awk -v ranges="$(account_ids "$1")" '
+    BEGIN { n = split(ranges, r, /[ \n]/) }
+    {
+      for (i = 6; i <= NF; i++) if ($i ~ /^uid:[0-9]+$/)
+        for (k = 1; k < n; k += 2)
+          if (substr($i, 5) + 0 >= r[k] + 0 && substr($i, 5) + 0 <= r[k + 1] + 0) { print $4; next }
+    }' <<<"$found"
 }
 
 # What the slice denies holds in every network namespace, so a container's own
@@ -329,10 +480,10 @@ check_reserved_ports() { # <image>
   # shellcheck disable=SC2016 # perl's variables
   listen='print IO::Socket::INET->new(Listen => 1, LocalPort => $ARGV[0]) ? "open\n" : "$!\n"'
   for item in $VERIFY_RESERVED_PORTS; do
-    said="$(docker run --rm --network none "$1" perl -MIO::Socket::INET -e "$listen" "${item%-*}" || true)"
-    if [ "$said" = "Operation not permitted" ]; then ok "port ${item%-*} is refused to the account"; else bad "port ${item%-*} is reserved, and a container: ${said:-did not run}"; fi
+    said="$(contained --network none "$1" perl -MIO::Socket::INET -e "$listen" "${item%-*}" || true)"
+    if [ "$said" = "Operation not permitted" ]; then ok "port ${item%-*} is refused to the account"; else bad "port ${item%-*} is reserved, and a container: ${said:-did not run}. This host's systemd or kernel may not enforce it: --drop VERIFY_RESERVED_PORTS=$item"; fi
   done
-  said="$(docker run --rm --network none "$1" perl -MIO::Socket::INET -e "$listen" 0 || true)"
+  said="$(contained --network none "$1" perl -MIO::Socket::INET -e "$listen" 0 || true)"
   [ "$said" = open ] || bad "control: a container listens on no port at all: ${said:-did not run}"
 }
 
@@ -350,7 +501,7 @@ check_images() {
 }
 
 check_ended() {
-  docker rm -f embry0-check-port >/dev/null 2>&1 || true
+  docker rm -fv "$PROBE" "$PROBE-port" >/dev/null 2>&1 || true
   rm -rf -- "${DOCKER_CONFIG:?}"
 }
 
@@ -372,6 +523,7 @@ check_daemon() {
     if takes_jobs "$tool"; then bad "$tool takes jobs from $VERIFY_USER"; else ok "$tool takes no job from $VERIFY_USER"; fi
   done
   [ "$(stat -c '%U %a' "$FRONT_DIR") $(stat -c '%U %F' "$SOCKET")" = "root 755 root socket" ] || bad "$SOCKET is not a socket of root's in a directory of root's"
+  check_probes "$uid" "$gid" "$subuid" "$subgid"
   check_sockets "$uid" "$gid"
 
   require_rootless_daemon
@@ -392,7 +544,7 @@ check_daemon() {
   check_egress "$uid" "$gid" "$subuid" "$subgid" "$image"
   check_mounts "$image"
   check_devices "$image"
-  check_run_needs "$image"
+  check_run_needs "$uid" "$image"
   check_reserved_ports "$image"
 
   if [ "$checks_failed" -gt 0 ]; then die "$checks_failed checks failed: do not use this daemon"; fi

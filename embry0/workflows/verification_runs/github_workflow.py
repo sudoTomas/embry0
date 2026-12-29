@@ -484,7 +484,7 @@ class GitHubWorkflowBackend:
                 f"the result says exit code {exit_code} and the {RUN_JOB!r} job ended {job_conclusion or 'unread'}",
             )
         tail = trim_tail(storable(str(result.get("tail") or "")), request.settings.output_tail_kib * 1024)
-        return Exited(exit_code, tail, out_files)
+        return Exited(exit_code, tail, out_files, started_at=_moment(job.get("started_at")))
 
     async def _result_archive(
         self, client: GitHubClient, credential: ResolvedCredential, verify: str, external_id: str
@@ -819,10 +819,19 @@ def _probe_done(task: asyncio.Task[bool]) -> None:
         logger.warning("verification_github_probe_raised", error=type(task.exception()).__name__)
 
 
+def _moment(value: Any) -> datetime | None:
+    """A time as GitHub writes it; None for anything else."""
+    try:
+        at = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
+
+
 def _without_output(observation: Observation) -> Observation:
     """``observation`` as an end is kept: its tail and files dropped, what it ended in left."""
     if isinstance(observation, Exited):
-        return Exited(observation.exit_code)
+        return replace(observation, output_tail="", out_files=())
     if isinstance(observation, TimedOut | NoVerdict) and observation.output_tail:
         return replace(observation, output_tail="")
     return observation

@@ -83,6 +83,8 @@ _RESET: Final = "the verify daemon was reset while the run was on it"
 _BREACH_FILE: Final = "egress-breach"
 #: Ends that say only that the run's container or files could not be read, which a reset of the daemon explains.
 _UNREAD: Final = frozenset({"runner_lost", "result_unreadable", "checkout_failed"})
+#: What a run is before its command, or when embry0 stopped it.
+_WITHOUT_START: Final = (Queued, Running, Cancelled)
 #: How many ended runs keep their output for a later poll (the engine reads one again when its record did not land).
 _FULL_ENDS_KEPT: Final = 8
 
@@ -97,6 +99,8 @@ class _Run:
     unreadable: str = ""
     #: Why it is ended with no verdict whatever its command does; "" while it may go on.
     halted: str = ""
+    #: When its container started; None before it did.
+    started: datetime | None = None
     #: The daemon's last reset when the run got it.
     since: int = 0
     #: The daemon was seen being reset while the run was on it: one that failed leaves no new time of a last one.
@@ -141,6 +145,9 @@ class LocalRunnerBackend:
     recognised: Path | None = None
     #: embry0's copy of the image it checks and cleans the daemon with; without one an image a run removed stays gone.
     kept: KeptImage | None = None
+    #: Told a run's id when its command starts and when it has ended: the engine's ``wake``, whose next poll could be a
+    #: minute away. Without it a run is read at the engine's own pace.
+    wake: Callable[[str], Any] | None = None
     now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
     _known: dict[str, _Run] = field(default_factory=dict)
@@ -217,7 +224,7 @@ class LocalRunnerBackend:
             return run.end
         if run.unreadable:
             raise DockerError(run.unreadable)
-        return Running() if run.container else Queued()
+        return Running(run.started) if run.container else Queued()
 
     async def cancel(self, request: RunRequest, handle: RunHandle) -> bool:
         if self.api is None:
@@ -406,7 +413,8 @@ class LocalRunnerBackend:
         """Keep ``end``: whole for the newest runs, without its output for the others."""
         if run.end is not None:
             return
-        run.end = end
+        run.end = end if isinstance(end, _WITHOUT_START) else replace(end, started_at=run.started)
+        self._tell(run)
         self._full[run.request.run_id] = None
         while len(self._full) > _FULL_ENDS_KEPT:
             older = self._known[self._full.popitem(last=False)[0]]
@@ -414,6 +422,10 @@ class LocalRunnerBackend:
                 older.end = replace(older.end, output_tail="", out_files=())
             elif isinstance(older.end, TimedOut | NoVerdict):
                 older.end = replace(older.end, output_tail="")
+
+    def _tell(self, run: _Run) -> None:
+        if self.wake is not None:
+            self.wake(run.request.run_id)
 
     async def _drive(self, run: _Run) -> None:
         """The run from its turn, or from its container when it was adopted, to its end. A cancelled task (this
@@ -478,7 +490,27 @@ class LocalRunnerBackend:
                     raise
                 return NoVerdict("runner_lost", f"the runner image could not run the command: {exc}")
             run.container = container
-        return await self._follow(run)
+        return await self._still_held(run, await self._follow(run))
+
+    async def _still_held(self, run: _Run, end: Observation) -> Observation:
+        """``end``, if it judges the head and the egress self-test passes once more: rules that went while the command
+        ran would show nowhere else. Rules that went and came back within the run stay unseen (8.3)."""
+        if not isinstance(end, Exited | TimedOut):
+            return end
+        try:
+            async with self._lock:
+                settings, _ = await self._deployment(run.request)
+                refused = await self._probe(settings, await self._probe_image(settings, restore=True))
+        except DockerError as exc:
+            refused = NoVerdict("backend_down", str(exc))
+        except Exception as exc:  # noqa: BLE001 - a test that was not made is not one that passed
+            logger.warning("verification_last_self_test_failed", error=type(exc).__name__, exc_info=True)
+            refused = NoVerdict("backend_down", f"the egress self-test could not be made ({type(exc).__name__})")
+        if refused is None:
+            return end
+        if run.reset or self._reset_since(run.since):
+            return NoVerdict("backend_down", _RESET, end.output_tail)
+        return NoVerdict("backend_down", f"after the command ended: {refused.detail}", end.output_tail)
 
     async def _follow(self, run: _Run) -> Observation:
         """Wait for the run's container to end, killing it at the run's timeout or when it is asked to stop."""
@@ -497,7 +529,10 @@ class LocalRunnerBackend:
                 wrong = _not_the_run(found, run.request)
                 if wrong:
                     return NoVerdict("result_mismatch", wrong)
-                since = started_at(found) or since
+                if run.started is None and (began := started_at(found)) is not None:
+                    run.started = began
+                    self._tell(run)
+                since = run.started or since
                 self._date_breach()
                 if self._breach is not None and since <= self._breach[0]:  # found before this process followed the run
                     run.halted = run.halted or self._breach[1]

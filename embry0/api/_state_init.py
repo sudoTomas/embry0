@@ -160,6 +160,10 @@ async def _init_app_state(
             app.state.verification_backends,
             metrics=getattr(app.state, "loop_metrics", None),
         )
+        # The local runner knows at once when a run of its starts or ends; the engine reads it then (8.2).
+        runner = app.state.verification_backends.get("local_runner")
+        if hasattr(runner, "wake"):
+            runner.wake = app.state.verification_runs.wake
     if not hasattr(app.state, "provider_catalogue"):
         from embry0.services.provider_catalogue_store import CatalogueStore
 

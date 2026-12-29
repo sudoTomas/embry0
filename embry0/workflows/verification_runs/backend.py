@@ -28,7 +28,10 @@ The contract every backend keeps, the fake included (:mod:`.fake`):
   :class:`Queued`, :class:`Running`, or one of the ends: :class:`Exited`
   (the command ran to an exit status, read from where the command cannot
   write it), :class:`TimedOut`, :class:`NoVerdict` or :class:`Cancelled`.
-  Once a run has ended, every later poll answers the same end.
+  Once a run has ended, every later poll answers the same end. An answer
+  names when the command started (``started_at``) where the backend knows it:
+  a run may end before it is ever polled as running. It is no part of what the
+  run ended in, so it does not tell two answers apart.
 - **cancel** stops an active run, whose polls then answer
   :class:`Cancelled`, and does nothing to one that has ended. Given a handle
   with no external id, it finds the run by its run id first, and stops
@@ -67,7 +70,7 @@ import re
 import secrets
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final, Literal, Protocol, runtime_checkable
 
@@ -300,6 +303,9 @@ class Queued:
 class Running:
     """The command is running."""
 
+    #: When it started, by the backend's own word; None where it does not say.
+    started_at: datetime | None = field(default=None, compare=False)
+
 
 @dataclass(frozen=True)
 class Exited:
@@ -309,6 +315,7 @@ class Exited:
     exit_code: int
     output_tail: str = ""
     out_files: tuple[OutFile, ...] = ()
+    started_at: datetime | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not 0 <= self.exit_code <= 255:
@@ -321,6 +328,7 @@ class TimedOut:
     """The command ran past ``timeout_minutes`` and was stopped."""
 
     output_tail: str = ""
+    started_at: datetime | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         _check_tail(self.output_tail)
@@ -334,6 +342,8 @@ class NoVerdict:
     #: Why, in words a person reads on the job page: names no credential.
     detail: str = ""
     output_tail: str = ""
+    #: None when the command never started too.
+    started_at: datetime | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         _check_tail(self.output_tail)

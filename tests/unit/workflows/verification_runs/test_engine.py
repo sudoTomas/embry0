@@ -10,7 +10,7 @@ and the runs nobody waits on any more.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -188,6 +188,44 @@ async def test_a_run_started_is_marked_running_and_its_queue_time_counted(db_wit
     (row,) = await _rows(db_with_migrations)
     assert row["started_at"] is not None and row["started_at"] > row["queued_at"], row
     assert counted.started and counted.started[0][1] > 0, "the queue time is counted once the command starts"
+
+
+@pytest.mark.parametrize("ended", [Exited(0), Exited(1), TimedOut(), NoVerdict("result_disagrees", "killed")])
+async def test_a_run_that_ended_before_it_was_seen_running_has_its_start(
+    db_with_migrations: DatabasePool, ended: Any
+) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    at = START + timedelta(seconds=9)
+    backend.script(Queued(), replace(ended, started_at=at))
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    verdict = await engine.run(_request(), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    assert row["started_at"] == at and verdict.seconds == (row["finished_at"] - at).total_seconds() > 0, row
+    assert counted.started == [("github_workflow", 9.0)]
+
+
+@pytest.mark.parametrize("far", [timedelta(days=-30), timedelta(days=30)])
+async def test_a_start_the_backend_misdates_is_held_between_the_queue_and_now(
+    db_with_migrations: DatabasePool, far: timedelta
+) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Queued(), Exited(0, started_at=START + far))
+    engine, _clock, _counted = _engine(db_with_migrations, backend)
+    await engine.run(_request(), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    assert row["queued_at"] <= row["started_at"] <= row["finished_at"], row
+
+
+async def test_a_run_that_never_started_has_no_start(db_with_migrations: DatabasePool) -> None:
+    await _job(db_with_migrations)
+    backend = FakeBackend()
+    backend.script(Queued(), NoVerdict("backend_down", "no daemon"))
+    engine, _clock, counted = _engine(db_with_migrations, backend)
+    await engine.run(_request(), round=0, attempt=1)
+    (row,) = await _rows(db_with_migrations)
+    assert row["started_at"] is None and counted.started == []
 
 
 async def test_no_backend_of_the_section_s_name_is_an_error_without_a_start(db_with_migrations: DatabasePool) -> None:

@@ -25,9 +25,14 @@ fi
 
 LOCK=/run/embry0-verify.lock
 
+# Of the file that is there now: a removal takes the file with it, and one who
+# waited for it would hold a lock nobody else sees.
 take_lock() {
-  exec 9>"$LOCK"
-  flock -w 7200 9 || die "another provisioning or reset has held $LOCK for two hours"
+  while :; do
+    exec 9>"$LOCK"
+    flock -w 7200 9 || die "another provisioning or reset has held $LOCK for two hours"
+    ! [ "$LOCK" -ef /dev/fd/9 ] || return 0
+  done
 }
 
 # The runs going on end first, up to a limit: one that is cut off is run
@@ -166,10 +171,10 @@ reset_daemon() {
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   [ "$(id -u)" = 0 ] || die "run as root"
+  take_lock
   [ -e "$CONF" ] || die "no $CONF: run provision-verify-daemon.sh"
   load_settings
   check_settings
-  take_lock
   begin_reset
   reset_daemon
   say "the verify daemon was started again from nothing"
